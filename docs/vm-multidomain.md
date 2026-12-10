@@ -722,3 +722,36 @@ expands by one, and identity `str()/int()` calls are elided). `easyc --opal` is 
    slicing, etc.).
 So Opal and the compiled frontends now share one IR, one Interp and one JIT; the private VM
 remains only for the Opal features not yet lowered. Test `opal_runs_on_shared_ir`.
+
+## Interop capability protocol (GraalVM-style, over one shared ABI)
+
+Instead of translating every language to one bytecode, the family keeps each language's
+identity and lets objects **cross boundaries by reference + capability**, exactly the
+GraalVM Interop model — made cheaper here because all languages already share one object
+ABI (`managed::Obj`) and one runtime (`nodule::Nodule`).
+
+* **Capabilities** (`src/caps.rs`): every object advertises a [`CapSet`] derived from its
+  shared `type_tag` — `Int / Bool / Str / Seq / Map / Callable`. Readers ask only for what
+  they need.
+* **Views, not copies**: `as_int / as_bool / as_str / as_seq / as_map / as_callable` read the
+  owner domain's heap **in place**. Nested objects come back as `InteropVal::Ref`
+  (domain + handle), never cloned. A missing capability is a `Result` (`CapError`), never a
+  panic — the family has no cross-boundary exceptions.
+* **Zero-copy send**: `Nodule::send_value` delivers a heap object as `V::Ref { dom, handle }`
+  (its identity is preserved on the owner heap) and **pins** it as an export root so a
+  collection on the owner cannot reclaim it while referenced. `send_value_copy` is the
+  explicit deep-copy path, used only when heaps are genuinely isolated (cross-Nodule/process).
+* **Family value wire format**: `caps::{WireVal, encode_seq, decode_seq, encode_map}` is the
+  single canonical encoding of container payloads (Opal lists/dicts/tuples use it), so a
+  receiver decodes a producer's object with no shared code beyond the tag table.
+* **Identity preserved, cheap by default**: same-runtime interop costs nothing (a handle
+  pair); the expensive full-graph clone the GraalVM docs warn about happens only on an
+  explicit copy. Frontends that need domain-local materialization (the current Opal/IR
+  interpreters, whose ops are domain-local) copy a `Ref` on `recv`; hosts and future
+  capability-aware frontends read it in place via `caps`.
+
+Tests: `caps::tests::{capabilities_follow_tags, seq_and_map_views_in_place,
+reference_send_is_zero_copy_and_readable_via_caps, exported_reference_is_pinned_across_gc,
+callable_view}` and `opal::tests::opal_list_crosses_domain_zero_copy_via_caps` (an Opal
+list crosses a domain boundary as a `Ref` and is read via `as_seq` with zero allocations on
+the reader heap).

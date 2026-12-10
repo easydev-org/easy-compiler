@@ -997,6 +997,13 @@ jobs:
           cargo test --lib geode::tests::mode_ -- --nocapture
           echo "OK: Mode::Jit executes native code; Mode::Aot emits an ELF that runs (40+2=42)"
 
+      - name: Interop capability protocol (zero-copy refs, capability views)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --lib caps::tests
+          cargo test --lib opal::tests::opal_list_crosses_domain_zero_copy_via_caps -- --exact
+          echo "OK: heap objects cross domains as zero-copy refs, read via as_seq/as_map/as_int/... (no deep copy)"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

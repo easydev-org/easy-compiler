@@ -255,14 +255,24 @@ impl Interp {
                     let v = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?;
                     let from_dom = self.execs[id].dom;
                     let dom = self.execs[to as usize].dom;
-                    // Cross-domain: heap objects are deep-copied into the receiver's
-                    // heap (heaps are isolated); scalars pass by value.
+                    // Cross-domain: heap objects pass as zero-copy references (the receiver
+                    // reads them via the interop capability views); scalars by value.
                     self.rt.send_value(from_dom, dom, v);
                     if matches!(self.execs[to as usize].state, DState::Blocked) { self.execs[to as usize].state = DState::Ready; }
                 }
                 Instr::Recv => {
                     let dom = self.execs[id].dom;
-                    if let Some(v) = self.rt.recv(dom) { self.execs[id].stack.push(v); }
+                    if let Some(v) = self.rt.recv(dom) {
+                        // A cross-domain reference is materialized into this domain's own
+                        // heap before use (the IR tier's ops are domain-local); the
+                        // capability views in `caps` are the zero-copy path for hosts and
+                        // other-language readers.
+                        let v = match v {
+                            V::Ref(r) => match self.rt.copy_obj(r.dom, dom, r.handle) { Some(nh) => V::Obj(nh), None => V::Ref(r) },
+                            other => other,
+                        };
+                        self.execs[id].stack.push(v);
+                    }
                     else { self.execs[id].frames.last_mut().unwrap().pc -= 1; self.execs[id].state = DState::Blocked; return Ok(()); }
                 }
                 Instr::Call(fi, argc) => {
@@ -299,7 +309,7 @@ impl Interp {
 }
 impl V {
     fn truthy(&self) -> bool {
-        match self { V::Int(i) => *i != 0, V::Bool(b) => *b, V::Str(s) => !s.is_empty(), V::Obj(_) => true }
+        match self { V::Int(i) => *i != 0, V::Bool(b) => *b, V::Str(s) => !s.is_empty(), V::Obj(_) | V::Ref(_) => true }
     }
     fn as_int(&self) -> Result<i64, ExecError> {
         match self { V::Int(i) => Ok(*i), V::Bool(b) => Ok(*b as i64), _ => Err(ExecError::Type("expected int".into())) }

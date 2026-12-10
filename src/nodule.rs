@@ -40,13 +40,25 @@ impl GcStats {
     }
 }
 
-/// A dynamic value that can cross a mailbox. Heap objects are `Handle`s (per domain).
+/// A zero-copy cross-domain reference: the owner domain + the object handle in *that*
+/// domain's heap. This is the interop protocol's currency — passing an object by
+/// reference preserves its identity and costs nothing (no `copy_obj`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ref {
+    pub dom: usize,
+    pub handle: Handle,
+}
+
+/// A dynamic value that can cross a mailbox. Scalars pass by value; a heap object
+/// local to the receiving domain is `Obj(Handle)`; an object owned by another domain
+/// is `Ref { dom, handle }` (read through the capability views in `caps`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum V {
     Int(i64),
     Bool(bool),
     Str(String),
     Obj(Handle),
+    Ref(Ref),
 }
 
 impl V {
@@ -57,6 +69,7 @@ impl V {
             V::Bool(b) => (if *b { "true" } else { "false" }).to_string(),
             V::Str(s) => s.clone(),
             V::Obj(h) => alloc::format!("obj#{}", h.0),
+            V::Ref(r) => alloc::format!("ref#{}@{}", r.handle.0, r.dom),
         }
     }
 }
@@ -75,10 +88,34 @@ pub struct Domain {
 /// The lightweight runtime: a set of domains + the service API they need.
 pub struct Nodule {
     pub domains: Vec<Domain>,
+    /// Interop exports: objects referenced by *other* domains (per `Ref`). These are
+    /// pinned as extra GC roots of their owner's heap, so a zero-copy reference stays
+    /// valid across a collection on the owner side. Reference counts allow multiple
+    /// exported references to the same object.
+    exports: Vec<(Ref, usize)>,
 }
 
 impl Nodule {
-    pub fn new() -> Self { Nodule { domains: Vec::new() } }
+    pub fn new() -> Self { Nodule { domains: Vec::new(), exports: Vec::new() } }
+
+    /// Pin `r`'s object as an export root of its owner domain (idempotent add).
+    pub fn pin(&mut self, r: Ref) {
+        if let Some(e) = self.exports.iter_mut().find(|(x, _)| *x == r) { e.1 += 1; }
+        else { self.exports.push((r, 1)); }
+    }
+
+    /// Drop one reference to `r`'s export pin. When the last is gone the object may be
+    /// collected on the next collection of its owner heap.
+    pub fn unpin(&mut self, r: Ref) {
+        if let Some(i) = self.exports.iter().position(|(x, _)| *x == r) {
+            if self.exports[i].1 <= 1 { self.exports.remove(i); } else { self.exports[i].1 -= 1; }
+        }
+    }
+
+    /// The export roots for domain `dom` (objects owned there but referenced elsewhere).
+    pub fn export_roots(&self, dom: usize) -> Vec<Handle> {
+        self.exports.iter().filter(|(r, _)| r.dom == dom).map(|(r, _)| r.handle).collect()
+    }
 
     /// Create a domain with its own heap + GC policy. Returns the domain id.
     pub fn spawn(&mut self, name: &str, policy: GcPolicy) -> usize {
@@ -97,9 +134,12 @@ impl Nodule {
         self.domains.get_mut(id).map(|d| d.heap.alloc(tag, children))
     }
 
-    /// Run this domain's GC with `roots` as roots. Returns number freed.
+    /// Run this domain's GC with `roots` as roots. Exported objects (referenced by other
+    /// domains through the interop protocol) are pinned as additional roots.
     pub fn collect(&mut self, id: usize, roots: &[Handle]) -> usize {
-        self.domains.get_mut(id).map(|d| d.heap.mark_sweep(roots)).unwrap_or(0)
+        let mut all: Vec<Handle> = roots.to_vec();
+        for (r, _) in self.exports.iter() { if r.dom == id { all.push(r.handle); } }
+        self.domains.get_mut(id).map(|d| d.heap.mark_sweep(&all)).unwrap_or(0)
     }
 
     pub fn live_count(&self, id: usize) -> usize { self.domains.get(id).map(|d| d.heap.live_count()).unwrap_or(0) }
@@ -131,11 +171,29 @@ impl Nodule {
         Some(nh)
     }
 
-    /// Send a value to domain `to`, deep-copying heap objects from `from` so the
-    /// receiver owns an independent copy on its own heap (scalars pass by value).
+    /// Send a value to domain `to`. Scalars pass by value. A heap `Obj` is **not**
+    /// deep-copied: it is delivered as a zero-copy [`V::Ref`] to `from`'s heap and
+    /// pinned as an export, so `to` reads it through the capability views (`caps`) while
+    /// it keeps its identity on the owner heap. Use [`send_value_copy`] when an isolated
+    /// copy is genuinely wanted (e.g. crossing a heap boundary / process).
     pub fn send_value(&mut self, from: usize, to: usize, v: V) {
         match v {
+            V::Obj(h) => {
+                let r = Ref { dom: from, handle: h };
+                if self.obj_alive(from, h) { self.pin(r); self.send(to, V::Ref(r)); }
+                else { self.send(to, V::Obj(h)); }
+            }
+            other => self.send(to, other),
+        }
+    }
+
+    /// Send a value with an isolated deep copy of any heap object into the receiver's
+    /// heap (the old `send_value` behaviour). Used only when heaps are genuinely
+    /// isolated (different Nodule/process); same-runtime interop uses references.
+    pub fn send_value_copy(&mut self, from: usize, to: usize, v: V) {
+        match v {
             V::Obj(h) => { if let Some(nh) = self.copy_obj(from, to, h) { self.send(to, V::Obj(nh)); } }
+            V::Ref(r) => { if let Some(nh) = self.copy_obj(r.dom, to, r.handle) { self.send(to, V::Obj(nh)); } }
             other => self.send(to, other),
         }
     }
@@ -374,14 +432,15 @@ mod tests {
 
     #[test]
     fn cross_domain_object_deep_copy() {
-        // Heaps are isolated: sending a heap object to another domain must materialize
-        // an independent copy on the receiver's heap (not share a raw handle).
+        // Heaps are isolated: an explicit deep-copy send materializes an independent
+        // copy on the receiver's heap (not a shared raw handle). (Same-runtime interop
+        // instead passes zero-copy references — see `send_value` + caps::tests.)
         let mut n = Nodule::new();
         let a = n.spawn("a", GcPolicy::MarkSweep);
         let b = n.spawn("b", GcPolicy::MarkSweep);
         let h = n.str_new(a, b"hello").unwrap();
         // send as a value: copy a -> b
-        n.send_value(a, b, V::Obj(h));
+        n.send_value_copy(a, b, V::Obj(h));
         let got = match n.recv(b) { Some(V::Obj(x)) => x, _ => panic!("expected obj") };
         assert!(n.obj_alive(b, got), "copy lives on b's heap");
         assert_eq!(n.str_get(b, got), b"hello".to_vec());

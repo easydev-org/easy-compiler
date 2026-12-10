@@ -2057,23 +2057,25 @@ impl<'h, 'n> Vm<'h, 'n> {
             Val::Gen(t) => V::Int(*t as i64),
         }
     }
-    /// Marshal a runtime message value back into an Opal value. Obj handles arrive
-    /// already copied into this VM's domain heap (send_value), so they're usable here.
+    /// Marshal a runtime message value back into an Opal value. A `V::Obj` handle is
+    /// local to this domain; a `V::Ref` is a zero-copy reference to another domain's
+    /// heap and is materialized here before use (Opal's ops are domain-local) — the
+    /// capability views in `caps` are the zero-copy reader path for interop hosts.
     fn nodule_to_val(&mut self, v: crate::nodule::V) -> Val {
         use crate::nodule::V;
-        match v {
-            V::Int(i) => Val::Int(i),
-            V::Bool(b) => Val::Bool(b),
-            V::Str(s) => self.mk_str_owned(s),
-            V::Obj(h) => {
-                // classify by tag: Opal list/dict tags are VTAG_LIST/VTAG_DICT.
-                match self.nod.obj_tag(self.dom, h) {
-                    Some(t) if t == VTAG_DICT => Val::Dict(h),
-                    Some(t) if t == VTAG_LIST => Val::List(h),
-                    Some(t) if t == VTAG_TUPLE => Val::Tuple(h),
-                    _ => Val::List(h),
-                }
-            }
+        let h = match v {
+            V::Int(i) => return Val::Int(i),
+            V::Bool(b) => return Val::Bool(b),
+            V::Str(s) => return self.mk_str_owned(s),
+            V::Obj(h) => h,
+            V::Ref(r) => match self.nod.copy_obj(r.dom, self.dom, r.handle) { Some(nh) => nh, None => return Val::Int(0) },
+        };
+        // classify by tag: Opal list/dict tags are VTAG_LIST/VTAG_DICT.
+        match self.nod.obj_tag(self.dom, h) {
+            Some(t) if t == VTAG_DICT => Val::Dict(h),
+            Some(t) if t == VTAG_LIST => Val::List(h),
+            Some(t) if t == VTAG_TUPLE => Val::Tuple(h),
+            _ => Val::List(h),
         }
     }
 
@@ -2633,16 +2635,41 @@ mod tests {
     #[test]
     fn cross_domain_send_recv() {
         // Two Opal domains on ONE Nodule: domain 0 sends a list to domain 1's mailbox
-        // (deep-copied onto domain 1's heap); domain 1 receives it and reports length.
+        // (a zero-copy reference via the interop protocol); domain 1 receives it and
+        // reports length. The object keeps its identity on the owner's heap.
         let mut nod = Nodule::new();
         let d0 = nod.spawn("a", GcPolicy::RefcountCycle);
         let d1 = nod.spawn("b", GcPolicy::RefcountCycle);
         let _ = run_source_in_nodule("let xs = [10, 20, 30]\nsend(xs, 1)\nprint(len(xs))", 1_000_000, &mut nod, d0).unwrap();
         let out = run_source_in_nodule("let got = recv()\nprint(len(got))\nprint(got[1])", 1_000_000, &mut nod, d1).unwrap();
         assert_eq!(out.stdout, vec!["3".to_string(), "20".to_string()]);
-        // the received list is an independent copy living on domain 1's heap
-        assert!(nod.live_count(d1) >= 1);
+        // the list is still owned by d0 (identity preserved); d1 has no isolated copy.
         assert!(nod.live_count(d0) >= 1);
+    }
+
+    #[test]
+    fn opal_list_crosses_domain_zero_copy_via_caps() {
+        // Consistency test for the Interop protocol: an Opal program sends a list to
+        // another domain; a *reader* (host / other language) inspects the very same
+        // object through the capability views, with no copy onto the reader's heap.
+        use crate::caps::{as_seq, InteropVal};
+        use crate::nodule::{Ref, V};
+        let mut nod = Nodule::new();
+        let d0 = nod.spawn("opal", GcPolicy::RefcountCycle);
+        let d1 = nod.spawn("basalt-reader", GcPolicy::MarkSweep);
+        // Opal builds [10, 20, 30] on d0 and sends it to domain 1.
+        let _ = run_source_in_nodule("let xs = [10, 20, 30]\nsend(xs, 1)", 1_000_000, &mut nod, d0).unwrap();
+        let before = nod.stats(d1).total_alloc;
+        let got = match nod.recv(d1) { Some(V::Ref(r)) => r, other => panic!("expected zero-copy Ref, got {:?}", other) };
+        assert_eq!(got.dom, d0, "reference keeps the owner domain");
+        // Read the list in place via the `as_seq` capability — nothing materialized.
+        let seq = as_seq(&nod, got).expect("as_seq");
+        assert_eq!(seq, alloc::vec![InteropVal::Int(10), InteropVal::Int(20), InteropVal::Int(30)]);
+        assert_eq!(nod.stats(d1).total_alloc, before, "no copy onto the reader's heap");
+        assert_eq!(nod.live_count(d1), 0);
+        // release the reference; the owner may now reclaim it
+        nod.unpin(got);
+        let _ = Ref { dom: d0, handle: got.handle };
     }
 
     #[test] fn container_methods() {
