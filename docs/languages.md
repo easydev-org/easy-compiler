@@ -270,3 +270,11 @@ the no-GC/manual tier. So there are two container implementations on purpose:
 - `src/basalt.rs` `MANAGED_RT` — the **Basalt (managed)** Vec: `bs_vec_*` on the GC
   heap, with a mark-sweep collector (`bs_collect_roots`) linked into the image.
 Same algorithm, one per tier — "write once per tier", matching each tier's memory model.
+
+## Opal container methods
+
+Opal now parses postfix method calls on expressions: `xs.append(v)`, `xs.pop()`,
+`xs.contains(v)`, `d.keys()`, `d.values()`, `d.get(k)`. `append`/`contains` are 2-arg
+(via Call2: receiver + value); `keys`/`values` build new heap lists; `get` is index.
+These operate on the same heap-backed lists/dicts as indexing, so mutation/aliasing
+semantics are consistent. `examples/wordfreq.op` and method tests pass.

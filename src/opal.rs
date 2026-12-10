@@ -216,7 +216,7 @@ pub enum Instr {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OpalBuiltin { Len, Str, Int, NetConnect, NetSend, NetRecvLine, NetClose, NetTryRecv, IsOk, IsErr, Unwrap, UnwrapErr, SendTo, RecvFrom }
+pub enum OpalBuiltin { Len, Str, Int, NetConnect, NetSend, NetRecvLine, NetClose, NetTryRecv, IsOk, IsErr, Unwrap, UnwrapErr, SendTo, RecvFrom, ListAppend, ListPop, DictKeys, DictValues, Contains }
 
 /// Host services an embedding provides (the interpreted language's "stdlib host").
 pub trait Host {
@@ -255,7 +255,7 @@ enum Tok {
     EqEq, Ne, Lt, Gt, Le, Ge, Assign,
     LParen, RParen, LBrace, RBrace,
     LBracket, RBracket,
-    Comma, Colon,
+    Comma, Colon, Dot,
 }
 
 fn lex(src: &str) -> Result<Vec<Tok>, OpalError> {
@@ -279,6 +279,7 @@ fn lex(src: &str) -> Result<Vec<Tok>, OpalError> {
             b'}' => { out.push(Tok::RBrace); i += 1; }
             b',' => { out.push(Tok::Comma); i += 1; }
             b':' => { out.push(Tok::Colon); i += 1; }
+            b'.' => { out.push(Tok::Dot); i += 1; }
             b'-' => { out.push(Tok::Minus); i += 1; }
             b'=' if i + 1 < b.len() && b[i + 1] == b'=' => { out.push(Tok::EqEq); i += 2; }
             b'=' => { out.push(Tok::Assign); i += 1; }
@@ -480,7 +481,8 @@ fn stmt(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
             Ok(())
         }
         Some(Tok::Ident(name)) => {
-            if matches!(p.peek2(), Some(Tok::LParen)) {
+            // call statement `f(...)` or method statement `x.m(...)`
+            if matches!(p.peek2(), Some(Tok::LParen)) || matches!(p.peek2(), Some(Tok::Dot)) {
                 expr(p, c)?; c.emit(Instr::Pop); return Ok(());
             }
             p.i += 1;
@@ -553,7 +555,23 @@ fn mul(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
 }
 fn unary(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
     if let Some(Tok::Minus) = p.peek() { p.i += 1; unary(p, c)?; c.emit(Instr::Neg); return Ok(()); }
-    atom(p, c)
+    atom(p, c)?;
+    // postfix method calls: recv.method(args) — receiver value already pushed by atom.
+    while let Some(Tok::Dot) = p.peek() {
+        p.i += 1;
+        let m = match p.bump() { Some(Tok::Ident(x)) => x, o => return Err(OpalError::Parse(format!("method name expected after '.', got {:?}", o))) };
+        p.eat(&Tok::LParen)?;
+        match m.as_str() {
+            "append" => { expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call2(OpalBuiltin::ListAppend)); }
+            "pop"    => { p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::ListPop)); }
+            "keys"   => { p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::DictKeys)); }
+            "values" => { p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::DictValues)); }
+            "contains" => { expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call2(OpalBuiltin::Contains)); }
+            "get"    => { expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::IndexGet); }
+            other => return Err(OpalError::Parse(format!("unknown method '.{}'", other))),
+        }
+    }
+    Ok(())
 }
 
 fn atom(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
@@ -737,6 +755,8 @@ impl<'h, 'n> Vm<'h, 'n> {
                 Instr::Call2(b) => { let a2 = self.tpop(tid)?; let a1 = self.tpop(tid)?; let r = match b {
                     OpalBuiltin::NetSend => { let fd = match a1 { Val::Int(v) => v, _ => -1 }; let n = self.host.net_send(fd, &a2.display(&self.nod.domains[self.dom].heap)); if n < 0 { let m = self.mk_str_owned("send failed".into()); Val::Result { ok: false, val: alloc::boxed::Box::new(m) } } else { Val::Result { ok: true, val: alloc::boxed::Box::new(Val::Int(n)) } } }
                     OpalBuiltin::SendTo => { let to = match a2 { Val::Int(v) => v as usize, _ => 0 }; let mv = self.val_to_nodule(&a1); self.nod.send_value(self.dom, to, mv); Val::Int(0) }
+                    OpalBuiltin::ListAppend => { if let Val::List(hd) = a1 { let mut l = opal_list(&self.nod.domains[self.dom].heap, hd); l.push(a2); opal_list_set(&mut self.nod, self.dom, hd, &l); } Val::Int(0) }
+                    OpalBuiltin::Contains => { let heap_hd = match &a1 { Val::List(hd) => Some(*hd), _ => None }; match heap_hd { Some(hd) => { let l = opal_list(&self.nod.domains[self.dom].heap, hd); let h = &self.nod.domains[self.dom].heap; Val::Bool(l.iter().any(|x| x.eq(&a2, h))) }, None => Val::Bool(false) } }
                     _ => unreachable!() }; self.tasks[tid].stack.push(r); }
                 Instr::Call(b) => { let a = self.tpop(tid)?; let r = self.builtin(b, a)?; self.tasks[tid].stack.push(r); }
                 Instr::Pop => { let _ = self.tpop(tid)?; }
@@ -813,6 +833,29 @@ impl<'h, 'n> Vm<'h, 'n> {
             OpalBuiltin::UnwrapErr => match a { Val::Result { ok: false, val } => *val, Val::Result { val, .. } => *val, other => other },
             OpalBuiltin::IsErr => match a { Val::Result { ok, .. } => Val::Bool(!ok), _ => Val::Bool(true) },
             OpalBuiltin::RecvFrom => { let _ = a; match self.nod.recv(self.dom) { Some(v) => self.nodule_to_val(v), None => Val::Int(0) } },
+            OpalBuiltin::ListPop => {
+                if let Val::List(hd) = a {
+                    let mut l = opal_list(&self.nod.domains[self.dom].heap, hd);
+                    let v = l.pop().unwrap_or(Val::Int(0));
+                    opal_list_set(&mut self.nod, self.dom, hd, &l);
+                    v
+                } else { Val::Int(0) }
+            }
+            OpalBuiltin::DictKeys => {
+                if let Val::Dict(hd) = a {
+                    let d = opal_dict(&self.nod.domains[self.dom].heap, hd);
+                    let keys: Vec<Val> = d.into_iter().map(|(k, _)| k).collect();
+                    self.mk_list(keys)
+                } else { self.mk_list(Vec::new()) }
+            }
+            OpalBuiltin::DictValues => {
+                if let Val::Dict(hd) = a {
+                    let d = opal_dict(&self.nod.domains[self.dom].heap, hd);
+                    let vals: Vec<Val> = d.into_iter().map(|(_, v)| v).collect();
+                    self.mk_list(vals)
+                } else { self.mk_list(Vec::new()) }
+            }
+            OpalBuiltin::Contains | OpalBuiltin::ListAppend | OpalBuiltin::DictKeys | OpalBuiltin::DictValues | OpalBuiltin::ListPop => unreachable!(),
         })
     }
 
@@ -870,6 +913,14 @@ impl<'h, 'n> Vm<'h, 'n> {
         match self.nod.str_new(self.dom, bytes) { Some(h) => Val::Str(h), None => Val::Int(0) }
     }
     fn mk_str_owned(&mut self, s: String) -> Val { self.mk_str(s.as_bytes()) }
+    /// Allocate a heap list from a Vec<Val> and return its Val.
+    fn mk_list(&mut self, items: Vec<Val>) -> Val {
+        let data = encode_list(&items); let kids = container_children(&items);
+        match self.nod.heap_alloc(self.dom, VTAG_LIST, kids.clone()) {
+            Some(h) => { self.nod.set_obj(self.dom, h, data, kids); Val::List(h) }
+            None => Val::Int(0),
+        }
+    }
 
     fn tpop(&mut self, tid: usize) -> Result<Val, OpalError> {
         self.tasks[tid].stack.pop().ok_or_else(|| OpalError::Runtime("stack underflow".into()))
@@ -1184,6 +1235,20 @@ mod tests {
         // the received list is an independent copy living on domain 1's heap
         assert!(nod.live_count(d1) >= 1);
         assert!(nod.live_count(d0) >= 1);
+    }
+
+    #[test] fn container_methods() {
+        // list/dict methods: append, pop, contains, keys, values
+        let src = "let xs = [1,2,3]\nxs.append(4)\nprint(len(xs))\nprint(xs.pop())\nprint(len(xs))\nprint(xs.contains(2))\nlet d = {\"a\": 10, \"b\": 20}\nprint(len(d.keys()))\nprint(d.values())";
+        // values() order follows insertion; check via sort-independent sum is overkill;
+        // just assert structural facts.
+        let o = out(src);
+        assert_eq!(o[0], "4");      // len after append
+        assert_eq!(o[1], "4");      // popped value
+        assert_eq!(o[2], "3");      // len after pop
+        assert_eq!(o[3], "True");   // contains(2)
+        assert_eq!(o[4], "2");      // keys count
+        assert!(o[5] == "[10, 20]" || o[5] == "[20, 10]");
     }
 
     #[test] fn div_by_zero() { assert!(matches!(run("print(1 / 0)", 1000), Err(OpalError::Runtime(_)))); }
