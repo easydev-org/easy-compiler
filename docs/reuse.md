@@ -49,3 +49,23 @@ handles/marshalling (too slow per lookup) or its own native map.
 All three mechanisms already exist here: backend intrinsics (atomic), Type
 IR/marshal (json), Module IR + in-image linking + family ABI (hashmap cores), and
 `std/` modules prove plain-Flint libraries compose.
+
+## Case 3 in practice: std/hashmap.fl (one algorithm, thin typed shell)
+
+`std/hashmap.fl` contains the hash-map **algorithm once**, monomorphic over words
+(`HMap: i64 -> i64`, open addressing + linear probing, capacity 64). `MapI64` is a
+**thin typed shell** over it — in Flint values are words so the shell is nearly a
+pass-through; a GC/dynamic language writes its own `HashMap<K,V>` shell (with hash/
+eq callbacks and its own storage) that calls the *same core discipline*. So:
+"algorithm written once, typed surface per language." `examples/hashmap_std.fl`
+→ 249 (values 149 + size 3). Honest limit (docs/reuse.md §3): this directly links
+only for runtime-compatible languages.
+
+## Case 2 end-to-end: JSON across the stub boundary
+
+`main.rs::json_over_stub_cross_language_roundtrip` proves the shared JSON codec and
+the marshalled boundary cooperate: a `User { id:u64, name:str, email:str?, roles:
+[str] }` is client-encoded through the interface stub, the server decodes it, re-
+emits/re-parses it as JSON with the **shared** codec (`src/json.rs`), and the reply
+decodes back to the identical value — over both the raw stub and a full `Transport`
+call. One schema type, one JSON structure, any pair of family languages.

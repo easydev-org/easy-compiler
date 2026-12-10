@@ -1,0 +1,16 @@
+// Uses std/hashmap.fl — the shared monomorphic i64->i64 core + a thin typed shell.
+//   easyc examples/hashmap_std.fl --import std/hashmap.fl --target linux
+fn main() -> i64 {
+  import hashmap;
+  let m: MapI64; hashmap.map_new(m);
+  hashmap.map_insert(m, 3, 30);
+  hashmap.map_insert(m, 19, 40);
+  hashmap.map_insert(m, 100, 50);
+  hashmap.map_insert(m, 3, 60);     // overwrite -> 60
+  let s = hashmap.map_lookup(m, 3) + hashmap.map_lookup(m, 19)
+        + hashmap.map_lookup(m, 100) + hashmap.map_lookup(m, 7);  // 60+40+50-1 = 149
+  let ok = 0;
+  if s == 149 { ok = ok + 1; }
+  if hashmap.map_size(m) == 3 { ok = ok + 1; }   // 3 distinct keys
+  return ok * 100 + s % 100;   // 2*100 + 49 = 249
+}

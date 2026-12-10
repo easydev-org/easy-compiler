@@ -1,0 +1,74 @@
+// std.hashmap — the "value algorithm written once" layer.
+//
+// The hash-map ALGORITHM (open addressing + linear probing) lives in ONE
+// monomorphic core over words: HMap maps i64 -> i64. This is the shareable part:
+// a GC language with its own runtime would implement it natively, but every
+// runtime-COMPATIBLE family language links this exact core over the family ABI and
+// only wraps it in a thin typed shell (see MapI64 below; other languages write
+// their own `HashMap<K,V>` shell that calls the same core functions).
+//
+// Fixed open-addressing table, capacity 64 (a compile-time constant today; a
+// growable version would take an allocator, see std/arena.fl).
+
+fn CAP() -> i64 { return 64; }
+
+struct HMap { keys: [i64; 64], vals: [i64; 64], used: [i64; 64], count: i64 }
+
+fn slot(k: i64) -> i64 { let r = k % CAP(); if r < 0 { return r + CAP(); } return r; }
+
+fn hmap_init(m: ref HMap) {
+  let i = 0;
+  while i < CAP() { m.used[i] = 0; i = i + 1; }
+  m.count = 0;
+}
+
+// returns 1 if inserted new, 0 if it overwrote an existing key, -1 if full.
+fn hmap_put(m: ref HMap, k: i64, v: i64) -> i64 {
+  let i = slot(k); let probes = 0;
+  while probes < CAP() {
+    if m.used[i] == 0 {
+      m.keys[i] = k; m.vals[i] = v; m.used[i] = 1; m.count = m.count + 1;
+      return 1;
+    }
+    if m.keys[i] == k { m.vals[i] = v; return 0; }
+    i = i + 1; if i == CAP() { i = 0; }
+    probes = probes + 1;
+  }
+  return -1;
+}
+
+// returns the value, or -1 if absent (callers needing -1 use hmap_contains first).
+fn hmap_get(m: ref HMap, k: i64) -> i64 {
+  let i = slot(k); let probes = 0;
+  while probes < CAP() {
+    if m.used[i] == 0 { return -1; }
+    if m.keys[i] == k { return m.vals[i]; }
+    i = i + 1; if i == CAP() { i = 0; }
+    probes = probes + 1;
+  }
+  return -1;
+}
+
+fn hmap_contains(m: ref HMap, k: i64) -> i64 {
+  let i = slot(k); let probes = 0;
+  while probes < CAP() {
+    if m.used[i] == 0 { return 0; }
+    if m.keys[i] == k { return 1; }
+    i = i + 1; if i == CAP() { i = 0; }
+    probes = probes + 1;
+  }
+  return 0;
+}
+
+fn hmap_len(m: ref HMap) -> i64 { return m.count; }
+
+// --- thin typed shell: the per-language surface over the shared core ----------
+// In this (Flint) language values are i64 words, so the shell is a trivial pass-
+// through. A GC language would write `HashMap<K,V>` storing its own key/value
+// representations and hash/eq callbacks, still calling the same core discipline.
+// This struct exists to show the split: algorithm (above) vs typed surface (here).
+struct MapI64 { core: HMap }
+fn map_new(m: ref MapI64) { hmap_init(&m.core); }
+fn map_insert(m: ref MapI64, k: i64, v: i64) -> i64 { return hmap_put(&m.core, k, v); }
+fn map_lookup(m: ref MapI64, k: i64) -> i64 { return hmap_get(&m.core, k); }
+fn map_size(m: ref MapI64) -> i64 { return hmap_len(&m.core); }

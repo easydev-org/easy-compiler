@@ -426,6 +426,18 @@ jobs:
           ./target/debug/easyc --json-roundtrip examples/demo.schema Role | grep -q "OK:"
           echo "OK: JSON structure decided once from the Type IR (structs, str?, lists, enums, unicode)"
 
+
+      - name: Shared hashmap core (std) + JSON-over-stub cross-language round-trip
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --bin easyc
+          ./target/debug/easyc examples/hashmap_std.fl --import std/hashmap.fl -o /tmp/hms.elf --target linux
+          chmod +x /tmp/hms.elf
+          set +e; /tmp/hms.elf; h=$?; set -e
+          echo "std hashmap exit=$h (expect 249)"; test "$h" = "249"
+          cargo test --bin easyc json_over_stub_cross_language_roundtrip -- --exact
+          echo "OK: hashmap algorithm shared once (i64->i64 core + typed shell); JSON codec round-trips across the stub"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

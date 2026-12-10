@@ -392,6 +392,63 @@ mod integration_tests {
     }
 
     #[test]
+    fn json_over_stub_cross_language_roundtrip() {
+        use easy_compiler::{schema, json, marshal::{Value}};
+        use easy_compiler::stub::{Interface, Transport, serve_one, Handler};
+        // One schema type, two "languages": the client (any family language) and
+        // the server speak JSON of the SAME schema type across the interface; the
+        // JSON structure is the shared codec (src/json.rs), written once.
+        let schema_src = "struct User { id: u64, name: str, email: str?, roles: [str] } \
+                          interface Repo { echo(u: User) -> User; }";
+        let env = schema::parse(schema_src).unwrap();
+        let iface = Interface::new(&env, "Repo").unwrap();
+        let user_ty = easy_compiler::types::Type::Named("User".into());
+
+        let user = Value::Struct(vec![
+            Value::U64(7),
+            Value::Str("ann \"the\" dev".into()),
+            Value::Some(Box::new(Value::Str("ann@x".into()))),
+            Value::List(vec![Value::Str("admin".into()), Value::Str("dev".into())]),
+        ]);
+
+        // CLIENT: encode the call via the stub (binary boundary), then also show the
+        // same value as JSON (the shared codec) — proving both surfaces agree.
+        let req = iface.client_encode(0, &[user.clone()]).unwrap();
+
+        // SERVER (other language): decode, then re-emit its reply as JSON text,
+        // decode the JSON with the shared codec, and hand it back.
+        struct Echo;
+        impl Handler for Echo {
+            fn invoke(&mut self, _m: u32, args: &[Value]) -> Option<Value> {
+                let env = schema::parse("struct User { id: u64, name: str, email: str?, roles: [str] } interface Repo { echo(u: User) -> User; }").unwrap();
+                let ty = easy_compiler::types::Type::Named("User".into());
+                // JSON round-trip of the incoming value (shared codec)
+                let j = json::to_string(&env, &ty, &args[0]).unwrap();
+                Some(json::decode(&env, &ty, &j).unwrap())
+            }
+        }
+        let reply = serve_one(&iface, &mut Echo, &req).unwrap();
+
+        // CLIENT: decode the reply and check it equals the original user.
+        let got = iface.client_decode_reply(0, &reply).unwrap().unwrap();
+        assert_eq!(got, user);
+
+        // And the JSON text itself is the schema-driven shape both sides share.
+        let j = json::to_string(&env, &user_ty, &user).unwrap();
+        assert!(j.contains("\"id\":7") && j.contains("\"roles\":[\"admin\",\"dev\"]"));
+
+        // Full transport-driven call as well.
+        struct T { last: Vec<u8> }
+        impl Transport for T { fn request(&mut self, r: &[u8]) -> Vec<u8> { self.last = r.to_vec();
+            let env = schema::parse("struct User { id: u64, name: str, email: str?, roles: [str] } interface Repo { echo(u: User) -> User; }").unwrap();
+            let iface = Interface::new(&env, "Repo").unwrap();
+            serve_one(&iface, &mut Echo, &self.last).unwrap() } }
+        let mut t = T { last: Vec::new() };
+        let out = iface.call(&mut t, 0, &[user.clone()]).unwrap().unwrap();
+        assert_eq!(out, user);
+    }
+
+    #[test]
     fn three_surfaces_agree_on_width_layout() {
         use easy_compiler::{schema, ddl, proto, abi};
         let fields = "a: u8, b: u16, c: i32, d: u64, e: bool";
