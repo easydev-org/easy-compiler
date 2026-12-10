@@ -721,6 +721,19 @@ jobs:
           grep -qx 55 /tmp/std.out && grep -qx 12 /tmp/std.out && grep -qx 81 /tmp/std.out && grep -qx 99 /tmp/std.out
           echo "OK: abs/min/max/gcd/pow/fib/clamp are in-language stdlib, AOT-compiled"
 
+
+      - name: Stdlib written once in Flint, reused by another language (Basalt)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --bin easyc
+          ./target/debug/easyc examples/hashmap_std.fl --import std/hashmap.fl -o /tmp/f.elf --target linux
+          ./target/debug/easyc --basalt examples/basalt_uses_flint_std.bas --import std/hashmap.fl -o /tmp/b.elf --target linux
+          chmod +x /tmp/f.elf /tmp/b.elf
+          set +e; /tmp/f.elf; F=$?; /tmp/b.elf; B=$?; set -e
+          echo "flint=$F (249) basalt=$B (167)"
+          test "$F" = "249" && test "$B" = "167"
+          echo "OK: one Flint-written hashmap, reused by Flint AND Basalt unchanged"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

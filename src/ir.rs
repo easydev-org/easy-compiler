@@ -21,6 +21,10 @@ pub enum Instr {
     Pop,
     Stash(u16),
     Load(u16),
+    /// load local[base + idx] (idx popped from stack), push value
+    LoadIdx(u16),
+    /// store value into local[base + idx]: stack [.., idx, value]
+    StoreIdx(u16),
     HeapCount,
     Collect,
     Add, Sub, Mul, Div, Mod,
@@ -154,6 +158,8 @@ impl Interp {
                 Instr::Pop => { let _ = self.execs[id].stack.pop(); }
                 Instr::Stash(slot) => { let v = self.execs[id].stack.last().cloned().ok_or(ExecError::Underflow)?; let base = self.execs[id].frames.last().unwrap().base; let idx = base + slot as usize; if idx < self.execs[id].stack.len() { self.execs[id].stack[idx] = v; } }
                 Instr::Load(slot) => { let base = self.execs[id].frames.last().unwrap().base; let v = self.execs[id].stack.get(base + slot as usize).cloned().unwrap_or(V::Int(0)); self.execs[id].stack.push(v); }
+                Instr::LoadIdx(slot) => { let i = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?.as_int()? as usize; let base = self.execs[id].frames.last().unwrap().base; let v = self.execs[id].stack.get(base + slot as usize + i).cloned().unwrap_or(V::Int(0)); self.execs[id].stack.push(v); }
+                Instr::StoreIdx(slot) => { let v = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let i = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?.as_int()? as usize; let base = self.execs[id].frames.last().unwrap().base; let idx = base + slot as usize + i; if idx < self.execs[id].stack.len() { self.execs[id].stack[idx] = v; } }
                 Instr::HeapCount => { let c = self.rt.live_count(self.execs[id].dom) as i64; self.execs[id].stack.push(V::Int(c)); }
                 Instr::Collect => {
                     let roots: Vec<crate::managed::Handle> = self.execs[id].stack.iter().filter_map(|v| if let V::Obj(h) = v { Some(*h) } else { None }).collect();
@@ -253,7 +259,9 @@ mod mini {
                 b'+' => { o.push(Tk::Op("+".into())); i+=1; } b'-' => { o.push(Tk::Op("-".into())); i+=1; }
                 b'*' => { o.push(Tk::Op("*".into())); i+=1; } b'/' => { o.push(Tk::Op("/".into())); i+=1; }
                 b'%' => { o.push(Tk::Op("%".into())); i+=1; } b'(' => { o.push(Tk::Op("(".into())); i+=1; }
-                b')' => { o.push(Tk::Op(")".into())); i+=1; } b'{' => { o.push(Tk::Op("{".into())); i+=1; }
+                b')' => { o.push(Tk::Op(")".into())); i+=1; } b'[' => { o.push(Tk::Op("[".into())); i+=1; }
+                b']' => { o.push(Tk::Op("]".into())); i+=1; } b':' => { o.push(Tk::Op(":".into())); i+=1; }
+                b'{' => { o.push(Tk::Op("{".into())); i+=1; }
                 b'}' => { o.push(Tk::Op("}".into())); i+=1; } b';' => { o.push(Tk::Op(";".into())); i+=1; }
                 b',' => { o.push(Tk::Op(",".into())); i+=1; } b'=' => { o.push(Tk::Op("=".into())); i+=1; }
                 _ => { i+=1; }

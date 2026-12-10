@@ -376,3 +376,25 @@ prepends it. `easyc --run golike prog` → e.g. `fib(10)=55, gcd(48,36)=12, pow(
 clamp(200,0,99)=99`, and these run through the whole-program **JIT** (native code).
 So the stdlib is genuinely language-written and AOT-compiled — no builtins, no runtime
 magic beyond the primitive layer.
+
+## Standard-library strategy: write once in Flint, thin-wrap per language
+
+A stdlib has three homes (not one):
+
+| content | where | why |
+|---|---|---|
+| **algorithms over words/bytes** (sort, hash, encode, mem ops, number fmt) | **Flint, once** — the family's libc | no GC/runtime; closest to the machine; exported via family ABI |
+| **containers/strings** (`Vec<T>`, `String`, `HashMap<K,V>`) | per-language (or same-GC-model shared) | a GC language's Vec must allocate on *its* heap; Flint (no GC) can't own GC objects |
+| **primitives** (alloc/GC/mailbox/syscall/atomic) | shared runtime (Nodule services) | language calls, never reimplements |
+| **boundary codecs** (JSON/proto/net/HTTP) | schema-driven, shared | one codec, thin bindings |
+
+So the answer to "must every language reimplement its stdlib?": **No — most of it
+is a thin wrapper over Flint.** Algorithmic stdlib (the bulk) is written ONCE in Flint
+(`std/hashmap.fl`, `std/atomic.fl`, `std/net.fl`, `std/arena.fl`) and **reused by any
+runtime-compatible language** via `--import`. Only containers/strings need each
+language's own heap, and only primitives/boundary need the shared runtime/codec.
+
+Concretely, **Flint and Basalt both use the SAME `std/hashmap.fl`**:
+- `examples/hashmap_std.fl` (Flint) — insert/lookup/overwrite/size → 249
+- `examples/basalt_uses_flint_std.bas` (Basalt) — same module, `map_lookup` etc → 167
+No reimplementation; Basalt's stdlib here is a thin wrapper over Flint's.
