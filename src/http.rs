@@ -143,7 +143,7 @@ impl<T: Transport> Transport for HttpTransport<T> {
 
 /// SERVER side: given an HTTP request's raw bytes and a handler closure that maps
 /// the request BODY (a stub frame) to a reply frame, produce an HTTP response.
-pub fn serve_http_request<F: Fn(&[u8]) -> Vec<u8>>(raw: &[u8], handler: F, content_type: &str) -> Vec<u8> {
+pub fn serve_http_request<F: FnMut(&[u8]) -> Vec<u8>>(raw: &[u8], mut handler: F, content_type: &str) -> Vec<u8> {
     match parse_request(raw) {
         Ok(req) => {
             let reply = handler(&req.body);

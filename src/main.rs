@@ -150,6 +150,23 @@ fn main() {
         return;
     }
 
+    // --gen-handlers <file.proto> <service> [lang]: emit a handler scaffold for a
+    // network IDL service (dev fills in; runtime dispatch needs no codegen).
+    if argv[0] == "--gen-handlers" {
+        let (file, svc) = match (argv.get(1), argv.get(2)) {
+            (Some(a), Some(b)) => (a.clone(), b.clone()),
+            _ => { eprintln!("usage: easyc --gen-handlers <proto> <service> [rust|flint]"); std::process::exit(2); }
+        };
+        let lang = argv.get(3).cloned().unwrap_or_else(|| "rust".to_string());
+        let src = std::fs::read_to_string(&file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
+        let m = match easy_compiler::net_idl::parse(&src) { Ok(m) => m, Err(e) => { eprintln!("net: {}", e); std::process::exit(1); } };
+        match m.services.iter().find(|s| s.name == svc) {
+            Some(s) => print!("{}", easy_compiler::netserver::scaffold(s, &lang)),
+            None => { eprintln!("service `{}` not found", svc); std::process::exit(1); }
+        }
+        return;
+    }
+
     // --net-idl <file.proto>: parse the network IDL and describe the services.
     if argv[0] == "--net-idl" {
         let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --net-idl <file.proto>"); std::process::exit(2); } };
@@ -567,6 +584,43 @@ mod integration_tests {
         let req = parse_request(&wire).unwrap();
         assert_eq!(req.method, "POST");
         let _ = build_response(200, "x", b"y");
+    }
+
+    #[test]
+    fn netserver_serve_http_dispatches() {
+        use easy_compiler::{schema, marshal::Value};
+        use easy_compiler::stub::{Interface, Transport, Handler};
+        use easy_compiler::netserver::serve_http;
+        use easy_compiler::http::{build_request, parse_response, HttpTransport};
+        // Compose NetServer::serve_http into a Transport so Interface::call rides
+        // through HTTP -> serve_http -> serve_one -> handler and back.
+        let src = "struct User { id: u64, name: str } interface Repo { echo(u: User) -> User; }";
+        let env = schema::parse(src).unwrap();
+        let iface = Interface::new(&env, "Repo").unwrap();
+
+        struct Conn;
+        impl Transport for Conn {
+            fn request(&mut self, wire: &[u8]) -> Vec<u8> {
+                let env = schema::parse("struct User { id: u64, name: str } interface Repo { echo(u: User) -> User; }").unwrap();
+                let iface = Interface::new(&env, "Repo").unwrap();
+                struct Echo;
+                impl Handler for Echo { fn invoke(&mut self, _m: u32, a: &[Value]) -> Option<Value> { Some(a[0].clone()) } }
+                serve_http(&iface, &mut Echo, wire)
+            }
+        }
+        let user = Value::Struct(vec![Value::U64(9), Value::Str("zoe".into())]);
+        let mut t = HttpTransport::new(Conn, "/repo", "application/octet-stream");
+        let out = iface.call(&mut t, 0, &[user.clone()]).unwrap();
+        assert_eq!(out, Some(user));
+
+        // and a raw HTTP request through serve_http yields a well-formed 200
+        let wire = build_request("POST", "/repo", "application/octet-stream", &[0u8,0,0,0]);
+        let env2 = schema::parse(src).unwrap();
+        let iface2 = Interface::new(&env2, "Repo").unwrap();
+        struct H0; impl Handler for H0 { fn invoke(&mut self, _m: u32, _a: &[Value]) -> Option<Value> { None } }
+        let resp = serve_http(&iface2, &mut H0, &wire);
+        let (st, _) = parse_response(&resp).unwrap();
+        assert_eq!(st, 200);
     }
 
     #[test]

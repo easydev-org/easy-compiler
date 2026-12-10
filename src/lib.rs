@@ -34,6 +34,7 @@ pub mod interop;
 pub mod marshal;
 pub mod json;
 pub mod http;
+pub mod netserver;
 pub mod opal;
 pub mod basalt;
 pub mod stub;

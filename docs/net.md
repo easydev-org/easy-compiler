@@ -56,3 +56,33 @@ Each language writes only the driver:
 - **Basalt**: `go handle(conn)` per connection via the fiber scheduler.
 - **future async language**: `await conn` via its executor.
 The bytes, framing, HTTP framing, schema codec, and RPC shapes are shared.
+
+## Handler scaffold + server dispatch (`src/netserver.rs`)
+
+From a network IDL `service`, the server side is two things:
+- **Runtime dispatch (no codegen):** `serve_http(iface, handler, raw)` composes the
+  shared pieces — parse HTTP (`http`), route the stub frame to `serve_one`, wrap the
+  reply as HTTP. The server author only supplies a `Handler`. This is the same table
+  every family language reuses; it is NOT generated code.
+- **Scaffold generator:** `easyc --gen-handlers <proto> <service> [rust|flint]`
+  emits a handler skeleton — one arm per RPC, with req/resp types and streaming
+  flags — that the developer fills in. It's *source you implement*, which keeps the
+  "no per-type codegen" rule (dispatch stays a runtime table).
+
+```
+$ easyc --gen-handlers examples/users.proto UserService rust
+impl Handler for UserServiceServer {
+    fn invoke(&mut self, method: u32, args: &[Value]) -> Option<Value> {
+        match method {
+            0 => { // get      req: u64, resp: User ... todo!() }
+            1 => { // watch  // * streaming ... todo!() }
+            ...
+```
+
+Verified end-to-end: `main.rs::netserver_serve_http_dispatches` drives
+`Interface::call` → `HttpTransport` → `serve_http` → `serve_one` → handler and back
+with an identical value; and a raw HTTP request through `serve_http` yields a 200.
+
+So a full server is: `std/net.fl` (TCP) + request loop + `serve_http(iface, handler)`
++ a filled-in `Handler` from the scaffold. Unary over HTTP/1.1 today; streaming
+methods are flagged and land with HTTP/2.
