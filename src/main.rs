@@ -9,9 +9,33 @@
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    if argv.is_empty() {
-        eprintln!("usage: easyc <input.fl> [-o out.elf | --check-schema <schema>]");
-        std::process::exit(2);
+    if argv.is_empty() || argv[0] == "--help" || argv[0] == "-h" {
+        eprintln!("easyc — the easy language family compiler/toolchain");
+        eprintln!("");
+        eprintln!("Compile (AOT native ELF):");
+        eprintln!("  easyc <file.fl> [--import MOD.fl ...] [-o out.elf] [--target linux|easyos]");
+        eprintln!("  easyc --basalt <file.bas> [--import MOD.fl ...] [-o out.elf] [--target linux|easyos]");
+        eprintln!("  easyc --basalt-flint <file.bas>     # print lowered Flint");
+        eprintln!("  easyc --basalt-jit <file.bas>       # run IR subset on the shared int63 JIT");
+        eprintln!("");
+        eprintln!("Run / execute:");
+        eprintln!("  easyc --run <golike|kotlinlike|dartlike> <file>   # AOT-first, interp fallback");
+        eprintln!("  easyc --opal <file.op>              # Python-like script (host networking)");
+        eprintln!("  easyc --opal-on-runtime <file.op>   # Opal as a Nodule domain");
+        eprintln!("  easyc --opal-bc <file.op>           # disassemble Opal bytecode");
+        eprintln!("");
+        eprintln!("VMs / demos:");
+        eprintln!("  easyc --interp-demo | --geode-demo | --geode-all | --gc-stats");
+        eprintln!("");
+        eprintln!("Schema / boundary (shared Type IR):");
+        eprintln!("  easyc --check-schema <schema> | --layout <schema> <type>");
+        eprintln!("  easyc --manifest <schema> | --surface-layout <ddl|proto|schema> <file> <type>");
+        eprintln!("  easyc --gen-stubs <schema> <interface> | --gen-handlers <proto> <service>");
+        eprintln!("  easyc --check-calls <schema> <iface> <file.fl> | --check-conformance <schema>");
+        eprintln!("  easyc --json-roundtrip <schema> <type> | --lib-abi <file.fl> [name]");
+        eprintln!("");
+        eprintln!("Env: EASYC_GC_STATS=1 prints per-domain GC counters at exit.");
+        std::process::exit(if argv.is_empty() { 2 } else { 0 });
     }
     // --surface-layout <ddl|proto|schema> <file> <type>: parse with the given
     // surface language and print the typed ABI layout (proves they share the IR).
