@@ -21,10 +21,10 @@ pub enum Instr {
     Pop,
     Stash(u16),
     Load(u16),
-    /// load local[base + idx] (idx popped from stack), push value
-    LoadIdx(u16),
-    /// store value into local[base + idx]: stack [.., idx, value]
-    StoreIdx(u16),
+    /// load local[base + idx] (idx popped from stack), push value; (base, len)
+    LoadIdx(u16, u16),
+    /// store value into local[base + idx]: stack [.., idx, value]; (base, len)
+    StoreIdx(u16, u16),
     /// pop cap, allocate a heap-backed i64 vector, push its handle
     VecNew,
     /// stack [.., handle, value] -> push the (possibly grown) handle back; len grows
@@ -184,8 +184,8 @@ impl Interp {
                 Instr::Pop => { let _ = self.execs[id].stack.pop(); }
                 Instr::Stash(slot) => { let v = self.execs[id].stack.last().cloned().ok_or(ExecError::Underflow)?; let base = self.execs[id].frames.last().unwrap().base; let idx = base + slot as usize; if idx < self.execs[id].stack.len() { self.execs[id].stack[idx] = v; } }
                 Instr::Load(slot) => { let base = self.execs[id].frames.last().unwrap().base; let v = self.execs[id].stack.get(base + slot as usize).cloned().unwrap_or(V::Int(0)); self.execs[id].stack.push(v); }
-                Instr::LoadIdx(slot) => { let i = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?.as_int()? as usize; let base = self.execs[id].frames.last().unwrap().base; let v = self.execs[id].stack.get(base + slot as usize + i).cloned().unwrap_or(V::Int(0)); self.execs[id].stack.push(v); }
-                Instr::StoreIdx(slot) => { let v = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let i = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?.as_int()? as usize; let base = self.execs[id].frames.last().unwrap().base; let idx = base + slot as usize + i; if idx < self.execs[id].stack.len() { self.execs[id].stack[idx] = v; } }
+                Instr::LoadIdx(slot, len) => { let i = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?.as_int()?; if i < 0 || i as usize >= len as usize { return Err(ExecError::Type("array index out of bounds".into())); } let base = self.execs[id].frames.last().unwrap().base; let v = self.execs[id].stack.get(base + slot as usize + i as usize).cloned().unwrap_or(V::Int(0)); self.execs[id].stack.push(v); }
+                Instr::StoreIdx(slot, len) => { let v = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let i = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?.as_int()?; if i < 0 || i as usize >= len as usize { return Err(ExecError::Type("array index out of bounds".into())); } let base = self.execs[id].frames.last().unwrap().base; let idx = base + slot as usize + i as usize; if idx < self.execs[id].stack.len() { self.execs[id].stack[idx] = v; } }
                 Instr::VecNew => { let cap = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?.as_int()?; let dom = self.execs[id].dom; let h = self.rt.vec_new(dom, cap.max(0) as usize).ok_or_else(|| ExecError::Domain("vec_new".into()))?; self.execs[id].stack.push(V::Obj(h)); }
                 Instr::VecPush => { let v = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let hv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; match hv { V::Obj(h) => { let val = v.as_int()?; self.rt.vec_push(dom, h, val); self.execs[id].stack.push(V::Obj(h)); }, _ => self.execs[id].stack.push(hv) } }
                 Instr::VecLen => { let hv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; match hv { V::Obj(h) => { let n = if self.rt.obj_tag(dom, h) == Some(crate::nodule::STR_TAG) { self.rt.str_char_count(dom, h) } else { self.rt.vec_len(dom, h) }; self.execs[id].stack.push(V::Int(n)); }, _ => self.execs[id].stack.push(V::Int(0)) } }
@@ -335,7 +335,7 @@ mod mini {
 
     pub struct Dialect { pub print_kw: &'static str }
 
-    struct Cx<'a> { toks: &'a [Tk], code: Vec<Instr>, nlocals: u16, slots: Vec<(String, u16)>, print_kw: &'static str, fns: Vec<(String, u8)> }
+    struct Cx<'a> { toks: &'a [Tk], code: Vec<Instr>, nlocals: u16, slots: Vec<(String, u16)>, print_kw: &'static str, fns: Vec<(String, u8)>, arr_len: Vec<(u16, u16)> }
 
     /// Compile a MULTI-FUNCTION program. Entry is the function named `main` (or the
     /// first if none). Functions are parsed first (for the name->index table), then
@@ -386,7 +386,7 @@ mod mini {
         let mut funcs: Vec<Func> = Vec::new();
         for d in &defs {
             let body_toks = &toks[d.body_start..d.body_end];
-            let mut cx = Cx { toks: body_toks, code: Vec::new(), nlocals: 0, slots: Vec::new(), print_kw: d.print_kw, fns: fns.clone() };
+            let mut cx = Cx { toks: body_toks, code: Vec::new(), nlocals: 0, slots: Vec::new(), print_kw: d.print_kw, fns: fns.clone(), arr_len: Vec::new() };
             // params become the first locals
             for pn in &d.params { let s = cx.nlocals; cx.nlocals += 1; cx.slots.push((pn.clone(), s)); }
             let mut q = 0usize;
@@ -400,7 +400,7 @@ mod mini {
 
     pub fn compile(src: &str, d: &Dialect) -> Result<(u16, Vec<Instr>), String> {
         let toks = lex(src);
-        let mut cx = Cx { toks: &toks, code: Vec::new(), nlocals: 0, slots: Vec::new(), print_kw: d.print_kw, fns: Vec::new() };
+        let mut cx = Cx { toks: &toks, code: Vec::new(), nlocals: 0, slots: Vec::new(), print_kw: d.print_kw, fns: Vec::new(), arr_len: Vec::new() };
         let mut p = 0usize;
         while p < cx.toks.len() { p = stmt(&mut cx, p)?; }
         cx.code.push(Instr::Halt);
@@ -480,6 +480,7 @@ mod mini {
                     let base = cx.nlocals;
                     for _ in 0..n { cx.nlocals += 1; }
                     cx.slots.push((name, base));       // name -> base slot
+                    cx.arr_len.push((base, n as u16));  // array bounds by base slot
                     // zero-initialize
                     for k in 0..n { cx.code.push(Instr::PushInt(0)); cx.code.push(Instr::Stash(base + k as u16)); cx.code.push(Instr::Pop); }
                     return Ok(q);
@@ -509,12 +510,13 @@ mod mini {
                 // assignment `name = expr` (to an existing local slot)
                 if matches!(cx.toks.get(p + 1), Some(Tk::Op(o)) if o == "[") {
                     let base = match cx.slots.iter().rev().find(|(x,_)| x == name) { Some((_,s)) => *s, None => { return Ok(p + 1); } };
+                    let alen = cx.arr_len.iter().rev().find(|(b,_)| *b == base).map(|(_,n)| *n).unwrap_or(0);
                     let mut q = p + 2;
                     q = cmp_expr(cx, q)?;          // index
                     q = expect(cx, q, "]")?;
                     q = expect(cx, q, "=")?;
                     q = cmp_expr(cx, q)?;          // value
-                    cx.code.push(Instr::StoreIdx(base));
+                    cx.code.push(Instr::StoreIdx(base, alen));
                     return Ok(q);
                 }
                 // method-call statement: a.push(v) / a.set(i,v) (value discarded)
@@ -619,10 +621,11 @@ mod mini {
                 }
                 if matches!(cx.toks.get(p + 1), Some(Tk::Op(o)) if o == "[") {
                     let base = match cx.slots.iter().rev().find(|(x,_)| x == &n2) { Some((_,s)) => *s, None => 0 };
+                    let alen = cx.arr_len.iter().rev().find(|(b,_)| *b == base).map(|(_,n)| *n).unwrap_or(0);
                     let mut q = p + 2;
                     q = cmp_expr(cx, q)?;          // index expr
                     q = expect(cx, q, "]")?;
-                    cx.code.push(Instr::LoadIdx(base));
+                    cx.code.push(Instr::LoadIdx(base, alen));
                     return Ok(q);
                 }
                 match cx.slots.iter().rev().find(|(x,_)| x == &n2) { Some((_,s)) => cx.code.push(Instr::Load(*s)), None => cx.code.push(Instr::PushInt(0)) }
@@ -837,6 +840,23 @@ mod tests {
         let id = it.spawn_program("g", GcPolicy::MarkSweep, prog);
         it.run().unwrap();
         assert_eq!(it.output(id), vec!["1157".to_string()]);
+    }
+
+    #[test]
+    fn array_bounds_checked() {
+        // Out-of-bounds index must trap in the interpreter (not read/write garbage).
+        let src = "func main() { let a: [i64; 3]\na[0] = 7\nprint(a[5]) }";
+        let prog = compile_golike_program(src).unwrap();
+        let mut it = Interp::new(100_000);
+        let id = it.spawn_program("g", GcPolicy::MarkSweep, prog);
+        assert!(it.run().is_err(), "OOB index should be a runtime error");
+        let _ = id;
+        // in-bounds still fine
+        let ok = compile_golike_program("func main() { let a: [i64; 3]\na[2] = 9\nprint(a[2]) }").unwrap();
+        let mut it2 = Interp::new(100_000);
+        let id2 = it2.spawn_program("g", GcPolicy::MarkSweep, ok);
+        it2.run().unwrap();
+        assert_eq!(it2.output(id2), vec!["9".to_string()]);
     }
 
     #[test]

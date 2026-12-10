@@ -54,7 +54,7 @@ pub fn is_jittable_services(program: &[Instr]) -> bool {
         | Instr::Eq | Instr::Ne | Instr::Lt | Instr::Gt | Instr::Le | Instr::Ge | Instr::Neg
         | Instr::Jmp(_) | Instr::Jz(_) | Instr::Halt
         | Instr::Alloc(_, _) | Instr::Collect | Instr::HeapCount | Instr::Send(_) | Instr::Print
-        | Instr::Stash(_) | Instr::Load(_) | Instr::LoadIdx(_) | Instr::StoreIdx(_) | Instr::Pop
+        | Instr::Stash(_) | Instr::Load(_) | Instr::LoadIdx(_, _) | Instr::StoreIdx(_, _) | Instr::Pop
         | Instr::VecNew | Instr::VecPush | Instr::VecLen | Instr::VecGet | Instr::VecSet))
 }
 
@@ -183,8 +183,8 @@ fn stack_heights(program: &[Instr]) -> Result<Vec<i32>, String> {
                 Instr::VecSet => (h[i] - 3, alloc::vec![i + 1]),
                 Instr::Stash(_) => (h[i], alloc::vec![i + 1]),
                 Instr::Load(_) => (h[i] + 1, alloc::vec![i + 1]),
-                Instr::LoadIdx(_) => (h[i], alloc::vec![i + 1]),
-                Instr::StoreIdx(_) => (h[i] - 2, alloc::vec![i + 1]),
+                Instr::LoadIdx(_, _) => (h[i], alloc::vec![i + 1]),
+                Instr::StoreIdx(_, _) => (h[i] - 2, alloc::vec![i + 1]),
                 Instr::Return => (h[i] - 1, alloc::vec![]),
                 Instr::Halt => (h[i], alloc::vec![]),
                 _ => return Err("non-jittable".into()),
@@ -450,8 +450,8 @@ fn stack_heights_services(program: &[Instr]) -> Result<Vec<i32>, String> {
                 Instr::Send(_) | Instr::Print | Instr::Pop => (h[i] - 1, alloc::vec![i + 1]),
                 Instr::Stash(_) => (h[i], alloc::vec![i + 1]),
                 Instr::Load(_) => (h[i] + 1, alloc::vec![i + 1]),
-                Instr::LoadIdx(_) => (h[i], alloc::vec![i + 1]),
-                Instr::StoreIdx(_) => (h[i] - 2, alloc::vec![i + 1]),
+                Instr::LoadIdx(_, _) => (h[i], alloc::vec![i + 1]),
+                Instr::StoreIdx(_, _) => (h[i] - 2, alloc::vec![i + 1]),
                 Instr::VecNew => (h[i], alloc::vec![i + 1]),        // pop cap, push handle
                 Instr::VecPush => (h[i] - 1, alloc::vec![i + 1]),   // pop handle+val, push handle
                 Instr::VecLen => (h[i], alloc::vec![i + 1]),        // pop handle, push len
@@ -503,7 +503,7 @@ fn jit_ok(i: &Instr) -> bool {
         | Instr::Eq | Instr::Ne | Instr::Lt | Instr::Gt | Instr::Le | Instr::Ge | Instr::Neg
         | Instr::Jmp(_) | Instr::Jz(_) | Instr::Halt | Instr::Return | Instr::Call(_, _)
         | Instr::Alloc(_, _) | Instr::Collect | Instr::HeapCount | Instr::Send(_) | Instr::Print
-        | Instr::Stash(_) | Instr::Load(_) | Instr::LoadIdx(_) | Instr::StoreIdx(_) | Instr::Pop
+        | Instr::Stash(_) | Instr::Load(_) | Instr::LoadIdx(_, _) | Instr::StoreIdx(_, _) | Instr::Pop
         | Instr::VecNew | Instr::VecPush | Instr::VecLen | Instr::VecGet | Instr::VecSet
         | Instr::StrLit(_) | Instr::StrLen | Instr::StrCharCount | Instr::StrConcat
         | Instr::StrCmp | Instr::StrEq)
@@ -794,23 +794,44 @@ fn compile_one_fn(isa: &dyn TargetIsa, f: &crate::ir::Func, all: &[crate::ir::Fu
             Instr::Pop => { let _ = st.pop(); fb.ins().jump(blocks[i + 1], &st); }
             Instr::Stash(slot) => { let v = *st.last().ok_or("underflow")?; let base = local_base(&mut fb); fb.ins().store(ir::MemFlags::trusted(), v, base, (*slot as i32) * 8); fb.ins().jump(blocks[i + 1], &st); }
             Instr::Load(slot) => { let base = local_base(&mut fb); let v = fb.ins().load(types::I64, ir::MemFlags::trusted(), base, (*slot as i32) * 8); st.push(v); fb.ins().jump(blocks[i + 1], &st); }
-            Instr::LoadIdx(slot) => {
+            Instr::LoadIdx(slot, len) => {
                 let idx = st.pop().ok_or("underflow")?;
                 let idx = untag_int(&mut fb, idx);
+                // bounds: 0 <= idx < len ; if OOB push tagged 0 (deterministic, no garbage)
+                let lz = fb.ins().icmp_imm(ir::condcodes::IntCC::SignedLessThan, idx, 0);
+                let ge = fb.ins().icmp_imm(ir::condcodes::IntCC::SignedGreaterThanOrEqual, idx, *len as i64);
+                let oob = fb.ins().bor(lz, ge);
+                let t = fb.create_block(); let ok = fb.create_block(); let m = fb.create_block();
+                fb.append_block_param(m, types::I64);
+                fb.ins().brif(oob, t, &[], ok, &[]);
+                fb.switch_to_block(t);
+                let zero = fb.ins().iconst(types::I64, 1); // tagged int 0 = (0<<1)|1
+                fb.ins().jump(m, &[zero]);
+                fb.switch_to_block(ok);
                 let base = local_base(&mut fb);
                 let off = fb.ins().imul_imm(idx, 8);
                 let addr = fb.ins().iadd(base, off);
                 let v = fb.ins().load(types::I64, ir::MemFlags::trusted(), addr, (*slot as i32) * 8);
-                st.push(v); fb.ins().jump(blocks[i + 1], &st);
+                fb.ins().jump(m, &[v]);
+                fb.switch_to_block(m);
+                st.push(fb.block_params(m)[0]); fb.ins().jump(blocks[i + 1], &st);
             }
-            Instr::StoreIdx(slot) => {
+            Instr::StoreIdx(slot, len) => {
                 let v = st.pop().ok_or("underflow")?;
                 let idx = st.pop().ok_or("underflow")?;
                 let idx = untag_int(&mut fb, idx);
+                let lz = fb.ins().icmp_imm(ir::condcodes::IntCC::SignedLessThan, idx, 0);
+                let ge = fb.ins().icmp_imm(ir::condcodes::IntCC::SignedGreaterThanOrEqual, idx, *len as i64);
+                let oob = fb.ins().bor(lz, ge);
+                let skip = fb.create_block(); let ok = fb.create_block();
+                fb.ins().brif(oob, skip, &[], ok, &[]);
+                fb.switch_to_block(ok);
                 let base = local_base(&mut fb);
                 let off = fb.ins().imul_imm(idx, 8);
                 let addr = fb.ins().iadd(base, off);
                 fb.ins().store(ir::MemFlags::trusted(), v, addr, (*slot as i32) * 8);
+                fb.ins().jump(skip, &[]);
+                fb.switch_to_block(skip);
                 fb.ins().jump(blocks[i + 1], &st);
             }
             Instr::Alloc(tag, _) => {
