@@ -532,6 +532,26 @@ jobs:
           cargo test --bin easyc schema_rpc_over_real_tcp -- --exact
           echo "OK: NetClient by-name + serve_http over a real TCP socket, both directions"
 
+
+      - name: Cross-language interop over TCP (Flint server; Opal + Basalt clients)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --bin easyc
+          B=./target/debug/easyc
+          $B examples/interop/server.fl --import std/net.fl -o /tmp/it_srv.elf --target linux
+          $B --basalt examples/interop/client.bas --import std/net.fl -o /tmp/it_b.elf --target linux
+          chmod +x /tmp/it_srv.elf /tmp/it_b.elf
+          /tmp/it_srv.elf & S=$!; sleep 0.8
+          O=$($B --opal examples/interop/client.op 2>/dev/null | tr -d '\n')
+          kill $S 2>/dev/null; wait $S 2>/dev/null
+          echo "Opal client got [$O] (expect 5)"
+          /tmp/it_srv.elf & S=$!; sleep 0.8
+          set +e; /tmp/it_b.elf; BC=$?; set -e
+          kill $S 2>/dev/null; wait $S 2>/dev/null
+          echo "Basalt client exit $BC (expect 53)"
+          test "$O" = "5" && test "$BC" = "53"
+          echo "OK: Flint server, Opal + Basalt clients interoperate over one TCP protocol"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

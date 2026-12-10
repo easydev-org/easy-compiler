@@ -113,3 +113,25 @@ fn net_recv_frame(fd: i64, buf: i64, cap: i64) -> i64 {
   if r < 0 { return -1; }
   return len;
 }
+
+// --- line protocol (text RPC): newline-terminated messages ---
+// send a string (must be a byte buffer + len) followed by '\n'.
+fn net_send_line(fd: i64, buf: i64, len: i64) -> i64 {
+  let s = syscall(SYS_SEND(), fd, buf, len, 0, 0, 0);
+  if s < 0 { return -1; }
+  let nl: [i64; 1]; nl[0] = 10;          // '\n' in low byte
+  return syscall(SYS_SEND(), fd, &nl, 1, 0, 0, 0);
+}
+// read one line into buf (cap bytes); returns byte length (excluding '\n'), or <0.
+fn net_recv_line(fd: i64, buf: i64, cap: i64) -> i64 {
+  let n = 0;
+  while n < cap {
+    let r = syscall(SYS_RECV(), fd, buf + n, 1, 0, 0, 0);
+    if r <= 0 { return -1; }
+    let b: ref [i64; 1] = buf + n;
+    let lo = b[0] % 256;
+    if lo == 10 { return n; }            // newline (not included)
+    n = n + 1;
+  }
+  return n;
+}

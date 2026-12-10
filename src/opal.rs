@@ -139,13 +139,32 @@ pub enum Instr {
     Jmp(u32),
     Jz(u32),
     Call(OpalBuiltin),
+    Call2(OpalBuiltin),
     Pop,
     Print,
     Halt,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OpalBuiltin { Len, Str, Int }
+pub enum OpalBuiltin { Len, Str, Int, NetConnect, NetSend, NetRecvLine, NetClose }
+
+/// Host services an embedding provides to Opal scripts (its "stdlib host"): an
+/// interpreted language reaches the OS through its host, like CPython's C `socket`
+/// module. Tests/CLI supply a real TCP implementation; other embeddings could too.
+pub trait Host {
+    fn net_connect(&mut self, port: i64) -> i64;
+    fn net_send(&mut self, fd: i64, msg: &str) -> i64;
+    fn net_recv_line(&mut self, fd: i64) -> String;
+    fn net_close(&mut self, fd: i64) -> i64;
+}
+/// A host that refuses networking (default for pure scripts).
+pub struct NoHost;
+impl Host for NoHost {
+    fn net_connect(&mut self, _p: i64) -> i64 { -1 }
+    fn net_send(&mut self, _f: i64, _m: &str) -> i64 { -1 }
+    fn net_recv_line(&mut self, _f: i64) -> String { String::new() }
+    fn net_close(&mut self, _f: i64) -> i64 { -1 }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum OpalError {
@@ -317,6 +336,13 @@ fn stmt(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
             Ok(())
         }
         Some(Tok::Ident(name)) => {
+            // A bare call statement like `net_close(fd)` or `print(x)`: if the next
+            // token is '(' (and not an index assignment), parse as an expression stmt.
+            if matches!(p.peek2(), Some(Tok::LParen)) {
+                expr(p, c)?;
+                c.emit(Instr::Pop);   // discard the result
+                return Ok(());
+            }
             // assignment target: either `x = e`, `x[i] = e`, or `x[i]` alone won't happen
             p.i += 1;
             if let Some(Tok::LBracket) = p.peek() {
@@ -458,11 +484,21 @@ fn atom(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
             c.emit(Instr::Print); c.emit(Instr::PushInt(0)); Ok(())
         }
         Some(Tok::Ident(name)) => {
-            // builtin function calls: str(x) / int(x) / len handled above only for `len`
+            // 1-arg builtins: str(x) / int(x)
             if matches!(name.as_str(), "str" | "int") && p.peek() == Some(&Tok::LParen) {
                 p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?;
                 c.emit(Instr::Call(if name == "str" { OpalBuiltin::Str } else { OpalBuiltin::Int }));
                 return Ok(());
+            }
+            // host net builtins
+            if p.peek() == Some(&Tok::LParen) {
+                match name.as_str() {
+                    "net_connect" => { p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::NetConnect)); return Ok(()); }
+                    "net_close" => { p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::NetClose)); return Ok(()); }
+                    "net_send" => { p.i += 1; expr(p, c)?; p.eat(&Tok::Comma)?; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call2(OpalBuiltin::NetSend)); return Ok(()); }
+                    "net_recv_line" => { p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::NetRecvLine)); return Ok(()); }
+                    _ => {}
+                }
             }
             let s = c.slot(&name);
             c.emit(Instr::Load(s));
@@ -480,15 +516,16 @@ fn atom(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
 // ---------------- VM ----------------
 pub struct RunOutput { pub exit: i64, pub stdout: Vec<String> }
 
-pub struct Vm {
+pub struct Vm<'h> {
     stack: Vec<Val>,
     slots: Vec<Val>,
     out: Vec<String>,
+    host: &'h mut dyn Host,
 }
 
-impl Vm {
-    pub fn new(nslots: u16) -> Self {
-        Vm { stack: Vec::new(), slots: alloc::vec![Val::Int(0); nslots as usize], out: Vec::new() }
+impl<'h> Vm<'h> {
+    pub fn new(nslots: u16, host: &'h mut dyn Host) -> Self {
+        Vm { stack: Vec::new(), slots: alloc::vec![Val::Int(0); nslots as usize], out: Vec::new(), host }
     }
 
     pub fn run(mut self, code: &[Instr], max_steps: u64) -> Result<RunOutput, OpalError> {
@@ -542,6 +579,19 @@ impl Vm {
                 Instr::Not => { let a = self.pop()?; self.stack.push(Val::Bool(!a.truthy())); }
                 Instr::Jmp(t) => pc = *t as usize,
                 Instr::Jz(t) => { let c = self.pop()?; if !c.truthy() { pc = *t as usize; } }
+                Instr::Call2(b) => {
+                    let arg2 = self.pop()?;
+                    let arg1 = self.pop()?;
+                    let r = match b {
+                        OpalBuiltin::NetSend => {
+                            let fd = match arg1 { Val::Int(v) => v, _ => -1 };
+                            let msg = arg2.display();
+                            Val::Int(self.host.net_send(fd, &msg))
+                        }
+                        _ => unreachable!("Call2 only net_send"),
+                    };
+                    self.stack.push(r);
+                }
                 Instr::Call(b) => {
                     let a = self.pop()?;
                     let r = match b {
@@ -552,12 +602,25 @@ impl Vm {
                             _ => return Err(OpalError::Runtime(format!("len() of {}", a.type_name()))),
                         },
                         OpalBuiltin::Str => Val::Str(a.display()),
+                        OpalBuiltin::NetConnect => {
+                            let port = match a { Val::Int(v) => v, _ => 0 };
+                            Val::Int(self.host.net_connect(port))
+                        }
+                        OpalBuiltin::NetClose => {
+                            let fd = match a { Val::Int(v) => v, _ => -1 };
+                            Val::Int(self.host.net_close(fd))
+                        }
                         OpalBuiltin::Int => match &a {
                             Val::Int(v) => Val::Int(*v),
                             Val::Bool(b) => Val::Int(*b as i64),
                             Val::Str(s) => Val::Int(s.trim().parse().map_err(|_| OpalError::Runtime("int() of non-numeric string".into()))?),
                             _ => return Err(OpalError::Runtime(format!("int() of {}", a.type_name()))),
                         },
+                        OpalBuiltin::NetRecvLine => {
+                            let fd = match a { Val::Int(v) => v, _ => -1 };
+                            Val::Str(self.host.net_recv_line(fd))
+                        }
+                        OpalBuiltin::NetSend => unreachable!("Call2"),
                     };
                     self.stack.push(r);
                 }
@@ -648,8 +711,13 @@ fn arith(ins: &Instr, a: Val, b: Val) -> Result<Val, OpalError> {
 }
 
 pub fn run(src: &str, max_steps: u64) -> Result<RunOutput, OpalError> {
+    let mut host = NoHost;
+    run_with_host(src, max_steps, &mut host)
+}
+
+pub fn run_with_host(src: &str, max_steps: u64, host: &mut dyn Host) -> Result<RunOutput, OpalError> {
     let (code, n) = compile(src)?;
-    Vm::new(n).run(&code, max_steps)
+    Vm::new(n, host).run(&code, max_steps)
 }
 
 pub fn compile_to_bytecode(src: &str) -> Result<(Vec<Instr>, u16), OpalError> { compile(src) }
@@ -709,6 +777,24 @@ mod tests {
     fn factorial_with_list_accumulator() {
         // compute 6! with a loop; store into a list
         assert_eq!(out("let r = [1] let n = 6 while n > 1 { r[0] = r[0] * n n = n - 1 } print(r[0])"), vec!["720".to_string()]);
+    }
+
+    struct MockHost { log: alloc::vec::Vec<String> }
+    impl Host for MockHost {
+        fn net_connect(&mut self, port: i64) -> i64 { self.log.push(alloc::format!("connect {}", port)); 7 }
+        fn net_send(&mut self, fd: i64, msg: &str) -> i64 { self.log.push(alloc::format!("send {} {}", fd, msg)); msg.len() as i64 }
+        fn net_recv_line(&mut self, fd: i64) -> String { self.log.push(alloc::format!("recv {}", fd)); "OK".to_string() }
+        fn net_close(&mut self, fd: i64) -> i64 { self.log.push(alloc::format!("close {}", fd)); 0 }
+    }
+
+    #[test]
+    fn net_builtins_via_host() {
+        let mut h = MockHost { log: alloc::vec::Vec::new() };
+        let src = "let fd = net_connect(19100)\nlet n = net_send(fd, \"hi\")\nlet r = net_recv_line(fd)\nnet_close(fd)\nprint(r)";
+        let o = run_with_host(src, 1_000_000, &mut h).unwrap();
+        assert_eq!(o.stdout, alloc::vec!["OK".to_string()]);
+        assert_eq!(h.log, alloc::vec![
+            "connect 19100".to_string(), "send 7 hi".to_string(), "recv 7".to_string(), "close 7".to_string()]);
     }
 
     #[test]

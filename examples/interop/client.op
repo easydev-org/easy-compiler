@@ -1,0 +1,6 @@
+let fd = net_connect(18765)
+if fd < 0 { print("FAIL connect") }
+let n = net_send(fd, "hello")
+let reply = net_recv_line(fd)
+print(reply)
+net_close(fd)

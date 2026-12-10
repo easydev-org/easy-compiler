@@ -197,17 +197,31 @@ fn main() {
         let src = std::fs::read_to_string(file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
         let mut out: Option<String> = None;
         let mut target = easy_elf::Target::Easyos;
+        let mut imports: Vec<String> = Vec::new();
         let mut j = 2;
         while j < argv.len() {
             match argv[j].as_str() {
                 "-o" => { out = argv.get(j + 1).cloned(); j += 2; }
+                "--import" => { imports.push(argv.get(j + 1).cloned().unwrap_or_default()); j += 2; }
                 "--target" => { target = if argv.get(j + 1).map(|s| s == "linux").unwrap_or(false) { easy_elf::Target::Linux } else { easy_elf::Target::Easyos }; j += 2; }
                 other => { eprintln!("unknown arg: {}", other); std::process::exit(2); }
             }
         }
         let flint_src = match easy_compiler::basalt::to_flint(&src) { Ok(f) => f, Err(e) => { eprintln!("basalt: {}", e); std::process::exit(1); } };
         let out = out.unwrap_or_else(|| format!("{}.elf", file.strip_suffix(".bas").unwrap_or(file)));
-        match easy_compiler::compile_source_for(&flint_src, target) {
+        let result = if imports.is_empty() {
+            easy_compiler::compile_source_for(&flint_src, target)
+        } else {
+            let mut sources = Vec::new();
+            for ip in &imports {
+                match std::fs::read_to_string(ip) {
+                    Ok(s2) => { let name = std::path::Path::new(ip).file_stem().and_then(|s| s.to_str()).unwrap_or("m").to_string(); sources.push((name, s2)); }
+                    Err(e) => { eprintln!("import read ({}): {}", ip, e); std::process::exit(1); }
+                }
+            }
+            easy_compiler::compile_source_with_modules(&flint_src, &sources, target)
+        };
+        match result {
             Ok(elf) => { if let Err(e) = std::fs::write(&out, &elf) { eprintln!("write: {}", e); std::process::exit(1); } println!("compiled {} -> {} ({} bytes, runtime included)", file, out, elf.len()); }
             Err(e) => { eprintln!("compile error: {}", e); std::process::exit(1); }
         }
@@ -221,11 +235,51 @@ fn main() {
         return;
     }
 
+    // A real TCP host for Opal scripts (its stdlib networking), used by --opal.
+    struct TcpHost;
+    impl easy_compiler::opal::Host for TcpHost {
+        fn net_connect(&mut self, port: i64) -> i64 {
+            use std::io::Write;
+            match std::net::TcpStream::connect(("127.0.0.1", port as u16)) {
+                Ok(mut s) => { let _ = s.write_all(b""); /* keep stream in a table */ HOST_CONNS.with(|c| { let mut v = c.borrow_mut(); v.push(Some(s)); (v.len() - 1) as i64 }) }
+                Err(_) => -1,
+            }
+        }
+        fn net_send(&mut self, fd: i64, msg: &str) -> i64 {
+            use std::io::Write;
+            HOST_CONNS.with(|c| {
+                let mut v = c.borrow_mut();
+                if let Some(Some(s)) = v.get_mut(fd as usize) {
+                    match s.write_all(msg.as_bytes()).and_then(|_| s.write_all(b"\n")) { Ok(_) => msg.len() as i64, Err(_) => -1 }
+                } else { -1 }
+            })
+        }
+        fn net_recv_line(&mut self, fd: i64) -> String {
+            use std::io::{BufRead, BufReader};
+            HOST_CONNS.with(|c| {
+                let v = c.borrow();
+                if let Some(Some(s)) = v.get(fd as usize) {
+                    if let Ok(clone) = s.try_clone() {
+                        let mut line = String::new();
+                        let _ = BufReader::new(clone).read_line(&mut line);
+                        return line.trim_end_matches('\n').to_string();
+                    }
+                }
+                String::new()
+            })
+        }
+        fn net_close(&mut self, fd: i64) -> i64 {
+            HOST_CONNS.with(|c| { let mut v = c.borrow_mut(); if (fd as usize) < v.len() { v[fd as usize] = None; } 0 })
+        }
+    }
+    thread_local! { static HOST_CONNS: std::cell::RefCell<Vec<Option<std::net::TcpStream>>> = std::cell::RefCell::new(Vec::new()); }
+
     // --opal <file.op>: run an Opal (Python-like, bytecode-interpreted) script.
     if argv[0] == "--opal" {
         let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --opal <file.op>"); std::process::exit(2); } };
         let src = std::fs::read_to_string(file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
-        match easy_compiler::opal::run(&src, 50_000_000) {
+        let mut host = TcpHost;
+        match easy_compiler::opal::run_with_host(&src, 50_000_000, &mut host) {
             Ok(o) => { for line in &o.stdout { println!("{}", line); } std::process::exit((o.exit & 0xff) as i32); }
             Err(e) => { eprintln!("opal error: {:?}", e); std::process::exit(1); }
         }

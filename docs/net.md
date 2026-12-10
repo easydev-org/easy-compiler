@@ -109,3 +109,36 @@ So a complete client is: `std/net.fl` (TCP) + `HttpTransport`/`TcpHttp` +
 server:  accept -> recv HTTP -> serve_http(iface, handler) -> send HTTP
 client:  NetClient::call(t, "method", args) -> encode -> send -> decode -> Value
 ```
+
+## Cross-language interop over one TCP protocol (`examples/interop/`)
+
+Three DIFFERENT runtimes speak the same wire protocol:
+
+| role | language | runtime |
+|---|---|---|
+| **server** | Flint `.fl` | compiled ELF, `std/net.fl` |
+| **client** | Opal `.op` | bytecode VM + host TCP (CPython-`socket`-style) |
+| **client** | Basalt `.bas` | Go-like, compiled ELF, `std/net.fl` |
+
+Protocol: a line request; the Flint server replies with the request's byte length
+as a decimal line. Verified:
+
+```
+Flint server  <-- "hello"  Opal client    => "5"
+Flint server  <-- "hello"  Basalt client  => 53 ('5')
+```
+
+Opal reaches the network through its **host**: `opal::Host` trait
+(`net_connect/net_send/net_recv_line/net_close`); the CLI supplies a real
+`TcpHost` (std TCP), tests can supply a mock. This is the honest model for an
+interpreted language — the runtime calls into its host stdlib, like Python's C
+`socket` module. No syscalls in the VM.
+
+Why this matters: it demonstrates the charter's core claim end-to-end — **one TCP
+line protocol + one schema/codec story, driven by three unrelated runtimes**. The
+schema boundary (for structured RPC) sits on the same transport via `stub`/`marshal`/
+`NetClient`/`serve_http`; this demo uses a plain line protocol to keep the three
+languages' drivers minimal, but the transport is identical.
+
+Basalt gained `--import` and `.` in its token set to reuse `std/net.fl`;
+`easyc --basalt <f>.bas --import std/net.fl` links the network module in-image.
