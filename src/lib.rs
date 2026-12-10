@@ -28,6 +28,7 @@ pub mod marshal;
 pub mod stub;
 pub mod manifest;
 pub mod callcheck;
+pub mod mock;
 pub mod frontend;
 pub mod backend;
 

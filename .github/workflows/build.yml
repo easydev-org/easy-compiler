@@ -85,6 +85,13 @@ jobs:
             echo "ERROR: wrong-type call accepted"; exit 1
           fi
           echo "OK: wrong arg type rejected at call site"
+
+      - name: Cross-language test-double (mock) demo
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --lib mock:: | tee /tmp/mock.txt
+          grep -q "test result: ok" /tmp/mock.txt
+          echo "OK: python-like test process drives go-like code via a recording mock"
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

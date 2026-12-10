@@ -109,3 +109,26 @@ So:
 * **Form B: single binary.** Only for runtime-compatible languages. The
   compile-time contract is unchanged; only the `Transport` changes from IPC to a
   direct call (zero marshalling). `stub::Transport` already abstracts this.
+
+## "Using language A to write tests for language B" — yes, without runtime compat
+
+Runtimes (Go-like GC vs Python-like GC) will never share an address space, so
+single-binary is out for them. But that never blocks *testing*, because a test is
+one process driving/verifying another over the boundary:
+
+```
+python-like test process ──schema interface + IPC──► go-like code (own process/runtime)
+```
+
+Two test forms work:
+* **Contract / black-box tests**: drive B's server via its interface and check
+  outputs — over the same marshalled boundary production uses.
+* **Test doubles / mocks** (`src/mock.rs`'s `RecordingMock`): language A stands up
+  a mock implementing an interface that B's code depends on; the mock records
+  every call (order, args, counts), returns scripted replies, and can inject
+  failures. This is the classic DI test-double pattern, fully valid cross-process.
+
+**Only impossible part**: white-box peeking at B's private memory/objects (needs a
+shared address space). Unit tests mostly assert *behavior and contracts*, which is
+exactly what this enables — and testing across the boundary also proves the
+interop path itself.
