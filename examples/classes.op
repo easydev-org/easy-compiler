@@ -1,0 +1,27 @@
+class Point {
+  fn init(self, x, y) {
+    self.x = x
+    self.y = y
+  }
+  fn sum(self) {
+    return self.x + self.y
+  }
+}
+
+let p = Point()
+p.init(3, 4)
+print(p.sum())
+print(p.x)
+p.x = 100
+print(p.sum())
+
+class Counter {
+  fn init(self) { self.n = 0 }
+  fn inc(self, by) { self.n = self.n + by }
+  fn get(self) { return self.n }
+}
+let c = Counter()
+c.init()
+c.inc(5)
+c.inc(10)
+print(c.get())

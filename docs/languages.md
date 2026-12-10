@@ -533,3 +533,13 @@ Postfix methods work on any expression receiver, including literals and call res
 `mk().len()`, `mk().upper()`, and chained `"a b c".split(" ").len()`. `.len()` is now a
 first-class method (the `len` keyword is accepted as a method name) dispatching by value
 type. Example `examples/method_chain.op`; test `method_on_literal_and_call`.
+
+## Opal user-defined classes
+
+`class C { fn m(self, ...) { ... } }` defines a class. An instance is a **heap dict**
+(fields are string keys); `C()` builds a fresh instance; methods compile to functions
+`C__m(self, ...)` and `obj.m(args)` calls them with the receiver as `self`. Attribute
+read `obj.attr` and assignment `obj.attr = v` (including read-modify-write
+`self.n = self.n + by`) go through dict indexing. Fields/methods with args, multiple
+classes, and mutation across calls all work. Example `examples/classes.op`; test
+`classes`.

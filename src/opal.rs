@@ -304,7 +304,7 @@ enum Tok {
     FStr(String),
     Ident(String),
     Let, If, Else, Elif, While, For, In, Break, Continue, And, Or, Not, Print, True, False, Len,
-    Fn, Async, Await, Spawn, Return, Yield,
+    Fn, Class, Async, Await, Spawn, Return, Yield,
     Plus, Minus, Star, Slash, Percent, StarStar, SlashSlash,
     EqEq, Ne, Lt, Gt, Le, Ge, Assign,
     LParen, RParen, LBrace, RBrace,
@@ -377,7 +377,7 @@ fn lex(src: &str) -> Result<Vec<Tok>, OpalError> {
                     "break" => Tok::Break, "continue" => Tok::Continue,
                     "and" => Tok::And, "or" => Tok::Or, "not" => Tok::Not,
                     "print" => Tok::Print, "len" => Tok::Len,
-                    "fn" | "def" => Tok::Fn, "async" => Tok::Async, "await" => Tok::Await,
+                    "fn" | "def" => Tok::Fn, "class" => Tok::Class, "async" => Tok::Async, "await" => Tok::Await,
                     "spawn" => Tok::Spawn, "return" => Tok::Return, "yield" => Tok::Yield,
                     "true" | "True" => Tok::True, "false" | "False" => Tok::False,
                     _ => Tok::Ident(w.to_string()),
@@ -410,6 +410,8 @@ struct Compiler {
     protos: Vec<FnProto>,
     /// function name -> proto index
     fns: BTreeMap<String, u16>,
+    /// user-defined class names (construction `Name()` -> empty instance)
+    classes: alloc::collections::BTreeSet<String>,
     /// loop context: (break jmps, continue jmps, continue target pc)
     loops: Vec<(Vec<usize>, Vec<usize>, u32)>,
 }
@@ -447,7 +449,7 @@ impl Parser {
 fn compile_module(src: &str) -> Result<(Vec<FnProto>, Vec<Instr>, u16), OpalError> {
     let toks = lex(src)?;
     let mut p = Parser { t: toks, i: 0 };
-    let mut c = Compiler { code: Vec::new(), scopes: alloc::vec![BTreeMap::new()], next_slot: 0, protos: Vec::new(), fns: BTreeMap::new(), loops: Vec::new() };
+    let mut c = Compiler { code: Vec::new(), scopes: alloc::vec![BTreeMap::new()], next_slot: 0, protos: Vec::new(), fns: BTreeMap::new(), loops: Vec::new(), classes: alloc::collections::BTreeSet::new() };
 
     // Pass 1: parse out `[async] fn name(params) { body }` definitions (top-level).
     // We parse the whole program; function defs are split off, remaining stmts form main.
@@ -475,13 +477,46 @@ fn compile_module(src: &str) -> Result<(Vec<FnProto>, Vec<Instr>, u16), OpalErro
             c.protos[idx as usize].nslots = proto_code.nslots;
             continue;
         }
+        // class C { fn m(self, ...) { ... } ... }  -> record C; methods become C__m fns
+        if let Some(Tok::Class) = p.peek() {
+            p.i += 1;
+            let cname = match p.bump() { Some(Tok::Ident(s)) => s, o => return Err(OpalError::Parse(format!("class: name, got {:?}", o))) };
+            c.classes.insert(cname.clone());
+            p.eat(&Tok::LBrace)?;
+            // parse methods `fn m(params) { body }` until `}`
+            while p.peek() != Some(&Tok::RBrace) && p.peek().is_some() {
+                if let Some(Tok::Fn) = p.peek() {
+                    p.i += 1;
+                    let mname = match p.bump() { Some(Tok::Ident(s)) => s, o => return Err(OpalError::Parse(format!("method: name, got {:?}", o))) };
+                    p.eat(&Tok::LParen)?;
+                    let mut params = Vec::new();
+                    while p.peek() != Some(&Tok::RParen) {
+                        match p.bump() { Some(Tok::Ident(s)) => params.push(s), o => return Err(OpalError::Parse(format!("method param, got {:?}", o))) }
+                        if let Some(Tok::Comma) = p.peek() { p.i += 1; }
+                    }
+                    p.eat(&Tok::RParen)?;
+                    let body = skip_block(&mut p)?;
+                    c.protos.push(FnProto { params: params.len(), nslots: 0, code: Vec::new(), is_async: false, is_gen: body_has_yield(&body) });
+                    let idx = (c.protos.len() - 1) as u16;
+                    // method registered as "C__m" (callable from `obj.m(...)` lowering)
+                    c.fns.insert(alloc::format!("{}__{}", cname, mname), idx);
+                    let proto_code = compile_fn_body(&params, &body, &c.fns, &c.protos)?;
+                    c.protos[idx as usize].code = proto_code.code;
+                    c.protos[idx as usize].nslots = proto_code.nslots;
+                    continue;
+                }
+                p.i += 1;  // skip unexpected tokens
+            }
+            p.eat(&Tok::RBrace)?;
+            continue;
+        }
         if is_async { main_toks.push(Tok::Async); main_toks.push(Tok::Ident("async_stray".into())); continue; }
         main_toks.push(p.bump().unwrap());
     }
 
     // Pass 2: compile main body (with function table known).
     let mut mp = Parser { t: main_toks, i: 0 };
-    let mut mc = Compiler { code: Vec::new(), scopes: alloc::vec![BTreeMap::new()], next_slot: 0, protos: c.protos.clone(), fns: c.fns.clone(), loops: Vec::new() };
+    let mut mc = Compiler { code: Vec::new(), scopes: alloc::vec![BTreeMap::new()], next_slot: 0, protos: c.protos.clone(), fns: c.fns.clone(), loops: Vec::new(), classes: c.classes.clone() };
     while mp.peek().is_some() { stmt(&mut mp, &mut mc)?; }
     mc.code.push(Instr::PushInt(0));
     mc.code.push(Instr::Halt);
@@ -518,7 +553,7 @@ struct FnCode { code: Vec<Instr>, nslots: u16 }
 
 /// Compile a function body: params occupy slots 0..n, fresh scope.
 fn compile_fn_body(params: &[String], body: &[Tok], fns: &BTreeMap<String, u16>, protos: &[FnProto]) -> Result<FnCode, OpalError> {
-    let mut c = Compiler { code: Vec::new(), scopes: alloc::vec![BTreeMap::new()], next_slot: 0, protos: protos.to_vec(), fns: fns.clone(), loops: Vec::new() };
+    let mut c = Compiler { code: Vec::new(), scopes: alloc::vec![BTreeMap::new()], next_slot: 0, protos: protos.to_vec(), fns: fns.clone(), loops: Vec::new(), classes: alloc::collections::BTreeSet::new() };
     for p in params { c.declare(p); }
     let mut p = Parser { t: body.to_vec(), i: 0 };
     while p.peek().is_some() { stmt(&mut p, &mut c)?; }
@@ -754,6 +789,23 @@ fn stmt(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
             Ok(())
         }
         Some(Tok::Ident(name)) => {
+            // attribute assignment `name.attr = expr` -> name["attr"] = expr
+            if matches!(p.peek2(), Some(Tok::Dot)) {
+                // peek: Ident Dot Ident Assign  (not a method call `(`)
+                let is_attr_assign = matches!(p.t.get(p.i + 3), Some(Tok::Assign));
+                if is_attr_assign {
+                    let attr = match p.t.get(p.i + 2) { Some(Tok::Ident(a)) => a.clone(), _ => String::new() };
+                    let s = c.slot(&name);
+                    c.emit(Instr::Load(s));
+                    c.emit(Instr::PushStr(attr));
+                    // advance past name . attr =
+                    p.i += 4;
+                    expr(p, c)?;
+                    c.emit(Instr::IndexSet);
+                    c.emit(Instr::Pop);
+                    return Ok(());
+                }
+            }
             // call statement `f(...)` or method statement `x.m(...)`
             if matches!(p.peek2(), Some(Tok::LParen)) || matches!(p.peek2(), Some(Tok::Dot)) {
                 expr(p, c)?; c.emit(Instr::Pop); return Ok(());
@@ -923,7 +975,30 @@ fn unary(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
             Some(Tok::Print) => String::from("print"),
             o => return Err(OpalError::Parse(format!("method name expected after '.', got {:?}", o))),
         };
+        // attribute access (no call): `obj.attr` -> obj["attr"]; receiver already on stack.
+        if !matches!(p.peek(), Some(Tok::LParen)) {
+            // push the attribute name as a string key, then IndexGet.
+            c.emit(Instr::PushStr(m.clone()));
+            c.emit(Instr::IndexGet);
+            continue;
+        }
         p.eat(&Tok::LParen)?;
+        // a user class method `obj.m(args)` -> call the generated fn `C__m` with the
+        // receiver prepended as the first argument (`self`).
+        if let Some(&idx) = c.fns.get(&m) {
+            // Note: bare method name only matches if unambiguous; classes register "C__m",
+            // so also check any class method named `m`.
+            let _ = idx;
+        }
+        let method_fn: Option<u16> = c.fns.iter().find(|(k, _)| k.ends_with(&alloc::format!("__{}", m))).map(|(_, v)| *v);
+        if let Some(midx) = method_fn {
+            // receiver is on stack (self); compile remaining args, then call with argc+1.
+            let mut argc = 1u8;   // self
+            while p.peek() != Some(&Tok::RParen) { expr(p, c)?; argc += 1; if let Some(Tok::Comma) = p.peek() { p.i += 1; } }
+            p.eat(&Tok::RParen)?;
+            c.emit(Instr::CallUser(midx, argc));
+            continue;
+        }
         match m.as_str() {
             "append" => { expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call2(OpalBuiltin::ListAppend)); }
             "pop"    => {
@@ -1383,6 +1458,14 @@ fn atom(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
                     }
                     _ => {
                         // user function call
+                        if c.classes.contains(&name) {
+                            // Class(args...) -> a fresh instance (heap dict). Ignore ctor args for v0.
+                            p.i += 1;
+                            while p.peek() != Some(&Tok::RParen) { expr(p, c)?; c.emit(Instr::Pop); if let Some(Tok::Comma) = p.peek() { p.i += 1; } }
+                            p.eat(&Tok::RParen)?;
+                            c.emit(Instr::Dict(0));
+                            return Ok(());
+                        }
                         if let Some(&idx) = c.fns.get(&name) {
                             p.i += 1;
                             let mut argc = 0u8;
@@ -2438,6 +2521,17 @@ mod tests {
         assert_eq!(out("print(7 and 9)"), vec!["9"]);
         assert_eq!(out("print(5 or 99)"), vec!["5"]);
         assert_eq!(out("print(0 and 99)"), vec!["0"]);
+    }
+
+    #[test] fn classes() {
+        // construction, field set in a method, method call, attribute read/write
+        let src = "class Point {\nfn init(self, x, y) { self.x = x  self.y = y }\nfn sum(self) { return self.x + self.y }\n}\nlet p = Point()\np.init(3, 4)\nprint(p.sum())\nprint(p.x)\np.x = 100\nprint(p.sum())";
+        assert_eq!(out(src), vec!["7","3","104"]);
+        // mutable state through methods + second class with args
+        let src2 = "class Counter {\nfn init(self) { self.n = 0 }\nfn inc(self, by) { self.n = self.n + by }\nfn get(self) { return self.n }\n}\nlet c = Counter()\nc.init()\nc.inc(5)\nc.inc(10)\nprint(c.get())";
+        assert_eq!(out(src2), vec!["15"]);
+        let src3 = "class Rect {\nfn set(self, w, h) { self.w = w  self.h = h }\nfn area(self) { return self.w * self.h }\n}\nlet r = Rect()\nr.set(6, 7)\nprint(r.area())";
+        assert_eq!(out(src3), vec!["42"]);
     }
 
     #[test] fn method_on_literal_and_call() {
