@@ -440,3 +440,27 @@ We added a **heap-backed growable vector of i64** owned by the domain heap, so t
 
 This is the base for containers/strings: everything above (maps, strings, lists) can
 now be built on a GC-managed growable buffer instead of fixed local slots.
+
+## Opal object model on the shared heap (no private Rc graph)
+
+Opal used to keep its lists/dicts in a private `Rc<RefCell<..>>` graph with its own
+CPython-style cycle collector. That duplicated the collector and broke the "one
+collector per heap" rule. Opal containers are now **handles into the domain's
+`managed::Heap`** — the SAME slab heap + `GcPolicy` collector every managed language
+uses.
+
+- **`Val::List(Handle)` / `Val::Dict(Handle)`**: containers are heap handles, so
+  `b = a` aliases (tests unchanged) but storage is one shared heap.
+- **Encoding**: `Obj.data` serializes `Vec<Val>` (tag+payload per value; Str as
+  `[len][utf8]`, nested containers as their child handle); `Obj.children` lists the
+  referenced container handles so the collector **traces** them. Nested
+  `outer=[inner]` keeps `inner` alive under mark-sweep (tested).
+- **VM**: `Vm` owns a `Nodule` + domain (`GcPolicy::RefcountCycle`); `print` is
+  captured into the domain's output buffer; `collect()` now just gathers live roots
+  (task stacks) and calls `Nodule::collect` — the private cycle collector is gone.
+- **`run_on_domain`**: Opal genuinely executes as a domain on a caller-supplied
+  runtime; `run_on_nodule` returns that Nodule, so `live_count(dom)` shows the real
+  managed objects Opal allocated (list + dict = ≥2 heap objects, verified).
+
+Result: Opal, the vec/array runtime, and the AOT languages all sit on ONE managed-heap
+implementation with one collector, exactly as the family charter requires.

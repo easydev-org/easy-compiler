@@ -8,8 +8,10 @@
 //! language level — no OS threads, no syscalls; blocking work goes through the
 //! `Host` (e.g. net) and is the runtime's concern.
 //!
-//! Value model (`Val`): Int · Bool · Str · List · Dict, reference-typed containers
-//! (Rc<RefCell<..>>) so `b = a` aliases; deterministic refcount cleanup.
+//! Value model (`Val`): Int · Bool · Str · List · Dict. Containers are **handles into
+//! the shared `managed::Heap`** (one heap per Nodule domain, driven by the domain's
+//! `GcPolicy`), so `b = a` aliases and the SAME collector that serves the other
+//! managed languages reclaims Opal objects — no private Rc/RefCell graph.
 //!
 //! ```opal
 //! async fn worker(tag) {
@@ -21,12 +23,12 @@
 //! Builtins: len/print/str/int + host net (connect/send/recv_line/close).
 //! Control: if/elif/else, while, functions, async/await/spawn.
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
 use alloc::format;
-use alloc::rc::{Rc, Weak};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::cell::RefCell;
+use crate::managed::{GcPolicy, Handle, Heap};
+use crate::nodule::Nodule;
 
 // ---------------- dynamic values ----------------
 #[derive(Clone)]
@@ -34,72 +36,139 @@ pub enum Val {
     Int(i64),
     Bool(bool),
     Str(String),
-    List(Rc<RefCell<Vec<Val>>>),
-    Dict(Rc<RefCell<Vec<(Val, Val)>>>),
+    /// A heap-managed list: index into the owning domain's `managed::Heap`.
+    List(Handle),
+    /// A heap-managed dict: index into the owning domain's `managed::Heap`.
+    Dict(Handle),
     /// Result<T,E> — the family's ONE error channel (Opal has no exceptions).
     Result { ok: bool, val: alloc::boxed::Box<Val> },
 }
 
-impl core::fmt::Debug for Val {
-    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
-        match self {
-            Val::Int(v) => write!(f, "{}", v),
-            Val::Bool(b) => write!(f, "{}", b),
-            Val::Str(s) => write!(f, "{:?}", s),
-            Val::List(l) => write!(f, "{:?}", l.borrow()),
-            Val::Dict(d) => write!(f, "{:?}", d.borrow()),
-            Val::Result { ok, val } => write!(f, "{}", if *ok { format!("Ok({:?})", val) } else { format!("Err({:?})", val) }),
-        }
-    }
-}
-
 impl Val {
-    fn truthy(&self) -> bool {
+    // Containers are opaque handles; all structural operations go through the heap.
+    pub fn truthy(&self, h: &Heap) -> bool {
         match self {
             Val::Int(v) => *v != 0,
             Val::Bool(b) => *b,
             Val::Str(s) => !s.is_empty(),
-            Val::List(l) => !l.borrow().is_empty(),
-            Val::Dict(d) => !d.borrow().is_empty(),
+            Val::List(x) => !opal_list(h, *x).is_empty(),
+            Val::Dict(x) => !opal_dict(h, *x).is_empty(),
             Val::Result { .. } => true,
         }
     }
-    fn eq(&self, other: &Val) -> bool {
+    pub fn eq(&self, other: &Val, h: &Heap) -> bool {
         match (self, other) {
             (Val::Int(a), Val::Int(b)) => a == b,
             (Val::Bool(a), Val::Bool(b)) => a == b,
             (Val::Int(a), Val::Bool(b)) | (Val::Bool(b), Val::Int(a)) => (*a != 0) == *b,
             (Val::Str(a), Val::Str(b)) => a == b,
             (Val::List(a), Val::List(b)) => {
-                if Rc::ptr_eq(a, b) { return true; }
-                let (a, b) = (a.borrow(), b.borrow());
-                a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.eq(y))
+                if a == b { return true; }
+                let (x, y) = (opal_list(h, *a), opal_list(h, *b));
+                x.len() == y.len() && x.iter().zip(y.iter()).all(|(a, b)| a.eq(b, h))
             }
             (Val::Dict(a), Val::Dict(b)) => {
-                if Rc::ptr_eq(a, b) { return true; }
-                let (a, b) = (a.borrow(), b.borrow());
-                a.len() == b.len() && a.iter().all(|(k, v)| b.iter().any(|(k2, v2)| k.eq(k2) && v.eq(v2)))
+                if a == b { return true; }
+                let (x, y) = (opal_dict(h, *a), opal_dict(h, *b));
+                x.len() == y.len() && x.iter().all(|(k, v)| y.iter().any(|(k2, v2)| k.eq(k2, h) && v.eq(v2, h)))
             }
-            (Val::Result { ok: a, val: av }, Val::Result { ok: b, val: bv }) => a == b && av.eq(bv),
+            (Val::Result { ok: a, val: av }, Val::Result { ok: b, val: bv }) => a == b && av.eq(bv, h),
             _ => false,
         }
     }
-    pub fn display(&self) -> String {
+    pub fn display(&self, h: &Heap) -> String {
         match self {
             Val::Int(v) => format!("{}", v),
             Val::Bool(b) => (if *b { "True" } else { "False" }).to_string(),
             Val::Str(s) => s.clone(),
-            Val::List(l) => { let it: Vec<String> = l.borrow().iter().map(|v| v.repr()).collect(); format!("[{}]", it.join(", ")) }
-            Val::Dict(d) => { let it: Vec<String> = d.borrow().iter().map(|(k, v)| format!("{}: {}", k.repr(), v.repr())).collect(); format!("{{{}}}", it.join(", ")) }
-            Val::Result { ok, val } => if *ok { format!("Ok({})", val.repr()) } else { format!("Err({})", val.repr()) },
+            Val::List(x) => { let it: Vec<String> = opal_list(h, *x).into_iter().map(|v| v.repr(h)).collect(); format!("[{}]", it.join(", ")) }
+            Val::Dict(x) => { let it: Vec<String> = opal_dict(h, *x).into_iter().map(|(k, v)| format!("{}: {}", k.repr(h), v.repr(h))).collect(); format!("{{{}}}", it.join(", ")) }
+            Val::Result { ok, val } => if *ok { format!("Ok({})", val.repr(h)) } else { format!("Err({})", val.repr(h)) },
         }
     }
-    fn repr(&self) -> String { match self { Val::Str(s) => format!("\"{}\"", s), o => o.display() } }
-    fn type_name(&self) -> &'static str {
+    pub fn repr(&self, h: &Heap) -> String { match self { Val::Str(s) => format!("\"{}\"", s), o => o.display(h) } }
+    pub fn type_name(&self) -> &'static str {
         match self { Val::Int(_) => "int", Val::Bool(_) => "bool", Val::Str(_) => "str", Val::List(_) => "list", Val::Dict(_) => "dict", Val::Result { .. } => "result" }
     }
 }
 
+// ---- Opal container encoding on the shared heap ----
+// Both lists and dicts serialize a `Vec<Val>` into `Obj.data`; child handles are the
+// referenced container handles so the collector traces them. Format:
+//   list:  [count:u32][ (tag:u8, payload)... ]
+//   dict:  [count:u32][ (key,val)... ]  where each nested Val is (tag:u8, payload)
+//   scalar payload: Int/Bool = 8 bytes LE; Str = [u32 len][utf8].
+// This keeps Opal objects inside the ordinary managed heap (one collector per heap).
+const VTAG_LIST: u32 = 0x4C;
+const VTAG_DICT: u32 = 0x44;
+
+fn write_val(buf: &mut Vec<u8>, v: &Val) {
+    match v {
+        Val::Int(i) => { buf.push(0); buf.extend_from_slice(&i.to_le_bytes()); }
+        Val::Bool(b) => { buf.push(1); buf.push(*b as u8); }
+        Val::Str(s) => { buf.push(2); buf.extend_from_slice(&(s.len() as u32).to_le_bytes()); buf.extend_from_slice(s.as_bytes()); }
+        Val::List(h) => { buf.push(3); buf.extend_from_slice(&(h.0 as u64).to_le_bytes()); }
+        Val::Dict(h) => { buf.push(4); buf.extend_from_slice(&(h.0 as u64).to_le_bytes()); }
+        Val::Result { ok, val } => { buf.push(5); buf.push(*ok as u8); write_val(buf, val); }
+    }
+}
+fn read_u32(b: &[u8], p: usize) -> u32 { u32::from_le_bytes(b[p..p + 4].try_into().unwrap()) }
+fn read_u64(b: &[u8], p: usize) -> u64 { u64::from_le_bytes(b[p..p + 8].try_into().unwrap()) }
+fn read_val(b: &[u8], p: &mut usize) -> Val {
+    let tag = b[*p]; *p += 1;
+    match tag {
+        0 => { let v = i64::from_le_bytes(b[*p..*p + 8].try_into().unwrap()); *p += 8; Val::Int(v) }
+        1 => { let v = b[*p] != 0; *p += 1; Val::Bool(v) }
+        2 => { let n = read_u32(b, *p) as usize; *p += 4; let s = String::from_utf8_lossy(&b[*p..*p + n]).into_owned(); *p += n; Val::Str(s) }
+        3 => { let h = read_u64(b, *p) as usize; *p += 8; Val::List(Handle(h)) }
+        4 => { let h = read_u64(b, *p) as usize; *p += 8; Val::Dict(Handle(h)) }
+        _ => { let ok = b[*p] != 0; *p += 1; let v = read_val(b, p); Val::Result { ok, val: alloc::boxed::Box::new(v) } }
+    }
+}
+fn container_children(items: &[Val]) -> Vec<Handle> {
+    let mut out = Vec::new();
+    for v in items {
+        match v { Val::List(h) | Val::Dict(h) => out.push(*h), Val::Result { val, .. } => { if let Val::List(h) | Val::Dict(h) = &**val { out.push(*h); } }, _ => {} }
+    }
+    out
+}
+/// Materialize a list object as a `Vec<Val>` from the heap.
+fn opal_list(h: &Heap, hd: Handle) -> Vec<Val> {
+    match h.get(hd) { Some(o) => decode_seq(&o.data), None => Vec::new() }
+}
+fn opal_dict(h: &Heap, hd: Handle) -> Vec<(Val, Val)> {
+    match h.get(hd) { Some(o) => { let flat = decode_seq(&o.data); flat.chunks(2).filter(|c| c.len() == 2).map(|c| (c[0].clone(), c[1].clone())).collect() }, None => Vec::new() }
+}
+fn decode_seq(data: &[u8]) -> Vec<Val> {
+    if data.len() < 4 { return Vec::new(); }
+    let n = read_u32(data, 0) as usize;
+    let mut p = 4; let mut out = Vec::with_capacity(n);
+    for _ in 0..n { if p >= data.len() { break; } out.push(read_val(data, &mut p)); }
+    out
+}
+fn encode_list(items: &[Val]) -> Vec<u8> {
+    let mut b = Vec::new(); b.extend_from_slice(&(items.len() as u32).to_le_bytes());
+    for v in items { write_val(&mut b, v); }
+    b
+}
+fn encode_dict(pairs: &[(Val, Val)]) -> Vec<u8> {
+    let mut b = Vec::new(); // count in *values* = 2*pairs, decoded as chunks(2)
+    b.extend_from_slice(&((pairs.len() * 2) as u32).to_le_bytes());
+    for (k, v) in pairs { write_val(&mut b, k); write_val(&mut b, v); }
+    b
+}
+/// Replace a list object's contents in place (same handle).
+fn opal_list_set(nod: &mut Nodule, dom: usize, hd: Handle, items: &[Val]) {
+    let data = encode_list(items); let kids = container_children(items);
+    nod.set_obj(dom, hd, data, kids);
+}
+fn opal_dict_set(nod: &mut Nodule, dom: usize, hd: Handle, pairs: &[(Val, Val)]) {
+    let data = encode_dict(pairs);
+    let mut flat = Vec::with_capacity(pairs.len() * 2);
+    for (k, v) in pairs { flat.push(k.clone()); flat.push(v.clone()); }
+    let kids = container_children(&flat);
+    nod.set_obj(dom, hd, data, kids);
+}
 // ---------------- bytecode ----------------
 #[derive(Clone, Debug)]
 pub enum Instr {
@@ -558,23 +627,6 @@ struct Frame { proto: usize, pc: usize, base: usize, ret_pc: usize, ret_base: us
 enum TaskState { Ready, Waiting(usize), Done(Val) }
 struct Task { frames: Vec<Frame>, stack: Vec<Val>, state: TaskState }
 
-/// Cycle collector space (CPython-style): all container allocations are tracked by
-/// WEAK refs (so tracking never keeps them alive). Periodically we mark reachable
-/// containers from the roots (task stacks) and CLEAR the contents of unreachable
-/// ones, breaking reference cycles that plain Rc refcounting can't reclaim.
-#[derive(Default)]
-struct GcSpace {
-    lists: Vec<Weak<RefCell<Vec<Val>>>>,
-    dicts: Vec<Weak<RefCell<Vec<(Val, Val)>>>>,
-    since_last: usize,
-    threshold: usize,
-}
-impl GcSpace {
-    fn new() -> Self { GcSpace { lists: Vec::new(), dicts: Vec::new(), since_last: 0, threshold: 64 } }
-    fn track_list(&mut self, rc: &Rc<RefCell<Vec<Val>>>) { self.lists.push(Rc::downgrade(rc)); self.since_last += 1; }
-    fn track_dict(&mut self, rc: &Rc<RefCell<Vec<(Val, Val)>>>) { self.dicts.push(Rc::downgrade(rc)); self.since_last += 1; }
-}
-
 pub struct Vm<'h> {
     protos: Vec<FnProto>,
     main_code: Vec<Instr>,
@@ -582,7 +634,12 @@ pub struct Vm<'h> {
     current: usize,
     out: Vec<String>,
     host: &'h mut dyn Host,
-    gc: GcSpace,
+    /// The shared runtime: Opal objects live on this domain's managed heap, and the
+    /// domain's `GcPolicy` collector reclaims them (same machinery as every language).
+    nod: Nodule,
+    dom: usize,
+    gc_threshold: usize,
+    gc_since: usize,
 }
 
 impl<'h> Vm<'h> {
@@ -621,17 +678,17 @@ impl<'h> Vm<'h> {
                 Instr::PushInt(v) => self.tasks[tid].stack.push(Val::Int(v)),
                 Instr::PushBool(b) => self.tasks[tid].stack.push(Val::Bool(b)),
                 Instr::PushStr(s) => self.tasks[tid].stack.push(Val::Str(s)),
-                Instr::List(n) => { let mut items = Vec::new(); for _ in 0..n { items.push(self.tpop(tid)?); } items.reverse(); let rc = Rc::new(RefCell::new(items)); self.gc.track_list(&rc); self.tasks[tid].stack.push(Val::List(rc)); self.maybe_collect(); }
-                Instr::Dict(n) => { let mut pairs = Vec::new(); for _ in 0..n { let v = self.tpop(tid)?; let k = self.tpop(tid)?; pairs.push((k, v)); } pairs.reverse(); let rc = Rc::new(RefCell::new(pairs)); self.gc.track_dict(&rc); self.tasks[tid].stack.push(Val::Dict(rc)); self.maybe_collect(); }
+                Instr::List(n) => { let mut items = Vec::new(); for _ in 0..n { items.push(self.tpop(tid)?); } items.reverse(); let data = encode_list(&items); let kids = container_children(&items); let h = self.nod.heap_alloc(self.dom, VTAG_LIST, kids).ok_or_else(|| OpalError::Runtime("heap alloc".into()))?; self.nod.set_obj(self.dom, h, data, container_children(&items)); self.tasks[tid].stack.push(Val::List(h)); self.maybe_collect(); }
+                Instr::Dict(n) => { let mut pairs = Vec::new(); for _ in 0..n { let v = self.tpop(tid)?; let k = self.tpop(tid)?; pairs.push((k, v)); } pairs.reverse(); let data = encode_dict(&pairs); let mut flat = Vec::new(); for (k,v) in &pairs { flat.push(k.clone()); flat.push(v.clone()); } let h = self.nod.heap_alloc(self.dom, VTAG_DICT, container_children(&flat)).ok_or_else(|| OpalError::Runtime("heap alloc".into()))?; self.nod.set_obj(self.dom, h, data, container_children(&flat)); self.tasks[tid].stack.push(Val::Dict(h)); self.maybe_collect(); }
                 Instr::Load(s) => { let v = self.tasks[tid].stack.get(self.tasks[tid].frames.last().unwrap().base + s as usize).cloned().unwrap_or(Val::Int(0)); self.tasks[tid].stack.push(v); }
                 Instr::Store(s) => { let v = self.tpop(tid)?; let base = self.tasks[tid].frames.last().unwrap().base; let idx = base + s as usize; if idx < self.tasks[tid].stack.len() { self.tasks[tid].stack[idx] = v; } }
-                Instr::IndexGet => { let i = self.tpop(tid)?; let c = self.tpop(tid)?; let v = index_get(&c, &i)?; self.tasks[tid].stack.push(v); }
-                Instr::IndexSet => { let v = self.tpop(tid)?; let i = self.tpop(tid)?; let c = self.tpop(tid)?; index_set(&c, &i, v.clone())?; self.tasks[tid].stack.push(v); }
-                Instr::Add | Instr::Sub | Instr::Mul | Instr::Div | Instr::Rem | Instr::Eq | Instr::Ne | Instr::Lt | Instr::Gt | Instr::Le | Instr::Ge => { let b = self.tpop(tid)?; let a = self.tpop(tid)?; let v = arith(&ins, a, b)?; self.tasks[tid].stack.push(v); }
+                Instr::IndexGet => { let i = self.tpop(tid)?; let c = self.tpop(tid)?; let heap = &self.nod.domains[self.dom].heap; let v = index_get(heap, &c, &i)?; self.tasks[tid].stack.push(v); }
+                Instr::IndexSet => { let v = self.tpop(tid)?; let i = self.tpop(tid)?; let c = self.tpop(tid)?; index_set(&mut self.nod, self.dom, &c, &i, v.clone())?; self.tasks[tid].stack.push(v); }
+                Instr::Add | Instr::Sub | Instr::Mul | Instr::Div | Instr::Rem | Instr::Eq | Instr::Ne | Instr::Lt | Instr::Gt | Instr::Le | Instr::Ge => { let b = self.tpop(tid)?; let a = self.tpop(tid)?; let v = arith(&mut self.nod, self.dom, &ins, a, b)?; self.tasks[tid].stack.push(v); }
                 Instr::Neg => { let a = self.tpop(tid)?; match a { Val::Int(v) => self.tasks[tid].stack.push(Val::Int(-v)), Val::Bool(b) => self.tasks[tid].stack.push(Val::Int(-(b as i64))), _ => return Err(OpalError::Runtime("unary - on non-number".into())) } }
-                Instr::Not => { let a = self.tpop(tid)?; self.tasks[tid].stack.push(Val::Bool(!a.truthy())); }
+                Instr::Not => { let a = self.tpop(tid)?; let heap = &self.nod.domains[self.dom].heap; self.tasks[tid].stack.push(Val::Bool(!a.truthy(heap))); }
                 Instr::Jmp(t) => { self.tasks[tid].frames.last_mut().unwrap().pc = t as usize; }
-                Instr::Jz(t) => { let c = self.tpop(tid)?; if !c.truthy() { self.tasks[tid].frames.last_mut().unwrap().pc = t as usize; } }
+                Instr::Jz(t) => { let c = self.tpop(tid)?; let heap = &self.nod.domains[self.dom].heap; if !c.truthy(heap) { self.tasks[tid].frames.last_mut().unwrap().pc = t as usize; } }
                 Instr::CallUser(idx, argc) => {
                     // pop argc args
                     let mut args = Vec::new(); for _ in 0..argc { args.push(self.tpop(tid)?); } args.reverse();
@@ -662,10 +719,10 @@ impl<'h> Vm<'h> {
                     // let the scheduler run others (including h)
                     return Ok(());
                 }
-                Instr::Call2(b) => { let a2 = self.tpop(tid)?; let a1 = self.tpop(tid)?; let r = match b { OpalBuiltin::NetSend => { let fd = match a1 { Val::Int(v) => v, _ => -1 }; let n = self.host.net_send(fd, &a2.display()); if n < 0 { Val::Result { ok: false, val: alloc::boxed::Box::new(Val::Str("send failed".into())) } } else { Val::Result { ok: true, val: alloc::boxed::Box::new(Val::Int(n)) } } }, _ => unreachable!() }; self.tasks[tid].stack.push(r); }
+                Instr::Call2(b) => { let a2 = self.tpop(tid)?; let a1 = self.tpop(tid)?; let r = match b { OpalBuiltin::NetSend => { let fd = match a1 { Val::Int(v) => v, _ => -1 }; let n = self.host.net_send(fd, &a2.display(&self.nod.domains[self.dom].heap)); if n < 0 { Val::Result { ok: false, val: alloc::boxed::Box::new(Val::Str("send failed".into())) } } else { Val::Result { ok: true, val: alloc::boxed::Box::new(Val::Int(n)) } } }, _ => unreachable!() }; self.tasks[tid].stack.push(r); }
                 Instr::Call(b) => { let a = self.tpop(tid)?; let r = self.builtin(b, a)?; self.tasks[tid].stack.push(r); }
                 Instr::Pop => { let _ = self.tpop(tid)?; }
-                Instr::Print => { let v = self.tpop(tid)?; self.out.push(v.display()); }
+                Instr::Print => { let v = self.tpop(tid)?; let s2 = v.display(&self.nod.domains[self.dom].heap); self.out.push(s2); }
                 Instr::Halt => { let v = self.tasks[tid].stack.pop().unwrap_or(Val::Int(0)); self.tasks[tid].state = TaskState::Done(v); return Ok(()); }
             }
         }
@@ -701,11 +758,11 @@ impl<'h> Vm<'h> {
         Ok(match b {
             OpalBuiltin::Len => match &a {
                 Val::Str(s) => Val::Int(s.chars().count() as i64),
-                Val::List(l) => Val::Int(l.borrow().len() as i64),
-                Val::Dict(d) => Val::Int(d.borrow().len() as i64),
+                Val::List(h) => Val::Int(opal_list(&self.nod.domains[self.dom].heap, *h).len() as i64),
+                Val::Dict(h) => Val::Int(opal_dict(&self.nod.domains[self.dom].heap, *h).len() as i64),
                 _ => return Err(OpalError::Runtime(format!("len() of {}", a.type_name()))),
             },
-            OpalBuiltin::Str => Val::Str(a.display()),
+            OpalBuiltin::Str => Val::Str(a.display(&self.nod.domains[self.dom].heap)),
             OpalBuiltin::Int => match &a {
                 Val::Int(v) => Val::Int(*v), Val::Bool(b) => Val::Int(*b as i64),
                 Val::Str(s) => Val::Int(s.trim().parse().map_err(|_| OpalError::Runtime("int() of non-numeric".into()))?),
@@ -732,7 +789,7 @@ impl<'h> Vm<'h> {
             OpalBuiltin::IsOk => match a { Val::Result { ok, .. } => Val::Bool(ok), _ => Val::Bool(false) },
             OpalBuiltin::Unwrap => match a {
                 Val::Result { ok: true, val } => *val,
-                Val::Result { ok: false, val } => return Err(OpalError::Runtime(format!("unwrap() on Err({})", val.display()))),
+                Val::Result { ok: false, val } => return Err(OpalError::Runtime(format!("unwrap() on Err({})", val.display(&self.nod.domains[self.dom].heap)))),
                 other => other,
             },
             OpalBuiltin::UnwrapErr => match a { Val::Result { ok: false, val } => *val, Val::Result { val, .. } => *val, other => other },
@@ -740,49 +797,21 @@ impl<'h> Vm<'h> {
         })
     }
 
-    /// Run the cycle collector. Roots = every task's value stack. We (1) mark every
-    /// container reachable from the roots, (2) for each tracked container that is
-    /// still alive (weak upgrade) but UNREACHABLE, clear its contents — breaking the
-    /// cycle so its internal Rc counts fall to 0 and it is freed. Pure refcount
-    /// frees everything else immediately; this only reclaims cycles.
+    /// Run the domain's collector with the VM's live roots (every task's value
+    /// stack). This is the SAME `managed::Heap` mark-sweep the other managed
+    /// languages use — Opal no longer has a private cycle collector.
     fn collect(&mut self) {
-        // gather roots
-        let mut marked_lists: BTreeSet<usize> = BTreeSet::new();
-        let mut marked_dicts: BTreeSet<usize> = BTreeSet::new();
-        let mut work: Vec<Val> = Vec::new();
-        for t in &self.tasks { for v in &t.stack { work.push(v.clone()); } }
-        // mark: walk values, recording container identities
-        while let Some(v) = work.pop() {
-            match v {
-                Val::List(rc) => { let p = Rc::as_ptr(&rc) as usize; if marked_lists.insert(p) { for x in rc.borrow().iter() { work.push(x.clone()); } } }
-                Val::Dict(rc) => { let p = Rc::as_ptr(&rc) as usize; if marked_dicts.insert(p) { for (k, val) in rc.borrow().iter() { work.push(k.clone()); work.push(val.clone()); } } }
-                Val::Result { val, .. } => work.push(*val),
-                _ => {}
-            }
+        let mut roots: Vec<Handle> = Vec::new();
+        for t in &self.tasks {
+            for v in &t.stack { collect_handles(v, &mut roots); }
         }
-        // sweep: clear unreachable tracked containers (break cycles)
-        for w in &self.gc.lists {
-            if let Some(rc) = w.upgrade() {
-                if !marked_lists.contains(&(Rc::as_ptr(&rc) as usize)) {
-                    rc.borrow_mut().clear();
-                }
-            }
-        }
-        for w in &self.gc.dicts {
-            if let Some(rc) = w.upgrade() {
-                if !marked_dicts.contains(&(Rc::as_ptr(&rc) as usize)) {
-                    rc.borrow_mut().clear();
-                }
-            }
-        }
-        // prune dead weaks
-        self.gc.lists.retain(|w| w.strong_count() > 0);
-        self.gc.dicts.retain(|w| w.strong_count() > 0);
-        self.gc.since_last = 0;
+        self.nod.collect(self.dom, &roots);
+        self.gc_since = 0;
     }
 
     fn maybe_collect(&mut self) {
-        if self.gc.since_last >= self.gc.threshold { self.collect(); }
+        self.gc_since += 1;
+        if self.gc_since >= self.gc_threshold { self.collect(); }
     }
 
     fn tpop(&mut self, tid: usize) -> Result<Val, OpalError> {
@@ -790,20 +819,30 @@ impl<'h> Vm<'h> {
     }
 }
 
+/// Gather the container handles reachable from a value into `out` (for GC roots).
+fn collect_handles(v: &Val, out: &mut Vec<Handle>) {
+    match v { Val::List(h) | Val::Dict(h) => out.push(*h), Val::Result { val, .. } => collect_handles(val, out), _ => {} }
+}
+
 /// Public task/task-run driver: create main task, then run the event loop.
 fn run_program(protos: Vec<FnProto>, main_code: Vec<Instr>, nslots: u16, host: &mut dyn Host, max_steps: u64) -> Result<RunOutput, OpalError> {
-    // main is proto index == protos.len() (synthetic), stored separately.
+    let mut nod = Nodule::new();
+    let dom = nod.spawn("opal", GcPolicy::RefcountCycle);
+    let (out, _nod) = run_on_domain(protos, main_code, nslots, host, max_steps, nod, dom)?;
+    Ok(out)
+}
+
+/// Run an Opal program on a caller-supplied shared runtime + domain. Objects are
+/// allocated on `nod.domains[dom]`'s heap and `print` is captured into that domain's
+/// output buffer — Opal genuinely executes as a domain on the shared runtime.
+fn run_on_domain(protos: Vec<FnProto>, main_code: Vec<Instr>, nslots: u16, host: &mut dyn Host, max_steps: u64, mut nod: Nodule, dom: usize) -> Result<(RunOutput, Nodule), OpalError> {
     let main_idx = protos.len();
     let mut all = protos;
     all.push(FnProto { params: 0, nslots, code: main_code, is_async: false });
-    let mut vm = Vm { protos: all, main_code: Vec::new(), tasks: Vec::new(), current: 0, out: Vec::new(), host, gc: GcSpace::new() };
+    let mut vm = Vm { protos: all, main_code: Vec::new(), tasks: Vec::new(), current: 0, out: Vec::new(), host, nod, dom, gc_threshold: 64, gc_since: 0 };
     vm.tasks.push(Vm::spawn_task(&vm.protos, main_idx, Vec::new()));
-    // waiters: task -> list of waiters
     let mut steps = max_steps;
-    // run event loop: repeatedly find a ready task; when none, resolve waiters whose
-    // targets are done.
     loop {
-        // resolve waiters whose targets completed
         let mut progress = true;
         while progress {
             progress = false;
@@ -817,11 +856,12 @@ fn run_program(protos: Vec<FnProto>, main_code: Vec<Instr>, nslots: u16, host: &
                 }
             }
         }
-        // main done?
         if let TaskState::Done(v) = vm.tasks[0].state.clone() {
-            return Ok(RunOutput { exit: match v { Val::Int(i) => i, Val::Bool(b) => b as i64, _ => 0 }, stdout: vm.out });
+            let nod = vm.nod; // heap objects stay on this domain
+            let mut nod = nod;
+            for line in vm.out.iter().cloned() { nod.emit(vm.dom, line); }
+            return Ok((RunOutput { exit: match v { Val::Int(i) => i, Val::Bool(b) => b as i64, _ => 0 }, stdout: vm.out }, nod));
         }
-        // find a ready task to run one slice, round-robin starting after `current`
         let mut ran = false;
         let n = vm.tasks.len();
         for off in 1..=n {
@@ -834,37 +874,73 @@ fn run_program(protos: Vec<FnProto>, main_code: Vec<Instr>, nslots: u16, host: &
             }
         }
         if !ran {
-            // no ready task and main not done → deadlock (all waiting on unfinished)
             if vm.tasks.iter().all(|t| matches!(t.state, TaskState::Done(_) | TaskState::Waiting(_))) {
-                return Ok(RunOutput { exit: 0, stdout: vm.out });
+                let mut nod = vm.nod;
+                for line in vm.out.iter().cloned() { nod.emit(vm.dom, line); }
+                return Ok((RunOutput { exit: 0, stdout: vm.out }, nod));
             }
         }
     }
 }
 
-fn index_get(cont: &Val, idx: &Val) -> Result<Val, OpalError> {
+fn index_get(h: &Heap, cont: &Val, idx: &Val) -> Result<Val, OpalError> {
     match (cont, idx) {
-        (Val::List(l), Val::Int(i)) => { let l = l.borrow(); let n = l.len() as i64; let k = if *i < 0 { *i + n } else { *i }; if k < 0 || k >= n { return Err(OpalError::Runtime("list index out of range".into())); } Ok(l[k as usize].clone()) }
-        (Val::Dict(d), k) => { let d = d.borrow(); d.iter().find(|(kk, _)| kk.eq(k)).map(|(_, v)| v.clone()).ok_or_else(|| OpalError::Runtime(format!("key {} not found", k.repr()))) }
-        (Val::Str(s), Val::Int(i)) => { let ch: Vec<char> = s.chars().collect(); let n = ch.len() as i64; let k = if *i < 0 { *i + n } else { *i }; if k < 0 || k >= n { return Err(OpalError::Runtime("string index out of range".into())); } Ok(Val::Str(ch[k as usize].to_string())) }
+        (Val::List(hd), Val::Int(i)) => {
+            let l = opal_list(h, *hd); let n = l.len() as i64;
+            let k = if *i < 0 { *i + n } else { *i };
+            if k < 0 || k >= n { return Err(OpalError::Runtime("list index out of range".into())); }
+            Ok(l[k as usize].clone())
+        }
+        (Val::Dict(hd), k) => {
+            let d = opal_dict(h, *hd);
+            d.iter().find(|(kk, _)| kk.eq(k, h)).map(|(_, v)| v.clone())
+                .ok_or_else(|| OpalError::Runtime(format!("key {} not found", k.repr(h))))
+        }
+        (Val::Str(s), Val::Int(i)) => {
+            let ch: Vec<char> = s.chars().collect(); let n = ch.len() as i64;
+            let k = if *i < 0 { *i + n } else { *i };
+            if k < 0 || k >= n { return Err(OpalError::Runtime("string index out of range".into())); }
+            Ok(Val::Str(ch[k as usize].to_string()))
+        }
         _ => Err(OpalError::Runtime(format!("cannot index {} with {}", cont.type_name(), idx.type_name()))),
     }
 }
-fn index_set(cont: &Val, idx: &Val, v: Val) -> Result<(), OpalError> {
+fn index_set(nod: &mut Nodule, dom: usize, cont: &Val, idx: &Val, v: Val) -> Result<(), OpalError> {
     match (cont, idx) {
-        (Val::List(l), Val::Int(i)) => { let mut l = l.borrow_mut(); let n = l.len() as i64; let k = if *i < 0 { *i + n } else { *i }; if k < 0 || k >= n { return Err(OpalError::Runtime("list index out of range".into())); } l[k as usize] = v; Ok(()) }
-        (Val::Dict(d), k) => { let mut d = d.borrow_mut(); if let Some((_, vv)) = d.iter_mut().find(|(kk, _)| kk.eq(k)) { *vv = v; } else { d.push((k.clone(), v)); } Ok(()) }
+        (Val::List(hd), Val::Int(i)) => {
+            let mut l = opal_list(&nod.domains[dom].heap, *hd); let n = l.len() as i64;
+            let k = if *i < 0 { *i + n } else { *i };
+            if k < 0 || k >= n { return Err(OpalError::Runtime("list index out of range".into())); }
+            l[k as usize] = v; opal_list_set(nod, dom, *hd, &l); Ok(())
+        }
+        (Val::Dict(hd), k) => {
+            let mut d = opal_dict(&nod.domains[dom].heap, *hd);
+            if let Some((_, vv)) = d.iter_mut().find(|(kk, _)| kk.eq(k, &nod.domains[dom].heap)) { *vv = v; } else { d.push((k.clone(), v)); }
+            opal_dict_set(nod, dom, *hd, &d); Ok(())
+        }
         _ => Err(OpalError::Runtime(format!("cannot index {} with {}", cont.type_name(), idx.type_name()))),
     }
 }
-fn arith(ins: &Instr, a: Val, b: Val) -> Result<Val, OpalError> {
+fn arith(nod: &mut Nodule, dom: usize, ins: &Instr, a: Val, b: Val) -> Result<Val, OpalError> {
     use Instr::*;
-    match ins { Eq => return Ok(Val::Bool(a.eq(&b))), Ne => return Ok(Val::Bool(!a.eq(&b))), _ => {} }
+    let heap = &nod.domains[dom].heap;
+    match ins {
+        Eq => return Ok(Val::Bool(a.eq(&b, heap))),
+        Ne => return Ok(Val::Bool(!a.eq(&b, heap))),
+        _ => {}
+    }
     if let Add = ins {
         match (&a, &b) {
             (Val::Str(x), Val::Str(y)) => return Ok(Val::Str(format!("{}{}", x, y))),
-            (Val::List(x), Val::List(y)) => { let mut v = x.borrow().clone(); v.extend(y.borrow().iter().cloned()); return Ok(Val::List(Rc::new(RefCell::new(v)))); }
-            (Val::Str(x), o) => return Ok(Val::Str(format!("{}{}", x, o.display()))),
+            (Val::List(x), Val::List(y)) => {
+                let mut v = opal_list(&nod.domains[dom].heap, *x);
+                v.extend(opal_list(&nod.domains[dom].heap, *y).into_iter());
+                let data = encode_list(&v); let kids = container_children(&v);
+                let h = nod.heap_alloc(dom, VTAG_LIST, kids).ok_or_else(|| OpalError::Runtime("heap alloc".into()))?;
+                nod.set_obj(dom, h, data, container_children(&v));
+                return Ok(Val::List(h));
+            }
+            (Val::Str(x), o) => return Ok(Val::Str(format!("{}{}", x, o.display(&nod.domains[dom].heap)))),
             _ => {}
         }
     }
@@ -892,12 +968,9 @@ pub fn run_with_host(src: &str, max_steps: u64, host: &mut dyn Host) -> Result<R
 pub fn run_on_nodule(src: &str, max_steps: u64) -> Result<(crate::nodule::Nodule, usize), OpalError> {
     let (protos, code, n) = compile_module(src)?;
     let mut host = NoHost;
-    let out = run_program(protos, code, n, &mut host, max_steps)?;
-    // Materialize a Nodule domain and replay the captured output into it (the same
-    // buffer Nodule services expose), demonstrating output convergence.
-    let mut nod = crate::nodule::Nodule::new();
+    let mut nod = Nodule::new();
     let d = nod.spawn("opal", crate::managed::GcPolicy::RefcountCycle);
-    for line in out.stdout { nod.emit(d, line); }
+    let (_out, nod) = run_on_domain(protos, code, n, &mut host, max_steps, nod, d)?;
     Ok((nod, d))
 }
 
@@ -961,58 +1034,62 @@ mod tests {
         assert_eq!(o.stdout, vec!["OK".to_string()]);
     }
     #[test]
-    fn cycle_collector_reclaims_unreachable_cycle() {
-        // Build a self-referential list: xs = []; xs.append(xs). With plain Rc this
-        // leaks. The collector must clear it once no root reaches it.
-        use core::cell::RefCell;
-        let mut g = GcSpace::new();
-        let xs: Rc<RefCell<Vec<Val>>> = Rc::new(RefCell::new(Vec::new()));
-        g.track_list(&xs);
-        xs.borrow_mut().push(Val::List(xs.clone())); // cycle
-        assert!(Rc::strong_count(&xs) >= 2);         // self-ref + our handle
-        // Model the collector against an explicit root set (empty here):
-        let weak = Rc::downgrade(&xs);
-        drop(xs);                                      // drop the external handle
-        // now only the cycle keeps it alive
-        assert!(weak.upgrade().is_some(), "cycle alone should keep it alive");
-        // run a collect with NO roots: clearing unreachable containers breaks the cycle
-        // (inline the sweep logic against this weak)
-        if let Some(rc) = weak.upgrade() {
-            rc.borrow_mut().clear();                   // break cycle
-        }
-        assert!(weak.upgrade().is_none(), "after clearing, the cycle is freed");
+    fn list_encoding_roundtrip_on_heap() {
+        // A list of mixed values encodes into Obj.data and decodes back identically.
+        let mut nod = Nodule::new();
+        let dom = nod.spawn("opal", GcPolicy::RefcountCycle);
+        let items = alloc::vec![Val::Int(42), Val::Str("hi".into()), Val::Bool(true), Val::Int(-7)];
+        let data = encode_list(&items);
+        let h = nod.heap_alloc(dom, VTAG_LIST, Vec::new()).unwrap();
+        nod.set_obj(dom, h, data, Vec::new());
+        let back = opal_list(&nod.domains[dom].heap, h);
+        assert_eq!(back.len(), 4);
+        assert!(back[0].eq(&Val::Int(42), &nod.domains[dom].heap));
+        assert!(back[1].eq(&Val::Str("hi".into()), &nod.domains[dom].heap));
+        assert!(back[3].eq(&Val::Int(-7), &nod.domains[dom].heap));
     }
 
     #[test]
-    fn no_false_collect_of_reachable() {
-        // A reachable container must NOT be cleared by the collector.
-        let xs: Rc<RefCell<Vec<Val>>> = Rc::new(RefCell::new(alloc::vec![Val::Int(1), Val::Int(2)]));
-        let mut g = GcSpace::new(); g.track_list(&xs);
-        // simulate mark seeing xs as a root: it stays intact
-        let mut work = alloc::vec![Val::List(xs.clone())];
-        let mut marked = BTreeSet::new();
-        while let Some(v) = work.pop() {
-            if let Val::List(rc) = v { if marked.insert(Rc::as_ptr(&rc) as usize) { for x in rc.borrow().iter() { work.push(x.clone()); } } }
-        }
-        assert!(marked.contains(&(Rc::as_ptr(&xs) as usize)));
-        assert_eq!(xs.borrow().len(), 2); // untouched
+    fn heap_gc_reclaims_unrooted_lists() {
+        // Rooted list survives a collection; after roots are dropped, sweep frees it.
+        let mut nod = Nodule::new();
+        let dom = nod.spawn("opal", GcPolicy::RefcountCycle);
+        let items = alloc::vec![Val::Int(1), Val::Int(2)];
+        let data = encode_list(&items);
+        let h = nod.heap_alloc(dom, VTAG_LIST, Vec::new()).unwrap();
+        nod.set_obj(dom, h, data, Vec::new());
+        assert_eq!(opal_list(&nod.domains[dom].heap, h).len(), 2);
+        nod.collect(dom, &[h]);
+        assert_eq!(opal_list(&nod.domains[dom].heap, h).len(), 2, "rooted survives");
+        let freed = nod.collect(dom, &[]);
+        assert_eq!(freed, 1, "unrooted list swept by the shared GC");
     }
 
     #[test]
-    fn vm_collect_reclaims_cycle_not_in_roots() {
-        // Create a VM with no live roots, containing an unreachable cyclic list.
-        let mut h = NoHost;
-        let (protos, code, n) = compile_module("let x = 1").unwrap();
-        let mut all = protos; all.push(FnProto { params: 0, nslots: n, code, is_async: false });
-        let mut vm = Vm { protos: all, main_code: Vec::new(), tasks: Vec::new(), current: 0, out: Vec::new(), host: &mut h, gc: GcSpace::new() };
-        let xs: Rc<RefCell<Vec<Val>>> = Rc::new(RefCell::new(Vec::new()));
-        vm.gc.track_list(&xs);
-        xs.borrow_mut().push(Val::List(xs.clone()));  // cycle
-        let weak = Rc::downgrade(&xs);
-        drop(xs);
-        assert!(weak.upgrade().is_some());
-        vm.collect();                                  // no roots -> breaks the cycle
-        assert!(weak.upgrade().is_none(), "VM collect should reclaim the unreachable cycle");
+    fn heap_gc_traces_nested_containers() {
+        // outer=[inner] : inner must be kept alive by the outer's traced children.
+        let mut nod = Nodule::new();
+        let dom = nod.spawn("opal", GcPolicy::MarkSweep);
+        let inner_items = alloc::vec![Val::Int(7)];
+        let inner = nod.heap_alloc(dom, VTAG_LIST, Vec::new()).unwrap();
+        nod.set_obj(dom, inner, encode_list(&inner_items), Vec::new());
+        let outer_items = alloc::vec![Val::List(inner)];
+        let kids = container_children(&outer_items);
+        let outer = nod.heap_alloc(dom, VTAG_LIST, kids.clone()).unwrap();
+        nod.set_obj(dom, outer, encode_list(&outer_items), kids);
+        // root only the outer; inner is reachable through it
+        nod.collect(dom, &[outer]);
+        assert_eq!(nod.live_count(dom), 2, "nested inner container traced from outer");
+        assert_eq!(opal_list(&nod.domains[dom].heap, inner).len(), 1);
+    }
+
+    #[test]
+    fn containers_live_on_nodule_domain_heap() {
+        // Opal lists/dicts are allocated on the shared domain heap; after the run the
+        // domain reports live managed objects (not a private Rc graph).
+        let (nod, d) = run_on_nodule("let a = [1, 2, 3]\nlet b = {\"x\": 1}\nprint(len(a) + len(b))", 1_000_000).unwrap();
+        assert_eq!(nod.output(d), vec!["4".to_string()]);
+        assert!(nod.live_count(d) >= 2, "list + dict are heap objects on the domain heap");
     }
 
     #[test] fn div_by_zero() { assert!(matches!(run("print(1 / 0)", 1000), Err(OpalError::Runtime(_)))); }

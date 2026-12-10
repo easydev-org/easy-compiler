@@ -96,6 +96,31 @@ impl Nodule {
     /// Append a line to a domain's captured output.
     pub fn emit(&mut self, id: usize, s: String) { if let Some(d) = self.domains.get_mut(id) { d.out.push(s); } }
 
+    // ---- generic heap-object access (for managed languages that serialize their
+    //      own object payloads into Obj.data + children, e.g. Opal lists/dicts) ----
+
+    /// Allocate a raw heap object (tag + traced children) and return its handle.
+    pub fn heap_alloc(&mut self, id: usize, tag: u32, children: Vec<Handle>) -> Option<Handle> {
+        self.domains.get_mut(id).map(|d| d.heap.alloc(tag, children))
+    }
+
+    /// Borrow an object's payload bytes (None if gone/collected).
+    pub fn obj_data(&self, id: usize, h: Handle) -> Option<&[u8]> {
+        self.domains.get(id).and_then(|d| d.heap.get(h)).map(|o| o.data.as_slice())
+    }
+
+    /// Replace an object's payload + traced children (keeps the same handle).
+    pub fn set_obj(&mut self, id: usize, h: Handle, data: Vec<u8>, children: Vec<Handle>) -> bool {
+        match self.domains.get_mut(id).and_then(|d| d.heap.get_mut(h)) {
+            Some(o) => { o.data = data; o.children = children; true }
+            None => false,
+        }
+    }
+
+    pub fn obj_alive(&self, id: usize, h: Handle) -> bool {
+        self.domains.get(id).map(|d| d.heap.is_alive(h)).unwrap_or(false)
+    }
+
     // ---- dynamic array services (heap-backed growable vector of i64) ----
     // Layout of the object payload (`Obj.data`, bytes):
     //   [0..8]  : len  (u64, native-endian)
