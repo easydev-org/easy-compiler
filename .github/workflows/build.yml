@@ -1134,6 +1134,14 @@ jobs:
           ./target/debug/easyc --tourmaline /tmp/t.tou | grep -qx "\[11 21 31\]"
           echo "OK: Tourmaline arrays broadcast; multiple dispatch selects by arg types"
 
+      - name: Slate persistent structures + STM transactions
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --bin easyc slate_persistent_stm -- --exact
+          printf '(def r (ref 0))\n(dosync (alter r inc 10) (assert-invariant (> (deref r) 100)))\n(println (deref r))\n' > /tmp/s.slt
+          ./target/debug/easyc --slate /tmp/s.slt | head -1 | grep -qx 0
+          echo "OK: Slate assoc is persistent; STM aborts/rolls back on invariant violation"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

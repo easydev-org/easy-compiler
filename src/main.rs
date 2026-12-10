@@ -613,6 +613,15 @@ fn main() {
             Err(e) => { eprintln!("tourmaline error: {}", e); std::process::exit(1); }
         }
     }
+    // --slate <file.slt>: run Slate (persistent immutable structures + STM transactions).
+    if argv[0] == "--slate" {
+        let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --slate <file.slt>"); std::process::exit(2); } };
+        let src = std::fs::read_to_string(file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
+        match easy_compiler::slate::run(&src) {
+            Ok(lines) => { for l in lines { println!("{}", l); } std::process::exit(0); }
+            Err(e) => { eprintln!("slate error: {}", e); std::process::exit(1); }
+        }
+    }
     // --opal-bc <file.op>: print the Opal bytecode (disassembly).
     if argv[0] == "--opal-bc" {
         let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --opal-bc <file.op>"); std::process::exit(2); } };
@@ -2180,6 +2189,31 @@ mod integration_tests {
         let pb = easy_compiler::module::ModuleIr::parse(&b).unwrap();
         assert_eq!(pa.structs, pb.structs);
         assert_eq!(pa.funcs, pb.funcs);
+    }
+
+    #[test]
+    fn slate_persistent_stm() {
+        // Slate has REAL persistent immutable structures + STM transactions with rollback.
+        use easy_compiler::slate;
+        // persistent: assoc returns a NEW map; the original is unchanged
+        let (v1, v2) = slate::persistent_demo();
+        assert_eq!(v1, "{1 10}", "original map unchanged");
+        assert_eq!(v2, "{1 10, 2 20}", "assoc produces a new version");
+        // assoc in a program: count of original stays 1, new is 2
+        let p = "(def m (hash-map 1 10))\n(def m2 (assoc m 2 20))\n(println (count m))\n(println (count m2))";
+        assert_eq!(slate::run(p).unwrap(), vec!["1".to_string(), "2".to_string()], "persistent map versions");
+        // STM: two committed transactions accumulate (10 + 5 = 15)
+        let inc = "(def r (ref 0))\n(dosync (alter r inc 10))\n(dosync (alter r inc 5))\n(println (deref r))";
+        let out = slate::run(inc).unwrap();
+        assert_eq!(out[0], "15", "committed STM writes accumulate");
+        // STM: an invariant violation aborts the transaction and rolls back
+        let abort = "(def r (ref 0))\n(dosync (alter r inc 10) (assert-invariant (> (deref r) 100)))\n(println (deref r))";
+        let out = slate::run(abort).unwrap();
+        assert_eq!(out[0], "0", "aborted transaction rolls back");
+        assert!(out.iter().any(|l| l.contains("aborted")), "abort is observable");
+        // STM: a satisfied invariant commits
+        let ok = "(def r (ref 0))\n(dosync (alter r inc 10) (assert-invariant (> (deref r) 0)))\n(println (deref r))";
+        assert_eq!(slate::run(ok).unwrap()[0], "10", "satisfied invariant commits");
     }
 
     #[test]
