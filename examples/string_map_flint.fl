@@ -4,14 +4,19 @@ fn main() -> i64 {
   strmap.sm_new(m, 4);
   let buf = syscall(9, 0, 4096, 3, 34, -1, 0);
   let b: ref [i64; 256] = buf;
-  // insert 50 distinct 1-byte keys (byte = 65+i)
   let i = 0;
-  while i < 50 { b[0] = 65 + i; strmap.sm_put(m, buf, 1, i * 3); i = i + 1; }
+  while i < 200 {
+    b[0] = (65 + (i % 26)) + (48 + (i / 26)) * 256;   // 2 bytes packed in cell 0
+    strmap.sm_put(m, buf, 2, i);
+    i = i + 1;
+  }
   let ok = 0;
-  if strmap.sm_size(m) == 50 { ok = ok + 1; }
-  b[0] = 65 + 25; if strmap.sm_get(m, buf, 1) == 75 { ok = ok + 2; }
-  b[0] = 65 + 49; if strmap.sm_get(m, buf, 1) == 147 { ok = ok + 4; }
-  b[0] = 65 + 10; if strmap.sm_get(m, buf, 1) == 30 { ok = ok + 8; }
+  let j = 0;
+  while j < 200 {
+    b[0] = (65 + (j % 26)) + (48 + (j / 26)) * 256;
+    if strmap.sm_get(m, buf, 2) == j { ok = ok + 1; }
+    j = j + 1;
+  }
   strmap.sm_destroy(m);
   syscall(11, buf, 4096, 0,0,0,0);
   return ok;

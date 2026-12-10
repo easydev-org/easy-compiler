@@ -786,16 +786,16 @@ mod integration_tests {
 
     #[test]
     fn flint_string_map() {
+        // String->i64 map: 200 distinct 2-byte keys (packed in one i64 cell), growth ok.
         let m = include_str!("../std/strmap.fl");
         let main = "fn main() -> i64 { import strmap; let m: SMap; strmap.sm_new(m, 4); \
           let buf = syscall(9,0,4096,3,34,-1,0); let b: ref [i64;256] = buf; \
-          let i = 0; while i < 50 { b[0] = 65 + i; strmap.sm_put(m, buf, 1, i*3); i = i + 1; } \
-          let ok = 0; \
-          if strmap.sm_size(m) == 50 { ok = ok + 1; } \
-          b[0] = 65 + 25; if strmap.sm_get(m, buf, 1) == 75 { ok = ok + 2; } \
-          b[0] = 65 + 49; if strmap.sm_get(m, buf, 1) == 147 { ok = ok + 4; } \
-          strmap.sm_destroy(m); return ok; }";
-        assert_eq!(run_linux(main, &[("strmap", m)]), 7);
+          let i = 0; while i < 200 { b[0] = (65 + (i % 26)) + (48 + (i / 26))*256; strmap.sm_put(m, buf, 2, i); i = i + 1; } \
+          let ok = 0; let j = 0; \
+          while j < 200 { b[0] = (65 + (j % 26)) + (48 + (j / 26))*256; if strmap.sm_get(m, buf, 2) == j { ok = ok + 1; } j = j + 1; } \
+          let pass = 0; if ok == 200 { pass = 1; } if strmap.sm_size(m) == 200 { pass = pass + 2; } \
+          strmap.sm_destroy(m); return pass; }";
+        assert_eq!(run_linux(main, &[("strmap", m)]), 3);
     }
 
     #[test]
