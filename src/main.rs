@@ -449,6 +449,52 @@ mod integration_tests {
     }
 
     #[test]
+    fn json_boundary_stub_roundtrip() {
+        use easy_compiler::{schema, marshal::Value};
+        use easy_compiler::stub::{Interface, TextTransport};
+        // Scheme 1: serialization happens AT the boundary. The SAME interface can
+        // be spoken as JSON with no code generation and no local bindings.
+        let env = schema::parse(
+            "struct User { id: u64, name: str, email: str? } interface Repo { echo(u: User) -> User; get(k: i64) -> str?; }"
+        ).unwrap();
+        let iface = Interface::new(&env, "Repo").unwrap();
+        let user = Value::Struct(vec![Value::U64(7), Value::Str("ann".into()), Value::None]);
+
+        // client encodes as JSON, server decodes it (same schema type)
+        let req = iface.client_encode_json(0, &[user.clone()]).unwrap();
+        assert!(req.starts_with("{\"m\":0,\"args\":["));
+        let (m, args) = iface.server_decode_json(&req).unwrap();
+        assert_eq!(m, 0);
+        assert_eq!(args[0], user);
+
+        // reply as JSON + client decode
+        let reply = iface.server_encode_reply_json(0, Some(&user)).unwrap();
+        assert_eq!(iface.client_decode_reply_json(0, &reply).unwrap(), Some(user.clone()));
+
+        // optional return (get) -> null path
+        let r2 = iface.server_encode_reply_json(1, Some(&Value::None)).unwrap();
+        assert_eq!(r2, "null");
+        assert_eq!(iface.client_decode_reply_json(1, "null").unwrap(), Some(Value::None));
+
+        // full text-transport call (e.g. over HTTP/pipe/log)
+        struct Echo;
+        impl TextTransport for Echo {
+            fn request_text(&mut self, req: &str) -> String {
+                let env = schema::parse("struct User { id: u64, name: str, email: str? } interface Repo { echo(u: User) -> User; get(k: i64) -> str?; }").unwrap();
+                let iface = Interface::new(&env, "Repo").unwrap();
+                let (m, args) = iface.server_decode_json(req).unwrap();
+                iface.server_encode_reply_json(m, Some(&args[0])).unwrap()
+            }
+        }
+        let mut t = Echo;
+        let out = iface.call_json(&mut t, 0, &[user.clone()]).unwrap();
+        assert_eq!(out, Some(user));
+
+        // unknown field rejected (schema-driven strictness)
+        assert!(iface.client_decode_reply_json(0, "{\"id\":9,\"name\":\"x\",\"bogus\":1}").is_err());
+    }
+
+    #[test]
     fn three_surfaces_agree_on_width_layout() {
         use easy_compiler::{schema, ddl, proto, abi};
         let fields = "a: u8, b: u16, c: i32, d: u64, e: bool";

@@ -438,6 +438,14 @@ jobs:
           cargo test --bin easyc json_over_stub_cross_language_roundtrip -- --exact
           echo "OK: hashmap algorithm shared once (i64->i64 core + typed shell); JSON codec round-trips across the stub"
 
+
+      - name: JSON boundary (serialize at the boundary, no codegen)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --bin easyc
+          cargo test --bin easyc json_boundary_stub_roundtrip -- --exact
+          echo "OK: same interface speaks binary OR JSON; JSON produced/consumed only at the stub boundary (no generated code, no local bindings)"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

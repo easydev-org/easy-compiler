@@ -21,7 +21,7 @@
 
 use crate::marshal::{decode, encode, MarshalError, Value};
 use crate::types::{Method, Type, TypeEnv, TypeDef};
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 /// The wire model of one call: method id + positional args.
@@ -37,10 +37,14 @@ pub enum StubError {
     UnknownMethod(u32),
     Arity,
     Marshal(MarshalError),
+    Json(crate::json::JsonError),
 }
 
 impl From<MarshalError> for StubError {
     fn from(e: MarshalError) -> Self { StubError::Marshal(e) }
+}
+impl From<crate::json::JsonError> for StubError {
+    fn from(e: crate::json::JsonError) -> Self { StubError::Json(e) }
 }
 
 /// A generated stub for one interface, bound to a TypeEnv.
@@ -130,6 +134,133 @@ impl<'a> Interface<'a> {
         let reply = t.request(&req);
         self.client_decode_reply(method, &reply)
     }
+
+    // ---- JSON boundary (Scheme 1: serialization happens AT the boundary) ------
+    //
+    // The same interface, over a JSON wire instead of the binary layout. Still a
+    // runtime table driven by the schema `Method` list — NO code generation, NO
+    // per-type source, NO local typed bindings. JSON text is produced/consumed
+    // only here, at the boundary; programs never call a JSON codec directly.
+    //
+    // Wire: {"m":<method id>,"args":[<arg JSON per param type>,...]}
+
+    /// CLIENT (JSON): encode a call as a JSON object.
+    pub fn client_encode_json(&self, method: u32, args: &[Value]) -> Result<String, StubError> {
+        let m = self.method(method)?;
+        if m.params.len() != args.len() { return Err(StubError::Arity); }
+        let mut out = String::new();
+        out.push_str(&alloc::format!("{{\"m\":{},", method));
+        out.push_str("\"args\":[");
+        for (i, ((_, ty), v)) in m.params.iter().zip(args.iter()).enumerate() {
+            if i > 0 { out.push(','); }
+            crate::json::encode(self.env, ty, v, &mut out).map_err(StubError::Json)?;
+        }
+        out.push_str("]}");
+        Ok(out)
+    }
+
+    /// SERVER (JSON): decode a JSON call into (method_id, args).
+    pub fn server_decode_json(&self, text: &str) -> Result<(u32, Vec<Value>), StubError> {
+        // tiny JSON object reader via the shared parser primitives.
+        let (method, args_json) = parse_call_json(text)?;
+        let m = self.method(method)?;
+        let mut items = JsonArr::new(&args_json);
+        let mut args = Vec::with_capacity(m.params.len());
+        for (_, ty) in &m.params {
+            let raw = items.next().ok_or(StubError::Arity)?;
+            args.push(crate::json::decode(self.env, ty, &raw).map_err(StubError::Json)?);
+        }
+        Ok((method, args))
+    }
+
+    /// SERVER (JSON): encode a reply as JSON per the declared return type.
+    pub fn server_encode_reply_json(&self, method: u32, ret: Option<&Value>) -> Result<String, StubError> {
+        let m = self.method(method)?;
+        match (&m.ret, ret) {
+            (None, _) => Ok("null".to_string()),
+            (Some(ty), Some(v)) => {
+                let mut out = String::new();
+                crate::json::encode(self.env, ty, v, &mut out).map_err(StubError::Json)?;
+                Ok(out)
+            }
+            (Some(_), None) => Err(StubError::Arity),
+        }
+    }
+
+    /// CLIENT (JSON): decode a JSON reply.
+    pub fn client_decode_reply_json(&self, method: u32, text: &str) -> Result<Option<Value>, StubError> {
+        let m = self.method(method)?;
+        match &m.ret {
+            None => Ok(None),
+            Some(ty) => Ok(Some(crate::json::decode(self.env, ty, text).map_err(StubError::Json)?)),
+        }
+    }
+
+    /// Full JSON-boundary call over a text transport.
+    pub fn call_json<T: TextTransport>(&self, t: &mut T, method: u32, args: &[Value]) -> Result<Option<Value>, StubError> {
+        let req = self.client_encode_json(method, args)?;
+        let reply = t.request_text(&req);
+        self.client_decode_reply_json(method, &reply)
+    }
+}
+
+/// A transport that exchanges JSON text (e.g. an HTTP/WebSocket endpoint, a log,
+/// a cross-process pipe). The same interface, a different wire surface.
+pub trait TextTransport {
+    fn request_text(&mut self, req: &str) -> String;
+}
+
+/// Split `{"m":N,"args":[...]}` into the method id and the JSON array text.
+fn parse_call_json(text: &str) -> Result<(u32, String), StubError> {
+    let t = text.trim();
+    let body = t.strip_prefix('{').and_then(|x| x.strip_suffix('}'))
+        .ok_or_else(|| StubError::Json(crate::json::JsonError::BadJson("call object".into())))?;
+    // find `"m":` then the number; then `"args":` then the array (balanced).
+    let mi = body.find("\"m\"").ok_or_else(|| StubError::Json(crate::json::JsonError::BadJson("no m".into())))?;
+    let after = &body[mi + 3..];
+    let colon = after.find(':').ok_or_else(|| StubError::Json(crate::json::JsonError::BadJson("no :".into())))?;
+    let rest = after[colon + 1..].trim_start();
+    let num_end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+    let method: u32 = rest[..num_end].parse().map_err(|_| StubError::Json(crate::json::JsonError::BadJson("bad method id".into())))?;
+    // args array: from first '[' to its matching ']'.
+    let ai = body.find("\"args\"").ok_or_else(|| StubError::Json(crate::json::JsonError::BadJson("no args".into())))?;
+    let arr = &body[ai..];
+    let lb = arr.find('[').ok_or_else(|| StubError::Json(crate::json::JsonError::BadJson("no [".into())))?;
+    let mut depth = 0i32; let mut end = None;
+    for (k, c) in arr[lb..].char_indices() {
+        match c { '[' => depth += 1, ']' => { depth -= 1; if depth == 0 { end = Some(lb + k); break; } }, _ => {} }
+    }
+    let end = end.ok_or_else(|| StubError::Json(crate::json::JsonError::BadJson("unbalanced [".into())))?;
+    Ok((method, arr[lb..=end].to_string()))
+}
+
+/// Iterate over the top-level elements of a JSON array text.
+struct JsonArr { items: Vec<String>, i: usize }
+impl JsonArr {
+    fn new(arr: &str) -> Self {
+        let t = arr.trim().trim_start_matches('[').trim_end_matches(']');
+        let mut items = Vec::new();
+        let bytes = t.as_bytes(); let mut depth = 0i32; let mut start = 0usize; let mut instr = false; let mut esc = false;
+        for (k, &b) in bytes.iter().enumerate() {
+            if instr {
+                if esc { esc = false; }
+                else if b == b'\\' { esc = true; }
+                else if b == b'"' { instr = false; }
+                continue;
+            }
+            match b {
+                b'"' => instr = true,
+                b'[' | b'{' => depth += 1,
+                b']' | b'}' => depth -= 1,
+                b',' if depth == 0 => { items.push(t[start..k].trim().to_string()); start = k + 1; }
+                _ => {}
+            }
+        }
+        let tail = t[start..].trim();
+        if !tail.is_empty() { items.push(tail.to_string()); }
+        JsonArr { items, i: 0 }
+    }
+    fn next(&mut self) -> Option<String> { let v = self.items.get(self.i).cloned(); self.i += 1; v }
 }
 
 /// Transport abstraction: the only I/O a client stub needs. In easyos this is an

@@ -69,3 +69,27 @@ the marshalled boundary cooperate: a `User { id:u64, name:str, email:str?, roles
 emits/re-parses it as JSON with the **shared** codec (`src/json.rs`), and the reply
 decodes back to the identical value — over both the raw stub and a full `Transport`
 call. One schema type, one JSON structure, any pair of family languages.
+
+## Scheme 1 realised: serialization happens AT the boundary (no codegen, no bindings)
+
+Decision: do **not** generate per-type JSON code and do **not** hand-write local
+`to_value/from_value` bindings. Instead the boundary itself is the serialization
+point. `src/stub.rs` now speaks both wires for the SAME interface:
+
+- binary layout (`client_encode`/`server_decode`/…), and
+- **JSON** (`client_encode_json`/`server_decode_json`/`server_encode_reply_json`/
+  `client_decode_reply_json`, plus `call_json` over a `TextTransport`).
+
+Both are **runtime tables** driven by the schema `Method` list and the shared
+`Type IR`/`json.rs` codec — no code generation, no per-type source. A program never
+calls a JSON codec directly: values cross as schema types, and the *boundary*
+chooses the wire (binary for in-process/IPC, JSON for HTTP/log/pipe/foreign peer).
+
+Wire form: `{"m":<id>,"args":[<arg>,...]}`; reply is the return value as JSON
+(`null` for an optional/void). Verified end-to-end
+(`main.rs::json_boundary_stub_roundtrip`): user struct with `str?` encoded→decoded
+as JSON, optional return `null`, full text-transport call, and an unknown field is
+rejected (schema-driven strictness).
+
+So the two wires share ONE interface description, ONE codec, ZERO generated code —
+exactly the "implement once, reuse" rule applied to serialization.
