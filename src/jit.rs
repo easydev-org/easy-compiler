@@ -467,6 +467,9 @@ fn stack_heights_services(program: &[Instr]) -> Result<Vec<i32>, String> {
                 Instr::VecLen => (h[i], alloc::vec![i + 1]),        // pop handle, push len
                 Instr::VecGet => (h[i] - 1, alloc::vec![i + 1]),    // pop handle+idx, push val
                 Instr::VecSet => (h[i] - 3, alloc::vec![i + 1]),    // pop handle+idx+val
+                Instr::StrLit(_) => (h[i] + 1, alloc::vec![i + 1]),
+                Instr::StrLen | Instr::StrCharCount => (h[i], alloc::vec![i + 1]),
+                Instr::StrConcat | Instr::StrCmp | Instr::StrEq => (h[i] - 1, alloc::vec![i + 1]),
                 Instr::Collect => (h[i], alloc::vec![i + 1]),
                 Instr::Jmp(t) => (h[i], alloc::vec![*t as usize]),
                 Instr::Jz(t) => (h[i] - 1, alloc::vec![i + 1, *t as usize]),
@@ -486,6 +489,19 @@ fn stack_heights_services(program: &[Instr]) -> Result<Vec<i32>, String> {
 // (up to 3 params in registers — enough for the mini frontends). Functions are laid
 // out contiguously; inter-function `Call` relocations are patched to their starts.
 // Frame locals live in a per-call machine-stack array (cranelift stack slot).
+// int63 tagging for the whole-program JIT:
+//   int: (v<<1)|1 ; ref: (tag<<48)|(handle<<1)  [low bit distinguishes]
+const TAG_STR: i64 = 1;
+const TAG_BOOL: i64 = 2;
+const TAG_VEC: i64 = 3;
+// byte offsets into nodule::Services (usize fn pointers)
+const OFF_STR_LEN: i64 = 88;
+const OFF_STR_CHAR_COUNT: i64 = 96;
+const OFF_STR_FROM_LIT: i64 = 136;
+const OFF_PRINT_VAL: i64 = 144;
+const OFF_STR_CONCAT2: i64 = 152;
+const OFF_STR_CMP2: i64 = 160;
+
 struct CompiledFn2 { bytes: Vec<u8>, /// (field_off, target_func_idx)
     call_fixups: Vec<(usize, u16)> }
 
@@ -498,7 +514,9 @@ fn jit_ok(i: &Instr) -> bool {
         | Instr::Jmp(_) | Instr::Jz(_) | Instr::Halt | Instr::Return | Instr::Call(_, _)
         | Instr::Alloc(_, _) | Instr::Collect | Instr::HeapCount | Instr::Send(_) | Instr::Print
         | Instr::Stash(_) | Instr::Load(_) | Instr::LoadIdx(_) | Instr::StoreIdx(_) | Instr::Pop
-        | Instr::VecNew | Instr::VecPush | Instr::VecLen | Instr::VecGet | Instr::VecSet)
+        | Instr::VecNew | Instr::VecPush | Instr::VecLen | Instr::VecGet | Instr::VecSet
+        | Instr::StrLit(_) | Instr::StrLen | Instr::StrCharCount | Instr::StrConcat
+        | Instr::StrCmp | Instr::StrEq)
 }
 
 /// Functions reachable from the entry (function 0) via direct `Call`s. A program is
@@ -572,7 +590,7 @@ fn compile_one_fn(isa: &dyn TargetIsa, f: &crate::ir::Func, all: &[crate::ir::Fu
 
     // import every function so we can `call` them (patched later)
     let mut funcrefs: Vec<ir::FuncRef> = Vec::new();
-    for (j, g) in all.iter().enumerate() {
+    for (j, _g) in all.iter().enumerate() {
         let mut csig = Signature::new(isa.default_call_conv());
         for _ in 0..6 { csig.params.push(AbiParam::new(types::I64)); }
         csig.returns.push(AbiParam::new(types::I64));
@@ -598,17 +616,21 @@ fn compile_one_fn(isa: &dyn TargetIsa, f: &crate::ir::Func, all: &[crate::ir::Fu
     for _ in 0..3 { csig.params.push(AbiParam::new(types::I64)); }
     csig.returns.push(AbiParam::new(types::I64));
     let call_sig = fb.import_signature(csig);
-    // wide service shape: extern fn(ctx, dom, a, b, c) -> i64 (vector services)
+    // wide service shape: extern fn(ctx, dom, a, b, c) -> i64
     let mut wsig = Signature::new(isa.default_call_conv());
     for _ in 0..5 { wsig.params.push(AbiParam::new(types::I64)); }
     wsig.returns.push(AbiParam::new(types::I64));
     let wide_sig = fb.import_signature(wsig);
+    // 4-arg shape: fn(ctx, dom, a, b) -> i64  (print/pair/literal services)
+    let mut qsig = Signature::new(isa.default_call_conv());
+    for _ in 0..4 { qsig.params.push(AbiParam::new(types::I64)); }
+    qsig.returns.push(AbiParam::new(types::I64));
+    let quad_sig = fb.import_signature(qsig);
 
     let heights = stack_heights_services(program)?;
     fb.switch_to_block(entry); fb.seal_block(entry);
     let params = fb.block_params(entry).to_vec();
     fb.def_var(vctx, params[0]); fb.def_var(vsvc, params[1]); fb.def_var(vdom, params[2]);
-    // store param args (params[3..3+nparams]) into locals slots 0..nparams
     let local_base = |fb: &mut FunctionBuilder| fb.ins().stack_addr(types::I64, locals_slot, 0);
     for k in 0..f.nparams as usize {
         let a = params[3 + k];
@@ -628,29 +650,163 @@ fn compile_one_fn(isa: &dyn TargetIsa, f: &crate::ir::Func, all: &[crate::ir::Fu
         let svc = fb.use_var(vsvc); fb.ins().load(types::I64, ir::MemFlags::trusted(), svc, off as i32)
     };
 
+    // ---- int63 tagging helpers ----
+    // int:  (v << 1) | 1                       [low bit 1]
+    // ref:  (tag << 48) | (handle << 1)        [low bit 0]
+    let ref_is = |fb: &mut FunctionBuilder, v: ir::Value| -> ir::Value {
+        let one = fb.ins().iconst(types::I64, 1);
+        let low = fb.ins().band(v, one);
+        let z = fb.ins().iconst(types::I64, 0);
+        fb.ins().icmp(ir::condcodes::IntCC::Equal, low, z)
+    };
+    let ref_tag = |fb: &mut FunctionBuilder, v: ir::Value| -> ir::Value {
+        fb.ins().ushr_imm(v, 48)
+    };
+    let ref_handle = |fb: &mut FunctionBuilder, v: ir::Value| -> ir::Value {
+        let sh = fb.ins().ushr_imm(v, 1);
+        let mask = fb.ins().iconst(types::I64, 0x0000_7FFF_FFFF_FFFF);
+        fb.ins().band(sh, mask)
+    };
+    let tag_ref = |fb: &mut FunctionBuilder, tag: i64, handle: ir::Value| -> ir::Value {
+        let hshift = fb.ins().ishl_imm(handle, 1);
+        let t = fb.ins().iconst(types::I64, tag << 48);
+        fb.ins().bor(t, hshift)
+    };
+    let tag_int = |fb: &mut FunctionBuilder, v: ir::Value| -> ir::Value {
+        let v64 = if fb.func.dfg.value_type(v) == types::I8 { fb.ins().uextend(types::I64, v) } else { v };
+        let sh = fb.ins().ishl_imm(v64, 1);
+        let one = fb.ins().iconst(types::I64, 1);
+        fb.ins().bor(sh, one)
+    };
+    let untag_int = |fb: &mut FunctionBuilder, v: ir::Value| -> ir::Value {
+        fb.ins().sshr_imm(v, 1)
+    };
+
     let mut i = 0usize;
     while i < n {
         fb.switch_to_block(blocks[i]);
         let mut st: Vec<ir::Value> = block_params[i].clone();
         match &program[i] {
-            Instr::PushInt(v) => { let x = fb.ins().iconst(types::I64, *v); st.push(x); fb.ins().jump(blocks[i + 1], &st); }
+            Instr::PushInt(v) => { let raw = fb.ins().iconst(types::I64, *v); let x = tag_int(&mut fb, raw); st.push(x); fb.ins().jump(blocks[i + 1], &st); }
+            Instr::StrLit(sv) => {
+                // materialize bytes on stack, then svc_str_from_lit(ctx,dom,ptr,len)
+                let nbytes = sv.len();
+                let slot = fb.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData {
+                    kind: cranelift_codegen::ir::StackSlotKind::ExplicitSlot, size: nbytes.max(1) as u32, align_shift: 0,
+                });
+                let b = sv.as_bytes(); let mut off = 0usize;
+                while off < nbytes {
+                    let mut word = 0u64;
+                    for k in 0..8usize { if off + k < nbytes { word |= (b[off + k] as u64) << (8 * k); } }
+                    let wv = fb.ins().iconst(types::I64, word as i64);
+                    let addr = fb.ins().stack_addr(types::I64, slot, off as i32);
+                    fb.ins().store(ir::MemFlags::trusted(), wv, addr, 0);
+                    off += 8;
+                }
+                let ptr = fb.ins().stack_addr(types::I64, slot, 0);
+                let len = fb.ins().iconst(types::I64, nbytes as i64);
+                let f2 = load_svc(&mut fb, vsvc, OFF_STR_FROM_LIT);
+                let ctx = fb.use_var(vctx); let dom = fb.use_var(vdom);
+                let c = fb.ins().call_indirect(quad_sig, f2, &[ctx, dom, ptr, len]);
+                let h = fb.inst_results(c)[0];
+                let t = tag_ref(&mut fb, TAG_STR, h);
+                st.push(t); fb.ins().jump(blocks[i + 1], &st);
+            }
             Instr::Add | Instr::Sub | Instr::Mul | Instr::Div | Instr::Mod => {
                 let b = st.pop().ok_or("underflow")?; let a = st.pop().ok_or("underflow")?;
-                let v = match &program[i] { Instr::Add => fb.ins().iadd(a, b), Instr::Sub => fb.ins().isub(a, b), Instr::Mul => fb.ins().imul(a, b), Instr::Div => fb.ins().sdiv(a, b), _ => fb.ins().srem(a, b) };
-                st.push(v); fb.ins().jump(blocks[i + 1], &st);
+                let sblk = fb.create_block(); let nblk = fb.create_block(); let mblk = fb.create_block();
+                fb.append_block_param(mblk, types::I64);
+                let isr = ref_is(&mut fb, a);
+                fb.ins().brif(isr, sblk, &[], nblk, &[]);
+                fb.switch_to_block(sblk);
+                let f2 = load_svc(&mut fb, vsvc, OFF_STR_CONCAT2);
+                let ctx = fb.use_var(vctx); let dom = fb.use_var(vdom);
+                let ah = ref_handle(&mut fb, a); let bh = ref_handle(&mut fb, b);
+                let cc0 = fb.ins().call_indirect(quad_sig, f2, &[ctx, dom, ah, bh]);
+                let hm = fb.inst_results(cc0)[0];
+                let st_expr = tag_ref(&mut fb, TAG_STR, hm);
+                fb.ins().jump(mblk, &[st_expr]);
+                fb.switch_to_block(nblk);
+                let ai = untag_int(&mut fb, a); let bi = untag_int(&mut fb, b);
+                let nv0 = match &program[i] { Instr::Add => fb.ins().iadd(ai, bi), Instr::Sub => fb.ins().isub(ai, bi), Instr::Mul => fb.ins().imul(ai, bi), Instr::Div => fb.ins().sdiv(ai, bi), _ => fb.ins().srem(ai, bi) };
+                let nv = tag_int(&mut fb, nv0);
+                fb.ins().jump(mblk, &[nv]);
+                fb.switch_to_block(mblk);
+                let res = fb.block_params(mblk)[0];
+                st.push(res); fb.ins().jump(blocks[i + 1], &st);
             }
-            Instr::Neg => { let a = st.pop().ok_or("underflow")?; let v = fb.ins().ineg(a); st.push(v); fb.ins().jump(blocks[i + 1], &st); }
+            Instr::Neg => { let a = st.pop().ok_or("underflow")?; let ai = untag_int(&mut fb, a); let v0 = fb.ins().ineg(ai); let v = tag_int(&mut fb, v0); st.push(v); fb.ins().jump(blocks[i + 1], &st); }
             Instr::Eq | Instr::Ne | Instr::Lt | Instr::Gt | Instr::Le | Instr::Ge => {
                 use ir::condcodes::IntCC;
                 let b = st.pop().ok_or("underflow")?; let a = st.pop().ok_or("underflow")?;
                 let cc = match &program[i] { Instr::Eq => IntCC::Equal, Instr::Ne => IntCC::NotEqual, Instr::Lt => IntCC::SignedLessThan, Instr::Gt => IntCC::SignedGreaterThan, Instr::Le => IntCC::SignedLessThanOrEqual, _ => IntCC::SignedGreaterThanOrEqual };
-                let c = fb.ins().icmp(cc, a, b); let w = fb.ins().uextend(types::I64, c); st.push(w); fb.ins().jump(blocks[i + 1], &st);
+                let sblk = fb.create_block(); let nblk = fb.create_block(); let mblk = fb.create_block();
+                fb.append_block_param(mblk, types::I64);
+                let isr = ref_is(&mut fb, a);
+                fb.ins().brif(isr, sblk, &[], nblk, &[]);
+                fb.switch_to_block(sblk);
+                let f2 = load_svc(&mut fb, vsvc, OFF_STR_CMP2);
+                let ctx = fb.use_var(vctx); let dom = fb.use_var(vdom);
+                let ah = ref_handle(&mut fb, a); let bh = ref_handle(&mut fb, b);
+                let cc0 = fb.ins().call_indirect(quad_sig, f2, &[ctx, dom, ah, bh]);
+                let ord = fb.inst_results(cc0)[0];
+                let zz = fb.ins().iconst(types::I64, 0);
+                let cs = fb.ins().icmp(cc, ord, zz);
+                let cs64 = fb.ins().uextend(types::I64, cs);
+                let sv = tag_ref(&mut fb, TAG_BOOL, cs64);
+                fb.ins().jump(mblk, &[sv]);
+                fb.switch_to_block(nblk);
+                let ai = untag_int(&mut fb, a); let bi = untag_int(&mut fb, b);
+                let cn = fb.ins().icmp(cc, ai, bi);
+                let cn64 = fb.ins().uextend(types::I64, cn);
+                let nv = tag_ref(&mut fb, TAG_BOOL, cn64);
+                fb.ins().jump(mblk, &[nv]);
+                fb.switch_to_block(mblk);
+                let res = fb.block_params(mblk)[0];
+                st.push(res); fb.ins().jump(blocks[i + 1], &st);
+            }
+            Instr::StrLen | Instr::StrCharCount => {
+                let h = st.pop().ok_or("underflow")?;
+                let f2 = load_svc(&mut fb, vsvc, if matches!(&program[i], Instr::StrLen) { OFF_STR_LEN } else { OFF_STR_CHAR_COUNT });
+                let ctx = fb.use_var(vctx); let dom = fb.use_var(vdom);
+                let hp = ref_handle(&mut fb, h); let z = fb.ins().iconst(types::I64, 0);
+                let c = fb.ins().call_indirect(wide_sig, f2, &[ctx, dom, hp, z, z]);
+                let r0 = fb.inst_results(c)[0]; let r = tag_int(&mut fb, r0); st.push(r); fb.ins().jump(blocks[i + 1], &st);
+            }
+            Instr::StrConcat => {
+                let b = st.pop().ok_or("underflow")?; let a = st.pop().ok_or("underflow")?;
+                let f2 = load_svc(&mut fb, vsvc, OFF_STR_CONCAT2);
+                let ctx = fb.use_var(vctx); let dom = fb.use_var(vdom);
+                let ah = ref_handle(&mut fb, a); let bh = ref_handle(&mut fb, b);
+                let c = fb.ins().call_indirect(quad_sig, f2, &[ctx, dom, ah, bh]);
+                let h = fb.inst_results(c)[0]; let t = tag_ref(&mut fb, TAG_STR, h);
+                st.push(t); fb.ins().jump(blocks[i + 1], &st);
+            }
+            Instr::StrCmp => {
+                let b = st.pop().ok_or("underflow")?; let a = st.pop().ok_or("underflow")?;
+                let f2 = load_svc(&mut fb, vsvc, OFF_STR_CMP2);
+                let ctx = fb.use_var(vctx); let dom = fb.use_var(vdom);
+                let ah = ref_handle(&mut fb, a); let bh = ref_handle(&mut fb, b);
+                let c = fb.ins().call_indirect(quad_sig, f2, &[ctx, dom, ah, bh]);
+                let r0 = fb.inst_results(c)[0]; let r = tag_int(&mut fb, r0); st.push(r); fb.ins().jump(blocks[i + 1], &st);
+            }
+            Instr::StrEq => {
+                let b = st.pop().ok_or("underflow")?; let a = st.pop().ok_or("underflow")?;
+                let f2 = load_svc(&mut fb, vsvc, OFF_STR_CMP2);
+                let ctx = fb.use_var(vctx); let dom = fb.use_var(vdom);
+                let ah = ref_handle(&mut fb, a); let bh = ref_handle(&mut fb, b);
+                let c = fb.ins().call_indirect(quad_sig, f2, &[ctx, dom, ah, bh]);
+                let ord = fb.inst_results(c)[0];
+                let eq = fb.ins().icmp_imm(ir::condcodes::IntCC::Equal, ord, 0);
+                let eq64 = fb.ins().uextend(types::I64, eq);
+                let v = tag_ref(&mut fb, TAG_BOOL, eq64); st.push(v); fb.ins().jump(blocks[i + 1], &st);
             }
             Instr::Pop => { let _ = st.pop(); fb.ins().jump(blocks[i + 1], &st); }
             Instr::Stash(slot) => { let v = *st.last().ok_or("underflow")?; let base = local_base(&mut fb); fb.ins().store(ir::MemFlags::trusted(), v, base, (*slot as i32) * 8); fb.ins().jump(blocks[i + 1], &st); }
             Instr::Load(slot) => { let base = local_base(&mut fb); let v = fb.ins().load(types::I64, ir::MemFlags::trusted(), base, (*slot as i32) * 8); st.push(v); fb.ins().jump(blocks[i + 1], &st); }
             Instr::LoadIdx(slot) => {
                 let idx = st.pop().ok_or("underflow")?;
+                let idx = untag_int(&mut fb, idx);
                 let base = local_base(&mut fb);
                 let off = fb.ins().imul_imm(idx, 8);
                 let addr = fb.ins().iadd(base, off);
@@ -660,6 +816,7 @@ fn compile_one_fn(isa: &dyn TargetIsa, f: &crate::ir::Func, all: &[crate::ir::Fu
             Instr::StoreIdx(slot) => {
                 let v = st.pop().ok_or("underflow")?;
                 let idx = st.pop().ok_or("underflow")?;
+                let idx = untag_int(&mut fb, idx);
                 let base = local_base(&mut fb);
                 let off = fb.ins().imul_imm(idx, 8);
                 let addr = fb.ins().iadd(base, off);
@@ -673,14 +830,52 @@ fn compile_one_fn(isa: &dyn TargetIsa, f: &crate::ir::Func, all: &[crate::ir::Fu
                 st.push(r); fb.ins().jump(blocks[i + 1], &st);
             }
             Instr::Collect => { let f2 = load_svc(&mut fb, vsvc, 16); let ctx = fb.use_var(vctx); let dom = fb.use_var(vdom); let z = fb.ins().iconst(types::I64, 0); fb.ins().call_indirect(call_sig, f2, &[ctx, dom, z]); fb.ins().jump(blocks[i + 1], &st); }
-            Instr::HeapCount => { let f2 = load_svc(&mut fb, vsvc, 32); let ctx = fb.use_var(vctx); let dom = fb.use_var(vdom); let z = fb.ins().iconst(types::I64, 0); let c = fb.ins().call_indirect(call_sig, f2, &[ctx, dom, z]); let r = fb.inst_results(c)[0]; st.push(r); fb.ins().jump(blocks[i + 1], &st); }
+            Instr::HeapCount => { let f2 = load_svc(&mut fb, vsvc, 32); let ctx = fb.use_var(vctx); let dom = fb.use_var(vdom); let z = fb.ins().iconst(types::I64, 0); let c = fb.ins().call_indirect(call_sig, f2, &[ctx, dom, z]); let r0 = fb.inst_results(c)[0]; let r = tag_int(&mut fb, r0); st.push(r); fb.ins().jump(blocks[i + 1], &st); }
             Instr::Send(to) => { let v = st.pop().ok_or("underflow")?; let f2 = load_svc(&mut fb, vsvc, 40); let ctx = fb.use_var(vctx); let tov = fb.ins().iconst(types::I64, *to as i64); fb.ins().call_indirect(call_sig, f2, &[ctx, tov, v]); fb.ins().jump(blocks[i + 1], &st); }
-            Instr::Print => { let v = st.pop().ok_or("underflow")?; let f2 = load_svc(&mut fb, vsvc, 24); let ctx = fb.use_var(vctx); let dom = fb.use_var(vdom); fb.ins().call_indirect(call_sig, f2, &[ctx, dom, v]); fb.ins().jump(blocks[i + 1], &st); }
-            Instr::VecNew => { let cap = st.pop().ok_or("underflow")?; let f2 = load_svc(&mut fb, vsvc, 48); let ctx = fb.use_var(vctx); let dom = fb.use_var(vdom); let z = fb.ins().iconst(types::I64, 0); let c = fb.ins().call_indirect(wide_sig, f2, &[ctx, dom, cap, z, z]); let r = fb.inst_results(c)[0]; st.push(r); fb.ins().jump(blocks[i + 1], &st); }
-            Instr::VecPush => { let v = st.pop().ok_or("underflow")?; let h = st.pop().ok_or("underflow")?; let f2 = load_svc(&mut fb, vsvc, 56); let ctx = fb.use_var(vctx); let dom = fb.use_var(vdom); let z = fb.ins().iconst(types::I64, 0); let c = fb.ins().call_indirect(wide_sig, f2, &[ctx, dom, h, v, z]); let r = fb.inst_results(c)[0]; st.push(r); fb.ins().jump(blocks[i + 1], &st); }
-            Instr::VecLen => { let h = st.pop().ok_or("underflow")?; let f2 = load_svc(&mut fb, vsvc, 64); let ctx = fb.use_var(vctx); let dom = fb.use_var(vdom); let z = fb.ins().iconst(types::I64, 0); let c = fb.ins().call_indirect(wide_sig, f2, &[ctx, dom, h, z, z]); let r = fb.inst_results(c)[0]; st.push(r); fb.ins().jump(blocks[i + 1], &st); }
-            Instr::VecGet => { let idx = st.pop().ok_or("underflow")?; let h = st.pop().ok_or("underflow")?; let f2 = load_svc(&mut fb, vsvc, 72); let ctx = fb.use_var(vctx); let dom = fb.use_var(vdom); let z = fb.ins().iconst(types::I64, 0); let c = fb.ins().call_indirect(wide_sig, f2, &[ctx, dom, h, idx, z]); let r = fb.inst_results(c)[0]; st.push(r); fb.ins().jump(blocks[i + 1], &st); }
-            Instr::VecSet => { let val = st.pop().ok_or("underflow")?; let idx = st.pop().ok_or("underflow")?; let h = st.pop().ok_or("underflow")?; let f2 = load_svc(&mut fb, vsvc, 80); let ctx = fb.use_var(vctx); let dom = fb.use_var(vdom); fb.ins().call_indirect(wide_sig, f2, &[ctx, dom, h, idx, val]); fb.ins().jump(blocks[i + 1], &st); }
+            Instr::Print => {
+                let v = st.pop().ok_or("underflow")?;
+                let isr = ref_is(&mut fb, v);
+                let is_int8 = fb.ins().bxor_imm(isr, 1);   // i8: 1 if int, 0 if ref
+                let is_int = fb.ins().uextend(types::I64, is_int8);
+                let zero = fb.ins().iconst(types::I64, 0);
+                let tg = ref_tag(&mut fb, v);
+                let tag = fb.ins().bitselect(is_int, zero, tg);      // int->0, ref->its tag
+                let hint = untag_int(&mut fb, v);
+                let href = ref_handle(&mut fb, v);
+                let payload = fb.ins().bitselect(is_int, hint, href); // int->value, ref->handle
+                let f2 = load_svc(&mut fb, vsvc, OFF_PRINT_VAL);
+                let ctx = fb.use_var(vctx); let dom = fb.use_var(vdom);
+                fb.ins().call_indirect(quad_sig, f2, &[ctx, dom, payload, tag]);
+                fb.ins().jump(blocks[i + 1], &st);
+            }
+            Instr::VecNew => { let cap = st.pop().ok_or("underflow")?; let capr = untag_int(&mut fb, cap); let f2 = load_svc(&mut fb, vsvc, 48); let ctx = fb.use_var(vctx); let dom = fb.use_var(vdom); let z = fb.ins().iconst(types::I64, 0); let c = fb.ins().call_indirect(wide_sig, f2, &[ctx, dom, capr, z, z]); let r0 = fb.inst_results(c)[0]; let r = tag_ref(&mut fb, TAG_VEC, r0); st.push(r); fb.ins().jump(blocks[i + 1], &st); }
+            Instr::VecPush => { let v = st.pop().ok_or("underflow")?; let h = st.pop().ok_or("underflow")?; let val = untag_int(&mut fb, v); let hh = ref_handle(&mut fb, h); let f2 = load_svc(&mut fb, vsvc, 56); let ctx = fb.use_var(vctx); let dom = fb.use_var(vdom); let z = fb.ins().iconst(types::I64, 0); let c = fb.ins().call_indirect(wide_sig, f2, &[ctx, dom, hh, val, z]); let r0 = fb.inst_results(c)[0]; let r = tag_ref(&mut fb, TAG_VEC, r0); st.push(r); fb.ins().jump(blocks[i + 1], &st); }
+            Instr::VecLen => {
+                let h = st.pop().ok_or("underflow")?;
+                let isr = ref_is(&mut fb, h); let tg = ref_tag(&mut fb, h);
+                let isstr = fb.ins().icmp_imm(ir::condcodes::IntCC::Equal, tg, TAG_STR);
+                let cond = fb.ins().band(isr, isstr);
+                let sblk = fb.create_block(); let vblk = fb.create_block(); let mblk = fb.create_block();
+                fb.append_block_param(mblk, types::I64);
+                fb.ins().brif(cond, sblk, &[], vblk, &[]);
+                fb.switch_to_block(sblk);
+                let fs = load_svc(&mut fb, vsvc, OFF_STR_CHAR_COUNT);
+                let ctx = fb.use_var(vctx); let dom = fb.use_var(vdom); let z = fb.ins().iconst(types::I64, 0);
+                let hps = ref_handle(&mut fb, h);
+                let cs = fb.ins().call_indirect(wide_sig, fs, &[ctx, dom, hps, z, z]);
+                let rs0 = fb.inst_results(cs)[0]; let rs = tag_int(&mut fb, rs0); fb.ins().jump(mblk, &[rs]);
+                fb.switch_to_block(vblk);
+                let fv = load_svc(&mut fb, vsvc, 64);
+                let ctx = fb.use_var(vctx); let dom = fb.use_var(vdom); let z = fb.ins().iconst(types::I64, 0);
+                let hpv = ref_handle(&mut fb, h);
+                let cv = fb.ins().call_indirect(wide_sig, fv, &[ctx, dom, hpv, z, z]);
+                let rv0 = fb.inst_results(cv)[0]; let rv = tag_int(&mut fb, rv0); fb.ins().jump(mblk, &[rv]);
+                fb.switch_to_block(mblk);
+                let res = fb.block_params(mblk)[0];
+                st.push(res); fb.ins().jump(blocks[i + 1], &st);
+            }
+            Instr::VecGet => { let idx = st.pop().ok_or("underflow")?; let h = st.pop().ok_or("underflow")?; let ii = untag_int(&mut fb, idx); let hh = ref_handle(&mut fb, h); let f2 = load_svc(&mut fb, vsvc, 72); let ctx = fb.use_var(vctx); let dom = fb.use_var(vdom); let z = fb.ins().iconst(types::I64, 0); let c = fb.ins().call_indirect(wide_sig, f2, &[ctx, dom, hh, ii, z]); let r0 = fb.inst_results(c)[0]; let r = tag_int(&mut fb, r0); st.push(r); fb.ins().jump(blocks[i + 1], &st); }
+            Instr::VecSet => { let val = st.pop().ok_or("underflow")?; let idx = st.pop().ok_or("underflow")?; let h = st.pop().ok_or("underflow")?; let vv = untag_int(&mut fb, val); let ii = untag_int(&mut fb, idx); let hh = ref_handle(&mut fb, h); let f2 = load_svc(&mut fb, vsvc, 80); let ctx = fb.use_var(vctx); let dom = fb.use_var(vdom); fb.ins().call_indirect(wide_sig, f2, &[ctx, dom, hh, ii, vv]); fb.ins().jump(blocks[i + 1], &st); }
             Instr::Call(tfi, argc) => {
                 let mut args: Vec<ir::Value> = Vec::new();
                 for _ in 0..*argc { args.push(st.pop().ok_or("underflow")?); }
@@ -694,7 +889,22 @@ fn compile_one_fn(isa: &dyn TargetIsa, f: &crate::ir::Func, all: &[crate::ir::Fu
             }
             Instr::Return => { let v = st.pop().unwrap_or_else(|| fb.ins().iconst(types::I64, 0)); fb.ins().return_(&[v]); }
             Instr::Jmp(t) => { fb.ins().jump(blocks[*t as usize], &st); }
-            Instr::Jz(t) => { let c = st.pop().ok_or("underflow")?; let z = fb.ins().iconst(types::I64, 0); let isz = fb.ins().icmp(ir::condcodes::IntCC::Equal, c, z); fb.ins().brif(isz, blocks[*t as usize], &st, blocks[i + 1], &st); }
+            Instr::Jz(t) => {
+                let c = st.pop().ok_or("underflow")?;
+                let isr = ref_is(&mut fb, c);
+                let is_int = fb.ins().bxor_imm(isr, 1);
+                let ci = untag_int(&mut fb, c);
+                let iszi = fb.ins().icmp_imm(ir::condcodes::IntCC::Equal, ci, 0);
+                let falsey_int = fb.ins().band(is_int, iszi);
+                // bool ref with handle 0 is also falsey
+                let tg = ref_tag(&mut fb, c);
+                let isb = fb.ins().icmp_imm(ir::condcodes::IntCC::Equal, tg, TAG_BOOL);
+                let h = ref_handle(&mut fb, c);
+                let hz = fb.ins().icmp_imm(ir::condcodes::IntCC::Equal, h, 0);
+                let falsey_bool = fb.ins().band(isb, hz);
+                let falsey = fb.ins().bor(falsey_int, falsey_bool);
+                fb.ins().brif(falsey, blocks[*t as usize], &st, blocks[i + 1], &st);
+            }
             Instr::Halt => { let v = st.pop().unwrap_or_else(|| fb.ins().iconst(types::I64, 0)); fb.ins().return_(&[v]); }
             _ => return Err("non-whole-jittable instr".into()),
         }
@@ -702,7 +912,6 @@ fn compile_one_fn(isa: &dyn TargetIsa, f: &crate::ir::Func, all: &[crate::ir::Fu
     }
     fb.seal_all_blocks(); fb.finalize();
 
-    // compile + capture inter-function call relocs (X86CallPCRel4 to user funcs)
     let mut user_idx: alloc::collections::BTreeMap<u32, u16> = alloc::collections::BTreeMap::new();
     {
         let table = func.params.user_named_funcs();
@@ -725,3 +934,4 @@ fn compile_one_fn(isa: &dyn TargetIsa, f: &crate::ir::Func, all: &[crate::ir::Fu
     let _ = fi;
     Ok(CompiledFn2 { bytes, call_fixups })
 }
+

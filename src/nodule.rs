@@ -379,6 +379,11 @@ pub struct Services {
     pub str_cmp: usize,
     pub str_eq: usize,
     pub emit_str: usize,
+    // tagged-value codegen helpers
+    pub str_from_lit: usize,
+    pub print_val: usize,
+    pub str_concat2: usize,
+    pub str_cmp2: usize,
 }
 
 extern "C" fn svc_alloc(ctx: usize, dom: i64, tag: i64) -> i64 {
@@ -435,6 +440,36 @@ extern "C" fn svc_str_cmp(ctx: usize, dom: i64, a: i64, b: i64, _c: i64) -> i64 
 extern "C" fn svc_str_eq(ctx: usize, dom: i64, a: i64, b: i64, _c: i64) -> i64 {
     let n = unsafe { &*(ctx as *const Nodule) }; n.str_eq(dom as usize, Handle(a as usize), Handle(b as usize)) as i64
 }
+/// Build a heap string from a raw (ptr,len) byte slice embedded in the code stream.
+extern "C" fn svc_str_from_lit(ctx: usize, dom: i64, ptr: i64, len: i64) -> i64 {
+    let n = unsafe { &mut *(ctx as *mut Nodule) };
+    let bytes = unsafe { core::slice::from_raw_parts(ptr as usize as *const u8, len.max(0) as usize) };
+    n.str_new(dom as usize, bytes).map(|h| h.0 as i64).unwrap_or(-1)
+}
+/// Print a tagged value: if `tag`==1 treat `val` as a heap-string handle, else as int.
+extern "C" fn svc_print_val(ctx: usize, dom: i64, val: i64, tag: i64) -> i64 {
+    let n = unsafe { &mut *(ctx as *mut Nodule) };
+    if tag == 1 {
+        let bytes = n.str_get(dom as usize, Handle(val as usize));
+        let s = String::from_utf8_lossy(&bytes).into_owned();
+        n.emit(dom as usize, s);
+    } else if tag == 2 {
+        n.emit(dom as usize, alloc::string::String::from(if val != 0 { "true" } else { "false" }));
+    } else {
+        n.emit(dom as usize, alloc::format!("{}", val));
+    }
+    0
+}
+/// String concat by handle pair (tagged values pass the handle here).
+extern "C" fn svc_str_concat2(ctx: usize, dom: i64, a: i64, b: i64) -> i64 {
+    let n = unsafe { &mut *(ctx as *mut Nodule) };
+    n.str_concat(dom as usize, Handle(a as usize), Handle(b as usize)).map(|h| h.0 as i64).unwrap_or(-1)
+}
+/// Lexicographic compare by handle pair.
+extern "C" fn svc_str_cmp2(ctx: usize, dom: i64, a: i64, b: i64) -> i64 {
+    let n = unsafe { &*(ctx as *const Nodule) };
+    n.str_cmp(dom as usize, Handle(a as usize), Handle(b as usize))
+}
 /// Emit a heap string to the domain's output buffer (print of a string handle).
 extern "C" fn svc_emit_str(ctx: usize, dom: i64, h: i64) -> i64 {
     let n = unsafe { &mut *(ctx as *mut Nodule) };
@@ -471,10 +506,14 @@ impl Services {
             str_cmp: svc_str_cmp as usize,
             str_eq: svc_str_eq as usize,
             emit_str: svc_emit_str as usize,
+            str_from_lit: svc_str_from_lit as usize,
+            print_val: svc_print_val as usize,
+            str_concat2: svc_str_concat2 as usize,
+            str_cmp2: svc_str_cmp2 as usize,
         }
     }
     /// Byte size for the JIT to know where the table ends (sanity).
-    pub const SIZE: usize = 136;
+    pub const SIZE: usize = 168;
 }
 
 #[cfg(test)]

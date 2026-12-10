@@ -491,3 +491,28 @@ managed heap as vecs and Opal containers.
 Note: string values are currently executed by the interpreter (over the shared heap);
 the current whole-program JIT uses untagged i64 values, so string programs fall back
 to the interpreter rather than miscompile. A tagged-value JIT is the follow-up.
+
+## Tagged-value JIT (int63) — strings & containers now run AOT
+
+The whole-program JIT originally used raw `i64` stack values, so strings/containers
+(closures over heap handles) couldn't AOT without colliding with integer values. It
+now uses **int63 tagging**:
+
+- **int**: `(v << 1) | 1`  (low bit 1 carries the value, range ±2^62)
+- **ref**: `(tag << 48) | (handle << 1)`  (low bit 0; tag = STR/VEC/BOOL)
+- Add/Sub/Mul/Div/Neg untag their operands then re-tag; comparisons test the low bit
+  and either call the runtime string compare or do integer compare.
+- `StrLit`, `StrConcat`, `StrLen`, `StrCharCount`, `StrCmp`, `StrEq`, `VecNew`,
+  `VecPush`, `VecGet`, `VecSet` are lowered: they pass the raw handle to the shared
+  runtime services and re-tag the result.
+- `Print` selects (via `bitselect`) between "print int payload" and "print string/bool
+  via the emit-str service" based on the tag.
+- `Jz` treats an int-0 as falsey and a bool-ref with handle 0 as false — matching the
+  interpreter.
+
+Why int63 rather than "tag in the high 32 bits": large ints (`5000000000`) and
+negatives would collide with a high-bit tag. int63 keeps all arithmetic valid with a
+shift/mask and costs nothing at the boundary (the ABI stays a single `i64` word).
+String/vector bytes live on the same managed heap as before; the JIT just carries
+their handles as tagged refs. Verified natively: `"hel"+"lo"="hello"`,
+`len=5`, `==`/`<`, `greet("X")="Hello, X!"`, and `5000000000` — all `[aot]`.

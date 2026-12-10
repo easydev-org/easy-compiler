@@ -1035,6 +1035,34 @@ mod integration_tests {
     }
 
     #[test]
+    fn aot_strings_and_bigints() {
+        // Tagged-value JIT: strings (concat/len/compare) and >32-bit ints must work
+        // natively (int63 scheme; no raw-i64/tag collision).
+        use easy_compiler::ir::compile_golike_with_std;
+        use easy_compiler::nodule::{Nodule, Services};
+        use easy_compiler::managed::GcPolicy;
+        use easy_compiler::jit;
+        let prog = compile_golike_with_std(
+            "func main() { let a = \"hel\"\nlet b = \"lo\"\nlet c = a + b\nprint(c)\nprint(c.len())\nif c == \"hello\" { print(1) }\nprint(5000000000)\nprint(greet(\"X\")) }").unwrap();
+        assert!(jit::is_jittable_program(&prog), "string program should be whole-jittable");
+        let bytes = jit::compile_program(&prog).unwrap_or_else(|e| panic!("compile: {}", e));
+        let mut nod = Nodule::new();
+        let d = nod.spawn("g", GcPolicy::MarkSweep);
+        let svc = Services::new(&mut nod as *mut Nodule);
+        unsafe {
+            let len = bytes.len(); let ret: isize;
+            core::arch::asm!("syscall", in("rax") 9usize, in("rdi") 0usize, in("rsi") len, in("rdx") 7usize, in("r10") 0x22usize, in("r8") (-1i64), in("r9") 0usize, lateout("rax") ret);
+            let p = ret as usize; assert!(p != 0);
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), p as *mut u8, len);
+            let f: extern "C" fn(usize, usize, usize, i64, i64, i64) -> i64 = core::mem::transmute(p);
+            f(svc.ctx, &svc as *const Services as usize, d, 0, 0, 0);
+        }
+        assert_eq!(nod.output(d), vec!["hello".to_string(), "5".to_string(), "1".to_string(),
+            "5000000000".to_string(), "Hello, X!".to_string()]);
+        assert!(nod.live_count(d) >= 1, "string objects on the heap");
+    }
+
+    #[test]
     fn aot_runs_control_flow() {
         // A real golike program WITH a while loop -> AOT native -> Nodule: sum 1..=5 = 15
         use easy_compiler::ir::compile_golike;

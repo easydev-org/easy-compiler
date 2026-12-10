@@ -805,6 +805,28 @@ jobs:
           grep -qx hello /tmp/str.out && grep -qx 5 /tmp/str.out && grep -qx 1 /tmp/str.out && grep -qx 2 /tmp/str.out
           echo "OK: UTF-8 heap strings concat/len/compare on the shared heap"
 
+
+      - name: Tagged-value JIT (strings + big ints run AOT)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --bin easyc aot_strings_and_bigints -- --exact
+          cargo build --bin easyc
+          cat > /tmp/ts.golike <<'EOF2'
+          func main() {
+            let a = "hel"
+            let b = "lo"
+            let c = a + b
+            print(c)
+            print(c.len())
+            if c == "hello" { print(1) }
+            print(5000000000)
+          }
+          EOF2
+          ./target/debug/easyc --run golike /tmp/ts.golike > /tmp/ts.out 2>/tmp/ts.err
+          grep -q "\[aot\]" /tmp/ts.err
+          grep -qx hello /tmp/ts.out && grep -qx 5 /tmp/ts.out && grep -qx 1 /tmp/ts.out && grep -qx 5000000000 /tmp/ts.out
+          echo "OK: strings and >32-bit ints run as native tagged-value code"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
