@@ -296,12 +296,12 @@ fn main() {
     }
     thread_local! { static HOST_CONNS: std::cell::RefCell<Vec<Option<std::net::TcpStream>>> = std::cell::RefCell::new(Vec::new()); }
 
-    // --easyvm-demo: run THREE language frontends (Go/Kotlin/Dart-like) on the ONE
+    // --nodule-demo: run THREE language frontends (Go/Kotlin/Dart-like) on the ONE
     // shared multi-domain runtime, with cross-domain message passing.
-    if argv[0] == "--easyvm-demo" {
-        use easy_compiler::easyvm::{Vm, compile_golike, compile_kotlinlike, compile_dartlike};
+    if argv[0] == "--nodule-demo" {
+        use easy_compiler::nodule::{Nodule, compile_golike, compile_kotlinlike, compile_dartlike};
         use easy_compiler::managed::GcPolicy;
-        let mut vm = Vm::new(1_000_000);
+        let mut vm = Nodule::new(1_000_000);
         // Go-like: recv a message, add 1, print (expects 42)
         let (n0, c0) = compile_golike("recv got\nprint(got + 1)").unwrap();
         // Kotlin-like: send 41 to domain 0, print its own value
@@ -840,7 +840,7 @@ mod integration_tests {
 
     #[test]
     fn jit_matches_interpreter() {
-        use easy_compiler::easyvm::{Instr, Vm};
+        use easy_compiler::nodule::{Instr, Nodule};
         use easy_compiler::managed::GcPolicy;
         use easy_compiler::jit;
         // Execute JIT'd native code: mmap RWX, copy bytes, call fn() -> i64.
@@ -871,13 +871,13 @@ mod integration_tests {
         let bytes = jit::compile(&prog).unwrap();
         let native = run_native(&bytes);
         // interpreter
-        let mut vm = Vm::new(1000);
+        let mut vm = Nodule::new(1000);
         vm.spawn("j", GcPolicy::MarkSweep, 0, prog.clone());
         vm.run().unwrap();
         let interp: i64 = vm.domains[0].stack.last().map(|_| { let _ = vm.domains[0].out.clone(); 0 }).unwrap_or(0);
         let _ = interp;
         // Interpreter leaves value on stack; read it directly:
-        let interp_val = match vm.domains[0].stack.last() { Some(easy_compiler::easyvm::V::Int(v)) => *v, _ => -999 };
+        let interp_val = match vm.domains[0].stack.last() { Some(easy_compiler::nodule::V::Int(v)) => *v, _ => -999 };
         assert_eq!(native, 5, "JIT computed 1+2 then *3 then -4 = 5");
         assert_eq!(interp_val, 5, "interpreter agrees");
     }
@@ -885,7 +885,7 @@ mod integration_tests {
     #[test]
     fn jit_loop_matches() {
         // sum 1..=10 via a loop with jz/jmp = 55
-        use easy_compiler::easyvm::{Instr, Vm};
+        use easy_compiler::nodule::{Instr, Nodule};
         use easy_compiler::managed::GcPolicy;
         use easy_compiler::jit;
         fn run_native(bytes: &[u8]) -> i64 {
@@ -927,8 +927,8 @@ mod integration_tests {
         let prog3 = vec![Instr::PushInt(10), Instr::PushInt(10), Instr::Mul, Instr::PushInt(5), Instr::Sub, Instr::Halt]; // 95
         let bytes = jit::compile(&prog3).unwrap();
         let native = run_native(&bytes);
-        let mut vm = Vm::new(1000); vm.spawn("j", GcPolicy::MarkSweep, 0, prog3.clone()); vm.run().unwrap();
-        let interp_val = match vm.domains[0].stack.last() { Some(easy_compiler::easyvm::V::Int(v)) => *v, _ => -999 };
+        let mut vm = Nodule::new(1000); vm.spawn("j", GcPolicy::MarkSweep, 0, prog3.clone()); vm.run().unwrap();
+        let interp_val = match vm.domains[0].stack.last() { Some(easy_compiler::nodule::V::Int(v)) => *v, _ => -999 };
         assert_eq!(native, 95);
         assert_eq!(interp_val, 95);
     }

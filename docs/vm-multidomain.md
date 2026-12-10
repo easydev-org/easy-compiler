@@ -1,3 +1,14 @@
+## Naming (runtime names, mineral theme)
+
+- **Nodule** — the *embedded* runtime (`src/nodule.rs`): baked into the user binary,
+  one process one config. Named for the small mineral body *inside* host rock.
+- **Geode** — the future *external heavy* VM (JVM-like tier): a big crystal-lined
+  cavity you connect to, hosting many languages with a JIT. Reserved name.
+
+This doc describes the multi-domain model that BOTH share; the concrete v0 in
+`src/nodule.rs` is the Nodule (embedded) instance. Geode (external, JIT-served)
+reuses the same Domain/IR model.
+
 # A multi-domain heavy VM — one runtime for JVM-like, CLR-like, BEAM-like, Dart-like
 
 This document pins down the architecture of the family's **heavy (外置) runtime**
@@ -97,7 +108,7 @@ implementation with several configurations — matching the family rule that the
 *higher* the memory/object model, the *higher* the reuse bar and the more the
 architecture must be designed for it up front.
 
-## v0 is real: `src/easyvm.rs` — one multi-domain VM, three language frontends
+## v0 is real: `src/nodule.rs` — one multi-domain VM, three language frontends
 
 Concrete, tested implementation of the model above (the shared *embedded* tier;
 the heavy JIT tier reuses the same Domain/IR and is future work):
@@ -117,7 +128,7 @@ the heavy JIT tier reuses the same Domain/IR and is future work):
   VM**: `compile_golike` (prints via `print`), `compile_kotlinlike` (`println`),
   `compile_dartlike` (`write`). Different surfaces; one runtime.
 
-Verified (`easyc --easyvm-demo`):
+Verified (`easyc --Nodule-demo`):
 ```
 golike: 42          # received 41 from kotlinlike, added 1
 kotlinlike: 121     # 100 + 21
@@ -132,9 +143,9 @@ Domain-based VM. The dialects are deliberately shallow — the deliverable is th
 **shared runtime + multi-frontend + messaging + per-domain GC**, not the language
 breadth.
 
-## JIT tier — `src/jit.rs` (easyvm becomes a heavy runtime)
+## JIT tier — `src/jit.rs` (Nodule becomes a heavy runtime)
 
-The same easyvm `Instr` IR now has a **native code path**, not just interpretation:
+The same Nodule `Instr` IR now has a **native code path**, not just interpretation:
 
 - `jit::compile(program)` lowers the **numeric subset** (int/arith/compare/jump) to
   x86-64 via cranelift — the SAME backend machinery as the Flint/Basalt compiler.

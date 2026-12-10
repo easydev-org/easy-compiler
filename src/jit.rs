@@ -1,6 +1,6 @@
-//! JIT tier for easyvm — compile the numeric core of the VM IR to native x86-64.
+//! JIT tier for Nodule — compile the numeric core of the VM IR to native x86-64.
 //!
-//! This turns easyvm from "interpreted multi-domain VM" into a genuine **heavy
+//! This turns Nodule from "interpreted multi-domain VM" into a genuine **heavy
 //! runtime** (R3): the same `Instr` IR can be either interpreted or lowered to
 //! machine code via cranelift. This v0 JITs the **integer/compare/jump** subset to
 //! a single native function `fn() -> i64` (the return value is the top-of-stack at
@@ -21,7 +21,7 @@ use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::Context;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 
-use crate::easyvm::Instr;
+use crate::nodule::Instr;
 
 fn make_isa() -> Result<Arc<dyn TargetIsa>, String> {
     let mut b = settings::builder();

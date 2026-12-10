@@ -1,4 +1,4 @@
-//! easyvm — the family's shared runtime core: a **multi-domain** managed VM.
+//! Nodule — the family's shared runtime core: a **multi-domain** managed VM.
 //!
 //! This is the concrete embodiment of `docs/vm-multidomain.md`: the unit is a
 //! **Domain** = { its own `managed::Heap`, its own GC policy, its own mailbox, its
@@ -30,15 +30,15 @@ impl V {
     fn truthy(&self) -> bool {
         match self { V::Int(i) => *i != 0, V::Bool(b) => *b, V::Str(s) => !s.is_empty(), V::Obj(_) => true }
     }
-    fn as_int(&self) -> Result<i64, VmError> {
-        match self { V::Int(i) => Ok(*i), V::Bool(b) => Ok(*b as i64), _ => Err(VmError::Type("expected int".into())) }
+    fn as_int(&self) -> Result<i64, NoduleError> {
+        match self { V::Int(i) => Ok(*i), V::Bool(b) => Ok(*b as i64), _ => Err(NoduleError::Type("expected int".into())) }
     }
     pub fn display(&self) -> String {
         match self { V::Int(i) => format!("{}", i), V::Bool(b) => (if *b {"true"} else {"false"}).to_string(), V::Str(s) => s.clone(), V::Obj(h) => format!("obj#{}", h.0) }
     }
 }
 
-/// The shared core IR every easyvm frontend compiles to.
+/// The shared core IR every Nodule frontend compiles to.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Instr {
     PushInt(i64),
@@ -71,7 +71,7 @@ pub enum Instr {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum VmError { Type(String), Underflow, PcRange, Domain(String) }
+pub enum NoduleError { Type(String), Underflow, PcRange, Domain(String) }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum DState { Ready, Blocked, Done }
@@ -91,14 +91,14 @@ pub struct Domain {
 }
 
 /// The VM: a set of domains run round-robin; messaging between them.
-pub struct Vm {
+pub struct Nodule {
     pub domains: Vec<Domain>,
     pub steps: u64,
     pub max_steps: u64,
 }
 
-impl Vm {
-    pub fn new(max_steps: u64) -> Self { Vm { domains: Vec::new(), steps: 0, max_steps } }
+impl Nodule {
+    pub fn new(max_steps: u64) -> Self { Nodule { domains: Vec::new(), steps: 0, max_steps } }
 
     /// Spawn a program (already compiled to `Instr`) as a new domain. Returns its id.
     pub fn spawn(&mut self, name: &str, policy: GcPolicy, nlocals: u16, program: Vec<Instr>) -> usize {
@@ -115,7 +115,7 @@ impl Vm {
     pub fn send(&mut self, to: usize, v: V) { if let Some(d) = self.domains.get_mut(to) { d.mailbox.push(v); } }
 
     /// Run all domains round-robin until every domain is Done (or step budget hit).
-    pub fn run(&mut self) -> Result<(), VmError> {
+    pub fn run(&mut self) -> Result<(), NoduleError> {
         loop {
             let mut all_done = true;
             for i in 0..self.domains.len() {
@@ -130,7 +130,7 @@ impl Vm {
 
     /// Execute one domain until it blocks (Recv on empty), completes, or exhausts a
     /// small slice (so the round-robin interleaves).
-    fn run_domain(&mut self, id: usize) -> Result<(), VmError> {
+    fn run_domain(&mut self, id: usize) -> Result<(), NoduleError> {
         let mut slice = 0;
         loop {
             if self.steps >= self.max_steps { return Ok(()); }
@@ -155,7 +155,7 @@ impl Vm {
                     d.stack.push(V::Obj(h));
                 }
                 Instr::Pop => { let _ = d.stack.pop(); }
-                Instr::Stash(slot) => { let v = d.stack.last().cloned().ok_or(VmError::Underflow)?; if (slot as usize) < d.locals.len() { d.locals[slot as usize] = v; } }
+                Instr::Stash(slot) => { let v = d.stack.last().cloned().ok_or(NoduleError::Underflow)?; if (slot as usize) < d.locals.len() { d.locals[slot as usize] = v; } }
                 Instr::Load(slot) => { let v = d.locals.get(slot as usize).cloned().unwrap_or(V::Int(0)); d.stack.push(v); }
                 Instr::HeapCount => { let c = d.heap.live_count() as i64; d.stack.push(V::Int(c)); }
                 Instr::Collect => {
@@ -163,33 +163,33 @@ impl Vm {
                     d.heap.mark_sweep(&roots);
                 }
                 Instr::Add | Instr::Sub | Instr::Mul | Instr::Div | Instr::Mod => {
-                    let b = d.stack.pop().ok_or(VmError::Underflow)?.as_int()?;
-                    let a = d.stack.pop().ok_or(VmError::Underflow)?.as_int()?;
+                    let b = d.stack.pop().ok_or(NoduleError::Underflow)?.as_int()?;
+                    let a = d.stack.pop().ok_or(NoduleError::Underflow)?.as_int()?;
                     let r = match ins {
                         Instr::Add => a.wrapping_add(b), Instr::Sub => a.wrapping_sub(b), Instr::Mul => a.wrapping_mul(b),
-                        Instr::Div => { if b == 0 { return Err(VmError::Type("div0".into())); } a / b }
-                        _ => { if b == 0 { return Err(VmError::Type("mod0".into())); } a % b }
+                        Instr::Div => { if b == 0 { return Err(NoduleError::Type("div0".into())); } a / b }
+                        _ => { if b == 0 { return Err(NoduleError::Type("mod0".into())); } a % b }
                     };
                     d.stack.push(V::Int(r));
                 }
                 Instr::Eq | Instr::Ne | Instr::Lt | Instr::Gt | Instr::Le | Instr::Ge => {
-                    let b = d.stack.pop().ok_or(VmError::Underflow)?.as_int()?;
-                    let a = d.stack.pop().ok_or(VmError::Underflow)?.as_int()?;
+                    let b = d.stack.pop().ok_or(NoduleError::Underflow)?.as_int()?;
+                    let a = d.stack.pop().ok_or(NoduleError::Underflow)?.as_int()?;
                     let r = match ins { Instr::Eq => a == b, Instr::Ne => a != b, Instr::Lt => a < b, Instr::Gt => a > b, Instr::Le => a <= b, _ => a >= b };
                     d.stack.push(V::Bool(r));
                 }
-                Instr::Neg => { let a = d.stack.pop().ok_or(VmError::Underflow)?.as_int()?; d.stack.push(V::Int(-a)); }
+                Instr::Neg => { let a = d.stack.pop().ok_or(NoduleError::Underflow)?.as_int()?; d.stack.push(V::Int(-a)); }
                 Instr::Jmp(t) => d.pc = t as usize,
-                Instr::Jz(t) => { let c = d.stack.pop().ok_or(VmError::Underflow)?; if !c.truthy() { d.pc = t as usize; } }
+                Instr::Jz(t) => { let c = d.stack.pop().ok_or(NoduleError::Underflow)?; if !c.truthy() { d.pc = t as usize; } }
                 Instr::Send(to) => {
-                    let v = d.stack.pop().ok_or(VmError::Underflow)?;
+                    let v = d.stack.pop().ok_or(NoduleError::Underflow)?;
                     if let Some(t) = self.domains.get_mut(to as usize) { t.mailbox.push(v); if t.state == DState::Blocked { t.state = DState::Ready; } }
                 }
                 Instr::Recv => {
                     if let Some(v) = d.mailbox.pop() { d.stack.push(v); }
                     else { d.pc -= 1; d.state = DState::Blocked; return Ok(()); }
                 }
-                Instr::Print => { let v = d.stack.pop().ok_or(VmError::Underflow)?; d.out.push(v.display()); }
+                Instr::Print => { let v = d.stack.pop().ok_or(NoduleError::Underflow)?; d.out.push(v.display()); }
                 Instr::Halt => { d.state = DState::Done; return Ok(()); }
             }
             if slice >= 64 { return Ok(()); } // yield to keep scheduling fair
@@ -355,7 +355,7 @@ mod tests {
     #[test]
     fn one_program_runs() {
         let (n, code) = compile_golike("print(1 + 2 * 3)").unwrap();
-        let mut vm = Vm::new(100_000);
+        let mut vm = Nodule::new(100_000);
         vm.spawn("g", GcPolicy::MarkSweep, n, code);
         vm.run().unwrap();
         assert_eq!(vm.domains[0].out, vec!["7".to_string()]);
@@ -366,7 +366,7 @@ mod tests {
         let (n1, c1) = compile_golike("print(6 * 7)").unwrap();      // 42
         let (n2, c2) = compile_kotlinlike("println(10 - 3)").unwrap(); // 7
         let (n3, c3) = compile_dartlike("write(2 + 2)").unwrap();      // 4
-        let mut vm = Vm::new(100_000);
+        let mut vm = Nodule::new(100_000);
         vm.spawn("go", GcPolicy::MarkSweep, n1, c1);
         vm.spawn("kt", GcPolicy::RefcountCycle, n2, c2);
         vm.spawn("dart", GcPolicy::Generational, n3, c3);
@@ -380,7 +380,7 @@ mod tests {
         // domain 1 (Kotlin-like) sends 41 to domain 0 (Go-like); domain 0 recvs, +1, prints.
         let (n0, c0) = compile_golike("recv got\nprint(got + 1)").unwrap();
         let (n1, c1) = compile_kotlinlike("send 41 to 0\nprintln(0)").unwrap();
-        let mut vm = Vm::new(100_000);
+        let mut vm = Nodule::new(100_000);
         vm.spawn("go", GcPolicy::MarkSweep, n0, c0);
         vm.spawn("kt", GcPolicy::RefcountCycle, n1, c1);
         vm.run().unwrap_or_else(|e| panic!("run err {:?}", e));
@@ -391,7 +391,7 @@ mod tests {
     fn per_domain_gc_isolated() {
         // domain A allocates objects then collects (roots empty) -> freed; domain B's
         // heap is a separate object, untouched.
-        let mut vm = Vm::new(1000);
+        let mut vm = Nodule::new(1000);
         // A allocates two objects, then pops them (GcRoots empty), collect -> 0.
         let code_a = vec![Instr::Alloc(1, 0), Instr::Alloc(1, 0),
                           Instr::Pop, Instr::Pop, Instr::Collect, Instr::HeapCount, Instr::Print, Instr::Halt];
