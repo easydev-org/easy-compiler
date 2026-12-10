@@ -1,0 +1,10 @@
+# Opal slicing s[a:b] on lists and strings (step 1; negative indices; omitted bounds)
+let xs = [10, 20, 30, 40, 50]
+print(xs[1:3])
+print(xs[:2])
+print(xs[3:])
+print(xs[-2:])
+let s = "hello world"
+print(s[0:5])
+print(s[6:])
+print(s[-5:])

@@ -377,3 +377,12 @@ ambiguity is resolved by the same depth-aware `for` lookahead; the K:V slice is 
 its top-level `:`. Works with transform, filter, f-string keys, `range()` source, empty
 sources; plain dict literals are unaffected. Example `examples/dict_comprehensions.op`;
 test `dict_comprehensions`.
+
+## Opal slicing
+
+`container[start:end]` (step 1) works for **lists** and **strings**, with omitted bounds
+(`xs[:2]`, `xs[3:]`, `xs[:]`), negative indices (`xs[-2:]`), and clamping/inversion to an
+empty result. Lowered with `Instr::Slice` (pops end, start, container; sentinels for
+omitted bounds). Postfix `[...]` is handled in the expression parser (after `atom`), so it
+applies to literals and chained indexing/slicing too (`f[1][0]`, `[10,20,30][1:2]`).
+Example `examples/slicing.op`; test `slicing`.

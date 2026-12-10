@@ -87,6 +87,8 @@ impl Val {
             Val::Result { ok, val } => if *ok { format!("Ok({})", val.repr(h)) } else { format!("Err({})", val.repr(h)) },
         }
     }
+    /// Coerce to i64 for slice bounds (Int direct; Bool 0/1; else 0).
+    pub fn as_int_compat(&self) -> i64 { match self { Val::Int(v) => *v, Val::Bool(b) => *b as i64, _ => 0 } }
     pub fn repr(&self, h: &Heap) -> String { match self { Val::Str(hd) => format!("\"{}\"", heap_str(h, *hd)), o => o.display(h) } }
     pub fn type_name(&self) -> &'static str {
         match self { Val::Int(_) => "int", Val::Bool(_) => "bool", Val::Str(_) => "str", Val::List(_) => "list", Val::Dict(_) => "dict", Val::Result { .. } => "result" }
@@ -134,6 +136,20 @@ fn container_children(items: &[Val]) -> Vec<Handle> {
     out
 }
 /// Materialize a list object as a `Vec<Val>` from the heap.
+/// Normalize Python slice bounds [start, end) over length n with step 1.
+/// Sentinels: i64::MIN = omitted start (0), i64::MAX = omitted end (n).
+fn slice_bounds(start: i64, end: i64, n: i64) -> (i64, i64) {
+    let norm = |i: i64, is_start: bool| -> i64 {
+        if is_start && i == i64::MIN { return 0; }
+        if !is_start && i == i64::MAX { return n; }
+        let mut x = if i < 0 { i + n } else { i };
+        if x < 0 { x = 0; }
+        if x > n { x = n; }
+        x
+    };
+    (norm(start, true), norm(end, false))
+}
+
 fn heap_str(h: &Heap, hd: Handle) -> String {
     match h.get(hd) {
         Some(o) => {
@@ -193,6 +209,8 @@ pub enum Instr {
     Store(u16),
     IndexGet,
     IndexSet,
+    /// slice: pop end, start (i64; MIN=omitted start, MAX=omitted end), container; push sub-slice
+    Slice,
     /// dict.get(key, default): pop key, default, dict; push value or default.
     DictGet,
     Add, Sub, Mul, Div, Rem,
@@ -775,6 +793,28 @@ fn unary(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
             other => return Err(OpalError::Parse(format!("unknown method '.{}'", other))),
         }
     }
+    // postfix indexing / slicing: expr[...]
+    loop {
+        match p.peek() {
+            Some(Tok::LBracket) => {
+                p.i += 1;
+                let has_start = !matches!(p.peek(), Some(Tok::Colon) | Some(Tok::RBracket));
+                if has_start { expr(p, c)?; }
+                if matches!(p.peek(), Some(Tok::Colon)) {
+                    if !has_start { c.emit(Instr::PushInt(i64::MIN)); }
+                    p.i += 1; // ':'
+                    let has_end = !matches!(p.peek(), Some(Tok::RBracket));
+                    if has_end { expr(p, c)?; } else { c.emit(Instr::PushInt(i64::MAX)); }
+                    p.eat(&Tok::RBracket)?;
+                    c.emit(Instr::Slice);
+                } else {
+                    p.eat(&Tok::RBracket)?;
+                    c.emit(Instr::IndexGet);
+                }
+            }
+            _ => break,
+        }
+    }
     Ok(())
 }
 
@@ -1101,7 +1141,6 @@ fn atom(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
             }
             let s = c.slot(&name);
             c.emit(Instr::Load(s));
-            if let Some(Tok::LBracket) = p.peek() { p.i += 1; expr(p, c)?; p.eat(&Tok::RBracket)?; c.emit(Instr::IndexGet); }
             Ok(())
         }
         o => Err(OpalError::Parse(format!("expected expression, got {:?}", o))),
@@ -1175,6 +1214,13 @@ impl<'h, 'n> Vm<'h, 'n> {
                 Instr::Store(s) => { let v = self.tpop(tid)?; let base = self.tasks[tid].frames.last().unwrap().base; let idx = base + s as usize; if idx < self.tasks[tid].stack.len() { self.tasks[tid].stack[idx] = v; } }
                 Instr::IndexGet => { let i = self.tpop(tid)?; let c = self.tpop(tid)?; let v = index_get(&mut self.nod, self.dom, &c, &i)?; self.tasks[tid].stack.push(v); }
                 Instr::IndexSet => { let v = self.tpop(tid)?; let i = self.tpop(tid)?; let c = self.tpop(tid)?; index_set(&mut self.nod, self.dom, &c, &i, v.clone())?; self.tasks[tid].stack.push(v); }
+                Instr::Slice => {
+                    let endv = self.tpop(tid)?.as_int_compat();
+                    let startv = self.tpop(tid)?.as_int_compat();
+                    let cont = self.tpop(tid)?;
+                    let r = self.slice(&cont, startv, endv)?;
+                    self.tasks[tid].stack.push(r);
+                }
                 Instr::DictGet => { let dflt = self.tpop(tid)?; let k = self.tpop(tid)?; let c = self.tpop(tid)?; let heap = &self.nod.domains[self.dom].heap; let r = match &c { Val::Dict(hd) => opal_dict(heap, *hd).into_iter().find(|(kk, _)| kk.eq(&k, heap)).map(|(_, v)| v).unwrap_or(dflt), _ => dflt }; self.tasks[tid].stack.push(r); }
                 Instr::Add | Instr::Sub | Instr::Mul | Instr::Div | Instr::Rem | Instr::Eq | Instr::Ne | Instr::Lt | Instr::Gt | Instr::Le | Instr::Ge => { let b = self.tpop(tid)?; let a = self.tpop(tid)?; let v = arith(&mut self.nod, self.dom, &ins, a, b)?; self.tasks[tid].stack.push(v); }
                 Instr::Neg => { let a = self.tpop(tid)?; match a { Val::Int(v) => self.tasks[tid].stack.push(Val::Int(-v)), Val::Bool(b) => self.tasks[tid].stack.push(Val::Int(-(b as i64))), _ => return Err(OpalError::Runtime("unary - on non-number".into())) } }
@@ -1399,6 +1445,32 @@ impl<'h, 'n> Vm<'h, 'n> {
                     _ => Val::List(h),
                 }
             }
+        }
+    }
+
+    /// Python-style slice of a list or string with step 1. `start`/`end` sentinels:
+    /// i64::MIN means "omitted start" (-> 0), i64::MAX means "omitted end" (-> len).
+    /// Negative indices count from the end and are clamped. Returns a new list/str.
+    fn slice(&mut self, cont: &Val, start: i64, end: i64) -> Result<Val, OpalError> {
+        let heap = &self.nod.domains[self.dom].heap;
+        match cont {
+            Val::List(hd) => {
+                let items = opal_list(heap, *hd);
+                let n = items.len() as i64;
+                let (s, e) = slice_bounds(start, end, n);
+                let sub: Vec<Val> = if s >= e { Vec::new() } else { items[s as usize..e as usize].to_vec() };
+                Ok(self.mk_list(sub))
+            }
+            Val::Str(hd) => {
+                let sv = heap_str(heap, *hd);
+                let chars: Vec<char> = sv.chars().collect();
+                let n = chars.len() as i64;
+                let (s, e) = slice_bounds(start, end, n);
+                let sub: String = if s >= e { String::new() } else { chars[s as usize..e as usize].iter().collect() };
+                Ok(self.mk_str_owned(sub))
+            }
+            Val::Dict(_) => Err(OpalError::Runtime("cannot slice a dict".into())),
+            _ => Err(OpalError::Runtime("cannot slice this value".into())),
         }
     }
 
@@ -1792,6 +1864,26 @@ mod tests {
         assert_eq!(out("print(7 and 9)"), vec!["9"]);
         assert_eq!(out("print(5 or 99)"), vec!["5"]);
         assert_eq!(out("print(0 and 99)"), vec!["0"]);
+    }
+
+    #[test] fn slicing() {
+        // list slices
+        assert_eq!(out("let xs = [10,20,30,40,50]\nprint(xs[1:3])"), vec!["[20, 30]"]);
+        assert_eq!(out("print([10,20,30,40,50][:2])"), vec!["[10, 20]"]);
+        assert_eq!(out("print([10,20,30,40,50][3:])"), vec!["[40, 50]"]);
+        assert_eq!(out("print([10,20,30,40,50][:])"), vec!["[10, 20, 30, 40, 50]"]);
+        assert_eq!(out("print([10,20,30,40,50][-2:])"), vec!["[40, 50]"]);
+        assert_eq!(out("print([10,20,30,40,50][:-1])"), vec!["[10, 20, 30, 40]"]);
+        // string slices
+        assert_eq!(out("print(\"hello world\"[0:5])"), vec!["hello"]);
+        assert_eq!(out("print(\"hello world\"[6:])"), vec!["world"]);
+        assert_eq!(out("print(\"hello world\"[-5:])"), vec!["world"]);
+        // bounds clamping + inverted -> empty
+        assert_eq!(out("print([1,2,3][5:10])"), vec!["[]"]);
+        assert_eq!(out("print([1,2,3][2:1])"), vec!["[]"]);
+        assert_eq!(out("print(len(\"abc\"[2:5]))"), vec!["1"]);
+        // plain indexing still works
+        assert_eq!(out("print([1,2,3][2])"), vec!["3"]);
     }
 
     #[test] fn dict_comprehensions() {
