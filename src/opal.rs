@@ -268,7 +268,7 @@ pub enum Instr {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OpalBuiltin { Len, Str, Int, NetConnect, NetSend, NetRecvLine, NetClose, NetTryRecv, IsOk, IsErr, Unwrap, UnwrapErr, SendTo, RecvFrom, ListAppend, ListPop, DictKeys, DictValues, Contains, Upper, Lower, Strip, Find, StartsWith, EndsWith, Split, Replace, DictItems, Range, Sum, Min, Max, Abs, Sorted, Enumerate, Zip, Expect, Copy, TypeOf, Join, DictPop, DictUpdate, SetDefault, Any, All, SetNew, SetAdd, SetUnion, SetIntersection, SetDifference, TupleNew }
+pub enum OpalBuiltin { Len, Str, Int, NetConnect, NetSend, NetRecvLine, NetClose, NetTryRecv, IsOk, IsErr, Unwrap, UnwrapErr, SendTo, RecvFrom, ListAppend, ListPop, DictKeys, DictValues, Contains, Upper, Lower, Strip, Find, StartsWith, EndsWith, Split, Replace, DictItems, Range, Sum, Min, Max, Abs, Sorted, Enumerate, Zip, Expect, Copy, TypeOf, Join, DictPop, DictUpdate, SetDefault, Any, All, SetNew, SetAdd, SetUnion, SetIntersection, SetDifference, TupleNew, ListIndex, ListCount, Reversed }
 
 /// Host services an embedding provides (the interpreted language's "stdlib host").
 pub trait Host {
@@ -961,6 +961,8 @@ fn unary(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
             "replace" => { expr(p, c)?; p.eat(&Tok::Comma)?; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call3(OpalBuiltin::Replace)); }
             "copy"   => { p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::Copy)); }
             "join"   => { expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call2(OpalBuiltin::Join)); }
+            "index"  => { expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call2(OpalBuiltin::ListIndex)); }
+            "count"  => { expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call2(OpalBuiltin::ListCount)); }
             "add"    => { expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call2(OpalBuiltin::SetAdd)); }
             "union"  => { expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call2(OpalBuiltin::SetUnion)); }
             "intersection" => { expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call2(OpalBuiltin::SetIntersection)); }
@@ -1340,6 +1342,7 @@ fn atom(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
                     "net_try_recv" => { p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::NetTryRecv)); return Ok(()); }
                     "send" => { p.i += 1; expr(p, c)?; p.eat(&Tok::Comma)?; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call2(OpalBuiltin::SendTo)); return Ok(()); }
                     "sum" => { p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::Sum)); return Ok(()); }
+                    "reversed" => { p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::Reversed)); return Ok(()); }
                     "any" => { p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::Any)); return Ok(()); }
                     "all" => { p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::All)); return Ok(()); }
                     "abs" => { p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::Abs)); return Ok(()); }
@@ -1571,6 +1574,16 @@ impl<'h, 'n> Vm<'h, 'n> {
                     OpalBuiltin::Range => { let start = match a1 { Val::Int(v) => v, _ => 0 }; let end = match a2 { Val::Int(v) => v, _ => 0 }; let mut items = Vec::new(); let mut i = start; while i < end { items.push(Val::Int(i)); i += 1; } self.mk_list(items) }
                     OpalBuiltin::Min => { if a2.as_int_compat() < a1.as_int_compat() { a2 } else { a1 } }
                     OpalBuiltin::Max => { if a2.as_int_compat() > a1.as_int_compat() { a2 } else { a1 } }
+                    OpalBuiltin::ListIndex => {
+                        let heap = &self.nod.domains[self.dom].heap;
+                        let items = match &a1 { Val::List(h) => opal_list(heap, *h), Val::Tuple(h) => opal_list(heap, *h), _ => Vec::new() };
+                        match items.iter().position(|x| x.eq(&a2, heap)) { Some(i) => Val::Int(i as i64), None => return Err(OpalError::Runtime("index(): value not found".into())) }
+                    }
+                    OpalBuiltin::ListCount => {
+                        let heap = &self.nod.domains[self.dom].heap;
+                        let items = match &a1 { Val::List(h) => opal_list(heap, *h), Val::Tuple(h) => opal_list(heap, *h), _ => Vec::new() };
+                        Val::Int(items.iter().filter(|x| x.eq(&a2, heap)).count() as i64)
+                    }
                     OpalBuiltin::SetAdd => {
                         // in-place add to a set(list); returns the (same) set handle
                         let heap = &self.nod.domains[self.dom].heap;
@@ -1751,6 +1764,12 @@ impl<'h, 'n> Vm<'h, 'n> {
                 for v in items { if !out.iter().any(|x| x.eq(&v, heap)) { out.push(v); } }
                 self.mk_list(out)
             }
+            OpalBuiltin::Reversed => {
+                let heap = &self.nod.domains[self.dom].heap;
+                let mut items = match &a { Val::List(hd) => opal_list(heap, *hd), Val::Tuple(hd) => opal_list(heap, *hd), _ => Vec::new() };
+                items.reverse();
+                self.mk_list(items)
+            }
             OpalBuiltin::Any => {
                 let heap = &self.nod.domains[self.dom].heap;
                 let items = match &a { Val::List(hd) => opal_list(heap, *hd), _ => Vec::new() };
@@ -1862,7 +1881,7 @@ impl<'h, 'n> Vm<'h, 'n> {
                 } else { self.mk_list(Vec::new()) }
             }
             OpalBuiltin::Contains | OpalBuiltin::ListAppend | OpalBuiltin::DictKeys | OpalBuiltin::DictValues | OpalBuiltin::ListPop
-            | OpalBuiltin::Find | OpalBuiltin::StartsWith | OpalBuiltin::EndsWith | OpalBuiltin::Split | OpalBuiltin::Replace | OpalBuiltin::DictItems | OpalBuiltin::Range | OpalBuiltin::Zip | OpalBuiltin::Expect | OpalBuiltin::Join | OpalBuiltin::DictPop | OpalBuiltin::DictUpdate | OpalBuiltin::SetDefault | OpalBuiltin::SetAdd | OpalBuiltin::SetUnion | OpalBuiltin::SetIntersection | OpalBuiltin::SetDifference => unreachable!(),
+            | OpalBuiltin::Find | OpalBuiltin::StartsWith | OpalBuiltin::EndsWith | OpalBuiltin::Split | OpalBuiltin::Replace | OpalBuiltin::DictItems | OpalBuiltin::Range | OpalBuiltin::Zip | OpalBuiltin::Expect | OpalBuiltin::Join | OpalBuiltin::DictPop | OpalBuiltin::DictUpdate | OpalBuiltin::SetDefault | OpalBuiltin::SetAdd | OpalBuiltin::SetUnion | OpalBuiltin::SetIntersection | OpalBuiltin::SetDifference | OpalBuiltin::ListIndex | OpalBuiltin::ListCount => unreachable!(),
         })
     }
 
@@ -2413,6 +2432,15 @@ mod tests {
         assert_eq!(out("print(7 and 9)"), vec!["9"]);
         assert_eq!(out("print(5 or 99)"), vec!["5"]);
         assert_eq!(out("print(0 and 99)"), vec!["0"]);
+    }
+
+    #[test] fn seq_methods() {
+        assert_eq!(out("let xs = [10,20,30,20,40]\nprint(xs.index(20))\nprint(xs.index(40))"), vec!["1","4"]);
+        assert!(run("print([1,2].index(9))", 100000).is_err());   // not found -> error
+        assert_eq!(out("let xs = [10,20,30,20,40]\nprint(xs.count(20))\nprint(xs.count(99))"), vec!["2","0"]);
+        assert_eq!(out("print(reversed([1,2,3]))"), vec!["[3, 2, 1]"]);
+        // works on tuples too
+        assert_eq!(out("let t = (1,2,3)\nprint(t.index(2))\nprint(reversed(t))"), vec!["1","[3, 2, 1]"]);
     }
 
     #[test] fn tuples() {

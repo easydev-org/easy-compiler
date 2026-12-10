@@ -1,0 +1,10 @@
+# Opal list.index / list.count / reversed
+let xs = [10, 20, 30, 20, 40]
+print(xs.index(20))
+print(xs.index(40))
+print(xs.count(20))
+print(xs.count(99))
+print(reversed(xs))
+let t = (1, 2, 3)
+print(t.index(2))
+print(reversed(t))

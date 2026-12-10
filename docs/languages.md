@@ -490,3 +490,10 @@ work like lists. Example `examples/sets.op`; test `sets`.
 the empty tuple. Indexing `t[i]`, `len(t)`, structural equality (`(1,2)==(1,2)`), display
 `(1, 2, 3)` / `(5,)`, and tuple unpacking (`a, b = (10, 20)`) all work. Example
 `examples/tuples.op`; test `tuples`.
+
+## Opal list.index / list.count / reversed
+
+- `xs.index(x)` → first index of `x` (runtime error if absent); works on lists and tuples.
+- `xs.count(x)` → number of occurrences (0 if none).
+- `reversed(seq)` → new list with elements reversed (accepts lists and tuples).
+Example `examples/seq_methods.op`; test `seq_methods`.
