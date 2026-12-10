@@ -717,6 +717,16 @@ mod integration_tests {
     }
 
     #[test]
+    fn basalt_string_literals() {
+        // "literal" builds a managed string; concat/len/eq/compare need no manual pushes.
+        let src = "func main() -> i64 {\nbs_heap_init()\nlet a = \"hello\"\nbs_root_push(a)\nlet b = \" world\"\nbs_root_push(b)\na.append(b)\nlet ok = 0\nif a.len() == 11 { ok = ok + 1 }\nif a.bytes() == 11 { ok = ok + 2 }\nlet c = \"hello world\"\nbs_root_push(c)\nif a.eq(c) == 1 { ok = ok + 4 }\nreturn ok }";
+        assert_eq!(run_basalt(src), 7, "literal concat + len + eq");
+        // compare + a literal as a function argument
+        let src2 = "func main() -> i64 {\nbs_heap_init()\nlet a = \"apple\"\nbs_root_push(a)\nlet b = \"banana\"\nbs_root_push(b)\nlet c = \"apple\"\nbs_root_push(c)\nlet ok = 0\nif a.cmp(b) == 0 - 1 { ok = ok + 1 }\nif b.cmp(a) == 1 { ok = ok + 2 }\nif a.cmp(c) == 0 { ok = ok + 4 }\nreturn ok }";
+        assert_eq!(run_basalt(src2), 7, "compare ordering with literals");
+    }
+
+    #[test]
     fn basalt_strings() {
         // Basalt native string (managed): build, concat, compare, len.
         let src = "func main() -> i64 {\nbs_heap_init()\nlet a = str(16)\nbs_root_push(a)\na.push(72)\na.push(105)\nlet b = str(16)\nbs_root_push(b)\nb.push(33)\na.append(b)\nlet ok = 0\nif a.len() == 3 { ok = ok + 1 }\nif a.bytes() == 3 { ok = ok + 2 }\nlet c = str(16)\nbs_root_push(c)\nc.push(72)\nc.push(105)\nc.push(33)\nif a.eq(c) == 1 { ok = ok + 4 }\nreturn ok }";

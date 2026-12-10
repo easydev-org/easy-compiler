@@ -702,6 +702,57 @@ fn normalize_semis(toks: Vec<Tk>) -> Vec<Tk> {
 }
 
 /// Full Basalt -> Flint lowering including the runtime prelude.
+/// Expand Basalt string literals into zero-arg builder functions. Each literal
+/// `"abc"` becomes a call to a generated `fn __bslitN() -> i64` that builds a managed
+/// string (bs_str_new + one bs_str_push_byte per byte) and returns its handle. This gives
+/// real `"literal"` support in Basalt on top of the managed string runtime.
+fn expand_string_literals(toks: &[Tk]) -> Result<Vec<Tk>, String> {
+    let mut defs: Vec<Tk> = Vec::new();   // prepended fn definitions
+    let mut out: Vec<Tk> = Vec::new();
+    let mut n = 0usize;
+    for t in toks {
+        if let Tk::Str(raw) = t {
+            // strip surrounding quotes; process simple backslash escapes
+            let inner = raw.trim_matches('"');
+            let bytes = unescape_bytes(inner);
+            let fname = alloc::format!("__bslit{}", n); n += 1;
+            // fn __bslitN() -> i64 { let s = bs_str_new(cap); bs_str_push_byte(s,b); ...; return s; }
+            let mut f: Vec<Tk> = Vec::new();
+            fn w(f: &mut Vec<Tk>, x: &str) { f.push(Tk::Word(x.into())); }
+            fn o(f: &mut Vec<Tk>, x: &str) { f.push(Tk::Op(x.into())); }
+            w(&mut f, "fn"); w(&mut f, &fname); o(&mut f, "("); o(&mut f, ")"); o(&mut f, "->"); w(&mut f, "i64"); o(&mut f, "{");
+            w(&mut f, "let"); w(&mut f, "__s"); o(&mut f, "="); w(&mut f, "bs_str_new"); o(&mut f, "("); f.push(Tk::Int((bytes.len() as i64) + 1)); o(&mut f, ")"); o(&mut f, ";");
+            for b in &bytes { w(&mut f, "bs_str_push_byte"); o(&mut f, "("); w(&mut f, "__s"); o(&mut f, ","); f.push(Tk::Int(*b as i64)); o(&mut f, ")"); o(&mut f, ";"); }
+            w(&mut f, "return"); w(&mut f, "__s"); o(&mut f, ";"); o(&mut f, "}");
+            defs.extend(f);
+            // replace the literal token with a call __bslitN()
+            out.push(Tk::Word(fname));
+            out.push(Tk::Op("(".into()));
+            out.push(Tk::Op(")".into()));
+            continue;
+        }
+        out.push(t.clone());
+    }
+    if defs.is_empty() { return Ok(out); }
+    let mut result = defs;
+    result.extend(out);
+    Ok(result)
+}
+
+fn unescape_bytes(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && i + 1 < b.len() {
+            let c = b[i + 1];
+            out.push(match c { b'n' => b'\n', b't' => b'\t', b'r' => b'\r', b'0' => 0, other => other });
+            i += 2;
+        } else { out.push(b[i]); i += 1; }
+    }
+    out
+}
+
 /// Expand Basalt `const NAME = EXPR` and `enum Name { A, B, C }` into Flint constant
 /// functions `fn NAME() -> i64 { return EXPR; }` (and, for enums, `fn A() -> i64 { return k; }`
 /// plus a `Name.CASE` -> `CASE()` rewrite). References to a constant/enum name in
@@ -816,6 +867,7 @@ fn expand_const_enum(toks: &[Tk]) -> Result<Vec<Tk>, String> {
 pub fn to_flint(src: &str) -> Result<String, String> {
     let toks = tokenize(src)?;
     let toks = expand_const_enum(&toks)?;
+    let toks = expand_string_literals(&toks)?;
     let lowered = normalize_semis(clean_semis(lower(&toks)?));
     let mut out = String::new();
     out.push_str(RUNTIME_PRELUDE);

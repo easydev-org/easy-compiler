@@ -505,3 +505,13 @@ Basalt has a managed string type (on the in-binary GC heap): `str(cap)` builds o
 `.eq(other)` (content equality), and `.cmp(other)` (lexicographic −1/0/1). Strings live
 on the same heap as Vec and are traced by the GC. Example `examples/basalt_strings.bas`;
 test `basalt_strings`.
+
+## Basalt string literals
+
+`"literal"` in Basalt now builds a managed string (no manual byte-push loop): a
+pre-pass rewrites each literal into a generated `fn __bslitN() -> i64` that allocates a
+string and pushes its bytes, and the literal site becomes a call to it. So
+`let a = "hello"; a.len()`, `a.append(b)`, `a.eq(c)`, `a.cmp(d)` all work; literals also
+pass as arguments. (`"abc".len()` direct method-on-literal chaining isn't supported — bind
+to a variable first.) Example `examples/basalt_string_literals.bas`; test
+`basalt_string_literals`.
