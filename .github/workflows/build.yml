@@ -1094,6 +1094,14 @@ jobs:
           ./target/debug/easyc --quartz /tmp/q.qtz | grep -qx "live=0"
           echo "OK: Quartz refcounts class instances to deinit (live=0), value structs, weak checks"
 
+      - name: Diamond type classes + laziness
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --bin easyc diamond_typeclasses_laziness -- --exact
+          printf 'class Show a where show : a -> Str\ninstance Show Int where show = 5\nfn main() { print(show true) }\n' > /tmp/ni.dia
+          if ./target/debug/easyc --diamond /tmp/ni.dia 2>/dev/null; then echo "FAIL: missing instance not rejected"; exit 1; fi
+          echo "OK: Diamond resolves type-class instances, rejects missing ones, lazy const"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

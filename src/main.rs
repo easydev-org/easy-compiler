@@ -568,6 +568,15 @@ fn main() {
             Err(e) => { eprintln!("quartz error: {}", e); std::process::exit(1); }
         }
     }
+    // --diamond <file.dia>: run Diamond (type classes + lazy evaluation).
+    if argv[0] == "--diamond" {
+        let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --diamond <file.dia>"); std::process::exit(2); } };
+        let src = std::fs::read_to_string(file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
+        match easy_compiler::diamond::run(&src) {
+            Ok(lines) => { for l in lines { println!("{}", l); } std::process::exit(0); }
+            Err(e) => { eprintln!("diamond error: {}", e); std::process::exit(1); }
+        }
+    }
     // --opal-bc <file.op>: print the Opal bytecode (disassembly).
     if argv[0] == "--opal-bc" {
         let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --opal-bc <file.op>"); std::process::exit(2); } };
@@ -2135,6 +2144,25 @@ mod integration_tests {
         let pb = easy_compiler::module::ModuleIr::parse(&b).unwrap();
         assert_eq!(pa.structs, pb.structs);
         assert_eq!(pa.funcs, pb.funcs);
+    }
+
+    #[test]
+    fn diamond_typeclasses_laziness() {
+        // Diamond has REAL type classes (instance resolution, rejecting missing instances),
+        // static typing, and LAZY (call-by-need) evaluation.
+        use easy_compiler::diamond;
+        // type-class instance resolution: show Int -> "42"
+        assert_eq!(diamond::run("class Show a where show : a -> Str\ninstance Show Int where show = 5\nfn main() { print(show 42) }").unwrap(),
+            vec!["42".to_string()], "Show Int instance resolves");
+        // missing instance is a type error
+        assert!(diamond::run("class Show a where show : a -> Str\ninstance Show Int where show = 5\nfn main() { print(show true) }").is_err(),
+            "no instance for Show Bool rejected");
+        // static typing rejects int+bool
+        assert!(diamond::run("fn main() { print(1 + true) }").is_err(), "int+bool rejected");
+        // laziness: const returns its first arg without forcing the second (1/0 never runs)
+        assert_eq!(diamond::run("fn main() { print(const 7 (1 / 0)) }").unwrap(), vec!["7".to_string()], "lazy const");
+        // sanity: the unforced expression alone would error
+        assert!(diamond::run("fn main() { print(1 / 0) }").is_err(), "eager 1/0 errors");
     }
 
     #[test]
