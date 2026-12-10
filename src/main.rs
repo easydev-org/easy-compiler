@@ -296,6 +296,27 @@ fn main() {
     }
     thread_local! { static HOST_CONNS: std::cell::RefCell<Vec<Option<std::net::TcpStream>>> = std::cell::RefCell::new(Vec::new()); }
 
+    // --run <lang> <file>: compile `<file>` in language `<lang>` (golike/kotlinlike/
+    // dartlike) and run it on the shared runtime (interpreter over Nodule services).
+    if argv[0] == "--run" {
+        let lang = argv.get(1).cloned().unwrap_or_default();
+        let file = match argv.get(2) { Some(f) => f.clone(), None => { eprintln!("usage: easyc --run <golike|kotlinlike|dartlike> <file>"); std::process::exit(2); } };
+        let src = std::fs::read_to_string(&file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
+        let prog = match lang.as_str() {
+            "golike" => easy_compiler::ir::compile_golike_program(&src),
+            "kotlinlike" => easy_compiler::ir::compile_kotlinlike_program(&src),
+            "dartlike" => easy_compiler::ir::compile_dartlike_program(&src),
+            other => { eprintln!("unknown language: {}", other); std::process::exit(2); }
+        };
+        let prog = match prog { Ok(p) => p, Err(e) => { eprintln!("compile error: {}", e); std::process::exit(1); } };
+        let mut it = easy_compiler::ir::Interp::new(10_000_000);
+        let id = it.spawn_program("main", easy_compiler::managed::GcPolicy::MarkSweep, prog);
+        match it.run() {
+            Ok(()) => { for line in it.output(id) { println!("{}", line); } std::process::exit(0); }
+            Err(e) => { eprintln!("runtime error: {:?}", e); std::process::exit(1); }
+        }
+    }
+
     // --geode-demo: the EXTERNAL heavy VM hosting multiple language frontends as a
     // service (connect-once, run-many), distinct from the embedded Nodule.
     if argv[0] == "--geode-demo" {

@@ -1,0 +1,5 @@
+func sq(x) { return x * x }
+func sum(a, b) { return a + b }
+func main() {
+  print(sum(sq(3), sq(4)))   # 9 + 16 = 25
+}

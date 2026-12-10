@@ -494,6 +494,8 @@ mod mini {
 
 pub fn compile_golike(src: &str) -> Result<(u16, Vec<Instr>), String> { mini::compile(src, &mini::Dialect { print_kw: "print" }) }
 pub fn compile_golike_program(src: &str) -> Result<Program, String> { mini::compile_program(src, &mini::Dialect { print_kw: "print" }) }
+pub fn compile_kotlinlike_program(src: &str) -> Result<Program, String> { mini::compile_program(src, &mini::Dialect { print_kw: "println" }) }
+pub fn compile_dartlike_program(src: &str) -> Result<Program, String> { mini::compile_program(src, &mini::Dialect { print_kw: "write" }) }
 pub fn compile_kotlinlike(src: &str) -> Result<(u16, Vec<Instr>), String> { mini::compile(src, &mini::Dialect { print_kw: "println" }) }
 pub fn compile_dartlike(src: &str) -> Result<(u16, Vec<Instr>), String> { mini::compile(src, &mini::Dialect { print_kw: "write" }) }
 
@@ -551,6 +553,15 @@ mod tests {
         let id = it.spawn_program("g", GcPolicy::MarkSweep, prog);
         it.run().unwrap();
         assert_eq!(it.output(id), vec!["120".to_string()]);
+    }
+
+    #[test]
+    fn prints_strings() {
+        let (n, c) = compile_golike("print(\"hello\")").unwrap();
+        let mut it = Interp::new(10_000);
+        let id = it.spawn("g", GcPolicy::MarkSweep, n, c);
+        it.run().unwrap();
+        assert_eq!(it.output(id), vec!["hello".to_string()]);
     }
 
     #[test]

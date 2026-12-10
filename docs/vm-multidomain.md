@@ -295,3 +295,15 @@ Geode hosts a multi-func program `sq(7)+sq(3)` → **58** (`geode::hosts_multifu
 (The JIT still covers the numeric/service subset; whole multi-func programs run on
 the interpreter, with the JIT available for jittable inner code. A function-call JIT
 is a further step.)
+
+## A usable entry point: `easyc --run <lang> <file>`
+
+Compile and run a source file in a registered language on the shared runtime:
+
+```
+easyc --run golike      examples/fact.golike      # recursion -> 720
+easyc --run kotlinlike  examples/math.kotlinlike  # sq(3)+sq(4) -> 25
+```
+
+It compiles functions/loops/calls to the shared IR and runs them on the interpreter
+over Nodule services (heaps/GC/mailbox/emit). Multi-function + recursion supported.
