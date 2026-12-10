@@ -717,6 +717,14 @@ mod integration_tests {
     }
 
     #[test]
+    fn basalt_else_if() {
+        let src = "func main() -> i64 { let x = 2\nlet ok = 0\nif x == 1 { ok = 10 } else if x == 2 { ok = 20 } else { ok = 30 }\nreturn ok }";
+        assert_eq!(run_basalt(src), 20, "else-if selects the middle branch");
+        let src2 = "func main() -> i64 { let x = 9\nlet ok = 0\nif x == 1 { ok = 10 } else if x == 2 { ok = 20 } else { ok = 30 }\nreturn ok }";
+        assert_eq!(run_basalt(src2), 30, "else branch when no condition matches");
+    }
+
+    #[test]
     fn basalt_for_break_continue_nested() {
         // Basalt `for` desugars to while{body;post}; `continue` must still run `post`
         // (else infinite loop), and nested `for` must be lowered recursively.

@@ -333,3 +333,9 @@ expression and inserted via `str(expr)`; the f-string lowers to string concatena
 braces. The lexer is brace-depth-aware, so quotes/brackets inside a hole (e.g.
 `f"{d["k"]}"`) do not terminate the string. Verified: names, arithmetic, escaped braces,
 dict indexing, and hole-free f-strings (`examples/fstrings.op`, test `fstrings`).
+
+## Basalt `else if`
+
+`if c1 { } else if c2 { } else { }` now lowers correctly. The statement-semicolon
+normalizer no longer inserts a `;` between `else` and `if` (which previously produced
+`else;if` and failed to parse), so chained else-if branches work. Test `basalt_else_if`.

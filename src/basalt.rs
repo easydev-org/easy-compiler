@@ -639,13 +639,14 @@ fn normalize_semis(toks: Vec<Tk>) -> Vec<Tk> {
     for (idx, t) in toks.iter().cloned().enumerate() {
         if let Tk::Op(o) = &t {
             if o == "}" {
+                // Terminate the statement right before '}' (always needed in Flint).
                 if let Some(prev) = out.last() { if ends_stmt(prev) { out.push(Tk::Op(";".into())); } }
             }
         }
         if starts_stmt(&t) {
             if let Some(prev) = out.last() {
                 // only add ';' if previous ends a statement AND is not an operator/block
-                if ends_stmt(prev) && !matches!(prev, Tk::Word(w) if w == "let" || w == "return") {
+                if ends_stmt(prev) && !matches!(prev, Tk::Word(w) if w == "let" || w == "return" || w == "else") {
                     let need = match (&t, prev) {
                         (Tk::Word(w2), _) if ["while","return","if","let","for","break","continue","defer"].contains(&w2.as_str()) => true,
                         _ => false,
