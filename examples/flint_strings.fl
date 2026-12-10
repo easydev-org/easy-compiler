@@ -1,0 +1,14 @@
+// Flint-native strings: "literal" over a no-GC [len][bytes] buffer.
+// length/equality/concatenation via str_len / str_eq / str_cat / str_get.
+fn main() -> i64 {
+  let a = "hello";
+  let b = " world";
+  let c = str_cat(a, b);
+  let ok = 0;
+  if str_len(a) == 5 { ok = ok + 1; }
+  if str_len(c) == 11 { ok = ok + 2; }
+  if str_eq(a, "hello") == 1 { ok = ok + 4; }
+  if str_eq(a, b) == 0 { ok = ok + 8; }
+  if str_get(c, 6) == 119 { ok = ok + 16; }   // 'w'
+  return ok;
+}

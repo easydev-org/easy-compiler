@@ -515,3 +515,13 @@ string and pushes its bytes, and the literal site becomes a call to it. So
 pass as arguments. (`"abc".len()` direct method-on-literal chaining isn't supported — bind
 to a variable first.) Example `examples/basalt_string_literals.bas`; test
 `basalt_string_literals`.
+
+## Flint-native strings
+
+Flint (the no-GC tier) now has real string literals: a pre-pass (`flint_str::expand`)
+rewrites each `"literal"` into a generated builder (`fn __fl_lit__N()`) that mmaps a
+`[len:u64][bytes]` buffer, and appends Flint-written runtime helpers:
+`str_len(s)`, `str_eq(a,b)`, `str_cat(a,b)`, `str_get(s,i)`. So Flint programs write
+`let s = "hi"; str_len(s)` directly — length/equality/concatenation are first-class, no
+manual byte pushes, and consistent with the family's `[len][bytes]` string layout.
+Example `examples/flint_strings.fl`; test `flint_native_strings`.

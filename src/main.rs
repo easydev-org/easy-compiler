@@ -931,6 +931,16 @@ mod integration_tests {
     }
 
     #[test]
+    fn flint_native_strings() {
+        // Flint-native string literals + len/eq/cat/get over the [len][bytes] layout.
+        let m = "fn main() -> i64 {\nlet a = \"hello\";\nlet b = \" world\";\nlet c = str_cat(a, b);\nlet ok = 0;\nif str_len(a) == 5 { ok = ok + 1; }\nif str_len(c) == 11 { ok = ok + 2; }\nif str_eq(a, \"hello\") == 1 { ok = ok + 4; }\nif str_eq(a, b) == 0 { ok = ok + 8; }\nif str_get(c, 6) == 119 { ok = ok + 16; }\nreturn ok; }";
+        assert_eq!(run_linux(m, &[]), 31, "len=5/11, eq equal/unequal, get('w')");
+        // empty string and single char
+        let m2 = "fn main() -> i64 {\nlet e = \"\";\nlet x = \"Z\";\nreturn str_len(e) * 10 + str_len(x); }";
+        assert_eq!(run_linux(m2, &[]), 1, "empty len 0, one-char len 1");
+    }
+
+    #[test]
     fn flint_division_by_zero_safe() {
         // The AOT backend (Flint path) must not SIGFPE on div/rem by zero.
         let src = "fn main() -> i64 { let d = 10 / 0; let m = 10 % 0; return d + m; }";

@@ -41,6 +41,7 @@ pub mod stub;
 pub mod manifest;
 pub mod callcheck;
 pub mod mock;
+pub mod flint_str;
 pub mod frontend;
 pub mod mono;
 pub mod boundary;
@@ -66,7 +67,8 @@ pub fn compile_source(source: &str) -> Result<Vec<u8>, String> {
 /// Compile to an ELF for a specific target OS (easyos or Linux). Only the base
 /// address and entry convention differ — the backend/ELF machinery is shared.
 pub fn compile_source_for(source: &str, target: easy_elf::Target) -> Result<Vec<u8>, String> {
-    let mut program = frontend::parse(source)?;
+    let expanded = flint_str::expand(source)?;
+    let mut program = frontend::parse(&expanded)?;
     mono::monomorphize(&mut program)?;
     // static type check, then escape checks, before codegen.
     typecheck::check(&program)?;
@@ -83,7 +85,8 @@ pub fn compile_source_with_modules(
     sources: &[(String, String)],
     target: easy_elf::Target,
 ) -> Result<Vec<u8>, String> {
-    let mut program = frontend::parse(source)?;
+    let expanded = flint_str::expand(source)?;
+    let mut program = frontend::parse(&expanded)?;
     let mut set = module::ModuleSet::default();
     for (name, src) in sources {
         let prog = frontend::parse(src)?;
@@ -104,7 +107,8 @@ pub fn compile_source_with_schema(
     env: &types::TypeEnv,
     target: easy_elf::Target,
 ) -> Result<Vec<u8>, String> {
-    let mut program = frontend::parse(source)?;
+    let expanded = flint_str::expand(source)?;
+    let mut program = frontend::parse(&expanded)?;
     boundary::inject_schema(&mut program, env)?;
     mono::monomorphize(&mut program)?;
     boundary::check_boundary(&program, env)?;
