@@ -21,6 +21,9 @@
 #![no_std]
 extern crate alloc;
 
+pub mod types;
+pub mod schema;
+pub mod interop;
 pub mod frontend;
 pub mod backend;
 

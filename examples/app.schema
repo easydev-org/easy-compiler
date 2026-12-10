@@ -1,0 +1,8 @@
+// Shared schema — define each type ONCE.
+struct User {
+  id: i64,
+  name: str,
+  email: str?,
+  roles: [Role],
+}
+enum Role { Admin, Member, Guest }

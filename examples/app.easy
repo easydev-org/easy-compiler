@@ -1,0 +1,6 @@
+// easy code imports the schema's types (no redefinition) and type-checks.
+let u: User;
+let maybe: User?;
+let everyone: [User];
+let r: Role;
+fn main() -> i64 { 0 }

@@ -51,6 +51,19 @@ jobs:
           r=$(/tmp/h /tmp/arith.elf);  echo "arith => $r";  test "$r" = "7"
           echo "OK: generated ELFs execute correctly"
 
+
+      - name: Multi-language interop demo (schema types imported + type-checked)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --bin easyc
+          ./target/debug/easyc examples/app.easy --check-schema examples/app.schema | tee /tmp/interop.txt
+          grep -q "OK: 4 annotation" /tmp/interop.txt
+          echo "undefined type must be rejected:"
+          echo 'let z: Missing;' > /tmp/bad.easy
+          if ./target/debug/easyc /tmp/bad.easy --check-schema examples/app.schema; then
+            echo "ERROR: undefined type was accepted"; exit 1
+          fi
+          echo "OK: interop type-check works (accepts schema types, rejects unknown)"
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

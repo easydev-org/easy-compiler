@@ -1,0 +1,197 @@
+//! Schema language frontend — the *canonical type definition* surface.
+//!
+//! A small DSL for declaring the shared types once:
+//!
+//! ```text
+//! struct User {
+//!   id: i64,
+//!   name: str,
+//!   email: str?,            // optional (nullable)
+//!   roles: [Role],          // list
+//! }
+//! enum Role { Admin, User }
+//! ```
+//!
+//! Parsing produces a `types::TypeEnv`. Other language frontends (easy, a wire
+//! DSL, ...) import this env instead of redefining types.
+
+use crate::types::{Type, TypeDef, TypeEnv};
+use alloc::boxed::Box;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+#[derive(Clone, PartialEq, Debug)]
+enum Tok {
+    Struct, Enum, Ident(String), Colon, Comma, LBrace, RBrace, LBracket, RBracket, Question,
+    I64, U64, Bool, Str,
+}
+
+fn lex(src: &str) -> Result<Vec<Tok>, String> {
+    let b = src.as_bytes();
+    let mut i = 0;
+    let mut out = Vec::new();
+    while i < b.len() {
+        let c = b[i];
+        match c {
+            b' ' | b'\t' | b'\n' | b'\r' => i += 1,
+            b':' => { out.push(Tok::Colon); i += 1; }
+            b',' => { out.push(Tok::Comma); i += 1; }
+            b'{' => { out.push(Tok::LBrace); i += 1; }
+            b'}' => { out.push(Tok::RBrace); i += 1; }
+            b'[' => { out.push(Tok::LBracket); i += 1; }
+            b']' => { out.push(Tok::RBracket); i += 1; }
+            b'?' => { out.push(Tok::Question); i += 1; }
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
+                let s = i;
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
+                let w = core::str::from_utf8(&b[s..i]).unwrap();
+                match w {
+                    "struct" => out.push(Tok::Struct),
+                    "enum" => out.push(Tok::Enum),
+                    "i64" => out.push(Tok::I64),
+                    "u64" => out.push(Tok::U64),
+                    "bool" => out.push(Tok::Bool),
+                    "str" => out.push(Tok::Str),
+                    _ => out.push(Tok::Ident(w.to_string())),
+                }
+            }
+            b'/' if i + 1 < b.len() && b[i + 1] == b'/' => {
+                while i < b.len() && b[i] != b'\n' { i += 1; }
+            }
+            _ => return Err(alloc::format!("schema: unexpected byte 0x{:02x}", c)),
+        }
+    }
+    Ok(out)
+}
+
+struct P { t: Vec<Tok>, i: usize }
+impl P {
+    fn peek(&self) -> Option<&Tok> { self.t.get(self.i) }
+    fn eat(&mut self, want: &Tok) -> Result<(), String> {
+        if self.peek() == Some(want) { self.i += 1; Ok(()) }
+        else { Err(alloc::format!("schema: expected {:?}, got {:?}", want, self.peek())) }
+    }
+    fn ident(&mut self) -> Result<String, String> {
+        match self.peek().cloned() {
+            Some(Tok::Ident(s)) => { self.i += 1; Ok(s) }
+            other => Err(alloc::format!("schema: expected ident, got {:?}", other)),
+        }
+    }
+}
+
+fn parse_type(p: &mut P) -> Result<Type, String> {
+    let base = match p.peek().cloned() {
+        Some(Tok::I64) => { p.i += 1; Type::I64 }
+        Some(Tok::U64) => { p.i += 1; Type::U64 }
+        Some(Tok::Bool) => { p.i += 1; Type::Bool }
+        Some(Tok::Str) => { p.i += 1; Type::Str }
+        Some(Tok::LBracket) => {
+            p.i += 1;
+            let inner = parse_type(p)?;
+            p.eat(&Tok::RBracket)?;
+            Type::List(Box::new(inner))
+        }
+        Some(Tok::Ident(n)) => { p.i += 1; Type::Named(n) }
+        other => return Err(alloc::format!("schema: expected type, got {:?}", other)),
+    };
+    // trailing '?' = optional
+    if let Some(Tok::Question) = p.peek() {
+        p.i += 1;
+        Ok(Type::Optional(Box::new(base)))
+    } else {
+        Ok(base)
+    }
+}
+
+/// Parse a schema source into declarations (applied onto `env`).
+pub fn parse_into(src: &str, env: &mut TypeEnv) -> Result<(), String> {
+    let toks = lex(src)?;
+    let mut p = P { t: toks, i: 0 };
+    while p.peek().is_some() {
+        match p.peek().cloned() {
+            Some(Tok::Struct) => {
+                p.i += 1;
+                let name = p.ident()?;
+                p.eat(&Tok::LBrace)?;
+                let mut fields = Vec::new();
+                while p.peek() != Some(&Tok::RBrace) {
+                    let f = p.ident()?;
+                    p.eat(&Tok::Colon)?;
+                    let ty = parse_type(&mut p)?;
+                    fields.push((f, ty));
+                    if let Some(Tok::Comma) = p.peek() { p.i += 1; }
+                }
+                p.eat(&Tok::RBrace)?;
+                env.define(&name, TypeDef::Struct { fields })
+                    .map_err(|e| alloc::format!("schema: {:?}", e))?;
+            }
+            Some(Tok::Enum) => {
+                p.i += 1;
+                let name = p.ident()?;
+                p.eat(&Tok::LBrace)?;
+                let mut variants = Vec::new();
+                while p.peek() != Some(&Tok::RBrace) {
+                    variants.push(p.ident()?);
+                    if let Some(Tok::Comma) = p.peek() { p.i += 1; }
+                }
+                p.eat(&Tok::RBrace)?;
+                env.define(&name, TypeDef::Enum { variants })
+                    .map_err(|e| alloc::format!("schema: {:?}", e))?;
+            }
+            other => return Err(alloc::format!("schema: expected struct/enum, got {:?}", other)),
+        }
+    }
+    Ok(())
+}
+
+/// Parse a standalone schema into a fresh env, then validate all references.
+pub fn parse(src: &str) -> Result<TypeEnv, String> {
+    let mut env = TypeEnv::new();
+    parse_into(src, &mut env)?;
+    env.validate().map_err(|e| alloc::format!("schema: {:?}", e))?;
+    Ok(env)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn parse_struct_and_enum() {
+        let env = parse("struct User { id: i64, name: str } enum Role { Admin, User }").unwrap();
+        assert!(env.get("User").is_some());
+        assert!(env.get("Role").is_some());
+        assert_eq!(env.names().count(), 2);
+    }
+
+    #[test]
+    fn parse_optional_and_list() {
+        let env = parse("struct U { email: str?, tags: [str] }").unwrap();
+        match env.get("U").unwrap() {
+            TypeDef::Struct { fields } => {
+                assert!(matches!(fields[0].1, Type::Optional(_)));
+                assert!(matches!(fields[1].1, Type::List(_)));
+            }
+            _ => panic!("expected struct"),
+        }
+    }
+
+    #[test]
+    fn cross_reference_validates() {
+        // Role used before defined in the same source.
+        let env = parse("struct User { role: Role } enum Role { A }").unwrap();
+        assert!(env.get("Role").is_some());
+    }
+
+    #[test]
+    fn missing_ref_rejected() {
+        assert!(parse("struct U { x: Missing }").is_err());
+    }
+
+    #[test]
+    fn comments_ignored() {
+        let env = parse("// a comment\nstruct U { a: i64 } // trailing").unwrap();
+        assert!(env.get("U").is_some());
+    }
+}

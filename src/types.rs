@@ -1,0 +1,177 @@
+//! Shared Type IR — the single source of truth for types across languages.
+//!
+//! Multi-language interop rests on ONE canonical type representation that every
+//! frontend (easy, a DB-schema DSL, a wire-proto DSL, ...) lowers to and checks
+//! against. Types are declared once (in a schema) and *imported*; surfaces never
+//! redefine them.
+//!
+//! This is the minimal viable core: primitives, nominal structs/enums, plus the
+//! two composite constructors every boundary needs — `optional` (nullable) and
+//! `list`. It is intentionally small but *shared*: the point of the prototype is
+//! that a schema-defined type is visible to, and type-checked in, another
+//! language's frontend.
+
+use alloc::collections::BTreeMap;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+/// A type expression.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Type {
+    I64,
+    U64,
+    Bool,
+    Str,
+    /// Reference to a nominal type defined in a schema (struct/enum).
+    Named(String),
+    /// `T?` — nullable; the universal bridge for SQL NULL / proto optional.
+    Optional(alloc::boxed::Box<Type>),
+    /// `[T]` — a sequence; bridges repeated/array columns and lists.
+    List(alloc::boxed::Box<Type>),
+}
+
+/// A named type definition in a schema.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TypeDef {
+    Struct { fields: Vec<(String, Type)> },
+    Enum { variants: Vec<String> },
+}
+
+/// The set of types available to a unit of compilation (one or more schemas).
+#[derive(Clone, Debug, Default)]
+pub struct TypeEnv {
+    defs: BTreeMap<String, TypeDef>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum TypeError {
+    Duplicate(String),
+    Unknown(String),
+    EmptyEnum(String),
+    EmptyStruct(String),
+    DuplicateField(String, String),
+}
+
+impl TypeEnv {
+    pub fn new() -> Self {
+        TypeEnv { defs: BTreeMap::new() }
+    }
+
+    /// Register a definition, rejecting duplicates.
+    pub fn define(&mut self, name: &str, def: TypeDef) -> Result<(), TypeError> {
+        if self.defs.contains_key(name) {
+            return Err(TypeError::Duplicate(name.to_string()));
+        }
+        match &def {
+            TypeDef::Enum { variants } if variants.is_empty() => {
+                return Err(TypeError::EmptyEnum(name.to_string()))
+            }
+            TypeDef::Struct { fields } if fields.is_empty() => {
+                return Err(TypeError::EmptyStruct(name.to_string()))
+            }
+            TypeDef::Struct { fields } => {
+                let mut seen = alloc::collections::BTreeSet::new();
+                for (f, _) in fields {
+                    if !seen.insert(f.clone()) {
+                        return Err(TypeError::DuplicateField(name.to_string(), f.clone()));
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.defs.insert(name.to_string(), def);
+        Ok(())
+    }
+
+    pub fn get(&self, name: &str) -> Option<&TypeDef> {
+        self.defs.get(name)
+    }
+
+    pub fn names(&self) -> impl Iterator<Item = &String> {
+        self.defs.keys()
+    }
+
+    /// Verify every type reference inside this env resolves to a defined name.
+    /// (Allows forward references within one schema set.)
+    pub fn validate(&self) -> Result<(), TypeError> {
+        for def in self.defs.values() {
+            match def {
+                TypeDef::Struct { fields } => {
+                    for (_, t) in fields {
+                        self.check_type(t)?;
+                    }
+                }
+                TypeDef::Enum { .. } => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Check a single type expression: named types must be defined; recurse into
+    /// optional/list.
+    pub fn check_type(&self, t: &Type) -> Result<(), TypeError> {
+        match t {
+            Type::I64 | Type::U64 | Type::Bool | Type::Str => Ok(()),
+            Type::Named(n) => {
+                if self.defs.contains_key(n) {
+                    Ok(())
+                } else {
+                    Err(TypeError::Unknown(n.clone()))
+                }
+            }
+            Type::Optional(inner) | Type::List(inner) => self.check_type(inner),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn define_and_lookup() {
+        let mut env = TypeEnv::new();
+        env.define("Id", TypeDef::Struct { fields: vec![("v".to_string(), Type::I64)] }).unwrap();
+        assert!(matches!(env.get("Id"), Some(TypeDef::Struct { .. })));
+    }
+
+    #[test]
+    fn duplicate_rejected() {
+        let mut env = TypeEnv::new();
+        env.define("T", TypeDef::Enum { variants: vec!["A".into()] }).unwrap();
+        assert_eq!(
+            env.define("T", TypeDef::Enum { variants: vec!["B".into()] }),
+            Err(TypeError::Duplicate("T".into()))
+        );
+    }
+
+    #[test]
+    fn forward_reference_and_validate() {
+        let mut env = TypeEnv::new();
+        // User references Role before Role is defined — allowed, validated later.
+        env.define("User", TypeDef::Struct {
+            fields: vec![
+                ("id".to_string(), Type::I64),
+                ("role".to_string(), Type::Named("Role".to_string())),
+            ],
+        }).unwrap();
+        // missing Role -> validate fails
+        assert_eq!(env.validate(), Err(TypeError::Unknown("Role".to_string())));
+        env.define("Role", TypeDef::Enum { variants: vec!["Admin".into(), "User".into()] }).unwrap();
+        assert_eq!(env.validate(), Ok(()));
+    }
+
+    #[test]
+    fn nullable_and_list_checked() {
+        let mut env = TypeEnv::new();
+        env.define("M", TypeDef::Struct {
+            fields: vec![
+                ("n".to_string(), Type::Optional(alloc::boxed::Box::new(Type::Named("Gone".into())))),
+                ("xs".to_string(), Type::List(alloc::boxed::Box::new(Type::I64))),
+            ],
+        }).unwrap();
+        // optional's inner named type is missing
+        assert_eq!(env.validate(), Err(TypeError::Unknown("Gone".to_string())));
+    }
+}
