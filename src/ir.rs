@@ -722,9 +722,23 @@ func repeat_str(s, n) { let acc = ""
   return acc }
 "#;
 
+/// Wrap a bare statement body (a "script" with no `func`/`fn` declarations) into a
+/// `func main { ... }` so script-style sources get the stdlib entry point. Sources
+/// that already declare functions are returned unchanged.
+fn ensure_main(src: &str) -> alloc::string::String {
+    let has_fn = src.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .any(|w| w == "func" || w == "fn");
+    if has_fn { return alloc::string::String::from(src); }
+    let mut out = alloc::string::String::from("func main() {\n");
+    out.push_str(src);
+    out.push_str("\n}\n");
+    out
+}
+
 pub fn compile_golike_with_std(src: &str) -> Result<Program, String> {
+    let src = ensure_main(src);
     let mut full = alloc::string::String::from(CORE_STDLIB);
-    full.push_str(src);
+    full.push_str(&src);
     mini::compile_program(&full, &mini::Dialect { print_kw: "print" })
 }
 
@@ -735,13 +749,15 @@ pub fn compile_dartlike_program(src: &str) -> Result<Program, String> { mini::co
 /// Like the above, but prepend the shared core stdlib (abs/min/max/gcd/pow/fib/clamp,
 /// array/string/vec helpers) so every dialect has the same standard library.
 pub fn compile_kotlinlike_with_std(src: &str) -> Result<Program, String> {
+    let src = ensure_main(src);
     let mut full = alloc::string::String::from(CORE_STDLIB);
-    full.push_str(src);
+    full.push_str(&src);
     mini::compile_program(&full, &mini::Dialect { print_kw: "println" })
 }
 pub fn compile_dartlike_with_std(src: &str) -> Result<Program, String> {
+    let src = ensure_main(src);
     let mut full = alloc::string::String::from(CORE_STDLIB);
-    full.push_str(src);
+    full.push_str(&src);
     mini::compile_program(&full, &mini::Dialect { print_kw: "write" })
 }
 pub fn compile_kotlinlike(src: &str) -> Result<(u16, Vec<Instr>), String> { mini::compile(src, &mini::Dialect { print_kw: "println" }) }

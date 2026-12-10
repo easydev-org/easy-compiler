@@ -669,3 +669,15 @@ Three more reductions of duplication and gaps:
    (`bmap_new/put/get/has/len/free`) over the shared Flint map core, so a Basalt program
    does `basalt_containers.bmap_put(m, k, v)` while the algorithm stays written-once in
    Flint (`examples/basalt_hashmap.bas`). Demonstrates the per-language thin-wrap layer.
+
+## Geode frontends carry the shared stdlib (multi-function)
+
+Geode's `Frontend` was `fn(&str) -> (nlocals, Instr)` — single-function, so hosted
+languages silently had no `abs/min/max/gcd/pow/fib/...`. It's now
+`fn(&str) -> Program`, and `default_geode` registers the `*_with_std` variants
+(golike/kotlinlike/dartlike). `submit` uses `spawn_program` + whole-program JIT, so a
+hosted program has the full core stdlib and is native when reachable funcs are
+jittable. `ensure_main` wraps bare script bodies (source with no `func`) into
+`func main { ... }` so script-style submissions (`print(1+2)`) get the stdlib entry
+too. Verified: `--geode-all` → golike 42, kotlinlike 21, dartlike 5, opal 13, all on
+one runtime; `--geode-demo` (cross-language send/recv) unchanged.

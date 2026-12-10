@@ -20,14 +20,16 @@
 //! JIT code cache, and service lifecycle. Those hang off this same registry/run core.
 
 use crate::managed::GcPolicy;
-use crate::ir::{compile_dartlike, compile_golike, compile_kotlinlike, Instr, Interp};
+use crate::ir::{compile_dartlike_with_std, compile_golike_with_std, compile_kotlinlike_with_std, Program, Interp};
+#[allow(unused_imports)]
+use crate::ir::Instr;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 /// A language frontend registered with the VM: source -> (nlocals, IR).
-pub type Frontend = fn(&str) -> Result<(u16, Vec<Instr>), String>;
+pub type Frontend = fn(&str) -> Result<Program, String>;
 
 /// Geode's execution mode. JIT = development (interpret + jit); AOT = release
 /// (compile to native now). Same codegen underlies both.
@@ -79,14 +81,13 @@ impl Geode {
     pub fn submit(&mut self, lang: &str, name: &str, source: &str) -> Result<usize, String> {
         let fe = *self.frontends.get(lang).ok_or_else(|| format!("unknown language `{}`", lang))?;
         let policy = *self.policies.get(lang).unwrap_or(&GcPolicy::MarkSweep);
-        let (nlocals, ir) = fe(source)?;
-        let native = crate::jit::is_jittable(&ir);
+        let prog = fe(source)?;
+        // whole-program JIT when the reachable funcs are jittable
+        let native = crate::jit::is_jittable_program(&prog);
         let native_bytes = if native {
-            // both modes run the SAME codegen: JIT calls it now, AOT would emit it at
-            // build time. We produce it to report size + validate codegen works.
-            crate::jit::compile(&ir).map(|b| b.len()).unwrap_or(0)
+            crate::jit::compile_program(&prog).map(|b| b.len()).unwrap_or(0)
         } else { 0 };
-        let id = self.vm.spawn(name, policy, nlocals, ir);
+        let id = self.vm.spawn_program(name, policy, prog);
         self.jobs.push(Job { language: lang.to_string(), name: name.to_string(), native, native_bytes });
         Ok(id)
     }
@@ -135,9 +136,9 @@ impl Geode {
 /// policy — demonstrating "one VM, many languages, per-language policy".
 pub fn default_geode(max_steps: u64) -> Geode {
     let mut g = Geode::new(max_steps);
-    g.register("golike", compile_golike, GcPolicy::MarkSweep);
-    g.register("kotlinlike", compile_kotlinlike, GcPolicy::RefcountCycle);
-    g.register("dartlike", compile_dartlike, GcPolicy::Generational);
+    g.register("golike", compile_golike_with_std, GcPolicy::MarkSweep);
+    g.register("kotlinlike", compile_kotlinlike_with_std, GcPolicy::RefcountCycle);
+    g.register("dartlike", compile_dartlike_with_std, GcPolicy::Generational);
     g
 }
 
@@ -175,13 +176,14 @@ mod tests {
 
     #[test]
     fn jit_tier_reported() {
-        // The JIT tier is the numeric IR subset (no Print/IO). Geode reports whether a
-        // submitted program could go native. `print(...)` emits a Print instr, so a
-        // plain printed program is NOT jittable; a pure-numeric IR is.
+        // Geode reports whether a submitted program can go native (whole-program JIT).
+        // A printed program is native now — Print is a runtime service call — so it IS
+        // jittable; the job records native=true and a nonzero native size.
         let mut g = default_geode(1000);
         g.submit("golike", "printed", "print(1 + 2)").unwrap();
-        assert_eq!(g.jobs[0].native, false, "Print disqualifies native JIT in v0");
-        // hand a pure numeric IR straight to the jittable check
+        assert!(g.jobs[0].native, "printed program is whole-jittable via the service path");
+        assert!(g.jobs[0].native_bytes > 0);
+        // a pure numeric IR is also jittable by the single-func service JIT
         let numeric = alloc::vec![Instr::PushInt(2), Instr::PushInt(3), Instr::Mul, Instr::Halt];
         assert!(crate::jit::is_jittable(&numeric));
     }
