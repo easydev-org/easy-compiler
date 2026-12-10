@@ -550,6 +550,15 @@ fn main() {
             Err(e) => { eprintln!("jade error: {}", e); std::process::exit(1); }
         }
     }
+    // --graphite <file.gra>: run Graphite with its real ownership/borrow checker.
+    if argv[0] == "--graphite" {
+        let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --graphite <file.gra>"); std::process::exit(2); } };
+        let src = std::fs::read_to_string(file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
+        match easy_compiler::graphite::run(&src) {
+            Ok(lines) => { for l in lines { println!("{}", l); } std::process::exit(0); }
+            Err(e) => { eprintln!("graphite error: {}", e); std::process::exit(1); }
+        }
+    }
     // --opal-bc <file.op>: print the Opal bytecode (disassembly).
     if argv[0] == "--opal-bc" {
         let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --opal-bc <file.op>"); std::process::exit(2); } };
@@ -2117,6 +2126,31 @@ mod integration_tests {
         let pb = easy_compiler::module::ModuleIr::parse(&b).unwrap();
         assert_eq!(pa.structs, pb.structs);
         assert_eq!(pa.funcs, pb.funcs);
+    }
+
+    #[test]
+    fn graphite_ownership_semantics() {
+        // Graphite has a REAL ownership/borrow checker: memory-unsafe programs are
+        // rejected before execution.
+        use easy_compiler::graphite;
+        // valid move runs
+        assert_eq!(graphite::run("fn main() { let a: str = \"hi\"; let b: str = a; print(b); }").unwrap(), vec!["hi".to_string()]);
+        // use after move rejected
+        assert!(graphite::run("fn main() { let a: str = \"hi\"; let b: str = a; print(a); }").is_err(), "use-after-move");
+        // double move rejected
+        assert!(graphite::run("fn main() { let a: str = \"hi\"; let b: str = a; let c: str = a; print(b); }").is_err(), "double-move");
+        // use after drop rejected
+        assert!(graphite::run("fn main() { let a: str = \"hi\"; drop(a); print(a); }").is_err(), "use-after-drop");
+        // moving a borrowed value rejected
+        assert!(graphite::run("fn main() { let a: str = \"hi\"; let r: &str = &a; let b: str = a; print(b); }").is_err(), "move-while-borrowed");
+        // shared borrows coexist
+        assert_eq!(graphite::run("fn main() { let a: str = \"hi\"; let r: &str = &a; let r2: &str = &a; print(*r); }").unwrap(), vec!["hi".to_string()]);
+        // conflicting mutable + shared borrow rejected
+        assert!(graphite::run("fn main() { let mut a: str = \"hi\"; let r: &str = &a; let m: &mut str = &mut a; print(*r); }").is_err(), "mut-conflict");
+        // Copy types are never moved
+        assert_eq!(graphite::run("fn main() { let a: i64 = 40; let b: i64 = a; print(a + b); }").unwrap(), vec!["80".to_string()]);
+        // dropping a borrowed value rejected
+        assert!(graphite::run("fn main() { let a: str = \"hi\"; let r: &str = &a; drop(a); print(*r); }").is_err(), "drop-while-borrowed");
     }
 
     #[test]

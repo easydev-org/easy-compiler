@@ -1078,6 +1078,14 @@ jobs:
           if ./target/debug/easyc --jade /tmp/bad.jad 2>/dev/null; then echo "FAIL: type error not rejected"; exit 1; fi
           echo "OK: Jade rejects ill-typed programs and propagates Result via ?"
 
+      - name: Graphite real ownership/borrow checker
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --bin easyc graphite_ownership_semantics -- --exact
+          printf 'fn main() { let a: str = \"hi\"; let b: str = a; print(a); }\n' > /tmp/bad.gra
+          if ./target/debug/easyc --graphite /tmp/bad.gra 2>/dev/null; then echo "FAIL: use-after-move not rejected"; exit 1; fi
+          echo "OK: Graphite rejects use-after-move / borrow conflicts, runs valid moves"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
