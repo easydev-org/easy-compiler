@@ -13,6 +13,40 @@ fn main() {
         eprintln!("usage: easyc <input.easy> [-o out.elf | --check-schema <schema>]");
         std::process::exit(2);
     }
+    // --manifest <schema>: emit the language-neutral interface manifest (WIT-style).
+    if argv[0] == "--manifest" {
+        let sp = match argv.get(1) { Some(a) => a, None => { eprintln!("usage: easyc --manifest <schema>"); std::process::exit(2); } };
+        let src = std::fs::read_to_string(sp).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1) });
+        let env = easy_compiler::schema::parse(&src).unwrap_or_else(|e| { eprintln!("schema: {}", e); std::process::exit(1) });
+        print!("{}", easy_compiler::manifest::full_manifest(&env));
+        return;
+    }
+
+    // --check-calls <schema> <iface>: type-check `recv.method(args)` calls.
+    if argv[0] == "--check-calls" {
+        let (sp, iname, file) = match (argv.get(1), argv.get(2), argv.get(3)) {
+            (Some(a), Some(b), Some(c)) => (a, b, c),
+            _ => { eprintln!("usage: easyc --check-calls <schema> <iface> <file.easy>"); std::process::exit(2); }
+        };
+        let schema_src = std::fs::read_to_string(sp).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1) });
+        let env = easy_compiler::schema::parse(&schema_src).unwrap_or_else(|e| { eprintln!("schema: {}", e); std::process::exit(1) });
+        let prog = std::fs::read_to_string(file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1) });
+        // derive bindings from `let <name>: <Iface>` let-annotations matching iface
+        let binds: Vec<(String, String)> = easy_compiler::interop::scan_lets(&prog)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|l| match l.ty { easy_compiler::types::Type::Named(n) if &n == iname => Some((l.name, n)), _ => None })
+            .collect();
+        match easy_compiler::callcheck::check_calls(&env, &binds, &prog) {
+            Ok(calls) => {
+                println!("OK: {} call(s) type-checked against interface {}", calls.len(), iname);
+                for c in &calls { println!("  {}.{}({} arg(s))", c.recv, c.method, c.args.len()); }
+            }
+            Err(e) => { eprintln!("call type error: {:?}", e); std::process::exit(1); }
+        }
+        return;
+    }
+
     // --gen-stubs <schema> <interface>: print the generated stub surface.
     if argv[0] == "--gen-stubs" {
         let (sp, iname) = match (argv.get(1), argv.get(2)) {

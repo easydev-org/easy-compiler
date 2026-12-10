@@ -1,0 +1,5 @@
+// easy code calling another language's server via its interface — type-checked.
+let store: KvStore;
+store.put("name", "ann");
+let who: str? = store.get("name");
+store.clear();

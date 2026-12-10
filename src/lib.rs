@@ -26,6 +26,8 @@ pub mod schema;
 pub mod interop;
 pub mod marshal;
 pub mod stub;
+pub mod manifest;
+pub mod callcheck;
 pub mod frontend;
 pub mod backend;
 
