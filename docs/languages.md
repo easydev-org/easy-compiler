@@ -475,3 +475,10 @@ The RHS is fully evaluated into a temp list first, then targets are assigned by 
 swaps see the original values. Existing names are reused (not redeclared); new ones are
 declared. Consistent with `for k, v in ...` destructuring. Example
 `examples/unpacking.op`; test `multiple_assignment`.
+
+## Opal sets
+
+`set()` / `set(iterable)` build a set (a **deduplicated** heap list; membership uses value
+equality). Operations: `.add(x)` (in place, ignores duplicates), `.contains(x)`,
+`.union(other)`, `.intersection(other)`, `.difference(other)`; `len(set)` and iteration
+work like lists. Example `examples/sets.op`; test `sets`.

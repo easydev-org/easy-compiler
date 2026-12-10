@@ -1,0 +1,12 @@
+# Opal sets: deduced list-backed sets with set algebra
+let s = set([1, 2, 2, 3, 3, 3])
+print(len(s))
+print(s.contains(2))
+s.add(10)
+print(len(s))
+let a = set([1, 2, 3])
+let b = set([3, 4, 5])
+print(len(a.union(b)))
+print(len(a.intersection(b)))
+print(len(a.difference(b)))
+for x in set([2, 2, 8]) { print(x) }

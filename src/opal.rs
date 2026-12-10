@@ -256,7 +256,7 @@ pub enum Instr {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OpalBuiltin { Len, Str, Int, NetConnect, NetSend, NetRecvLine, NetClose, NetTryRecv, IsOk, IsErr, Unwrap, UnwrapErr, SendTo, RecvFrom, ListAppend, ListPop, DictKeys, DictValues, Contains, Upper, Lower, Strip, Find, StartsWith, EndsWith, Split, Replace, DictItems, Range, Sum, Min, Max, Abs, Sorted, Enumerate, Zip, Expect, Copy, TypeOf, Join, DictPop, DictUpdate, SetDefault, Any, All }
+pub enum OpalBuiltin { Len, Str, Int, NetConnect, NetSend, NetRecvLine, NetClose, NetTryRecv, IsOk, IsErr, Unwrap, UnwrapErr, SendTo, RecvFrom, ListAppend, ListPop, DictKeys, DictValues, Contains, Upper, Lower, Strip, Find, StartsWith, EndsWith, Split, Replace, DictItems, Range, Sum, Min, Max, Abs, Sorted, Enumerate, Zip, Expect, Copy, TypeOf, Join, DictPop, DictUpdate, SetDefault, Any, All, SetNew, SetAdd, SetUnion, SetIntersection, SetDifference }
 
 /// Host services an embedding provides (the interpreted language's "stdlib host").
 pub trait Host {
@@ -949,6 +949,10 @@ fn unary(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
             "replace" => { expr(p, c)?; p.eat(&Tok::Comma)?; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call3(OpalBuiltin::Replace)); }
             "copy"   => { p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::Copy)); }
             "join"   => { expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call2(OpalBuiltin::Join)); }
+            "add"    => { expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call2(OpalBuiltin::SetAdd)); }
+            "union"  => { expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call2(OpalBuiltin::SetUnion)); }
+            "intersection" => { expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call2(OpalBuiltin::SetIntersection)); }
+            "difference" => { expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call2(OpalBuiltin::SetDifference)); }
             "format" => {
                 // receiver (fmt str) is already on the stack; collect args into a list.
                 let mut n = 0;
@@ -1274,6 +1278,12 @@ fn atom(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
             // builtin 1-arg
             if p.peek() == Some(&Tok::LParen) {
                 // range(a[,b]) -> list [a..b)  (used directly and in comprehensions)
+                if name == "set" {
+                    p.eat(&Tok::LParen)?;
+                    if matches!(p.peek(), Some(Tok::RParen)) { p.i += 1; c.emit(Instr::List(0)); }
+                    else { expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::SetNew)); }
+                    return Ok(());
+                }
                 if name == "range" {
                     p.eat(&Tok::LParen)?;
                     expr(p, c)?;
@@ -1531,6 +1541,34 @@ impl<'h, 'n> Vm<'h, 'n> {
                     OpalBuiltin::Range => { let start = match a1 { Val::Int(v) => v, _ => 0 }; let end = match a2 { Val::Int(v) => v, _ => 0 }; let mut items = Vec::new(); let mut i = start; while i < end { items.push(Val::Int(i)); i += 1; } self.mk_list(items) }
                     OpalBuiltin::Min => { if a2.as_int_compat() < a1.as_int_compat() { a2 } else { a1 } }
                     OpalBuiltin::Max => { if a2.as_int_compat() > a1.as_int_compat() { a2 } else { a1 } }
+                    OpalBuiltin::SetAdd => {
+                        // in-place add to a set(list); returns the (same) set handle
+                        let heap = &self.nod.domains[self.dom].heap;
+                        let mut items = match &a1 { Val::List(h) => opal_list(heap, *h), _ => Vec::new() };
+                        if !items.iter().any(|x| x.eq(&a2, heap)) { items.push(a2); if let Val::List(h) = &a1 { opal_list_set(&mut self.nod, self.dom, *h, &items); } }
+                        a1
+                    }
+                    OpalBuiltin::SetUnion => {
+                        let heap = &self.nod.domains[self.dom].heap;
+                        let mut out = match &a1 { Val::List(h) => opal_list(heap, *h), _ => Vec::new() };
+                        let rhs = match &a2 { Val::List(h) => opal_list(heap, *h), _ => Vec::new() };
+                        for v in rhs { if !out.iter().any(|x| x.eq(&v, heap)) { out.push(v); } }
+                        self.mk_list(out)
+                    }
+                    OpalBuiltin::SetIntersection => {
+                        let heap = &self.nod.domains[self.dom].heap;
+                        let lhs = match &a1 { Val::List(h) => opal_list(heap, *h), _ => Vec::new() };
+                        let rhs = match &a2 { Val::List(h) => opal_list(heap, *h), _ => Vec::new() };
+                        let out: Vec<Val> = lhs.into_iter().filter(|x| rhs.iter().any(|y| y.eq(x, heap))).collect();
+                        self.mk_list(out)
+                    }
+                    OpalBuiltin::SetDifference => {
+                        let heap = &self.nod.domains[self.dom].heap;
+                        let lhs = match &a1 { Val::List(h) => opal_list(heap, *h), _ => Vec::new() };
+                        let rhs = match &a2 { Val::List(h) => opal_list(heap, *h), _ => Vec::new() };
+                        let out: Vec<Val> = lhs.into_iter().filter(|x| !rhs.iter().any(|y| y.eq(x, heap))).collect();
+                        self.mk_list(out)
+                    }
                     OpalBuiltin::Zip => {
                         let heap = &self.nod.domains[self.dom].heap;
                         let xs = match &a1 { Val::List(h) => opal_list(heap, *h), _ => Vec::new() };
@@ -1667,6 +1705,13 @@ impl<'h, 'n> Vm<'h, 'n> {
                 for v in &items { tot = tot.wrapping_add(match v { Val::Int(i) => *i, Val::Bool(b) => *b as i64, _ => 0 }); }
                 Val::Int(tot)
             },
+            OpalBuiltin::SetNew => {
+                let heap = &self.nod.domains[self.dom].heap;
+                let items = match &a { Val::List(hd) => opal_list(heap, *hd), _ => Vec::new() };
+                let mut out: Vec<Val> = Vec::new();
+                for v in items { if !out.iter().any(|x| x.eq(&v, heap)) { out.push(v); } }
+                self.mk_list(out)
+            }
             OpalBuiltin::Any => {
                 let heap = &self.nod.domains[self.dom].heap;
                 let items = match &a { Val::List(hd) => opal_list(heap, *hd), _ => Vec::new() };
@@ -1778,7 +1823,7 @@ impl<'h, 'n> Vm<'h, 'n> {
                 } else { self.mk_list(Vec::new()) }
             }
             OpalBuiltin::Contains | OpalBuiltin::ListAppend | OpalBuiltin::DictKeys | OpalBuiltin::DictValues | OpalBuiltin::ListPop
-            | OpalBuiltin::Find | OpalBuiltin::StartsWith | OpalBuiltin::EndsWith | OpalBuiltin::Split | OpalBuiltin::Replace | OpalBuiltin::DictItems | OpalBuiltin::Range | OpalBuiltin::Zip | OpalBuiltin::Expect | OpalBuiltin::Join | OpalBuiltin::DictPop | OpalBuiltin::DictUpdate | OpalBuiltin::SetDefault => unreachable!(),
+            | OpalBuiltin::Find | OpalBuiltin::StartsWith | OpalBuiltin::EndsWith | OpalBuiltin::Split | OpalBuiltin::Replace | OpalBuiltin::DictItems | OpalBuiltin::Range | OpalBuiltin::Zip | OpalBuiltin::Expect | OpalBuiltin::Join | OpalBuiltin::DictPop | OpalBuiltin::DictUpdate | OpalBuiltin::SetDefault | OpalBuiltin::SetAdd | OpalBuiltin::SetUnion | OpalBuiltin::SetIntersection | OpalBuiltin::SetDifference => unreachable!(),
         })
     }
 
@@ -2328,6 +2373,18 @@ mod tests {
         assert_eq!(out("print(7 and 9)"), vec!["9"]);
         assert_eq!(out("print(5 or 99)"), vec!["5"]);
         assert_eq!(out("print(0 and 99)"), vec!["0"]);
+    }
+
+    #[test] fn sets() {
+        // dedup + membership
+        assert_eq!(out("let s = set([1,2,2,3,3,3])\nprint(len(s))\nprint(s.contains(2))\nprint(s.contains(9))"), vec!["3","True","False"]);
+        // in-place add, duplicate ignored
+        assert_eq!(out("let s = set([1])\ns.add(2)\ns.add(2)\nprint(len(s))"), vec!["2"]);
+        // set algebra
+        assert_eq!(out("let a = set([1,2,3])\nlet b = set([3,4,5])\nprint(len(a.union(b)))\nprint(len(a.intersection(b)))\nprint(len(a.difference(b)))"), vec!["5","1","2"]);
+        // empty set + iteration
+        assert_eq!(out("let e = set()\ne.add(7)\nprint(len(e))"), vec!["1"]);
+        assert_eq!(out("for x in set([2,2,8]) { print(x) }"), vec!["2","8"]);
     }
 
     #[test] fn multiple_assignment() {
