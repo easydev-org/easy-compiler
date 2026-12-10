@@ -412,6 +412,10 @@ struct Compiler {
     fns: BTreeMap<String, u16>,
     /// user-defined class names (construction `Name()` -> empty instance)
     classes: alloc::collections::BTreeSet<String>,
+    /// variable name -> class name (set when `let x = Class()`), for method dispatch
+    var_class: BTreeMap<String, String>,
+    /// name of the most recently parsed simple variable atom (for `x.m(...)` dispatch)
+    last_atom_var: Option<String>,
     /// loop context: (break jmps, continue jmps, continue target pc)
     loops: Vec<(Vec<usize>, Vec<usize>, u32)>,
 }
@@ -449,7 +453,7 @@ impl Parser {
 fn compile_module(src: &str) -> Result<(Vec<FnProto>, Vec<Instr>, u16), OpalError> {
     let toks = lex(src)?;
     let mut p = Parser { t: toks, i: 0 };
-    let mut c = Compiler { code: Vec::new(), scopes: alloc::vec![BTreeMap::new()], next_slot: 0, protos: Vec::new(), fns: BTreeMap::new(), loops: Vec::new(), classes: alloc::collections::BTreeSet::new() };
+    let mut c = Compiler { code: Vec::new(), scopes: alloc::vec![BTreeMap::new()], next_slot: 0, protos: Vec::new(), fns: BTreeMap::new(), loops: Vec::new(), classes: alloc::collections::BTreeSet::new(), var_class: BTreeMap::new(), last_atom_var: None };
 
     // Pass 1: parse out `[async] fn name(params) { body }` definitions (top-level).
     // We parse the whole program; function defs are split off, remaining stmts form main.
@@ -516,7 +520,7 @@ fn compile_module(src: &str) -> Result<(Vec<FnProto>, Vec<Instr>, u16), OpalErro
 
     // Pass 2: compile main body (with function table known).
     let mut mp = Parser { t: main_toks, i: 0 };
-    let mut mc = Compiler { code: Vec::new(), scopes: alloc::vec![BTreeMap::new()], next_slot: 0, protos: c.protos.clone(), fns: c.fns.clone(), loops: Vec::new(), classes: c.classes.clone() };
+    let mut mc = Compiler { code: Vec::new(), scopes: alloc::vec![BTreeMap::new()], next_slot: 0, protos: c.protos.clone(), fns: c.fns.clone(), loops: Vec::new(), classes: c.classes.clone(), var_class: BTreeMap::new(), last_atom_var: None };
     while mp.peek().is_some() { stmt(&mut mp, &mut mc)?; }
     mc.code.push(Instr::PushInt(0));
     mc.code.push(Instr::Halt);
@@ -553,7 +557,7 @@ struct FnCode { code: Vec<Instr>, nslots: u16 }
 
 /// Compile a function body: params occupy slots 0..n, fresh scope.
 fn compile_fn_body(params: &[String], body: &[Tok], fns: &BTreeMap<String, u16>, protos: &[FnProto]) -> Result<FnCode, OpalError> {
-    let mut c = Compiler { code: Vec::new(), scopes: alloc::vec![BTreeMap::new()], next_slot: 0, protos: protos.to_vec(), fns: fns.clone(), loops: Vec::new(), classes: alloc::collections::BTreeSet::new() };
+    let mut c = Compiler { code: Vec::new(), scopes: alloc::vec![BTreeMap::new()], next_slot: 0, protos: protos.to_vec(), fns: fns.clone(), loops: Vec::new(), classes: alloc::collections::BTreeSet::new(), var_class: BTreeMap::new(), last_atom_var: None };
     for p in params { c.declare(p); }
     let mut p = Parser { t: body.to_vec(), i: 0 };
     while p.peek().is_some() { stmt(&mut p, &mut c)?; }
@@ -593,9 +597,15 @@ fn stmt(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
                 return Ok(());
             }
             p.eat(&Tok::Assign)?;
+            // detect `let x = Class(...)` to record the variable's class for dispatch
+            let cls_ctor = match (p.t.get(p.i), p.t.get(p.i + 1)) {
+                (Some(Tok::Ident(cn)), Some(Tok::LParen)) if c.classes.contains(cn) => Some(cn.clone()),
+                _ => None,
+            };
             expr(p, c)?;
             let s = c.declare(&name);
             c.emit(Instr::Store(s));
+            if let Some(cn) = cls_ctor { c.var_class.insert(name.clone(), cn); }
             Ok(())
         }
         Some(Tok::Return) => {
@@ -990,7 +1000,15 @@ fn unary(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
             // so also check any class method named `m`.
             let _ = idx;
         }
-        let method_fn: Option<u16> = c.fns.iter().find(|(k, _)| k.ends_with(&alloc::format!("__{}", m))).map(|(_, v)| *v);
+        let method_fn: Option<u16> = {
+            let cls = c.last_atom_var.as_ref().and_then(|v| c.var_class.get(v)).cloned();
+            if let Some(cl) = cls {
+                c.fns.get(&alloc::format!("{}__{}", cl, m)).copied()
+                    .or_else(|| c.fns.iter().find(|(k, _)| k.ends_with(&alloc::format!("__{}", m))).map(|(_, v)| *v))
+            } else {
+                c.fns.iter().find(|(k, _)| k.ends_with(&alloc::format!("__{}", m))).map(|(_, v)| *v)
+            }
+        };
         if let Some(midx) = method_fn {
             // receiver is on stack (self); compile remaining args, then call with argc+1.
             let mut argc = 1u8;   // self
@@ -1484,6 +1502,7 @@ fn atom(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
             }
             let s = c.slot(&name);
             c.emit(Instr::Load(s));
+            c.last_atom_var = Some(name.clone());
             Ok(())
         }
         o => Err(OpalError::Parse(format!("expected expression, got {:?}", o))),
@@ -2521,6 +2540,12 @@ mod tests {
         assert_eq!(out("print(7 and 9)"), vec!["9"]);
         assert_eq!(out("print(5 or 99)"), vec!["5"]);
         assert_eq!(out("print(0 and 99)"), vec!["0"]);
+    }
+
+    #[test] fn classes_multi_dispatch() {
+        // two classes with same-named methods (init/get) must dispatch by the variable's type
+        let src = "class A { fn init(self) { self.v = 1 }  fn get(self) { return self.v } }\nclass B { fn init(self) { self.v = 2 }  fn get(self) { return self.v } }\nlet a = A()\na.init()\nlet b = B()\nb.init()\nprint(a.get())\nprint(b.get())";
+        assert_eq!(out(src), vec!["1","2"]);
     }
 
     #[test] fn classes() {
