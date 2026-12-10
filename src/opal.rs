@@ -1019,6 +1019,16 @@ pub fn run_with_host(src: &str, max_steps: u64, host: &mut dyn Host) -> Result<R
     run_program(protos, code, n, host, max_steps)
 }
 
+/// Like `run_with_host`, but also returns the Nodule the run used (and the domain id)
+/// so a caller can inspect GC stats afterwards — used by `--opal` with EASYC_GC_STATS.
+pub fn run_with_host_nodule(src: &str, max_steps: u64, host: &mut dyn Host) -> Result<(RunOutput, crate::nodule::Nodule, usize), OpalError> {
+    let (protos, code, n) = compile_module(src)?;
+    let mut nod = Nodule::new();
+    let dom = nod.spawn("opal", GcPolicy::RefcountCycle);
+    let out = run_in_nodule(protos, code, n, host, max_steps, &mut nod, dom)?;
+    Ok((out, nod, dom))
+}
+
 /// Run an Opal program as a DOMAIN on the shared Nodule runtime: its `print` output
 /// is captured into the Nodule domain's output buffer, and (when the program uses a
 /// heap) its objects live in the Nodule domain's managed heap. This converges Opal's

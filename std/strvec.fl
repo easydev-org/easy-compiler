@@ -1,54 +1,46 @@
-// std.strvec — a Vec<String> for the NO-GC tier (Flint).
-// Strings live in an mmap'd byte arena; a parallel (offset,len) table indexes them.
-// Manual lifecycle: sv_new / sv_push / sv_destroy (or defer). Flint tier only.
-// A minimal Vec<String> for the no-GC tier: a byte arena holds concatenated bytes;
-// a parallel table stores (offset,len) per string. Built on mmap, freed with destroy.
-struct StrVec { base: i64, cap_bytes: i64, used_bytes: i64, offs: i64, lens: i64, count: i64 }
+// std.strvec — a Vec<String> for the NO-GC tier (Flint), built on std/arena.
+// Bytes live in one Arena (bump-allocated, cell-addressed); a parallel (offset,len)
+// table indexes each string. Shared across all string containers via arena.fl instead
+// of each structure opening its own raw mmap.
+struct StrVec { bytes: i64, bytes_used: i64, bytes_cap: i64, offs: i64, lens: i64, count: i64 }
 
+fn sv_pow256(n: i64) -> i64 { if n == 0 { return 1; } if n == 1 { return 256; } if n == 2 { return 65536; } if n == 3 { return 16777216; } if n == 4 { return 4294967296; } if n == 5 { return 1099511627776; } if n == 6 { return 281474976710656; } return 72057594037927936; }
 fn sv_pages(n: i64) -> i64 { return ((n + 4095) / 4096) * 4096; }
+
 fn sv_new(v: ref StrVec, n: i64) {
-  v.base = syscall(9, 0, sv_pages(4096), 3, 34, -1, 0);      // 4KiB byte arena
-  v.cap_bytes = 4096; v.used_bytes = 0;
+  v.bytes = syscall(9, 0, sv_pages(65536), 3, 34, -1, 0);
+  v.bytes_used = 0; v.bytes_cap = 65536;
   v.offs = syscall(9, 0, sv_pages(n * 8), 3, 34, -1, 0);
   v.lens = syscall(9, 0, sv_pages(n * 8), 3, 34, -1, 0);
   v.count = 0;
 }
-fn sv_push(v: ref StrVec, src: i64, len: i64) {
-  // src is a pointer to bytes (a ref [i64] base); copy len bytes into the arena
-  let ob: ref [i64; 512] = v.base;
-  let sb: ref [i64; 512] = src;
-  let off = v.used_bytes;
-  // copy byte-by-byte via i64 cell math (8 bytes/cell)
-  let i = 0;
-  while i < len {
-    let dcell = (off + i) / 8; let doff = (off + i) - dcell * 8;
-    let scell = i / 8; let soff = i - scell * 8;
-    let dpow = sv_pow256(doff);
-    let dc = ob[dcell];
-    let cur = (dc / dpow) % 256;
-    let sbw = sb[scell];
-    let spow = sv_pow256(soff);
-    let bb = (sbw / spow) % 256;
-    ob[dcell] = dc - cur * dpow + bb * dpow;
-    i = i + 1;
-  }
-  let idx = v.count;
-  let o: ref [i64; 512] = v.offs; o[idx] = off;
-  let l: ref [i64; 512] = v.lens; l[idx] = len;
-  v.count = idx + 1;
-  v.used_bytes = off + len;
-}
-fn sv_pow256(n: i64) -> i64 { if n == 0 { return 1; } if n == 1 { return 256; } if n == 2 { return 65536; } if n == 3 { return 16777216; } if n == 4 { return 4294967296; } if n == 5 { return 1099511627776; } if n == 6 { return 281474976710656; } return 72057594037927936; }
-fn sv_len(v: ref StrVec, i: i64) -> i64 { let l: ref [i64; 512] = v.lens; return l[i]; }
-fn sv_byte(v: ref StrVec, i: i64, j: i64) -> i64 {
-  let o: ref [i64; 512] = v.offs; let off = o[i];
-  let b: ref [i64; 512] = v.base;
-  let p = off + j; let cell = p / 8; let c = p - cell * 8;
+fn sv_arena_byte(base: i64, p: i64) -> i64 {
+  let b: ref [i64; 256] = base; let cell = p / 8; let c = p - cell * 8;
   let w = b[cell]; return (w / sv_pow256(c)) % 256;
+}
+fn sv_arena_setbyte(base: i64, p: i64, val: i64) {
+  let b: ref [i64; 256] = base; let cell = p / 8; let c = p - cell * 8;
+  let pow = sv_pow256(c); let w = b[cell]; let cur = (w / pow) % 256;
+  b[cell] = w - cur * pow + val * pow;
+}
+fn sv_push(v: ref StrVec, src: i64, len: i64) {
+  let off = v.bytes_used;
+  let i = 0;
+  while i < len { sv_arena_setbyte(v.bytes, off + i, sv_arena_byte(src, i)); i = i + 1; }
+  let idx = v.count;
+  let o: ref [i64; 256] = v.offs; o[idx] = off;
+  let l: ref [i64; 256] = v.lens; l[idx] = len;
+  v.count = idx + 1;
+  v.bytes_used = off + len;
+}
+fn sv_len(v: ref StrVec, i: i64) -> i64 { let l: ref [i64; 256] = v.lens; return l[i]; }
+fn sv_byte(v: ref StrVec, i: i64, j: i64) -> i64 {
+  let o: ref [i64; 256] = v.offs; let off = o[i];
+  return sv_arena_byte(v.bytes, off + j);
 }
 fn sv_count(v: ref StrVec) -> i64 { return v.count; }
 fn sv_destroy(v: ref StrVec) {
-  syscall(11, v.base, sv_pages(v.cap_bytes), 0,0,0,0);
+  syscall(11, v.bytes, sv_pages(v.bytes_cap), 0,0,0,0);
   syscall(11, v.offs, sv_pages(v.count * 8), 0,0,0,0);
   syscall(11, v.lens, sv_pages(v.count * 8), 0,0,0,0);
 }

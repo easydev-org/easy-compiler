@@ -1,0 +1,14 @@
+// std/basalt_containers.fl — a thin Basalt-facing facade over the shared Flint
+// container cores (std/hashmap.fl, std/strmap.fl). "stdlib written once in Flint,
+// thin-wrapped per language": the algorithms live in Flint; Basalt links them and
+// calls these short, go-style wrappers.
+//
+// Usage (Basalt):
+//   easyc --basalt app.bas --import std/hashmap.fl --import std/basalt_containers.fl
+
+fn bmap_new(m: ref GMap) { import hashmap; hashmap.gmap_new(m, 8); }
+fn bmap_put(m: ref GMap, k: i64, v: i64) { import hashmap; hashmap.gmap_put(m, k, v); }
+fn bmap_get(m: ref GMap, k: i64) -> i64 { import hashmap; return hashmap.gmap_get(m, k); }
+fn bmap_has(m: ref GMap, k: i64) -> i64 { import hashmap; return hashmap.gmap_contains(m, k); }
+fn bmap_len(m: ref GMap) -> i64 { import hashmap; return hashmap.gmap_size(m); }
+fn bmap_free(m: ref GMap) { import hashmap; hashmap.gmap_destroy(m); }

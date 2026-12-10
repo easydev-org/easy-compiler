@@ -942,6 +942,24 @@ jobs:
           test "$B" = "15" && test "$S" = "15"
           echo "OK: gc stats on paths, Basalt counters, String map"
 
+
+      - name: GC stats on all run paths + shared-arena strings + Basalt container facade
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --bin easyc basalt_container_facade -- --exact
+          cargo test --bin easyc flint_vec_string -- --exact
+          cargo test --bin easyc flint_string_map -- --exact
+          cargo build --bin easyc
+          # stats on --opal and --basalt-jit
+          printf 'let xs = [1,2,3]\nprint(len(xs))\n' > /tmp/o.op
+          EASYC_GC_STATS=1 ./target/debug/easyc --opal /tmp/o.op 2>/tmp/o.err >/dev/null
+          grep -q "\[gc\]" /tmp/o.err
+          # Basalt container facade end-to-end
+          ./target/debug/easyc --basalt examples/basalt_hashmap.bas --import std/hashmap.fl --import std/basalt_containers.fl -o /tmp/bh.elf --target linux
+          chmod +x /tmp/bh.elf; set +e; /tmp/bh.elf; B=$?; set -e
+          test "$B" = "7"
+          echo "OK: gc stats everywhere, shared-arena strings, Basalt container facade"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

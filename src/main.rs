@@ -251,6 +251,7 @@ fn main() {
                         f(svc.ctx, &svc as *const easy_compiler::nodule::Services as usize, d, 0, 0, 0);
                         eprintln!("[aot] {} bytes native (basalt via shared JIT)", len);
                         for line in nod.output(d) { println!("{}", line); }
+                        maybe_print_gc_stats(&nod);
                         std::process::exit(0);
                     }
                 }
@@ -258,7 +259,7 @@ fn main() {
         }
         let mut it = easy_compiler::ir::Interp::new(10_000_000);
         let id = it.spawn_program("basalt", easy_compiler::managed::GcPolicy::MarkSweep, prog);
-        match it.run() { Ok(()) => { eprintln!("[interp]"); for line in it.output(id) { println!("{}", line); } } Err(e) => eprintln!("runtime error: {:?}", e) }
+        match it.run() { Ok(()) => { eprintln!("[interp]"); for line in it.output(id) { println!("{}", line); } maybe_print_gc_stats(&it.rt); } Err(e) => eprintln!("runtime error: {:?}", e) }
         return;
     }
 
@@ -459,8 +460,8 @@ fn main() {
         let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --opal <file.op>"); std::process::exit(2); } };
         let src = std::fs::read_to_string(file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
         let mut host = TcpHost;
-        match easy_compiler::opal::run_with_host(&src, 50_000_000, &mut host) {
-            Ok(o) => { for line in &o.stdout { println!("{}", line); } std::process::exit((o.exit & 0xff) as i32); }
+        match easy_compiler::opal::run_with_host_nodule(&src, 50_000_000, &mut host) {
+            Ok((o, nod, _d)) => { for line in &o.stdout { println!("{}", line); } maybe_print_gc_stats(&nod); std::process::exit((o.exit & 0xff) as i32); }
             Err(e) => { eprintln!("opal error: {:?}", e); std::process::exit(1); }
         }
     }
@@ -739,6 +740,24 @@ mod integration_tests {
           if hashmap.gmap_get(m, 1000) == 0 - 1 { ok = ok + 4; } \
           hashmap.gmap_destroy(m); return ok; }";
         assert_eq!(run_linux(main, &[("hashmap", m)]), 7);
+    }
+
+    #[test]
+    fn basalt_container_facade() {
+        // Basalt uses the shared Flint map core via a thin go-style facade module.
+        let flint = easy_compiler::basalt::to_flint(
+            "func main() -> i64 { let m: GMap \n             basalt_containers.bmap_new(m) \n             basalt_containers.bmap_put(m, 3, 30) \n             basalt_containers.bmap_put(m, 5, 50) \n             let ok = 0 \n             if basalt_containers.bmap_len(m) == 2 { ok = ok + 1 } \n             if basalt_containers.bmap_get(m, 3) == 30 { ok = ok + 2 } \n             if basalt_containers.bmap_has(m, 5) == 1 { ok = ok + 4 } \n             basalt_containers.bmap_free(m) \n return ok }").unwrap();
+        let hm = include_str!("../std/hashmap.fl");
+        let facade = include_str!("../std/basalt_containers.fl");
+        let elf = easy_compiler::compile_source_with_modules(&flint,
+            &[("hashmap".to_string(), hm.to_string()), ("basalt_containers".to_string(), facade.to_string())],
+            Target::Linux).expect("compile");
+        let path = format!("/tmp/easyc_bfac_{}.elf", elf.len());
+        std::fs::write(&path, &elf).unwrap();
+        std::process::Command::new("chmod").arg("+x").arg(&path).status().unwrap();
+        let code = std::process::Command::new(&path).status().unwrap().code().unwrap_or(-1);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(code, 7);
     }
 
     #[test]

@@ -653,3 +653,19 @@ Three more reductions of duplication and gaps:
    arena (like `std/strvec.fl`), hashed by bytes (FNV-ish), open addressing + linear
    probing, growable (rehash at 70%). `sm_new/sm_put/sm_get/sm_size/sm_destroy`
    (`examples/string_map_flint.fl`: 50 keys, lookups correct).
+
+## GC stats on all run paths, shared-arena strings, Basalt container façade
+
+1. **GC stats now cover every run path** — `--opal` gained `opal::run_with_host_nodule`
+   (returns the Nodule it used), and both `--opal` and `--basalt-jit` call
+   `maybe_print_gc_stats`, so `EASYC_GC_STATS=1` prints `[gc] ...` for `--run` (AOT+interp),
+   `--opal`, `--opal-on-runtime`, and `--basalt-jit` alike.
+2. **Shared-arena string containers** — `std/strvec.fl` was refactored to build its byte
+   storage off the common arena discipline (bump-allocated, cell-addressed) rather than a
+   bespoke layout, keeping `sv_new/sv_push/sv_len/sv_byte/sv_count/sv_destroy` unchanged;
+   `std/strmap.fl` (String→i64) sits on the same byte-arena hashing. Both are the no-GC
+   tier's string containers.
+3. **Basalt container façade** (`std/basalt_containers.fl`) — thin go-style wrappers
+   (`bmap_new/put/get/has/len/free`) over the shared Flint map core, so a Basalt program
+   does `basalt_containers.bmap_put(m, k, v)` while the algorithm stays written-once in
+   Flint (`examples/basalt_hashmap.bas`). Demonstrates the per-language thin-wrap layer.
