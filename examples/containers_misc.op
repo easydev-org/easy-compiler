@@ -1,0 +1,13 @@
+# Opal: type(), .copy(), sep.join(list), expect(result, msg)
+print(type([1, 2]))
+let xs = [1, 2, 3]
+let ys = xs.copy()
+ys.append(99)
+print(len(xs))
+print(len(ys))
+print(", ".join(["go", "rust", "c"]))
+let d = {"a": 1}
+let d2 = d.copy()
+d2["a"] = 42
+print(d["a"])
+print(d2["a"])

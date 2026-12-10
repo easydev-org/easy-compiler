@@ -254,7 +254,7 @@ pub enum Instr {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OpalBuiltin { Len, Str, Int, NetConnect, NetSend, NetRecvLine, NetClose, NetTryRecv, IsOk, IsErr, Unwrap, UnwrapErr, SendTo, RecvFrom, ListAppend, ListPop, DictKeys, DictValues, Contains, Upper, Lower, Strip, Find, StartsWith, EndsWith, Split, Replace, DictItems, Range, Sum, Min, Max, Abs, Sorted, Enumerate, Zip }
+pub enum OpalBuiltin { Len, Str, Int, NetConnect, NetSend, NetRecvLine, NetClose, NetTryRecv, IsOk, IsErr, Unwrap, UnwrapErr, SendTo, RecvFrom, ListAppend, ListPop, DictKeys, DictValues, Contains, Upper, Lower, Strip, Find, StartsWith, EndsWith, Split, Replace, DictItems, Range, Sum, Min, Max, Abs, Sorted, Enumerate, Zip, Expect, Copy, TypeOf, Join }
 
 /// Host services an embedding provides (the interpreted language's "stdlib host").
 pub trait Host {
@@ -871,6 +871,8 @@ fn unary(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
             "endswith" => { expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call2(OpalBuiltin::EndsWith)); }
             "split"   => { expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call2(OpalBuiltin::Split)); }
             "replace" => { expr(p, c)?; p.eat(&Tok::Comma)?; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call3(OpalBuiltin::Replace)); }
+            "copy"   => { p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::Copy)); }
+            "join"   => { expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call2(OpalBuiltin::Join)); }
             other => return Err(OpalError::Parse(format!("unknown method '.{}'", other))),
         }
     }
@@ -1212,6 +1214,8 @@ fn atom(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
                     "send" => { p.i += 1; expr(p, c)?; p.eat(&Tok::Comma)?; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call2(OpalBuiltin::SendTo)); return Ok(()); }
                     "sum" => { p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::Sum)); return Ok(()); }
                     "abs" => { p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::Abs)); return Ok(()); }
+                    "type" => { p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::TypeOf)); return Ok(()); }
+                    "expect" => { p.i += 1; expr(p, c)?; p.eat(&Tok::Comma)?; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call2(OpalBuiltin::Expect)); return Ok(()); }
                     "sorted" => { p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::Sorted)); return Ok(()); }
                     "enumerate" => { p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::Enumerate)); return Ok(()); }
                     "zip" => { p.i += 1; expr(p, c)?; p.eat(&Tok::Comma)?; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call2(OpalBuiltin::Zip)); return Ok(()); }
@@ -1437,6 +1441,23 @@ impl<'h, 'n> Vm<'h, 'n> {
                         for i in 0..n { out.push(self.mk_list(alloc::vec![xs[i].clone(), ys[i].clone()])); }
                         self.mk_list(out)
                     }
+                    OpalBuiltin::Expect => {
+                        // expect(result, msg): unwrap Ok; on Err return a runtime error
+                        // carrying msg (exception-free: caller can still avoid by is_ok).
+                        match a1 {
+                            Val::Result { ok: true, val } => *val,
+                            Val::Result { ok: false, val } => { let m = a2.display(&self.nod.domains[self.dom].heap); let inner = val.display(&self.nod.domains[self.dom].heap); return Err(OpalError::Runtime(format!("{}: {}", m, inner))); }
+                            other => other,
+                        }
+                    }
+                    OpalBuiltin::Join => {
+                        // sep.join(list): a1 = separator string receiver, a2 = list of items
+                        let heap = &self.nod.domains[self.dom].heap;
+                        let sep = match &a1 { Val::Str(h) => heap_str(heap, *h), _ => String::new() };
+                        let items = match &a2 { Val::List(h) => opal_list(heap, *h), _ => Vec::new() };
+                        let parts: Vec<String> = items.iter().map(|v| v.display(&self.nod.domains[self.dom].heap)).collect();
+                        self.mk_str_owned(parts.join(&sep))
+                    }
                     OpalBuiltin::Contains => { let heap_hd = match &a1 { Val::List(hd) => Some(*hd), _ => None }; match heap_hd { Some(hd) => { let l = opal_list(&self.nod.domains[self.dom].heap, hd); let h = &self.nod.domains[self.dom].heap; Val::Bool(l.iter().any(|x| x.eq(&a2, h))) }, None => Val::Bool(false) } }
                     OpalBuiltin::Find => { let heap = &self.nod.domains[self.dom].heap; let sv = match &a1 { Val::Str(h) => heap_str(heap, *h), _ => String::new() }; let nd = match &a2 { Val::Str(h) => heap_str(heap, *h), _ => String::new() }; Val::Int(sv.find(&nd).map(|b| sv[..b].chars().count() as i64).unwrap_or(-1)) }
                     OpalBuiltin::StartsWith => { let heap = &self.nod.domains[self.dom].heap; let sv = match &a1 { Val::Str(h) => heap_str(heap, *h), _ => String::new() }; let p = match &a2 { Val::Str(h) => heap_str(heap, *h), _ => String::new() }; Val::Bool(sv.starts_with(&p)) }
@@ -1512,6 +1533,19 @@ impl<'h, 'n> Vm<'h, 'n> {
                 Val::Int(tot)
             },
             OpalBuiltin::Abs => Val::Int(match a { Val::Int(i) => i.abs(), Val::Bool(b) => (b as i64).abs(), _ => 0 }),
+            OpalBuiltin::TypeOf => { let t = a.type_name(); self.mk_str_owned(String::from(t)) }
+            OpalBuiltin::Copy => {
+                let heap = &self.nod.domains[self.dom].heap;
+                match &a {
+                    Val::List(hd) => { let items = opal_list(heap, *hd); self.mk_list(items) }
+                    Val::Dict(hd) => { let d = opal_dict(heap, *hd);
+                        let data = encode_dict(&d); let mut flat = Vec::new(); for (k,v) in &d { flat.push(k.clone()); flat.push(v.clone()); }
+                        let h = self.nod.heap_alloc(self.dom, VTAG_DICT, container_children(&flat)).ok_or_else(|| OpalError::Runtime("copy alloc".into()))?;
+                        self.nod.set_obj(self.dom, h, data, container_children(&flat)); Val::Dict(h) }
+                    Val::Str(hd) => { let sv = heap_str(heap, *hd); self.mk_str_owned(sv) }
+                    other => other.clone(),
+                }
+            }
             OpalBuiltin::Sorted => {
                 let heap = &self.nod.domains[self.dom].heap;
                 let mut items = match &a { Val::List(hd) => opal_list(heap, *hd), _ => Vec::new() };
@@ -1599,7 +1633,7 @@ impl<'h, 'n> Vm<'h, 'n> {
                 } else { self.mk_list(Vec::new()) }
             }
             OpalBuiltin::Contains | OpalBuiltin::ListAppend | OpalBuiltin::DictKeys | OpalBuiltin::DictValues | OpalBuiltin::ListPop
-            | OpalBuiltin::Find | OpalBuiltin::StartsWith | OpalBuiltin::EndsWith | OpalBuiltin::Split | OpalBuiltin::Replace | OpalBuiltin::DictItems | OpalBuiltin::Range | OpalBuiltin::Zip => unreachable!(),
+            | OpalBuiltin::Find | OpalBuiltin::StartsWith | OpalBuiltin::EndsWith | OpalBuiltin::Split | OpalBuiltin::Replace | OpalBuiltin::DictItems | OpalBuiltin::Range | OpalBuiltin::Zip | OpalBuiltin::Expect | OpalBuiltin::Join => unreachable!(),
         })
     }
 
@@ -2090,6 +2124,22 @@ mod tests {
         assert_eq!(out("print(7 and 9)"), vec!["9"]);
         assert_eq!(out("print(5 or 99)"), vec!["5"]);
         assert_eq!(out("print(0 and 99)"), vec!["0"]);
+    }
+
+    #[test] fn type_copy_join_expect() {
+        // type()
+        assert_eq!(out("print(type(42))"), vec!["int"]);
+        assert_eq!(out("print(type(\"hi\"))"), vec!["str"]);
+        assert_eq!(out("print(type([1]))"), vec!["list"]);
+        assert_eq!(out("print(type({\"a\":1}))"), vec!["dict"]);
+        // copy() is a shallow independent copy
+        assert_eq!(out("let xs = [1,2,3]\nlet ys = xs.copy()\nys.append(4)\nprint(len(xs))\nprint(len(ys))"), vec!["3","4"]);
+        assert_eq!(out("let d = {\"k\": 1}\nlet d2 = d.copy()\nd2[\"k\"] = 99\nprint(d[\"k\"])\nprint(d2[\"k\"])"), vec!["1","99"]);
+        // str.join(list)
+        assert_eq!(out("print(\",\".join([\"a\",\"b\",\"c\"]))"), vec!["a,b,c"]);
+        assert_eq!(out("print(\"-\".join([1,2,3]))"), vec!["1-2-3"]);
+        // expect on an Err Result raises a runtime error carrying the message.
+        assert!(run("let r = net_try_recv(999)\nprint(expect(r, \"boom\"))", 100000).is_err());
     }
 
     #[test] fn numeric_and_seq_builtins() {

@@ -437,3 +437,14 @@ functions (`fn NAME() -> i64 { return EXPR; }`); references — bare `NAME`/`A`,
 comparisons. Enum cases auto-increment from 0 unless an explicit `= k` is given (which
 continues the sequence). `switch` works on the resulting integer values. Example
 `examples/basalt_const_enum.bas`; test `basalt_const_enum_switch`.
+
+## Opal type()/copy()/join()/expect()
+
+- `type(x)` → type-name string (int/bool/str/list/dict/result/generator).
+- `.copy()` → independent shallow copy of a list/dict (strings/scalars returned as-is).
+- `sep.join(list)` → string joining each element's string form with `sep`
+  (Python order: receiver is the separator, arg is the iterable).
+- `expect(result, msg)` → unwrap Ok else a runtime error carrying `msg` (exception-free:
+  the caller can still branch on `is_ok`/`is_err` first). Together with is_ok/is_err/
+  unwrap/unwrap_err this rounds out structured error handling.
+Example `examples/containers_misc.op`; test `type_copy_join_expect`.
