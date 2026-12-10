@@ -249,7 +249,7 @@ enum Tok {
     Int(i64),
     Str(String),
     Ident(String),
-    Let, If, Else, Elif, While, Print, True, False, Len,
+    Let, If, Else, Elif, While, For, In, Print, True, False, Len,
     Fn, Async, Await, Spawn, Return, Yield,
     Plus, Minus, Star, Slash, Percent,
     EqEq, Ne, Lt, Gt, Le, Ge, Assign,
@@ -303,7 +303,7 @@ fn lex(src: &str) -> Result<Vec<Tok>, OpalError> {
                 let w = core::str::from_utf8(&b[s..i]).unwrap();
                 out.push(match w {
                     "let" => Tok::Let, "if" => Tok::If, "else" => Tok::Else, "elif" => Tok::Elif,
-                    "while" => Tok::While, "print" => Tok::Print, "len" => Tok::Len,
+                    "while" => Tok::While, "for" => Tok::For, "in" => Tok::In, "print" => Tok::Print, "len" => Tok::Len,
                     "fn" | "def" => Tok::Fn, "async" => Tok::Async, "await" => Tok::Await,
                     "spawn" => Tok::Spawn, "return" => Tok::Return, "yield" => Tok::Yield,
                     "true" | "True" => Tok::True, "false" | "False" => Tok::False,
@@ -464,6 +464,67 @@ fn stmt(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
             let end = compile_if(p, c)?;
             patch_all(c, &end);
             Ok(())
+        }
+        Some(Tok::For) => {
+            // for VAR in range(a[,b]) { body }   or   for VAR in listexpr { body }
+            p.i += 1;
+            let var = match p.bump() { Some(Tok::Ident(s)) => s, o => return Err(OpalError::Parse(format!("for: variable, got {:?}", o))) };
+            p.eat(&Tok::In)?;
+            // Is it range(...)?
+            let is_range = matches!(p.peek(), Some(Tok::Ident(n)) if n == "range");
+            if is_range {
+                let vslot = c.declare(&var);
+                let etmp = c.declare("__for_end");
+                p.i += 1; p.eat(&Tok::LParen)?;
+                expr(p, c)?;
+                let has_two = matches!(p.peek(), Some(Tok::Comma));
+                if has_two {
+                    p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?;
+                    c.emit(Instr::Store(etmp));
+                    c.emit(Instr::Store(vslot));
+                } else {
+                    p.eat(&Tok::RParen)?;
+                    c.emit(Instr::Store(etmp));
+                    c.emit(Instr::PushInt(0)); c.emit(Instr::Store(vslot));
+                }
+                let head = c.code.len() as u32;
+                c.emit(Instr::Load(vslot));
+                c.emit(Instr::Load(etmp));
+                c.emit(Instr::Lt);
+                let jz = c.emit(Instr::Jz(0));
+                c.push_scope(); p.eat(&Tok::LBrace)?;
+                while p.peek() != Some(&Tok::RBrace) { stmt(p, c)?; }
+                p.eat(&Tok::RBrace)?; c.pop_scope();
+                // var = var + 1
+                c.emit(Instr::Load(vslot)); c.emit(Instr::PushInt(1)); c.emit(Instr::Add); c.emit(Instr::Store(vslot));
+                c.emit(Instr::Jmp(head));
+                let end = c.code.len() as u32;
+                if let Instr::Jz(t) = &mut c.code[jz] { *t = end; }
+                Ok(())
+            } else {
+                // for VAR in <listexpr>: iterate elements
+                let lslot = c.declare("__for_list");
+                let islot = c.declare("__for_i");
+                expr(p, c)?; c.emit(Instr::Store(lslot));
+                c.emit(Instr::PushInt(0)); c.emit(Instr::Store(islot));
+                let vslot = c.declare(&var);
+                let head = c.code.len() as u32;
+                // i < len(list)
+                c.emit(Instr::Load(islot));
+                c.emit(Instr::Load(lslot)); c.emit(Instr::Call(OpalBuiltin::Len));
+                c.emit(Instr::Lt);
+                let jz = c.emit(Instr::Jz(0));
+                // var = list[i]
+                c.emit(Instr::Load(lslot)); c.emit(Instr::Load(islot)); c.emit(Instr::IndexGet); c.emit(Instr::Store(vslot));
+                c.push_scope(); p.eat(&Tok::LBrace)?;
+                while p.peek() != Some(&Tok::RBrace) { stmt(p, c)?; }
+                p.eat(&Tok::RBrace)?; c.pop_scope();
+                c.emit(Instr::Load(islot)); c.emit(Instr::PushInt(1)); c.emit(Instr::Add); c.emit(Instr::Store(islot));
+                c.emit(Instr::Jmp(head));
+                let end = c.code.len() as u32;
+                if let Instr::Jz(t) = &mut c.code[jz] { *t = end; }
+                Ok(())
+            }
         }
         Some(Tok::While) => {
             p.i += 1;
@@ -1249,6 +1310,12 @@ mod tests {
         assert_eq!(o[3], "True");   // contains(2)
         assert_eq!(o[4], "2");      // keys count
         assert!(o[5] == "[10, 20]" || o[5] == "[20, 10]");
+    }
+
+    #[test] fn for_loops() {
+        assert_eq!(out("for i in range(3) { print(i) }"), vec!["0","1","2"]);
+        assert_eq!(out("for j in range(1, 4) { print(j) }"), vec!["1","2","3"]);
+        assert_eq!(out("let s = 0\nfor x in [10, 20, 30] { s = s + x }\nprint(s)"), vec!["60"]);
     }
 
     #[test] fn div_by_zero() { assert!(matches!(run("print(1 / 0)", 1000), Err(OpalError::Runtime(_)))); }

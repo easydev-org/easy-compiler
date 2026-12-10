@@ -278,3 +278,10 @@ Opal now parses postfix method calls on expressions: `xs.append(v)`, `xs.pop()`,
 (via Call2: receiver + value); `keys`/`values` build new heap lists; `get` is index.
 These operate on the same heap-backed lists/dicts as indexing, so mutation/aliasing
 semantics are consistent. `examples/wordfreq.op` and method tests pass.
+
+## Opal `for` loops
+
+Opal gains `for VAR in range(n) { ... }`, `for VAR in range(a, b) { ... }`, and
+`for VAR in <list> { ... }`, desugared in the compiler to the while/IndexGet/Inc
+pattern (no new VM instructions). `range(x)` is recognised as a loop source, not a
+function. Verified: range(3) -> 0,1,2; range(1,4) -> 1,2,3; list iteration sums.
