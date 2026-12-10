@@ -52,6 +52,8 @@ pub struct Block {
 #[derive(Clone, Debug)]
 pub enum Stmt {
     Let { name: String, init: Expr },
+    /// `let name: Type;` — declared local (struct slots zero-initialized; scalars 0).
+    LetDecl { name: String, ty: String },
     Assign { name: String, value: Expr },
     /// `base.field = value;` (base may be a ref; auto-deref)
     FieldAssign { base: Expr, field: String, value: Expr },
@@ -227,7 +229,14 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, String> {
         Some(Tok::Let) => {
             p.i += 1;
             let name = p.ident()?;
-            if let Some(Tok::Colon) = p.peek() { p.i += 1; let _ty = p.ident()?; }
+            let mut decl_ty: Option<String> = None;
+            if let Some(Tok::Colon) = p.peek() { p.i += 1; decl_ty = Some(parse_type_text(p)?); }
+            // `let x: T;` (no initializer) => declared slot
+            if let Some(Tok::Semi) = p.peek() {
+                let ty = decl_ty.ok_or_else(|| "flint: let without initializer needs a type".to_string())?;
+                p.i += 1;
+                return Ok(Stmt::LetDecl { name, ty });
+            }
             p.eat(&Tok::Assign)?;
             let init = parse_expr(p)?;
             p.eat(&Tok::Semi)?;

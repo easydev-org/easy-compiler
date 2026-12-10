@@ -1,0 +1,10 @@
+// M2: accumulate into a struct via ref, in a loop
+struct Acc { sum: i64, n: i64 }
+fn add(a: ref Acc, x: i64) { a.sum = a.sum + x; a.n = a.n + 1; }
+fn main() -> i64 {
+  let acc: Acc;
+  acc.sum = 0; acc.n = 0;
+  let i = 0;
+  while i < 5 { add(acc, i); i = i + 1; }
+  return acc.sum * 10 + acc.n; // 10*10 + 5 = 105
+}

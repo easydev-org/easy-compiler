@@ -1,0 +1,9 @@
+// M2: struct, field access, ref parameter with automatic address-of + auto-deref
+struct Pair { a: i64, b: i64 }
+fn bump(p: ref Pair, d: i64) { p.a = p.a + d; p.b = p.b + d; }
+fn main() -> i64 {
+  let pr: Pair;
+  pr.a = 10; pr.b = 20;
+  bump(pr, 5);         // auto-ref: struct passed to a `ref` param
+  return pr.a + pr.b;  // (10+5) + (20+5) = 40
+}

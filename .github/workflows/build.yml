@@ -132,6 +132,20 @@ jobs:
           set -e
           test "$l" = "10" && test "$f" = "42"
           echo "OK: Flint M1 (vars/while/calls/if) runs natively"
+
+      - name: M2 language (structs, ref params, auto-deref) compiles and runs
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --bin easyc
+          ./target/debug/easyc examples/struct.fl -o /tmp/s.elf --target linux
+          ./target/debug/easyc examples/accum.fl  -o /tmp/a2.elf --target linux
+          chmod +x /tmp/s.elf /tmp/a2.elf
+          set +e
+          /tmp/s.elf; s=$?; echo "struct exit=$s (expect 40)"
+          /tmp/a2.elf; a=$?; echo "accum exit=$a (expect 105)"
+          set -e
+          test "$s" = "40" && test "$a" = "105"
+          echo "OK: Flint M2 structs + ref + auto-deref run natively"
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
