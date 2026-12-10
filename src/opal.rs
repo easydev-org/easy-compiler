@@ -249,7 +249,7 @@ enum Tok {
     Int(i64),
     Str(String),
     Ident(String),
-    Let, If, Else, Elif, While, For, In, Print, True, False, Len,
+    Let, If, Else, Elif, While, For, In, Break, Continue, Print, True, False, Len,
     Fn, Async, Await, Spawn, Return, Yield,
     Plus, Minus, Star, Slash, Percent,
     EqEq, Ne, Lt, Gt, Le, Ge, Assign,
@@ -303,7 +303,9 @@ fn lex(src: &str) -> Result<Vec<Tok>, OpalError> {
                 let w = core::str::from_utf8(&b[s..i]).unwrap();
                 out.push(match w {
                     "let" => Tok::Let, "if" => Tok::If, "else" => Tok::Else, "elif" => Tok::Elif,
-                    "while" => Tok::While, "for" => Tok::For, "in" => Tok::In, "print" => Tok::Print, "len" => Tok::Len,
+                    "while" => Tok::While, "for" => Tok::For, "in" => Tok::In,
+                    "break" => Tok::Break, "continue" => Tok::Continue,
+                    "print" => Tok::Print, "len" => Tok::Len,
                     "fn" | "def" => Tok::Fn, "async" => Tok::Async, "await" => Tok::Await,
                     "spawn" => Tok::Spawn, "return" => Tok::Return, "yield" => Tok::Yield,
                     "true" | "True" => Tok::True, "false" | "False" => Tok::False,
@@ -337,6 +339,8 @@ struct Compiler {
     protos: Vec<FnProto>,
     /// function name -> proto index
     fns: BTreeMap<String, u16>,
+    /// loop context: (break jmps, continue jmps, continue target pc)
+    loops: Vec<(Vec<usize>, Vec<usize>, u32)>,
 }
 
 impl Compiler {
@@ -367,7 +371,7 @@ impl Parser {
 fn compile_module(src: &str) -> Result<(Vec<FnProto>, Vec<Instr>, u16), OpalError> {
     let toks = lex(src)?;
     let mut p = Parser { t: toks, i: 0 };
-    let mut c = Compiler { code: Vec::new(), scopes: alloc::vec![BTreeMap::new()], next_slot: 0, protos: Vec::new(), fns: BTreeMap::new() };
+    let mut c = Compiler { code: Vec::new(), scopes: alloc::vec![BTreeMap::new()], next_slot: 0, protos: Vec::new(), fns: BTreeMap::new(), loops: Vec::new() };
 
     // Pass 1: parse out `[async] fn name(params) { body }` definitions (top-level).
     // We parse the whole program; function defs are split off, remaining stmts form main.
@@ -401,7 +405,7 @@ fn compile_module(src: &str) -> Result<(Vec<FnProto>, Vec<Instr>, u16), OpalErro
 
     // Pass 2: compile main body (with function table known).
     let mut mp = Parser { t: main_toks, i: 0 };
-    let mut mc = Compiler { code: Vec::new(), scopes: alloc::vec![BTreeMap::new()], next_slot: 0, protos: c.protos.clone(), fns: c.fns.clone() };
+    let mut mc = Compiler { code: Vec::new(), scopes: alloc::vec![BTreeMap::new()], next_slot: 0, protos: c.protos.clone(), fns: c.fns.clone(), loops: Vec::new() };
     while mp.peek().is_some() { stmt(&mut mp, &mut mc)?; }
     mc.code.push(Instr::PushInt(0));
     mc.code.push(Instr::Halt);
@@ -428,7 +432,7 @@ struct FnCode { code: Vec<Instr>, nslots: u16 }
 
 /// Compile a function body: params occupy slots 0..n, fresh scope.
 fn compile_fn_body(params: &[String], body: &[Tok], fns: &BTreeMap<String, u16>, protos: &[FnProto]) -> Result<FnCode, OpalError> {
-    let mut c = Compiler { code: Vec::new(), scopes: alloc::vec![BTreeMap::new()], next_slot: 0, protos: protos.to_vec(), fns: fns.clone() };
+    let mut c = Compiler { code: Vec::new(), scopes: alloc::vec![BTreeMap::new()], next_slot: 0, protos: protos.to_vec(), fns: fns.clone(), loops: Vec::new() };
     for p in params { c.declare(p); }
     let mut p = Parser { t: body.to_vec(), i: 0 };
     while p.peek().is_some() { stmt(&mut p, &mut c)?; }
@@ -492,13 +496,17 @@ fn stmt(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
                 c.emit(Instr::Load(etmp));
                 c.emit(Instr::Lt);
                 let jz = c.emit(Instr::Jz(0));
+                c.loops.push((Vec::new(), Vec::new(), 0));
                 c.push_scope(); p.eat(&Tok::LBrace)?;
                 while p.peek() != Some(&Tok::RBrace) { stmt(p, c)?; }
                 p.eat(&Tok::RBrace)?; c.pop_scope();
-                // var = var + 1
+                let inc_pc = c.code.len() as u32;
                 c.emit(Instr::Load(vslot)); c.emit(Instr::PushInt(1)); c.emit(Instr::Add); c.emit(Instr::Store(vslot));
                 c.emit(Instr::Jmp(head));
                 let end = c.code.len() as u32;
+                let (breaks, conts, _) = c.loops.pop().unwrap();
+                for j in breaks { if let Instr::Jmp(t) = &mut c.code[j] { *t = end; } }
+                for j in conts { if let Instr::Jmp(t) = &mut c.code[j] { *t = inc_pc; } }
                 if let Instr::Jz(t) = &mut c.code[jz] { *t = end; }
                 Ok(())
             } else {
@@ -516,21 +524,39 @@ fn stmt(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
                 let jz = c.emit(Instr::Jz(0));
                 // var = list[i]
                 c.emit(Instr::Load(lslot)); c.emit(Instr::Load(islot)); c.emit(Instr::IndexGet); c.emit(Instr::Store(vslot));
+                c.loops.push((Vec::new(), Vec::new(), 0));
                 c.push_scope(); p.eat(&Tok::LBrace)?;
                 while p.peek() != Some(&Tok::RBrace) { stmt(p, c)?; }
                 p.eat(&Tok::RBrace)?; c.pop_scope();
+                let inc_pc = c.code.len() as u32;
                 c.emit(Instr::Load(islot)); c.emit(Instr::PushInt(1)); c.emit(Instr::Add); c.emit(Instr::Store(islot));
                 c.emit(Instr::Jmp(head));
                 let end = c.code.len() as u32;
+                let (breaks, conts, _) = c.loops.pop().unwrap();
+                for j in breaks { if let Instr::Jmp(t) = &mut c.code[j] { *t = end; } }
+                for j in conts { if let Instr::Jmp(t) = &mut c.code[j] { *t = inc_pc; } }
                 if let Instr::Jz(t) = &mut c.code[jz] { *t = end; }
                 Ok(())
             }
+        }
+        Some(Tok::Break) => {
+            p.i += 1;
+            let j = c.emit(Instr::Jmp(0));
+            if let Some(ctx) = c.loops.last_mut() { ctx.0.push(j); }
+            Ok(())
+        }
+        Some(Tok::Continue) => {
+            p.i += 1;
+            let j = c.emit(Instr::Jmp(0));
+            if let Some(ctx) = c.loops.last_mut() { ctx.1.push(j); }
+            Ok(())
         }
         Some(Tok::While) => {
             p.i += 1;
             let head = c.code.len() as u32;
             expr(p, c)?;
             let jz = c.emit(Instr::Jz(0));
+            c.loops.push((Vec::new(), Vec::new(), head));
             c.push_scope();
             p.eat(&Tok::LBrace)?;
             while p.peek() != Some(&Tok::RBrace) { stmt(p, c)?; }
@@ -538,6 +564,9 @@ fn stmt(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
             c.pop_scope();
             c.emit(Instr::Jmp(head));
             let end = c.code.len() as u32;
+            let (breaks, conts, _) = c.loops.pop().unwrap();
+            for j in breaks { if let Instr::Jmp(t) = &mut c.code[j] { *t = end; } }
+            for j in conts { if let Instr::Jmp(t) = &mut c.code[j] { *t = head; } }
             if let Instr::Jz(t) = &mut c.code[jz] { *t = end; }
             Ok(())
         }
@@ -1316,6 +1345,12 @@ mod tests {
         assert_eq!(out("for i in range(3) { print(i) }"), vec!["0","1","2"]);
         assert_eq!(out("for j in range(1, 4) { print(j) }"), vec!["1","2","3"]);
         assert_eq!(out("let s = 0\nfor x in [10, 20, 30] { s = s + x }\nprint(s)"), vec!["60"]);
+    }
+
+    #[test] fn break_continue() {
+        assert_eq!(out("let i = 0\nwhile i < 10 { if i == 3 { break }\nprint(i)\ni = i + 1 }"), vec!["0","1","2"]);
+        assert_eq!(out("for j in range(6) { if j == 2 { continue }\nif j == 5 { break }\nprint(j) }"), vec!["0","1","3","4"]);
+        assert_eq!(out("let s = 0\nfor x in [1,2,3,4,5] { if x == 3 { continue }\ns = s + x }\nprint(s)"), vec!["12"]);
     }
 
     #[test] fn div_by_zero() { assert!(matches!(run("print(1 / 0)", 1000), Err(OpalError::Runtime(_)))); }

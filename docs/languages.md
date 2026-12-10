@@ -285,3 +285,10 @@ Opal gains `for VAR in range(n) { ... }`, `for VAR in range(a, b) { ... }`, and
 `for VAR in <list> { ... }`, desugared in the compiler to the while/IndexGet/Inc
 pattern (no new VM instructions). `range(x)` is recognised as a loop source, not a
 function. Verified: range(3) -> 0,1,2; range(1,4) -> 1,2,3; list iteration sums.
+
+## Opal break / continue
+
+`break` and `continue` work in `while` and `for`. The compiler keeps a loop-context
+stack (break-jump and continue-jump patch lists, plus the continue target): `break`
+patches to the loop end, `continue` to the head (while) or the increment (for). Verified
+in while, range-for, and list-for.
