@@ -845,6 +845,14 @@ mod integration_tests {
     }
 
     #[test]
+    fn integer_widths_narrow_on_assignment() {
+        // Arithmetic is done in i64; a typed let/assignment narrows to the declared width.
+        assert_eq!(run_linux("fn main() -> i64 { let x: i8 = 127; x = x + 1; return x; }", &[]), 128, "i8 127+1 wraps to -128 (exit 128)");
+        assert_eq!(run_linux("fn main() -> i64 { let x: u8 = 255; x = x + 1; return x; }", &[]), 0, "u8 255+1 wraps to 0");
+        assert_eq!(run_linux("fn main() -> i64 { let a: i8 = 100; let b: u8 = 200; return (a + b) - 300; }", &[]), 0, "promoted to i64 (100+200=300)");
+    }
+
+    #[test]
     fn flint_division_by_zero_safe() {
         // The AOT backend (Flint path) must not SIGFPE on div/rem by zero.
         let src = "fn main() -> i64 { let d = 10 / 0; let m = 10 % 0; return d + m; }";
