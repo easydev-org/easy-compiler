@@ -24,6 +24,7 @@ extern crate alloc;
 pub mod types;
 pub mod schema;
 pub mod interop;
+pub mod marshal;
 pub mod frontend;
 pub mod backend;
 

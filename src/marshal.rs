@@ -1,0 +1,217 @@
+//! Boundary marshalling — the concrete cross-runtime boundary.
+//!
+//! Different language runtimes (Go-like GC, Python-like dynamic, Zig-like manual)
+//! cannot share each other's objects, so a value crossing a language boundary is
+//! *flattened to a canonical byte encoding* per the shared schema Type IR, then
+//! decoded on the other side. This module implements that encoding for the core
+//! types, with a stable little-endian layout that any runtime can implement.
+//!
+//! Encoding (canonical, self-describing enough to round-trip):
+//!   i64/u64 : 8 bytes LE
+//!   bool    : 1 byte (0/1)
+//!   str     : u32 length + UTF-8 bytes
+//!   optional: 1 byte tag (0=none,1=some) + payload if some
+//!   list    : u32 count + count * element encoding
+//!   named   : encoded via its TypeDef (struct = fields in order; enum = u32 tag)
+
+use crate::types::{Type, TypeDef, TypeEnv};
+use alloc::string::String;
+use alloc::vec::Vec;
+
+/// A dynamic value crossing a boundary. Field/variant names are not carried on
+/// the wire; only the schema-defined order matters.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value {
+    I64(i64),
+    U64(u64),
+    Bool(bool),
+    Str(String),
+    None,
+    Some(alloc::boxed::Box<Value>),
+    List(Vec<Value>),
+    /// A struct: values in TypeDef field order.
+    Struct(Vec<Value>),
+    /// An enum: the variant index.
+    Enum(u32),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum MarshalError {
+    Unknown(String),
+    TypeMismatch,
+    Truncated,
+    BadTag,
+}
+
+/// Encode `v` as `ty` into `out` (canonical LE layout).
+pub fn encode(env: &TypeEnv, ty: &Type, v: &Value, out: &mut Vec<u8>) -> Result<(), MarshalError> {
+    match (ty, v) {
+        (Type::I64, Value::I64(x)) => { out.extend_from_slice(&x.to_le_bytes()); Ok(()) }
+        (Type::U64, Value::U64(x)) => { out.extend_from_slice(&x.to_le_bytes()); Ok(()) }
+        (Type::Bool, Value::Bool(b)) => { out.push(if *b { 1 } else { 0 }); Ok(()) }
+        (Type::Str, Value::Str(s)) => {
+            out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            out.extend_from_slice(s.as_bytes());
+            Ok(())
+        }
+        (Type::Optional(inner), Value::None) => { out.push(0); Ok(()) }
+        (Type::Optional(inner), Value::Some(boxed)) => {
+            out.push(1);
+            encode(env, inner, boxed, out)
+        }
+        (Type::List(elem), Value::List(items)) => {
+            out.extend_from_slice(&(items.len() as u32).to_le_bytes());
+            for it in items {
+                encode(env, elem, it, out)?;
+            }
+            Ok(())
+        }
+        (Type::Named(n), v) => {
+            let def = env.get(n).ok_or_else(|| MarshalError::Unknown(n.clone()))?;
+            match (def, v) {
+                (TypeDef::Struct { fields }, Value::Struct(vals)) => {
+                    if fields.len() != vals.len() { return Err(MarshalError::TypeMismatch); }
+                    for ((_, ft), fv) in fields.iter().zip(vals.iter()) {
+                        encode(env, ft, fv, out)?;
+                    }
+                    Ok(())
+                }
+                (TypeDef::Enum { variants }, Value::Enum(tag)) => {
+                    if (*tag as usize) >= variants.len() { return Err(MarshalError::BadTag); }
+                    out.extend_from_slice(&tag.to_le_bytes());
+                    Ok(())
+                }
+                _ => Err(MarshalError::TypeMismatch),
+            }
+        }
+        _ => Err(MarshalError::TypeMismatch),
+    }
+}
+
+/// Decode a value of type `ty` from the front of `buf`, advancing `pos`.
+pub fn decode(env: &TypeEnv, ty: &Type, buf: &[u8], pos: &mut usize) -> Result<Value, MarshalError> {
+    fn need(buf: &[u8], pos: usize, n: usize) -> Result<(), MarshalError> {
+        if pos + n > buf.len() { Err(MarshalError::Truncated) } else { Ok(()) }
+    }
+    match ty {
+        Type::I64 => { need(buf, *pos, 8)?; let mut a=[0u8;8]; a.copy_from_slice(&buf[*pos..*pos+8]); *pos+=8; Ok(Value::I64(i64::from_le_bytes(a))) }
+        Type::U64 => { need(buf, *pos, 8)?; let mut a=[0u8;8]; a.copy_from_slice(&buf[*pos..*pos+8]); *pos+=8; Ok(Value::U64(u64::from_le_bytes(a))) }
+        Type::Bool => { need(buf, *pos, 1)?; let b = buf[*pos] != 0; *pos+=1; Ok(Value::Bool(b)) }
+        Type::Str => {
+            need(buf, *pos, 4)?;
+            let len = u32::from_le_bytes([buf[*pos],buf[*pos+1],buf[*pos+2],buf[*pos+3]]) as usize;
+            *pos += 4;
+            need(buf, *pos, len)?;
+            let s = core::str::from_utf8(&buf[*pos..*pos+len]).map_err(|_| MarshalError::TypeMismatch)?.into();
+            *pos += len;
+            Ok(Value::Str(s))
+        }
+        Type::Optional(inner) => {
+            need(buf, *pos, 1)?;
+            let tag = buf[*pos]; *pos += 1;
+            match tag {
+                0 => Ok(Value::None),
+                1 => Ok(Value::Some(alloc::boxed::Box::new(decode(env, inner, buf, pos)?))),
+                _ => Err(MarshalError::BadTag),
+            }
+        }
+        Type::List(elem) => {
+            need(buf, *pos, 4)?;
+            let n = u32::from_le_bytes([buf[*pos],buf[*pos+1],buf[*pos+2],buf[*pos+3]]) as usize;
+            *pos += 4;
+            let mut items = Vec::with_capacity(n.min(1024));
+            for _ in 0..n {
+                items.push(decode(env, elem, buf, pos)?);
+            }
+            Ok(Value::List(items))
+        }
+        Type::Named(name) => {
+            let def = env.get(name).ok_or_else(|| MarshalError::Unknown(name.clone()))?;
+            match def {
+                TypeDef::Struct { fields } => {
+                    let mut vals = Vec::with_capacity(fields.len());
+                    for (_, ft) in fields {
+                        vals.push(decode(env, ft, buf, pos)?);
+                    }
+                    Ok(Value::Struct(vals))
+                }
+                TypeDef::Enum { variants } => {
+                    need(buf, *pos, 4)?;
+                    let tag = u32::from_le_bytes([buf[*pos],buf[*pos+1],buf[*pos+2],buf[*pos+3]]);
+                    *pos += 4;
+                    if (tag as usize) >= variants.len() { return Err(MarshalError::BadTag); }
+                    Ok(Value::Enum(tag))
+                }
+            }
+        }
+    }
+}
+
+/// Convenience: encode then decode must round-trip (checked in tests / callers).
+pub fn roundtrip(env: &TypeEnv, ty: &Type, v: &Value) -> Result<Value, MarshalError> {
+    let mut buf = Vec::new();
+    encode(env, ty, v, &mut buf)?;
+    let mut pos = 0;
+    decode(env, ty, &buf, &mut pos)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema;
+    use alloc::vec;
+
+    #[test]
+    fn scalar_roundtrip() {
+        let env = schema::parse("struct Dummy { x: i64 }").unwrap();
+        assert_eq!(roundtrip(&env, &Type::I64, &Value::I64(-5)).unwrap(), Value::I64(-5));
+        assert_eq!(roundtrip(&env, &Type::Bool, &Value::Bool(true)).unwrap(), Value::Bool(true));
+        assert_eq!(roundtrip(&env, &Type::Str, &Value::Str("hi".into())).unwrap(), Value::Str("hi".into()));
+    }
+
+    #[test]
+    fn struct_roundtrip_across_boundary() {
+        let env = schema::parse("struct User { id: i64, name: str, email: str? }").unwrap();
+        // User { id=7, name="ann", email=None }
+        let v = Value::Struct(vec![
+            Value::I64(7),
+            Value::Str("ann".into()),
+            Value::None,
+        ]);
+        let got = roundtrip(&env, &Type::Named("User".into()), &v).unwrap();
+        assert_eq!(got, v);
+        // with Some(email)
+        let v2 = Value::Struct(vec![
+            Value::I64(8),
+            Value::Str("bob".into()),
+            Value::Some(alloc::boxed::Box::new(Value::Str("bob@x".into()))),
+        ]);
+        assert_eq!(roundtrip(&env, &Type::Named("User".into()), &v2).unwrap(), v2);
+    }
+
+    #[test]
+    fn list_and_enum_roundtrip() {
+        let env = schema::parse("enum Role { Admin, Member } struct Team { roles: [Role] }").unwrap();
+        let v = Value::Struct(vec![Value::List(vec![Value::Enum(0), Value::Enum(1)])]);
+        assert_eq!(roundtrip(&env, &Type::Named("Team".into()), &v).unwrap(), v);
+    }
+
+    #[test]
+    fn bad_enum_tag_rejected() {
+        let env = schema::parse("enum Role { Admin, Member }").unwrap();
+        let mut buf = Vec::new();
+        // tag 5 is out of range
+        assert_eq!(
+            encode(&env, &Type::Named("Role".into()), &Value::Enum(5), &mut buf),
+            Err(MarshalError::BadTag)
+        );
+    }
+
+    #[test]
+    fn truncated_rejected() {
+        let env = schema::parse("struct U { x: i64 }").unwrap();
+        let buf = [1u8, 2, 3]; // too short for i64
+        let mut pos = 0;
+        assert_eq!(decode(&env, &Type::I64, &buf, &mut pos), Err(MarshalError::Truncated));
+    }
+}
