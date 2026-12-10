@@ -115,7 +115,6 @@ pub fn compile(program: &[Instr]) -> Result<Vec<u8>, String> {
         block_params.push(ps);
     }
     fb.ins().jump(blocks[0], &[]);
-    fb.seal_block(blocks[0]);
 
     let mut i = 0usize;
     while i < n {
@@ -289,7 +288,6 @@ pub fn compile_services(program: &[Instr]) -> Result<Vec<u8>, String> {
         block_params.push(ps);
     }
     fb.ins().jump(blocks[0], &[]);
-    fb.seal_block(blocks[0]);
 
     // helper to load a service fn pointer at byte offset `off`
     let load_svc = |fb: &mut FunctionBuilder, vsvc: Variable, off: i64| -> ir::Value {
@@ -516,7 +514,7 @@ fn compile_one_fn(isa: &dyn TargetIsa, f: &crate::ir::Func, all: &[crate::ir::Fu
         for _ in 0..h { ps.push(fb.append_block_param(blocks[i], types::I64)); }
         block_params.push(ps);
     }
-    fb.ins().jump(blocks[0], &[]); fb.seal_block(blocks[0]);
+    fb.ins().jump(blocks[0], &[]);
 
     let load_svc = |fb: &mut FunctionBuilder, vsvc: Variable, off: i64| -> ir::Value {
         let svc = fb.use_var(vsvc); fb.ins().load(types::I64, ir::MemFlags::trusted(), svc, off as i32)

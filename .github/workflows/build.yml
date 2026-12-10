@@ -710,6 +710,17 @@ jobs:
           cargo test --bin easyc parallel_domains_run_concurrently -- --exact
           echo "OK: isolated Nodule domains run concurrently on OS threads"
 
+
+      - name: Core stdlib written in the language (runs via JIT)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --lib ir::tests::core_stdlib_written_in_language -- --exact
+          cargo build --bin easyc
+          printf 'func main() {\n print(fib(10))\n print(gcd(48,36))\n print(pow(3,4))\n print(clamp(200,0,99))\n}\n' > /tmp/std.golike
+          ./target/debug/easyc --run golike /tmp/std.golike > /tmp/std.out 2>/dev/null
+          grep -qx 55 /tmp/std.out && grep -qx 12 /tmp/std.out && grep -qx 81 /tmp/std.out && grep -qx 99 /tmp/std.out
+          echo "OK: abs/min/max/gcd/pow/fib/clamp are in-language stdlib, AOT-compiled"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

@@ -493,6 +493,40 @@ mod mini {
 }
 
 pub fn compile_golike(src: &str) -> Result<(u16, Vec<Instr>), String> { mini::compile(src, &mini::Dialect { print_kw: "print" }) }
+/// Core stdlib, WRITTEN IN THE LANGUAGE ITSELF (not builtins) — proving the language
+/// expresses its own algorithms. Only `print` + arithmetic/control flow are used, so
+/// it type-checks and runs on the same frontend/backend. Users call these as normal
+/// functions. (This is the "stdlib is written in the target language" principle; the
+/// primitive layer beneath — alloc/GC/IO — lives in the shared Nodule runtime.)
+pub const CORE_STDLIB: &str = r#"
+func abs(x) { if x < 0 { return 0 - x }
+  return x }
+func min(a, b) { if a < b { return a }
+  return b }
+func max(a, b) { if a > b { return a }
+  return b }
+func gcd(a, b) { while b != 0 { let t = b
+    b = a % b
+    a = t }
+  return a }
+func pow(base, exp) { let r = 1
+  let i = 0
+  while i < exp { r = r * base
+    i = i + 1 }
+  return r }
+func fib(n) { if n < 2 { return n }
+  return fib(n - 1) + fib(n - 2) }
+func clamp(x, lo, hi) { if x < lo { return lo }
+  if x > hi { return hi }
+  return x }
+"#;
+
+pub fn compile_golike_with_std(src: &str) -> Result<Program, String> {
+    let mut full = alloc::string::String::from(CORE_STDLIB);
+    full.push_str(src);
+    mini::compile_program(&full, &mini::Dialect { print_kw: "print" })
+}
+
 pub fn compile_golike_program(src: &str) -> Result<Program, String> { mini::compile_program(src, &mini::Dialect { print_kw: "print" }) }
 pub fn compile_kotlinlike_program(src: &str) -> Result<Program, String> { mini::compile_program(src, &mini::Dialect { print_kw: "println" }) }
 pub fn compile_dartlike_program(src: &str) -> Result<Program, String> { mini::compile_program(src, &mini::Dialect { print_kw: "write" }) }
@@ -553,6 +587,17 @@ mod tests {
         let id = it.spawn_program("g", GcPolicy::MarkSweep, prog);
         it.run().unwrap();
         assert_eq!(it.output(id), vec!["120".to_string()]);
+    }
+
+    #[test]
+    fn core_stdlib_written_in_language() {
+        let prog = compile_golike_with_std(
+            "func main() { print(fib(10) + gcd(48, 36) + pow(2, 10) + abs(0 - 7) + max(3, 9) + clamp(100, 0, 50)) }").unwrap();
+        // fib(10)=55, gcd=12, pow=1024, abs=7, max=9, clamp=50 => 1157
+        let mut it = Interp::new(5_000_000);
+        let id = it.spawn_program("g", GcPolicy::MarkSweep, prog);
+        it.run().unwrap();
+        assert_eq!(it.output(id), vec!["1157".to_string()]);
     }
 
     #[test]

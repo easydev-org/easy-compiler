@@ -356,3 +356,23 @@ threads concurrently** with no shared mutable state:
 This is BEAM-style isolation realized with OS threads instead of green threads; a
 future scheduler could run many domains cooperatively per thread. (JIT *compiles* are
 still serialized by the compile lock; *execution* is parallel.)
+
+## Standard library — written IN the language (plus a shared primitive layer)
+
+Design (per the general principle): a stdlib has layers with different homes.
+- **Primitives** (alloc/GC/mailbox/IO syscalls/atomic) → **shared Nodule runtime**;
+  languages *call* them, never reimplement them.
+- **Core library** (algorithms, containers, formatting) → **written in the target
+  language itself** — this is the self-hosting proof; if the language can't express
+  its own `sort`, it isn't ready.
+- **Boundary libraries** (JSON/proto/net/HTTP) → **schema-driven, shared** (codec in
+  `src/json.rs` etc.), thin per-language bindings.
+- **Surface sugar** (`print` vs `println`) → per-language.
+
+Implemented: `ir::CORE_STDLIB` is a real core stdlib **written in the easyvm source
+language** — `abs, min, max, gcd, pow, fib, clamp` — using only `func`/`while`/`if`/
+`return`/arithmetic. Users call them as normal functions; `compile_golike_with_std`
+prepends it. `easyc --run golike prog` → e.g. `fib(10)=55, gcd(48,36)=12, pow(3,4)=81,
+clamp(200,0,99)=99`, and these run through the whole-program **JIT** (native code).
+So the stdlib is genuinely language-written and AOT-compiled — no builtins, no runtime
+magic beyond the primitive layer.

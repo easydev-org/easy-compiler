@@ -303,7 +303,7 @@ fn main() {
         let file = match argv.get(2) { Some(f) => f.clone(), None => { eprintln!("usage: easyc --run <golike|kotlinlike|dartlike> <file>"); std::process::exit(2); } };
         let src = std::fs::read_to_string(&file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
         let prog = match lang.as_str() {
-            "golike" => easy_compiler::ir::compile_golike_program(&src),
+            "golike" => easy_compiler::ir::compile_golike_with_std(&src),
             "kotlinlike" => easy_compiler::ir::compile_kotlinlike_program(&src),
             "dartlike" => easy_compiler::ir::compile_dartlike_program(&src),
             other => { eprintln!("unknown language: {}", other); std::process::exit(2); }
