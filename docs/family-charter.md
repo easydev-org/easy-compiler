@@ -217,3 +217,27 @@ its own internals). It is "**the boundary type set is owned solely by the IDL**"
 - Generic *templates* in the schema + per-language instantiation is the intended
   continuation (Flint already monomorphizes; the template just needs to be sourced
   from the IDL instead of the `.fl`).
+
+### 8.1 The IDL describes values, never memory layout (no `ref` in schema)
+`schema`/`DDL`/`proto` are **data-contract** IDLs: they say *what the data is*, not
+*how a language lays it out in memory*. Therefore the IDL has **no `ref T` / no
+pointers / no ownership**. `ref` is a language-internal construct (a specific
+pointer model); putting it in the IDL would hard-wire one memory model into every
+language and break GC/dynamic runtimes (a raw pointer handed to a GC runtime
+dangles). The compiler **rejects** `ref` in a schema field with a clear message.
+
+How to express links/recursion in data (the correct IDL idioms):
+- `next: Node?` — a nullable value (logical link),
+- `parent_id: u64` — an id/key,
+- an **interface method** (`children(id) -> [Node]`) — behavior over relations.
+
+Distinguish: a `ref T` on a **function parameter** (borrow/call convention) is fine
+and is a language/impl detail; a `ref` in a **data field** is never a schema thing.
+
+### 8.2 Generic templates live in the IDL; instantiation is per-language
+`struct Box<T> { v: T }` can be declared in the schema as a **template**
+(`TypeDef::Struct { params: [T], ... }`, fields referencing `Param("T")`). Flint's
+injector carries the params into the program and its **monomorphizer** produces the
+concrete `Box__i64` etc. So the template is single-source-of-truth in the IDL while
+the concrete instantiation remains a per-language (monomorphization vs erasure)
+decision — consistent with §7.1 and §3.

@@ -61,6 +61,7 @@ pub fn layout_of(env: &TypeEnv, ty: &Type) -> Result<Layout, LayoutError> {
 fn layout_rec(env: &TypeEnv, ty: &Type, stack: &mut Vec<String>) -> Result<Layout, LayoutError> {
     match ty {
         Type::Int { bits, .. } => { let n = (*bits as usize)/8; Ok(Layout::new(n, n.max(1))) }
+        Type::Param(n) => Err(LayoutError::Unknown(n.clone())), // unresolved generic param
         Type::Bool => Ok(Layout::new(1, 1)),
         Type::Str => Ok(Layout::new(16, 8)),    // ptr + len
         Type::List(_) => Ok(Layout::new(16, 8)), // ptr + len (elements laid out as T)
@@ -97,7 +98,7 @@ fn layout_rec(env: &TypeEnv, ty: &Type, stack: &mut Vec<String>) -> Result<Layou
 /// Compute a named struct's full field layout.
 pub fn struct_layout(env: &TypeEnv, name: &str, stack: &mut Vec<String>) -> Result<StructLayout, LayoutError> {
     let fields = match env.get(name) {
-        Some(TypeDef::Struct { fields }) => fields.clone(),
+        Some(TypeDef::Struct { fields, .. }) => fields.clone(),
         _ => return Err(LayoutError::NotALayoutType(name.into())),
     };
     stack.push(name.to_string());

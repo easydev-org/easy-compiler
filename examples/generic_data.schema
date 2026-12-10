@@ -1,0 +1,5 @@
+// Generic TEMPLATES live in the IDL (single source of truth). Flint instantiates
+// them (monomorphization: Box<i64> -> concrete Box__i64). Note: NO `ref` fields —
+// the schema describes values/contracts, never memory layout.
+struct Box<T> { v: T }
+struct Pair<T> { a: T, b: T }

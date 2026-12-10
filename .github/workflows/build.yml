@@ -366,6 +366,23 @@ jobs:
           fi
           echo "OK: single-source-of-truth types (inject, reject redefinition, boundary closure)"
 
+
+      - name: IDL is values-only (no ref) + schema generic templates monomorphize
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --bin easyc
+          # schema-provided generic templates, instantiated by Flint (no local struct)
+          ./target/debug/easyc examples/schema_generics.fl --schema examples/generic_data.schema -o /tmp/sg.elf --target linux
+          chmod +x /tmp/sg.elf
+          set +e; /tmp/sg.elf; r=$?; set -e
+          echo "schema generic templates result=$r (expect 52)"; test "$r" = "52"
+          # `ref` in a schema field is rejected (IDL is values-only)
+          printf 'struct Node { v: i64, next: ref Node }\n' > /tmp/noderef.schema
+          if ./target/debug/easyc --check-conformance /tmp/noderef.schema; then
+            echo "ERROR: ref field in schema accepted"; exit 1
+          fi
+          echo "OK: IDL has no ref; generic templates live in IDL and monomorphize per-language"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

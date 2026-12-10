@@ -24,7 +24,7 @@ use alloc::vec::Vec;
 enum Tok {
     Struct, Enum, Ident(String), Colon, Comma, LBrace, RBrace, LBracket, RBracket, Question,
     I64, U64, Int(String), Bool, Str, Interface, Library, Arrow, Semi, LParen, RParen,
-    Result, Async, Lt, Gt,
+    Result, Async, Lt, Gt, Ref,
 }
 
 fn lex(src: &str) -> Result<Vec<Tok>, String> {
@@ -62,6 +62,7 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                     "bool" => out.push(Tok::Bool),
                     "async" => out.push(Tok::Async),
                     "Result" => out.push(Tok::Result),
+                    "ref" => out.push(Tok::Ref),
                     "str" => out.push(Tok::Str),
                     _ => out.push(Tok::Ident(w.to_string())),
                 }
@@ -96,6 +97,9 @@ fn to_shared_int(t: crate::flint_ty::Ty) -> Type {
 
 fn parse_type(p: &mut P) -> Result<Type, String> {
     let base = match p.peek().cloned() {
+        Some(Tok::Ref) => return Err(
+            "schema: `ref T` is a language-internal memory construct and is not allowed in the IDL; \
+             express links as `T?`, an id (u64), or an interface method".to_string()),
         Some(Tok::Int(name)) => { p.i += 1; crate::flint_ty::int_ty_from_name(&name).map(to_shared_int).unwrap_or(Type::I64) }
         Some(Tok::I64) => { p.i += 1; Type::I64 }
         Some(Tok::U64) => { p.i += 1; Type::U64 }
@@ -166,17 +170,22 @@ pub fn parse_into(src: &str, env: &mut TypeEnv) -> Result<(), String> {
                     p.eat(&Tok::Gt)?;
                 }
                 if !_params.is_empty() { env.declare_generics(&_params); }
+                // remember generic params to map `T` fields to Type::Param(T)
+                let generic_set: alloc::collections::BTreeSet<String> = _params.iter().cloned().collect();
                 p.eat(&Tok::LBrace)?;
                 let mut fields = Vec::new();
                 while p.peek() != Some(&Tok::RBrace) {
                     let f = p.ident()?;
                     p.eat(&Tok::Colon)?;
-                    let ty = parse_type(&mut p)?;
+                    let mut ty = parse_type(&mut p)?;
+                    if let crate::types::Type::Named(nm) = &ty {
+                        if generic_set.contains(nm) { ty = crate::types::Type::Param(nm.clone()); }
+                    }
                     fields.push((f, ty));
                     if let Some(Tok::Comma) = p.peek() { p.i += 1; }
                 }
                 p.eat(&Tok::RBrace)?;
-                env.define(&name, TypeDef::Struct { fields })
+                env.define(&name, TypeDef::Struct { params: _params.clone(), fields })
                     .map_err(|e| alloc::format!("schema: {:?}", e))?;
             }
             Some(Tok::Enum) => {
@@ -278,7 +287,7 @@ mod tests {
     fn parse_optional_and_list() {
         let env = parse("struct U { email: str?, tags: [str] }").unwrap();
         match env.get("U").unwrap() {
-            TypeDef::Struct { fields } => {
+            TypeDef::Struct { fields, .. } => {
                 assert!(matches!(fields[0].1, Type::Optional(_)));
                 assert!(matches!(fields[1].1, Type::List(_)));
             }

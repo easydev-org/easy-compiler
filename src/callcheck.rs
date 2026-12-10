@@ -126,6 +126,7 @@ fn tname(t: &Type) -> String {
         Type::Str => "str".into(), Type::Named(n) => n.clone(),
         Type::Optional(_) => "optional".into(), Type::List(_) => "list".into(),
         Type::Result(ok, err) => alloc::format!("Result<{},{}>", tname(ok), tname(err)),
+        Type::Param(n) => n.clone(),
     }
 }
 

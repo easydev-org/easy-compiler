@@ -123,7 +123,7 @@ pub fn parse_into(src: &str, env: &mut TypeEnv) -> Result<(), String> {
                     if let Some(T::Comma) = p.peek() { p.i += 1; }
                 }
                 p.eat(&T::RBrace)?;
-                env.define(&name, TypeDef::Struct { fields })
+                env.define(&name, TypeDef::Struct { params: Vec::new(), fields })
                     .map_err(|e| format!("ddl: {:?}", e))?;
                 let _ = have_pk;
             }
@@ -163,7 +163,7 @@ mod tests {
     fn table_parses_to_struct() {
         let env = parse("table User { id: i64 primary key, email: str? unique, roles: [Role] } enum Role { A, B }").unwrap();
         match env.get("User").unwrap() {
-            TypeDef::Struct { fields } => {
+            TypeDef::Struct { fields, .. } => {
                 assert_eq!(fields[0], ("id".to_string(), Type::I64));
                 assert!(matches!(fields[1].1, Type::Optional(_)));
                 assert!(matches!(fields[2].1, Type::List(_)));
@@ -177,7 +177,7 @@ mod tests {
     fn not_null_strips_optional() {
         let env = parse("table T { x: str? not null }").unwrap();
         match env.get("T").unwrap() {
-            TypeDef::Struct { fields } => assert_eq!(fields[0].1, Type::Str),
+            TypeDef::Struct { fields, .. } => assert_eq!(fields[0].1, Type::Str),
             _ => panic!(),
         }
     }

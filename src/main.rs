@@ -56,7 +56,7 @@ fn main() {
         };
         let src = std::fs::read_to_string(sp).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1) });
         let env = easy_compiler::schema::parse(&src).unwrap_or_else(|e| { eprintln!("schema: {}", e); std::process::exit(1) });
-        if let Some(easy_compiler::types::TypeDef::Struct { fields }) = env.get(tn) {
+        if let Some(easy_compiler::types::TypeDef::Struct { fields, .. }) = env.get(tn) {
             match easy_compiler::abi::struct_layout(&env, tn, &mut Vec::new()) {
                 Ok(sl) => {
                     println!("struct {}  size={} align={}", tn, sl.layout.size, sl.layout.align);

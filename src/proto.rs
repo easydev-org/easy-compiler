@@ -151,7 +151,7 @@ pub fn parse_into(src: &str, env: &mut TypeEnv) -> Result<(), String> {
                     if let Some(T::Comma) = p.peek() { p.i += 1; }
                 }
                 p.eat(&T::RBrace)?;
-                env.define(&name, TypeDef::Struct { fields }).map_err(|e| format!("proto: {:?}", e))?;
+                env.define(&name, TypeDef::Struct { params: Vec::new(), fields }).map_err(|e| format!("proto: {:?}", e))?;
             }
             Some(T::Enum) => {
                 p.i += 1;
@@ -212,7 +212,7 @@ mod tests {
     fn message_to_struct_with_tags() {
         let env = parse("message User { id: i64 = 1, name: str = 2, email: str? = 3 }").unwrap();
         match env.get("User").unwrap() {
-            TypeDef::Struct { fields } => {
+            TypeDef::Struct { fields, .. } => {
                 assert_eq!(fields[0], ("id".to_string(), Type::I64));
                 assert_eq!(fields[1], ("name".to_string(), Type::Str));
                 assert!(matches!(fields[2].1, Type::Optional(_)));
@@ -225,7 +225,7 @@ mod tests {
     fn repeated_is_list() {
         let env = parse("message M { xs: repeated i64 = 1 }").unwrap();
         match env.get("M").unwrap() {
-            TypeDef::Struct { fields } => assert!(matches!(fields[0].1, Type::List(_))),
+            TypeDef::Struct { fields, .. } => assert!(matches!(fields[0].1, Type::List(_))),
             _ => panic!(),
         }
     }
@@ -235,7 +235,7 @@ mod tests {
         let env = parse("message M { oneof { email: str, phone: str } }").unwrap();
         // a generated enum exists and the field refers to it
         match env.get("M").unwrap() {
-            TypeDef::Struct { fields } => match &fields[0].1 {
+            TypeDef::Struct { fields, .. } => match &fields[0].1 {
                 Type::Named(n) => assert!(matches!(env.get(n), Some(TypeDef::Enum { .. }))),
                 _ => panic!("oneof field should be a named enum"),
             },

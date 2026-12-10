@@ -34,6 +34,7 @@ fn type_name(t: &Type) -> String {
         Type::Optional(inner) => format!("optional {}", type_name(inner)),
         Type::List(inner) => format!("list {}", type_name(inner)),
         Type::Result(ok, err) => format!("result {} {}", type_name(ok), type_name(err)),
+        Type::Param(n) => format!("param {}", n),
     }
 }
 
@@ -67,7 +68,7 @@ pub fn full_manifest(env: &TypeEnv) -> String {
     // types
     for nm in env.names() {
         match env.get(nm) {
-            Some(TypeDef::Struct { fields }) => {
+            Some(TypeDef::Struct { fields, .. }) => {
                 out.push_str(&format!("struct {}\n", nm));
                 for (f, t) in fields {
                     out.push_str(&format!("  field {} {}\n", f, type_name(t)));

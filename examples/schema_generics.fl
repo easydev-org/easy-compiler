@@ -1,0 +1,9 @@
+// Box<T>/Pair<T> are defined ONLY in examples/generic_data.schema; Flint does not
+// re-declare them. Build:
+//   easyc examples/schema_generics.fl --schema examples/generic_data.schema --target linux
+fn sum(p: ref Pair<i64>) -> i64 { return p.a + p.b; }
+fn main() -> i64 {
+  let b: Box<i64>; b.v = 10;
+  let p: Pair<i64>; p.a = 20; p.b = 22;
+  return sum(p) + b.v;   // 42 + 10 = 52
+}

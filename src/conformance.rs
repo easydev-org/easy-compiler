@@ -65,7 +65,7 @@ pub fn check_env(env: &TypeEnv) -> Result<(), Vec<Violation>> {
     let mut out = Vec::new();
     for name in env.names() {
         match env.get(name) {
-            Some(TypeDef::Struct { fields }) => {
+            Some(TypeDef::Struct { fields, .. }) => {
                 for (f, t) in fields {
                     check_typed(t, &format!("{}.{}", name, f), &mut out);
                 }

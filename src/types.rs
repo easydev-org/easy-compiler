@@ -30,6 +30,9 @@ pub enum Type {
     Optional(alloc::boxed::Box<Type>),
     /// `[T]` — a sequence; bridges repeated/array columns and lists.
     List(alloc::boxed::Box<Type>),
+    /// A generic type parameter placeholder (`T` in `struct Page<T>`). Only valid
+    /// inside a generic template; each language instantiates it per-language.
+    Param(String),
     /// `Result<T, E>` — the family's ONE error channel (no exceptions/throw).
     /// On the wire: { tag: 0=Ok(payload T) | 1=Err(payload E) }.
     Result(alloc::boxed::Box<Type>, alloc::boxed::Box<Type>),
@@ -44,6 +47,7 @@ pub fn type_name(t: &Type) -> alloc::string::String {
         Type::Optional(i) => alloc::format!("{}?", type_name(i)),
         Type::List(i) => alloc::format!("[{}]", type_name(i)),
         Type::Result(ok, err) => alloc::format!("Result<{}, {}>", type_name(ok), type_name(err)),
+        Type::Param(n) => n.clone(),
     }
 }
 
@@ -63,7 +67,7 @@ impl Type {
 /// A named type definition in a schema.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TypeDef {
-    Struct { fields: Vec<(String, Type)> },
+    Struct { params: Vec<String>, fields: Vec<(String, Type)> },
     Enum { variants: Vec<String> },
     /// A cross-language interface: callable methods with typed params + return.
     /// The stub generator turns this into client/server marshalling stubs.
@@ -122,10 +126,10 @@ impl TypeEnv {
             TypeDef::Enum { variants } if variants.is_empty() => {
                 return Err(TypeError::EmptyEnum(name.to_string()))
             }
-            TypeDef::Struct { fields } if fields.is_empty() => {
+            TypeDef::Struct { fields, .. } if fields.is_empty() => {
                 return Err(TypeError::EmptyStruct(name.to_string()))
             }
-            TypeDef::Struct { fields } => {
+            TypeDef::Struct { fields, .. } => {
                 let mut seen = alloc::collections::BTreeSet::new();
                 for (f, _) in fields {
                     if !seen.insert(f.clone()) {
@@ -157,7 +161,7 @@ impl TypeEnv {
     pub fn validate(&self) -> Result<(), TypeError> {
         for def in self.defs.values() {
             match def {
-                TypeDef::Struct { fields } => {
+                TypeDef::Struct { fields, .. } => {
                     for (_, t) in fields {
                         self.check_type(t)?;
                     }
@@ -184,7 +188,7 @@ impl TypeEnv {
     /// optional/list.
     pub fn check_type(&self, t: &Type) -> Result<(), TypeError> {
         match t {
-            Type::Int { .. } | Type::Bool | Type::Str => Ok(()),
+            Type::Int { .. } | Type::Bool | Type::Str | Type::Param(_) => Ok(()),
             Type::Named(n) => {
                 if self.defs.contains_key(n) || self.generics.contains(n) {
                     Ok(())
@@ -206,7 +210,7 @@ mod tests {
     #[test]
     fn define_and_lookup() {
         let mut env = TypeEnv::new();
-        env.define("Id", TypeDef::Struct { fields: vec![("v".to_string(), Type::I64)] }).unwrap();
+        env.define("Id", TypeDef::Struct { params: vec![], fields: vec![("v".to_string(), Type::I64)] }).unwrap();
         assert!(matches!(env.get("Id"), Some(TypeDef::Struct { .. })));
     }
 
@@ -224,7 +228,7 @@ mod tests {
     fn forward_reference_and_validate() {
         let mut env = TypeEnv::new();
         // User references Role before Role is defined — allowed, validated later.
-        env.define("User", TypeDef::Struct {
+        env.define("User", TypeDef::Struct { params: vec![],
             fields: vec![
                 ("id".to_string(), Type::I64),
                 ("role".to_string(), Type::Named("Role".to_string())),
@@ -239,7 +243,7 @@ mod tests {
     #[test]
     fn nullable_and_list_checked() {
         let mut env = TypeEnv::new();
-        env.define("M", TypeDef::Struct {
+        env.define("M", TypeDef::Struct { params: vec![],
             fields: vec![
                 ("n".to_string(), Type::Optional(alloc::boxed::Box::new(Type::Named("Gone".into())))),
                 ("xs".to_string(), Type::List(alloc::boxed::Box::new(Type::I64))),

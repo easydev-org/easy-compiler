@@ -82,7 +82,7 @@ pub fn encode(env: &TypeEnv, ty: &Type, v: &Value, out: &mut Vec<u8>) -> Result<
         (Type::Named(n), v) => {
             let def = env.get(n).ok_or_else(|| MarshalError::Unknown(n.clone()))?;
             match (def, v) {
-                (TypeDef::Struct { fields }, Value::Struct(vals)) => {
+                (TypeDef::Struct { fields, .. }, Value::Struct(vals)) => {
                     if fields.len() != vals.len() { return Err(MarshalError::TypeMismatch); }
                     for ((_, ft), fv) in fields.iter().zip(vals.iter()) {
                         encode(env, ft, fv, out)?;
@@ -131,6 +131,7 @@ pub fn decode(env: &TypeEnv, ty: &Type, buf: &[u8], pos: &mut usize) -> Result<V
             *pos += len;
             Ok(Value::Str(s))
         }
+        Type::Param(n) => Err(MarshalError::Unknown(n.clone())),
         Type::Result(_, _) => {
             // discriminant only; payload decoding is context-specific (Ok/Err).
             need(buf, *pos, 1)?;
@@ -160,7 +161,7 @@ pub fn decode(env: &TypeEnv, ty: &Type, buf: &[u8], pos: &mut usize) -> Result<V
         Type::Named(name) => {
             let def = env.get(name).ok_or_else(|| MarshalError::Unknown(name.clone()))?;
             match def {
-                TypeDef::Struct { fields } => {
+                TypeDef::Struct { fields, .. } => {
                     let mut vals = Vec::with_capacity(fields.len());
                     for (_, ft) in fields {
                         vals.push(decode(env, ft, buf, pos)?);

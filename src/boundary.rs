@@ -30,6 +30,7 @@ fn to_flint_text(t: &Type) -> Result<String, String> {
         Type::Int { bits, signed } => Ok(format!("{}{}", if *signed { "i" } else { "u" }, bits)),
         Type::Bool => Ok("bool".into()),
         Type::Named(n) => Ok(n.clone()),
+        Type::Param(n) => Ok(n.clone()),
         Type::Optional(_) => Err("optional (T?) is not representable in Flint's value model yet".into()),
         Type::List(_) => Err("list [T] is not representable in Flint's value model yet".into()),
         Type::Result(_, _) => Err("Result<T,E> is not representable as a plain value in Flint yet".into()),
@@ -39,12 +40,13 @@ fn to_flint_text(t: &Type) -> Result<String, String> {
 
 /// Convert one schema `TypeDef::Struct` to a Flint `StructDecl` (mangling generic
 /// params through as-is; instantiation happens in `mono`).
-fn struct_decl_from_schema(name: &str, fields: &[(String, Type)]) -> Result<StructDecl, String> {
+fn struct_decl_from_schema(name: &str, params: &[String], fields: &[(String, Type)]) -> Result<StructDecl, String> {
     let mut out = Vec::with_capacity(fields.len());
     for (fname, ft) in fields {
         out.push((fname.clone(), to_flint_text(ft).map_err(|e| format!("schema struct {}.{}: {}", name, fname, e))?));
     }
-    Ok(StructDecl { name: name.to_string(), params: Vec::new(), fields: out })
+    // Carry generic params so Flint's monomorphizer instantiates `Name<T>` uses.
+    Ok(StructDecl { name: name.to_string(), params: params.to_vec(), fields: out })
 }
 
 /// Inject every schema struct into the program. Returns an error if the program
@@ -54,14 +56,14 @@ pub fn inject_schema(program: &mut Program, env: &TypeEnv) -> Result<usize, Stri
     let local: BTreeSet<String> = program.structs.iter().map(|s| s.name.clone()).collect();
     let mut injected = 0;
     for name in env.names() {
-        if let Some(TypeDef::Struct { fields }) = env.get(name) {
+        if let Some(TypeDef::Struct { params, fields }) = env.get(name) {
             if local.contains(name) {
                 return Err(format!(
                     "type `{}` is defined in the schema; remove the Flint `struct {}` and let the schema own it",
                     name, name
                 ));
             }
-            program.structs.push(struct_decl_from_schema(name, fields)?);
+            program.structs.push(struct_decl_from_schema(name, params, fields)?);
             injected += 1;
         }
     }
@@ -150,6 +152,24 @@ mod tests {
         // now with the type in the schema it passes
         let env2 = schema_env("struct Priv { a: i64 }");
         assert!(check_boundary(&prog, &env2).is_ok());
+    }
+
+    #[test]
+    fn schema_generic_template_is_injected_with_params() {
+        let mut prog = parse("fn main() -> i64 { let b: Box<i64>; b.v = 1; return b.v; }").unwrap();
+        let env = schema_env("struct Box<T> { v: T }");
+        inject_schema(&mut prog, &env).unwrap();
+        let b = prog.structs.iter().find(|s| s.name == "Box").unwrap();
+        assert_eq!(b.params, alloc::vec!["T".to_string()]);
+        // and it monomorphizes
+        crate::mono::monomorphize(&mut prog).unwrap();
+        assert!(prog.structs.iter().any(|s| s.name == "Box__i64"));
+    }
+
+    #[test]
+    fn schema_ref_field_is_rejected() {
+        // schema parse itself rejects `ref` fields (language-internal construct).
+        assert!(crate::schema::parse("struct Node { v: i64, next: ref Node }").is_err());
     }
 
     #[test]
