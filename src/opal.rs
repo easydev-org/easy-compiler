@@ -2237,6 +2237,38 @@ fn percent_format(fmt: &str, args: &[Val], h: &Heap) -> Result<String, OpalError
 }
 
 /// str.format: `{}` / `{0}` positional placeholders, `{{`/`}}` escapes.
+/// Apply a Python-ish format spec: `[[fill]align][0][width][.prec][type]`.
+/// Supported: align `<` (left), `>` (right, default), `^` (center); `0` zero-pad for
+/// numbers; width; `.N` truncation for strings. Type chars (d/f/s) are accepted/ignored.
+fn apply_format_spec(text: &str, spec: &str) -> Result<String, OpalError> {
+    let cs: Vec<char> = spec.chars().collect();
+    let mut k = 0usize;
+    let mut fill = ' ';
+    let mut align: Option<char> = None;
+    // optional [fill]align
+    if cs.len() >= 2 && matches!(cs[1], '<' | '>' | '^') { fill = cs[0]; align = Some(cs[1]); k = 2; }
+    else if !cs.is_empty() && matches!(cs[0], '<' | '>' | '^') { align = Some(cs[0]); k = 1; }
+    let mut zero = false;
+    if k < cs.len() && cs[k] == '0' { zero = true; k += 1; }
+    let mut width = 0usize;
+    while k < cs.len() && cs[k].is_ascii_digit() { width = width * 10 + (cs[k] as usize - '0' as usize); k += 1; }
+    let mut prec: Option<usize> = None;
+    if k < cs.len() && cs[k] == '.' { k += 1; let mut p = 0usize; while k < cs.len() && cs[k].is_ascii_digit() { p = p*10 + (cs[k] as usize - '0' as usize); k += 1; } prec = Some(p); }
+    // trailing type char ignored
+    let mut s = text.to_string();
+    if let Some(p) = prec { if s.chars().count() > p { s = s.chars().take(p).collect(); } }
+    let w = s.chars().count();
+    if w >= width { return Ok(s); }
+    let pad = width - w;
+    let al = align.unwrap_or(if zero { '>' } else { '>' });
+    let padch = if zero && align.is_none() { '0' } else { fill };
+    Ok(match al {
+        '<' => format!("{}{}", s, padch.to_string().repeat(pad)),
+        '^' => { let l = pad / 2; let r = pad - l; format!("{}{}{}", padch.to_string().repeat(l), s, padch.to_string().repeat(r)) }
+        _ => format!("{}{}", padch.to_string().repeat(pad), s),
+    })
+}
+
 fn brace_format(fmt: &str, args: &[Val], h: &Heap) -> Result<String, OpalError> {
     let chars: Vec<char> = fmt.chars().collect();
     let mut out = String::new();
@@ -2249,10 +2281,17 @@ fn brace_format(fmt: &str, args: &[Val], h: &Heap) -> Result<String, OpalError> 
             let mut j = i + 1; let start = j;
             while j < chars.len() && chars[j] != '}' { j += 1; }
             if j >= chars.len() { return Err(OpalError::Runtime("unterminated '{' in format".into())); }
-            let spec: String = chars[start..j].iter().collect();
-            let idx = if spec.is_empty() { let k = auto; auto += 1; k } else { spec.parse::<usize>().map_err(|_| OpalError::Runtime(format!("bad format field '{}'", spec)))? };
+            let field: String = chars[start..j].iter().collect();
+            // split "index[:spec]"
+            let (idxpart, fspec) = match field.find(':') {
+                Some(k) => (field[..k].to_string(), Some(field[k+1..].to_string())),
+                None => (field.clone(), None),
+            };
+            let idx = if idxpart.is_empty() { let k = auto; auto += 1; k } else { idxpart.parse::<usize>().map_err(|_| OpalError::Runtime(format!("bad format field '{}'", field)))? };
             let arg = args.get(idx).ok_or_else(|| OpalError::Runtime("format index out of range".into()))?;
-            out.push_str(&arg.display(h));
+            let mut text = arg.display(h);
+            if let Some(spec) = fspec { text = apply_format_spec(&text, &spec)?; }
+            out.push_str(&text);
             i = j + 1; continue;
         }
         out.push(chars[i]); i += 1;
@@ -2540,6 +2579,25 @@ mod tests {
         assert_eq!(out("print(7 and 9)"), vec!["9"]);
         assert_eq!(out("print(5 or 99)"), vec!["5"]);
         assert_eq!(out("print(0 and 99)"), vec!["0"]);
+    }
+
+    #[test] fn format_specs() {
+        assert_eq!(out("print(\"{:>5}\".format(42))"), vec!["   42"]);
+        assert_eq!(out("print(\"{:<5}\".format(42))"), vec!["42   "]);
+        assert_eq!(out("print(\"{:^5}\".format(42))"), vec![" 42  "]);
+        assert_eq!(out("print(\"{:05d}\".format(42))"), vec!["00042"]);
+        assert_eq!(out("print(\"[{:>8}]\".format(\"hi\"))"), vec!["[      hi]"]);
+        assert_eq!(out("print(\"{:>4}|{:<4}\".format(1, 2))"), vec!["   1|2   "]);
+        assert_eq!(out("print(\"{0:>3}-{1:>3}\".format(1, 22))"), vec!["  1- 22"]);
+    }
+
+    #[test] fn comments() {
+        // '#' line comments: leading, trailing, and inside a class body.
+        assert_eq!(out("# leading\nprint(42)   # trailing"), vec!["42"]);
+        assert_eq!(out("let x = 5  # set\nprint(x)"), vec!["5"]);
+        // comment lines inside a class method body must not become tokens
+        let src = "class P {\nfn init(self, v) { # ctor\n# assign\nself.v = v\n}\nfn get(self) { return self.v } # read\n}\nlet p = P()\np.init(9)\nprint(p.get()) # 9";
+        assert_eq!(out(src), vec!["9"]);
     }
 
     #[test] fn classes_multi_dispatch() {

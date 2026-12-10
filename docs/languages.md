@@ -543,3 +543,11 @@ read `obj.attr` and assignment `obj.attr = v` (including read-modify-write
 `self.n = self.n + by`) go through dict indexing. Fields/methods with args, multiple
 classes, and mutation across calls all work. Example `examples/classes.op`; test
 `classes`.
+
+## Opal format specs + comments
+
+`str.format` accepts specs after `:` — `{:>5}` (right), `{:<5}` (left), `{:^5}` (center),
+`{:05d}` (zero-pad), arbitrary width, and `{index:spec}` (`"{0:>3}"`). `#` line comments
+are supported (leading and trailing), including inside class bodies — covered by the
+`comments` test (previously untested). Examples `examples/format_specs.op`; tests
+`format_specs`, `comments`.
