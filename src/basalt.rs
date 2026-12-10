@@ -232,9 +232,12 @@ fn bs_freed() -> i64 { let c: ref [i64; 512] = BCTL(); return c[9]; }
 fn bs_gc_runs() -> i64 { let c: ref [i64; 512] = BCTL(); return c[10]; }
 
 
-// ---------- managed Vec<i64> (tag 1) : payload [len][cap][data_ptr] ----------
-fn BS_VEC() -> i64 { return 1; }
-fn BS_STR() -> i64 { return 2; }
+// ---------- managed Vec<i64> : payload [len][cap][data_ptr] ----------
+// Object tags mirror `managed::tags` (the family's ONE tag table): VEC=0x56, STR=0x53.
+// The freestanding header packs `tag*16` (+ mark bit), so bs_tag() recovers the same
+// tag value the hosted Nodule heap uses — two GC instances, one object contract.
+fn BS_VEC() -> i64 { return 86; }   // 0x56
+fn BS_STR() -> i64 { return 83; }   // 0x53
 
 fn bs_vec_new(cap: i64) -> i64 {
   let obj = bs_alloc(BS_VEC(), 3);

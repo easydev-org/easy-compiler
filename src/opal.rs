@@ -116,9 +116,9 @@ impl Val {
 //   dict:  [count:u32][ (key,val)... ]  where each nested Val is (tag:u8, payload)
 //   scalar payload: Int/Bool = 8 bytes LE; Str = [u32 len][utf8].
 // This keeps Opal objects inside the ordinary managed heap (one collector per heap).
-const VTAG_LIST: u32 = 0x4C;
-const VTAG_DICT: u32 = 0x44;
-const VTAG_TUPLE: u32 = 0x54;
+const VTAG_LIST: u32 = crate::managed::tags::LIST;
+const VTAG_DICT: u32 = crate::managed::tags::DICT;
+const VTAG_TUPLE: u32 = crate::managed::tags::TUPLE;
 
 fn write_val(buf: &mut Vec<u8>, v: &Val) {
     match v {

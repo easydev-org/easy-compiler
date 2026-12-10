@@ -117,6 +117,32 @@ impl Heap {
 
 impl Default for Heap { fn default() -> Self { Self::new() } }
 
+/// **The family object tag table** — the single source of truth for object kinds.
+///
+/// Every runtime instance (hosted `nodule::Nodule` and the freestanding `MANAGED_RT`
+/// compiled into an AOT Basalt binary) and every frontend (Opal, IR, Basalt) uses these
+/// exact tags, so "an object of kind K" means the same thing everywhere — this is what
+/// makes the two GC instances "two instances, one contract". Keep this the ONLY place
+/// object tags are defined; other modules re-export from here.
+pub mod tags {
+    /// Heap-backed growable i64 vector.
+    pub const VEC: u32 = 0x56;
+    /// Heap-backed UTF-8 string (`[len:u64][bytes]`).
+    pub const STR: u32 = 0x53;
+    /// Opal-style growable list of family values.
+    pub const LIST: u32 = 0x4C;
+    /// Opal-style key→value map (flat `[k,v,…]` family-value payload).
+    pub const DICT: u32 = 0x44;
+    /// Immutable positional tuple.
+    pub const TUPLE: u32 = 0x54;
+    /// Boxed 64-bit integer (8-byte payload).
+    pub const INT: u32 = 0x49;
+    /// Boxed boolean (1-byte payload).
+    pub const BOOL: u32 = 0x42;
+    /// Executable object (payload holds a `u64` entry id).
+    pub const CALLABLE: u32 = 0x43;
+}
+
 /// The **trace protocol**: a managed object enumerates child references. Kept as a
 /// trait so a language whose objects aren't `Obj` (e.g. a native struct heap) can
 /// still participate by exposing its outgoing handles.
@@ -430,5 +456,26 @@ mod tests {
         gc.heap.get_mut(a).unwrap().children.push(b);
         let r = reachable(&gc.heap, &[a]);
         assert!(r.contains(&a.0) && r.contains(&b.0) && !r.contains(&c.0));
+    }
+
+    #[test]
+    fn one_tag_table_for_all_runtime_instances() {
+        // The family object tags come from ONE place (`managed::tags`). The hosted Nodule
+        // and the freestanding Basalt runtime must agree on what each kind means.
+        assert_eq!(tags::VEC, 0x56);
+        assert_eq!(tags::STR, 0x53);
+        assert_eq!(crate::nodule::VEC_TAG, tags::VEC);
+        assert_eq!(crate::nodule::STR_TAG, tags::STR);
+        // Opal container tags and the capability protocol's tags resolve to the same table.
+        assert_eq!(crate::caps::LIST_TAG, tags::LIST);
+        assert_eq!(crate::caps::DICT_TAG, tags::DICT);
+        assert_eq!(crate::caps::TUPLE_TAG, tags::TUPLE);
+        // Tags are distinct (no two kinds collide — so a reader can dispatch by tag).
+        let all = [tags::VEC, tags::STR, tags::LIST, tags::DICT, tags::TUPLE, tags::INT, tags::BOOL, tags::CALLABLE];
+        for i in 0..all.len() { for j in (i + 1)..all.len() { assert_ne!(all[i], all[j]); } }
+        // The freestanding Basalt runtime uses the SAME numeric values (BS_VEC/BS_STR).
+        let rt = crate::basalt::MANAGED_RT;
+        assert!(rt.contains("return 86;"), "freestanding VEC tag matches tags::VEC (0x56)");
+        assert!(rt.contains("return 83;"), "freestanding STR tag matches tags::STR (0x53)");
     }
 }

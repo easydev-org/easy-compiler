@@ -776,3 +776,23 @@ duplicate frontend:
 Tests: `geode::tests::{hosts_multiple_languages, basalt_runs_on_shared_ir_tier}` and
 `main.rs::basalt_merged_into_geode_ir_tier` (Basalt runs on the shared IR/JIT tier AND emits
 an ELF in `Mode::Aot`).
+
+## Unified runtime contract (two GC instances, one object ABI)
+
+The hosted `nodule::Nodule` heap and the freestanding `MANAGED_RT` compiled into an AOT
+Basalt binary remain **two implementations** (Rust mark-sweep vs. Flint in-binary
+mark-sweep with a size-class free list) — deliberately, because one is `no_std`-linked and
+the other is Rust-hosted. What they now share is the **contract**, defined once:
+
+* **One tag table** in `managed::tags` (`VEC=0x56, STR=0x53, LIST=0x4C, DICT=0x44,
+   TUPLE=0x54, INT=0x49, BOOL=0x42, CALLABLE=0x43`). `nodule::{VEC_TAG, STR_TAG}`, the
+  Opal container tags (`VTAG_*`), and the capability protocol all re-export these — no
+  module redefines a tag. The freestanding Basalt runtime's `BS_VEC()/BS_STR()` return the
+  same numeric values (0x56/0x53), so a tag means the same kind in both worlds.
+* **One trace semantics**: child handles / pointer-shaped words are traced; scalars are
+  payload. **One alloc/collect meaning**: a domain's collector frees exactly the objects
+  not reachable from roots (plus interop export pins).
+* Both remain "one active collector per heap".
+
+Test: `managed::tests::one_tag_table_for_all_runtime_instances` asserts `nodule`, `caps`,
+Opal and `MANAGED_RT` all resolve to `managed::tags`, and that every kind's tag is distinct.

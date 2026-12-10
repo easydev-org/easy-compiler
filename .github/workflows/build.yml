@@ -1013,6 +1013,12 @@ jobs:
           ./target/debug/easyc --run basalt /tmp/bs.bas 2>/dev/null | grep -qx 58
           echo "OK: Basalt (go-like) runs via --run on the shared JIT tier (58)"
 
+      - name: Unified runtime contract (one tag table across both GC instances)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --lib managed::tests::one_tag_table_for_all_runtime_instances -- --exact
+          echo "OK: hosted Nodule + freestanding Basalt MANAGED_RT share managed::tags (VEC=0x56, STR=0x53, ...)"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

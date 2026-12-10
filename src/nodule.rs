@@ -17,9 +17,9 @@ use crate::managed::{GcPolicy, Handle, Heap};
 use core::convert::TryInto;
 
 /// Type tag for heap-backed dynamic arrays (i64 vectors).
-pub const VEC_TAG: u32 = 0x56;
+pub const VEC_TAG: u32 = crate::managed::tags::VEC;
 /// Type tag for heap-backed UTF-8 strings.
-pub const STR_TAG: u32 = 0x53;
+pub const STR_TAG: u32 = crate::managed::tags::STR;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 

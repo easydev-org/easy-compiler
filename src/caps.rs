@@ -25,20 +25,10 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 // ---- shared type-tag table (the family's object kinds) ----
-// These are the *same* tags the frontends allocate with; kept here so the capability
-// protocol and every language agree on what an object is.
-/// Opal-style growable list of family values.
-pub const LIST_TAG: u32 = 0x4C;
-/// Opal-style key→value map (flat [k,v,k,v] family-value payload).
-pub const DICT_TAG: u32 = 0x44;
-/// Immutable positional tuple.
-pub const TUPLE_TAG: u32 = 0x54;
-/// Boxed 64-bit integer (8-byte payload).
-pub const INT_TAG: u32 = 0x49;
-/// Boxed boolean (1-byte payload).
-pub const BOOL_TAG: u32 = 0x42;
-/// Executable object: payload holds a `u64` entry id the owner can invoke.
-pub const CALLABLE_TAG: u32 = 0x43;
+// The capability protocol reads the ONE tag table in `managed::tags`; kept as
+// re-exports here so capability code and every language agree on what an object is.
+pub use crate::managed::tags::{CALLABLE as CALLABLE_TAG, DICT as DICT_TAG, INT as INT_TAG,
+    LIST as LIST_TAG, BOOL as BOOL_TAG, TUPLE as TUPLE_TAG};
 
 /// One interop capability.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
