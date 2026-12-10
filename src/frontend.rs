@@ -60,6 +60,8 @@ pub enum Stmt {
     Assign { name: String, value: Expr },
     /// `base.field = value;` (base may be a ref; auto-deref)
     FieldAssign { base: Expr, field: String, value: Expr },
+    /// `base[idx] = value;`
+    IndexAssign { base: Expr, idx: Expr, value: Expr },
     If { cond: Expr, then: Block, els: Option<Block> },
     While { cond: Expr, body: Block },
     Return(Option<Expr>),
@@ -78,6 +80,8 @@ pub enum Expr {
     Field { base: alloc::boxed::Box<Expr>, field: String },
     /// `&expr` — explicit address-of (usually inserted automatically).
     AddrOf(alloc::boxed::Box<Expr>),
+    /// `base[i]` — indexing (base is an array local or ref-to-array).
+    Index { base: alloc::boxed::Box<Expr>, idx: alloc::boxed::Box<Expr> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,7 +92,7 @@ pub enum BinOp { Add, Sub, Mul, Div, Rem, Eq, Ne, Lt, Gt, Le, Ge }
 enum Tok {
     Fn, Let, If, Else, While, Return, True, False, Struct, Ref, Export,
     Ident(String), Int(i64),
-    LParen, RParen, LBrace, RBrace, Semi, Comma, Colon, Arrow,
+    LParen, RParen, LBrace, RBrace, LBracket, RBracket, Semi, Comma, Colon, Arrow,
     Plus, Minus, Star, Slash, Percent, Assign, Dot, Amp,
     EqEq, Ne, Lt, Gt, Le, Ge,
 }
@@ -105,6 +109,8 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
             b'(' => { out.push(Tok::LParen); i += 1; }
             b')' => { out.push(Tok::RParen); i += 1; }
             b'{' => { out.push(Tok::LBrace); i += 1; }
+            b'[' => { out.push(Tok::LBracket); i += 1; }
+            b']' => { out.push(Tok::RBracket); i += 1; }
             b'}' => { out.push(Tok::RBrace); i += 1; }
             b';' => { out.push(Tok::Semi); i += 1; }
             b',' => { out.push(Tok::Comma); i += 1; }
@@ -168,9 +174,16 @@ impl P {
 fn parse_type_text(p: &mut P) -> Result<String, String> {
     if let Some(Tok::Ref) = p.peek() {
         p.i += 1;
-        // `ref T` where T may be a name; also allow `ref [T]`-ish later. For now name.
-        let inner = p.ident()?;
+        let inner = parse_type_text(p)?;
         return Ok(alloc::format!("ref {}", inner));
+    }
+    if let Some(Tok::LBracket) = p.peek() {
+        p.i += 1;
+        let elem = parse_type_text(p)?;
+        p.eat(&Tok::Semi)?;
+        let n = match p.bump() { Some(Tok::Int(v)) => v, o => return Err(alloc::format!("flint: array size, got {:?}", o)) };
+        p.eat(&Tok::RBracket)?;
+        return Ok(alloc::format!("[{}; {}]", elem, n));
     }
     let n = p.ident()?;
     Ok(n)
@@ -228,6 +241,16 @@ fn parse_block(p: &mut P) -> Result<Block, String> {
     Ok(Block { stmts })
 }
 
+
+fn assign_from_lvalue(lhs: Expr, value: Expr) -> Stmt {
+    match lhs {
+        Expr::Var(name) => Stmt::Assign { name, value },
+        Expr::Field { base, field } => Stmt::FieldAssign { base: *base, field, value },
+        Expr::Index { base, idx } => Stmt::IndexAssign { base: *base, idx: *idx, value },
+        _ => Stmt::Expr(value), // fallback (shouldn't happen)
+    }
+}
+
 fn parse_stmt(p: &mut P) -> Result<Stmt, String> {
     match p.peek().cloned() {
         Some(Tok::Let) => {
@@ -276,32 +299,17 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, String> {
         }
         // assignment: ident "=" ...   (lookahead: ident followed by '=')
         Some(Tok::Ident(_)) => {
-            // Detect assignment forms: `name = expr;` or `name.field... = expr;`
-            let start = p.i;
-            let mut j = p.i;
-            let mut base_name = None;
-            if let Some(Tok::Ident(n)) = p.t.get(j).cloned() { base_name = Some(n); j += 1; }
-            let mut fields = Vec::new();
-            while let Some(Tok::Dot) = p.t.get(j) {
-                j += 1;
-                if let Some(Tok::Ident(f)) = p.t.get(j).cloned() { fields.push(f); j += 1; } else { break; }
-            }
-            if let Some(Tok::Assign) = p.t.get(j) {
-                // it's an assignment
-                let nm = base_name.unwrap();
-                p.i = j + 1;
+            // Parse an expression first; if an '=' follows, it's an assignment to
+            // an lvalue (var / field / index).
+            let lhs = parse_expr(p)?;
+            if let Some(Tok::Assign) = p.peek() {
+                p.i += 1;
                 let value = parse_expr(p)?;
                 p.eat(&Tok::Semi)?;
-                if fields.is_empty() {
-                    return Ok(Stmt::Assign { name: nm, value });
-                } else {
-                    // build base expr = var then field chain (leave last field for the assign target)
-                    let mut base = Expr::Var(nm);
-                    for f in &fields[..fields.len()-1] { base = Expr::Field { base: base.into(), field: f.clone() }; }
-                    return Ok(Stmt::FieldAssign { base, field: fields[fields.len()-1].clone(), value });
-                }
+                return Ok(assign_from_lvalue(lhs, value));
             }
-            let _ = start;
+            p.eat(&Tok::Semi)?;
+            return Ok(Stmt::Expr(lhs));
             let e = parse_expr(p)?;
             p.eat(&Tok::Semi)?;
             Ok(Stmt::Expr(e))
@@ -378,10 +386,25 @@ fn parse_primary(p: &mut P) -> Result<Expr, String> {
 }
 
 fn parse_field_chain(p: &mut P, mut base: Expr) -> Expr {
-    while let Some(Tok::Dot) = p.peek() {
-        p.i += 1;
-        match p.peek().cloned() {
-            Some(Tok::Ident(f)) => { p.i += 1; base = Expr::Field { base: base.into(), field: f }; }
+    loop {
+        match p.peek() {
+            Some(Tok::Dot) => {
+                p.i += 1;
+                match p.peek().cloned() {
+                    Some(Tok::Ident(f)) => { p.i += 1; base = Expr::Field { base: base.into(), field: f }; }
+                    _ => break,
+                }
+            }
+            Some(Tok::LBracket) => {
+                p.i += 1;
+                match parse_expr(p) {
+                    Ok(idx) => {
+                        if p.eat(&Tok::RBracket).is_err() { break; }
+                        base = Expr::Index { base: base.into(), idx: idx.into() };
+                    }
+                    Err(_) => break,
+                }
+            }
             _ => break,
         }
     }

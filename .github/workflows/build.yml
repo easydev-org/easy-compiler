@@ -160,6 +160,20 @@ jobs:
           set +e; /tmp/c.elf; c=$?; set -e
           echo "counter exit=$c (expect 115)"; test "$c" = "115"
           echo "OK: exported lib fn type-checks into ABI and links zero-overhead"
+
+      - name: Arrays + a real hashmap (fixed buckets, linear probe) run natively
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --bin easyc
+          ./target/debug/easyc examples/array.fl      -o /tmp/ar.elf --target linux
+          ./target/debug/easyc examples/hashmap_real.fl -o /tmp/hm.elf --target linux
+          chmod +x /tmp/ar.elf /tmp/hm.elf
+          set +e
+          /tmp/ar.elf; a=$?; echo "array exit=$a (expect 30)"
+          /tmp/hm.elf; h=$?; echo "hashmap exit=$h (expect 149)"
+          set -e
+          test "$a" = "30" && test "$h" = "149"
+          echo "OK: arrays + hashmap (put/get/overwrite) run natively"
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

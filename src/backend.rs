@@ -57,6 +57,16 @@ fn parse_ty(t: &str) -> Result<Ty, String> {
     if let Some(rest) = t.strip_prefix("ref ") {
         return Ok(Ty::Ref(alloc::boxed::Box::new(parse_ty(rest)?)));
     }
+    // array: "[T; N]"
+    if t.starts_with('[') && t.ends_with(']') {
+        let inner = &t[1..t.len()-1];
+        // split on last ';'
+        if let Some(pos) = inner.rfind(';') {
+            let elem = parse_ty(inner[..pos].trim())?;
+            let n: usize = inner[pos+1..].trim().parse().map_err(|_| "flint: bad array size".to_string())?;
+            return Ok(Ty::Array(alloc::boxed::Box::new(elem), n));
+        }
+    }
     Ok(match t {
         "i64" => Ty::I64,
         "bool" => Ty::Bool,
@@ -161,8 +171,8 @@ fn compile_one(
                 vars.insert(pname.clone(), var);
                 locals.insert(pname.clone(), Local::Scalar(ty));
             }
-            Ty::Struct(_) => {
-                // a struct passed by value arrives as a pointer into memory
+            Ty::Struct(_) | Ty::Array(_, _) => {
+                // struct/array passed by value arrives as a pointer into memory
                 vars.insert(pname.clone(), var);
                 locals.insert(pname.clone(), Local::PtrStruct(ty));
             }
@@ -219,6 +229,11 @@ enum Local {
     PtrStruct(Ty),
 }
 
+
+fn widen(fb: &mut FunctionBuilder, b: Value) -> Value {
+    fb.ins().uextend(types::I64, b)
+}
+
 struct BuildState<'a> {
     vars: &'a mut BTreeMap<String, Variable>,
     locals: &'a mut BTreeMap<String, Local>,
@@ -254,7 +269,7 @@ impl<'a> BuildState<'a> {
             Stmt::LetDecl { name, ty } => {
                 let t = parse_ty(ty)?;
                 match t {
-                    Ty::Struct(_) => {
+                    Ty::Struct(_) | Ty::Array(_, _) => {
                         let size = self.tyctx.size_of(&t).max(8);
                         let align = self.tyctx.align_of(&t).max(1);
                         let slot = fb.create_sized_stack_slot(StackSlotData {
@@ -278,6 +293,11 @@ impl<'a> BuildState<'a> {
                 let v = self.expr(fb, value)?;
                 let var = *self.vars.get(name).ok_or_else(|| alloc::format!("undef var {}", name))?;
                 fb.def_var(var, v);
+            }
+            Stmt::IndexAssign { base, idx, value } => {
+                let addr = self.index_addr(fb, base, idx)?.0;
+                let v = self.expr(fb, value)?;
+                fb.ins().store(ir::MemFlags::new(), v, addr, 0);
             }
             Stmt::FieldAssign { base, field, value } => {
                 let addr = self.addr_of_field(fb, base, field)?;
@@ -356,7 +376,42 @@ impl<'a> BuildState<'a> {
                 let fty = self.tyctx.field_type(&sname, field).map_err(|e| alloc::format!("{:?}", e))?;
                 Ok((addr, fty))
             }
+            Expr::Index { base, idx } => {
+                let (addr, ety) = self.index_addr(fb, base, idx)?;
+                Ok((addr, ety))
+            }
             _ => Err("flint: not an lvalue".into()),
+        }
+    }
+
+    /// Compute address of base[idx] + element type.
+    fn index_addr(&mut self, fb: &mut FunctionBuilder, base: &Expr, idx: &Expr) -> Result<(Value, Ty), String> {
+        // base address + its (array) type
+        let (baddr, bty) = self.array_base(fb, base)?;
+        let elem = match &bty {
+            Ty::Array(e, _) => (**e).clone(),
+            _ => return Err("flint: index on non-array".into()),
+        };
+        let esz = self.tyctx.size_of(&elem).max(1) as i64;
+        let i = self.expr(fb, idx)?;
+        let scaled = fb.ins().imul_imm(i, esz);
+        let addr = fb.ins().iadd(baddr, scaled);
+        Ok((addr, elem))
+    }
+
+    /// Address of an array lvalue (a local array slot or a ref-to-array) + its type.
+    fn array_base(&mut self, fb: &mut FunctionBuilder, base: &Expr) -> Result<(Value, Ty), String> {
+        match base {
+            Expr::Var(name) => {
+                let l = self.locals.get(name).cloned().ok_or_else(|| alloc::format!("undef var {}", name))?;
+                match l {
+                    Local::Slot(ty, slot) => Ok((fb.ins().stack_addr(types::I64, slot, 0), ty)),
+                    Local::PtrStruct(ty) => { let var = *self.vars.get(name).unwrap(); Ok((fb.use_var(var), ty)) }
+                    Local::Scalar(Ty::Ref(inner)) => { let var = *self.vars.get(name).unwrap(); Ok((fb.use_var(var), *inner)) }
+                    _ => Err("flint: not an indexable value".into()),
+                }
+            }
+            _ => { let (a, t) = self.lvalue_addr(fb, base)?; Ok((a, t)) }
         }
     }
 
@@ -389,12 +444,12 @@ impl<'a> BuildState<'a> {
                 let v = match op {
                     BinOp::Add => fb.ins().iadd(l, r), BinOp::Sub => fb.ins().isub(l, r),
                     BinOp::Mul => fb.ins().imul(l, r), BinOp::Div => fb.ins().sdiv(l, r), BinOp::Rem => fb.ins().srem(l, r),
-                    BinOp::Eq => fb.ins().icmp(ir::condcodes::IntCC::Equal, l, r),
-                    BinOp::Ne => fb.ins().icmp(ir::condcodes::IntCC::NotEqual, l, r),
-                    BinOp::Lt => fb.ins().icmp(ir::condcodes::IntCC::SignedLessThan, l, r),
-                    BinOp::Gt => fb.ins().icmp(ir::condcodes::IntCC::SignedGreaterThan, l, r),
-                    BinOp::Le => fb.ins().icmp(ir::condcodes::IntCC::SignedLessThanOrEqual, l, r),
-                    BinOp::Ge => fb.ins().icmp(ir::condcodes::IntCC::SignedGreaterThanOrEqual, l, r),
+                    BinOp::Eq => { let c = fb.ins().icmp(ir::condcodes::IntCC::Equal, l, r); return Ok((widen(fb, c), Ty::Bool)); }
+                    BinOp::Ne => { let c = fb.ins().icmp(ir::condcodes::IntCC::NotEqual, l, r); return Ok((widen(fb, c), Ty::Bool)); }
+                    BinOp::Lt => { let c = fb.ins().icmp(ir::condcodes::IntCC::SignedLessThan, l, r); return Ok((widen(fb, c), Ty::Bool)); }
+                    BinOp::Gt => { let c = fb.ins().icmp(ir::condcodes::IntCC::SignedGreaterThan, l, r); return Ok((widen(fb, c), Ty::Bool)); }
+                    BinOp::Le => { let c = fb.ins().icmp(ir::condcodes::IntCC::SignedLessThanOrEqual, l, r); return Ok((widen(fb, c), Ty::Bool)); }
+                    BinOp::Ge => { let c = fb.ins().icmp(ir::condcodes::IntCC::SignedGreaterThanOrEqual, l, r); return Ok((widen(fb, c), Ty::Bool)); }
                 };
                 Ok((v, Ty::I64))
             }
@@ -405,6 +460,11 @@ impl<'a> BuildState<'a> {
                 let fty = self.tyctx.field_type(&sname, field).map_err(|e| alloc::format!("{:?}", e))?;
                 let v = fb.ins().load(types::I64, ir::MemFlags::new(), addr, 0);
                 Ok((v, fty))
+            }
+            Expr::Index { base, idx } => {
+                let (addr, ety) = self.index_addr(fb, base, idx)?;
+                let v = fb.ins().load(types::I64, ir::MemFlags::new(), addr, 0);
+                Ok((v, ety))
             }
             Expr::AddrOf(inner) => {
                 let (addr, ty) = self.lvalue_addr(fb, inner)?;

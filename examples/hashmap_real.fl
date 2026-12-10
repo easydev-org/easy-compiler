@@ -1,0 +1,29 @@
+struct Map { keys: [i64; 16], vals: [i64; 16], used: [i64; 16] }
+fn slot(k: i64) -> i64 { let r = k % 16; let neg = r < 0; return r + neg * 16; }
+fn put(m: ref Map, k: i64, v: i64) {
+  let i = slot(k); let probes = 0;
+  while probes < 16 {
+    if m.used[i] == 0 { m.keys[i] = k; m.vals[i] = v; m.used[i] = 1; return; }
+    if m.keys[i] == k { m.vals[i] = v; return; }
+    i = i + 1; if i == 16 { i = 0; }
+    probes = probes + 1;
+  }
+}
+fn get(m: ref Map, k: i64) -> i64 {
+  let i = slot(k); let probes = 0;
+  while probes < 16 {
+    if m.used[i] == 0 { return -1; }
+    if m.keys[i] == k { return m.vals[i]; }
+    i = i + 1; if i == 16 { i = 0; }
+    probes = probes + 1;
+  }
+  return -1;
+}
+fn main() -> i64 {
+  let m: Map;
+  let z = 0; while z < 16 { m.used[z] = 0; z = z + 1; }
+  put(m, 3, 30); put(m, 19, 40); put(m, 100, 50);
+  put(m, 3, 60);   // overwrite k=3 -> 60
+  // correct: get(3)=60, get(19)=40, get(100)=50, get(7)=-1 -> sum=149
+  return get(m, 3) + get(m, 19) + get(m, 100) + get(m, 7);
+}
