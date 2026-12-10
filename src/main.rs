@@ -933,6 +933,55 @@ mod integration_tests {
     }
 
     #[test]
+    fn nodule_parallel_isolated_heaps() {
+        // Nodule is Send (plain data); distinct runtimes on threads -> isolated heaps.
+        use easy_compiler::nodule::Nodule;
+        use easy_compiler::managed::GcPolicy;
+        let hs: Vec<_> = (0..4).map(|k| std::thread::spawn(move || {
+            let mut n = Nodule::new();
+            let d = n.spawn("d", GcPolicy::MarkSweep);
+            for _ in 0..(k + 1) { n.alloc(d, 1, Vec::new()); }
+            let cnt = n.live_count(d);
+            n.collect(d, &[]);           // free all (no roots)
+            (cnt, n.live_count(d))
+        })).collect();
+        for (k, h) in hs.into_iter().enumerate() {
+            let (before, after) = h.join().unwrap();
+            assert_eq!(before, k + 1, "domain k allocated k+1");
+            assert_eq!(after, 0, "all freed, isolated per thread");
+        }
+    }
+
+    #[test]
+    fn parallel_domains_run_concurrently() {
+        // Each domain is isolated (own Nodule heap/mailbox), so distinct programs can
+        // run on separate OS threads concurrently. Verify each computes correctly.
+        use easy_compiler::ir::{compile_golike, Interp};
+        use easy_compiler::managed::GcPolicy;
+        let srcs: Vec<(&str, i64)> = vec![
+            ("let s = 0\nlet i = 1\nwhile i <= 100 { s = s + i\ni = i + 1 }\nprint(s)", 5050),
+            ("print(6 * 7)", 42),
+            ("let s = 0\nlet i = 1\nwhile i <= 10 { s = s + i\ni = i + 1 }\nprint(s)", 55),
+            ("print(1000 - 1)", 999),
+        ];
+        let handles: Vec<_> = srcs.into_iter().map(|(code, _expect)| {
+            let code = code.to_string();
+            std::thread::spawn(move || {
+                let (n, c) = compile_golike(&code).unwrap();
+                let mut it = Interp::new(10_000_000);
+                let id = it.spawn("d", GcPolicy::MarkSweep, n, c);
+                it.run().unwrap();
+                it.output(id)
+            })
+        }).collect();
+        let results: Vec<Vec<String>> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(results[0], vec!["5050".to_string()]);
+        assert_eq!(results[1], vec!["42".to_string()]);
+        assert_eq!(results[2], vec!["55".to_string()]);
+        assert_eq!(results[3], vec!["999".to_string()]);
+    }
+
+    #[test]
     fn whole_program_jit_recursion() {
         // Whole-program JIT: functions + Call/Return. fact(6)=720 as native code.
         use easy_compiler::ir::compile_golike_program;

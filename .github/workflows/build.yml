@@ -702,6 +702,14 @@ jobs:
           ./target/debug/easyc --opal-on-runtime /tmp/o.op | grep -qx 42
           echo "OK: Opal output/GC expressed via Nodule domain services"
 
+
+      - name: Parallel domains (isolated heaps across threads)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --bin easyc nodule_parallel_isolated_heaps -- --exact
+          cargo test --bin easyc parallel_domains_run_concurrently -- --exact
+          echo "OK: isolated Nodule domains run concurrently on OS threads"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

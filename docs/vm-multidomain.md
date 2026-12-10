@@ -341,3 +341,18 @@ model). `easyc --opal-on-runtime <file.op>` demonstrates it — e.g. a sum loop 
 This is the first step of interpreter convergence: Opal keeps its own bytecode VM but
 its runtime state (output, GC policy, and analogue of heap) is expressed through the
 shared Nodule services instead of a private buffer.
+
+## Parallel domains (multi-threaded)
+
+Domains are isolated (each own Nodule heap/mailbox), and Nodule/Interp carry no
+`Rc`/`RefCell`, so they are `Send`. Distinct domains therefore run on **separate OS
+threads concurrently** with no shared mutable state:
+- `main.rs::parallel_domains_run_concurrently` — four different programs (a 5050 sum,
+  42, 55, 999) each on their own thread → correct results.
+- `main.rs::nodule_parallel_isolated_heaps` — four threads, each a fresh Nodule with
+  its own domain, alloc+collect independently → per-thread counts correct (heaps fully
+  isolated).
+
+This is BEAM-style isolation realized with OS threads instead of green threads; a
+future scheduler could run many domains cooperatively per thread. (JIT *compiles* are
+still serialized by the compile lock; *execution* is parallel.)
