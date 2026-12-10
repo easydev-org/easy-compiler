@@ -1663,6 +1663,36 @@ mod integration_tests {
     }
 
     #[test]
+    fn opal_sends_list_to_ir_domain_zero_copy() {
+        // Cross-frontend zero-copy: an Opal program (lowered to shared IR) sends a list to
+        // another domain, whose IR program reads its elements through the reference — no
+        // copy_obj materialization on the receiver's heap.
+        use easy_compiler::opal::to_ir_program;
+        use easy_compiler::ir::Interp;
+        use easy_compiler::managed::GcPolicy;
+        let mut it = Interp::new(1_000_000);
+        // sender (domain 0): build [10,20,30] and send it to domain 1.
+        let send_prog = to_ir_program("let xs = [10, 20, 30]\nsend(xs, 1)\nprint(len(xs))").unwrap();
+        let d0 = it.spawn_program("opal", GcPolicy::RefcountCycle, send_prog);
+        // receiver (domain 1): recv, index two elements, print their sum — reads the SAME
+        // object via a zero-copy reference.
+        let recv_prog = to_ir_program("let got = recv()\nprint(got[0] + got[2])\nprint(len(got))").unwrap();
+        let d1 = it.spawn_program("reader", GcPolicy::MarkSweep, recv_prog);
+        let before = it.rt.stats(d1).total_alloc;
+        it.run().unwrap();
+        assert_eq!(it.output(d0), vec!["3".to_string()], "sender built len-3 list");
+        assert_eq!(it.output(d1), vec!["40".to_string(), "3".to_string()],
+            "receiver read got[0]+got[2]=40 and len=3 via zero-copy reference");
+        // zero-copy proof: the receiver's heap owns NO new object from the send (the list
+        // stayed on domain 0's heap). Only interpreter temporaries, if any, could allocate;
+        // a read-only consumer allocates nothing.
+        assert_eq!(it.rt.stats(d1).total_alloc, before,
+            "no deep copy materialized the list onto the reader's heap");
+        // the list still lives on the owner (domain 0) only
+        assert!(it.rt.live_count(d0) >= 1, "sender heap owns the shared list");
+    }
+
+    #[test]
     fn aot_division_by_zero_is_safe() {
         // Division by zero must not crash native code (SIGFPE); JIT yields 0, and the
         // interpreter reports a div0 runtime error for the same program.

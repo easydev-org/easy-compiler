@@ -2068,6 +2068,11 @@ impl<'h, 'n> Vm<'h, 'n> {
             V::Bool(b) => return Val::Bool(b),
             V::Str(s) => return self.mk_str_owned(s),
             V::Obj(h) => h,
+            // The private VM's `Val` carries only a bare handle (no owner domain), so a
+            // cross-domain reference is materialized here. The shared *IR tier* (the main
+            // path — `to_ir_program`) is zero-copy: it keeps `V::Ref` and reads through
+            // `ir::Interp::own`. This VM is now only the fallback for features the IR tier
+            // doesn't lower yet (classes/generators/slicing/async).
             V::Ref(r) => match self.nod.copy_obj(r.dom, self.dom, r.handle) { Some(nh) => nh, None => return Val::Int(0) },
         };
         // classify by tag: Opal list/dict tags are VTAG_LIST/VTAG_DICT.
@@ -2478,6 +2483,7 @@ fn lower_opal_code(code: &[Instr], _main_idx: u16) -> Result<alloc::vec::Vec<cra
         map[i] = pc;
         let size: u32 = match ins {
             P::Store(_) => 2,                                   // Stash + Pop
+            P::Call(OpalBuiltin::RecvFrom) => 2,                // Pop + Recv
             P::Call(OpalBuiltin::Str) | P::Call(OpalBuiltin::Int) => 0, // identity, skipped
             _ => 1,
         };
@@ -2518,6 +2524,9 @@ fn lower_opal_code(code: &[Instr], _main_idx: u16) -> Result<alloc::vec::Vec<cra
             // `len(x)` on a string: VecLen dispatches on STR_TAG (char count) vs vec.
             P::Call(OpalBuiltin::Len) => out.push(O::VecLen),
             P::Call(OpalBuiltin::Str) | P::Call(OpalBuiltin::Int) => {}
+            // Opal send(value, to) -> SendDyn; recv() -> Recv (domain mailbox).
+            P::Call2(OpalBuiltin::SendTo) => out.push(O::SendDyn),
+            P::Call(OpalBuiltin::RecvFrom) => { out.push(O::Pop); out.push(O::Recv); }
             _ => return Err(alloc::format!("opal->ir: unsupported for JIT: {:?}", ins)),
         }
     }

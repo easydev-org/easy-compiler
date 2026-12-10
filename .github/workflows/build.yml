@@ -1034,6 +1034,13 @@ jobs:
           ./target/debug/easyc --opal /tmp/op.op 2>&1 | grep -qx "\[ir\]"
           echo "OK: Opal list/dict/short-circuit run on [ir] (shared interpreter), not the private VM"
 
+      - name: End-to-end zero-copy through IR frontends (read-through refs)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --bin easyc opal_sends_list_to_ir_domain_zero_copy -- --exact
+          cargo test --bin easyc opal_runs_on_shared_ir -- --exact
+          echo "OK: recv keeps V::Ref; readers index through the owner heap with no copy_obj"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

@@ -826,3 +826,25 @@ runs on the shared `ir::Interp` instead of the private bytecode VM:
 Tests: `main.rs::opal_runs_on_shared_ir` (lists/dicts/short-circuit/mixed values on IR) and
 `opal_lists_bypass_private_vm` (asserts the lowered program contains `List`/`Dict`/`IndexGet`
 and runs on `ir::Interp` alone). CLI: `easyc --opal` prints `[ir]` for such programs.
+
+### End-to-end zero-copy through the shared IR frontends
+
+The `ir::Interp` now passes interop references through unchanged and resolves them
+per-operation instead of materializing on `recv`:
+
+* `recv` pushes the `V::Ref { dom, handle }` straight onto the stack.
+* `own(dom, v)` maps a value to `(owner_dom, handle)` with **no copy** — `VecLen`, `VecGet`,
+  `IndexGet`, `StrLen`, `StrCharCount`, string concat/compare, list/dict rendering and
+  dict-key equality all dispatch against the *owner's* heap.
+* `cow(dom, v)` is the only place a `Ref` is materialized (deep `copy_obj` into the reader),
+  and only when a mutation target (`IndexSet`/`VecSet`/`VecPush`) is touched.
+* Building a container that embeds a ref materializes it once via `to_local` (a container
+  must own its elements).
+* `SendDyn` (+ Opal `send`/`recv` lowered to it) sends a domain-targeted value; the receiver
+  reads it through `own` with **zero allocations on its heap**.
+
+Test: `main.rs::opal_sends_list_to_ir_domain_zero_copy` — an Opal program (lowered to IR)
+sends `[10,20,30]` to another domain, which reads `got[0]+got[2]=40` and `len=3` and asserts
+`stats(reader).total_alloc` is unchanged (no `copy_obj` materialization). The private Opal VM
+(now only the fallback for classes/generators/slicing/async) still materializes because its
+`Val` has no domain field — but the primary shared-IR path is zero-copy.

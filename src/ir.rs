@@ -73,6 +73,9 @@ pub enum Instr {
     Jnz(u32),
     Send(u32),
     Recv,
+    /// stack [.., value, to_domain] -> send value to domain `to_domain` (zero-copy
+    /// reference for heap objects), pushing nothing. Domain-targeted (Opal `send`).
+    SendDyn,
     /// call function `idx` with `argc` args (args on stack; result pushed on return)
     Call(u16, u8),
     /// return from a function with the top-of-stack as value
@@ -208,28 +211,29 @@ impl Interp {
                 Instr::LoadIdx(slot, len) => { let i = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?.as_int()?; if i < 0 || i as usize >= len as usize { return Err(ExecError::Type("array index out of bounds".into())); } let base = self.execs[id].frames.last().unwrap().base; let v = self.execs[id].stack.get(base + slot as usize + i as usize).cloned().unwrap_or(V::Int(0)); self.execs[id].stack.push(v); }
                 Instr::StoreIdx(slot, len) => { let v = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let i = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?.as_int()?; if i < 0 || i as usize >= len as usize { return Err(ExecError::Type("array index out of bounds".into())); } let base = self.execs[id].frames.last().unwrap().base; let idx = base + slot as usize + i as usize; if idx < self.execs[id].stack.len() { self.execs[id].stack[idx] = v; } }
                 Instr::VecNew => { let cap = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?.as_int()?; let dom = self.execs[id].dom; let h = self.rt.vec_new(dom, cap.max(0) as usize).ok_or_else(|| ExecError::Domain("vec_new".into()))?; self.execs[id].stack.push(V::Obj(h)); }
-                Instr::VecPush => { let v = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let hv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; match hv { V::Obj(h) => { let val = v.as_int()?; self.rt.vec_push(dom, h, val); self.execs[id].stack.push(V::Obj(h)); }, _ => self.execs[id].stack.push(hv) } }
-                Instr::VecLen => { let hv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; let n = match hv { V::Obj(h) => {
-                    match self.rt.obj_tag(dom, h) {
-                        Some(t) if t == crate::nodule::STR_TAG => self.rt.str_char_count(dom, h),
+                Instr::VecPush => { let v = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let hv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; let owned = self.cow(dom, &hv); match self.own(dom, &owned) { Some((od, h)) => { let val = v.as_int()?; self.rt.vec_push(od, h, val); self.execs[id].stack.push(V::Obj(h)); }, None => self.execs[id].stack.push(owned) } }
+                Instr::VecLen => { let hv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; let n = match self.own(dom, &hv) { Some((od, h)) => {
+                    match self.rt.obj_tag(od, h) {
+                        Some(t) if t == crate::nodule::STR_TAG => self.rt.str_char_count(od, h),
                         Some(t) if t == crate::managed::tags::LIST || t == crate::managed::tags::TUPLE || t == crate::managed::tags::DICT => {
-                            let d = self.rt.obj_data(dom, h).map(|x| x.to_vec()).unwrap_or_default();
+                            let d = self.rt.obj_data(od, h).map(|x| x.to_vec()).unwrap_or_default();
                             if d.len() >= 4 { u32::from_le_bytes(d[0..4].try_into().unwrap()) as i64 / if t == crate::managed::tags::DICT { 2 } else { 1 } } else { 0 }
                         }
-                        _ => self.rt.vec_len(dom, h),
+                        _ => self.rt.vec_len(od, h),
                     }
-                }, _ => 0 }; self.execs[id].stack.push(V::Int(n)); }
-                Instr::VecGet => { let iv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let hv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; let i = iv.as_int()?; match hv { V::Obj(h) => { let v = self.rt.vec_get(dom, h, i); self.execs[id].stack.push(V::Int(v)); }, _ => self.execs[id].stack.push(V::Int(0)) } }
-                Instr::VecSet => { let vv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let iv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let hv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; let v = vv.as_int()?; let i = iv.as_int()?; if let V::Obj(h) = hv { self.rt.vec_set(dom, h, i, v); } }
+                }, None => 0 }; self.execs[id].stack.push(V::Int(n)); }
+                Instr::VecGet => { let iv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let hv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; let i = iv.as_int()?; match self.own(dom, &hv) { Some((od, h)) => { let v = self.rt.vec_get(od, h, i); self.execs[id].stack.push(V::Int(v)); }, None => self.execs[id].stack.push(V::Int(0)) } }
+                Instr::VecSet => { let vv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let iv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let hv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; let v = vv.as_int()?; let i = iv.as_int()?; let owned = self.cow(dom, &hv); if let Some((od, h)) = self.own(dom, &owned) { self.rt.vec_set(od, h, i, v); } }
                 Instr::List(n) => {
                     let dom = self.execs[id].dom;
                     let mut items = Vec::with_capacity(n as usize);
-                    for _ in 0..n { items.push(self.execs[id].stack.pop().ok_or(ExecError::Underflow)?); }
+                    for _ in 0..n { let v = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; items.push(v); }
                     items.reverse();
+                    let items: Vec<V> = items.into_iter().map(|v| self.to_local(dom, v)).collect();
                     let data = crate::caps::encode_seq(&items.iter().map(v_to_wire).collect::<Vec<_>>());
                     let kids: Vec<crate::managed::Handle> = items.iter().filter_map(|v| if let V::Obj(h) = v { Some(*h) } else { None }).collect();
-                    let h = self.rt.heap_alloc(dom, crate::managed::tags::LIST, kids).ok_or_else(|| ExecError::Domain("list alloc".into()))?;
-                    self.rt.set_obj(dom, h, data, items.iter().filter_map(|v| if let V::Obj(x) = v { Some(*x) } else { None }).collect());
+                    let h = self.rt.heap_alloc(dom, crate::managed::tags::LIST, kids.clone()).ok_or_else(|| ExecError::Domain("list alloc".into()))?;
+                    self.rt.set_obj(dom, h, data, kids);
                     self.execs[id].stack.push(V::Obj(h));
                 }
                 Instr::Dict(n) => {
@@ -237,6 +241,7 @@ impl Interp {
                     let mut pairs: Vec<(V, V)> = Vec::with_capacity(n as usize);
                     for _ in 0..n { let v = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let k = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; pairs.push((k, v)); }
                     pairs.reverse();
+                    let pairs: Vec<(V, V)> = pairs.into_iter().map(|(k, v)| (self.to_local(dom, k), self.to_local(dom, v))).collect();
                     let wire: Vec<(crate::caps::WireVal, crate::caps::WireVal)> = pairs.iter().map(|(k, v)| (v_to_wire(k), v_to_wire(v))).collect();
                     let data = crate::caps::encode_map(&wire);
                     let kids: Vec<crate::managed::Handle> = pairs.iter().flat_map(|(k, v)| [k, v]).filter_map(|v| if let V::Obj(h) = v { Some(*h) } else { None }).collect();
@@ -261,25 +266,29 @@ impl Interp {
                 }
                 Instr::Dup => { let v = self.execs[id].stack.last().cloned().ok_or(ExecError::Underflow)?; self.execs[id].stack.push(v); }
                 Instr::Jnz(t) => { let c = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; if c.truthy() { self.execs[id].frames.last_mut().unwrap().pc = t as usize; } }
-                Instr::StrLen => { let hv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; let n = match hv { V::Obj(h) => self.rt.str_len(dom, h), V::Str(s) => s.len() as i64, _ => 0 }; self.execs[id].stack.push(V::Int(n)); }
-                Instr::StrCharCount => { let hv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; let n = match hv { V::Obj(h) => self.rt.str_char_count(dom, h), V::Str(s) => s.chars().count() as i64, _ => 0 }; self.execs[id].stack.push(V::Int(n)); }
-                Instr::StrConcat => { let bv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let av = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; match (av, bv) { (V::Obj(a), V::Obj(b)) => { let h = self.rt.str_concat(dom, a, b).ok_or_else(|| ExecError::Domain("str_concat".into()))?; self.execs[id].stack.push(V::Obj(h)); }, (x, y) => self.execs[id].stack.push(V::Str(alloc::format!("{}{}", x.display(), y.display()))) } }
-                Instr::StrCmp => { let bv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let av = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; let r = match (av, bv) { (V::Obj(a), V::Obj(b)) => self.rt.str_cmp(dom, a, b), _ => 0 }; self.execs[id].stack.push(V::Int(r)); }
-                Instr::StrEq => { let bv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let av = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; let r = match (av, bv) { (V::Obj(a), V::Obj(b)) => self.rt.str_eq(dom, a, b), _ => false }; self.execs[id].stack.push(V::Bool(r)); }
+                Instr::StrLen => { let hv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; let n = match &hv { V::Str(s) => s.len() as i64, _ => match self.own(dom, &hv) { Some((od, h)) => self.rt.str_len(od, h), None => 0 } }; self.execs[id].stack.push(V::Int(n)); }
+                Instr::StrCharCount => { let hv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; let n = match &hv { V::Str(s) => s.chars().count() as i64, _ => match self.own(dom, &hv) { Some((od, h)) => self.rt.str_char_count(od, h), None => 0 } }; self.execs[id].stack.push(V::Int(n)); }
+                Instr::StrConcat => { let bv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let av = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; let ab = self.as_bytes(dom, &av)?; let bb = self.as_bytes(dom, &bv)?; let mut all = ab; all.extend_from_slice(&bb); let h = self.rt.str_new(dom, &all).ok_or_else(|| ExecError::Domain("str_new".into()))?; self.execs[id].stack.push(V::Obj(h)); }
+                Instr::StrCmp => { let bv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let av = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; let a = self.as_bytes(dom, &av)?; let b = self.as_bytes(dom, &bv)?; let r = match a.cmp(&b) { core::cmp::Ordering::Less => -1, core::cmp::Ordering::Equal => 0, core::cmp::Ordering::Greater => 1 }; self.execs[id].stack.push(V::Int(r)); }
+                Instr::StrEq => { let bv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let av = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; let r = self.as_bytes(dom, &av)? == self.as_bytes(dom, &bv)?; self.execs[id].stack.push(V::Bool(r)); }
                 Instr::StrLit(sv) => { let dom = self.execs[id].dom; let h = self.rt.str_new(dom, sv.as_bytes()).ok_or_else(|| ExecError::Domain("str_new".into()))?; self.execs[id].stack.push(V::Obj(h)); }
                 Instr::HeapCount => { let c = self.rt.live_count(self.execs[id].dom) as i64; self.execs[id].stack.push(V::Int(c)); }
                 Instr::Collect => {
+                    // Local Objs are roots of this domain; cross-domain Refs are pinned
+                    // as exports of their owner heap (never traced into ours).
+                    let dom = self.execs[id].dom;
                     let roots: Vec<crate::managed::Handle> = self.execs[id].stack.iter().filter_map(|v| if let V::Obj(h) = v { Some(*h) } else { None }).collect();
-                    let dom = self.execs[id].dom; self.rt.collect(dom, &roots);
+                    self.rt.collect(dom, &roots);
                 }
                 Instr::Add | Instr::Sub | Instr::Mul | Instr::Div | Instr::Mod => {
                     let bv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?;
                     let av = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?;
                     // string concatenation: both operands heap strings
-                    if let (Instr::Add, V::Obj(ah), V::Obj(bh)) = (&ins, &av, &bv) {
+                    if let Instr::Add = ins {
                         let dom = self.execs[id].dom;
-                        if self.rt.obj_tag(dom, *ah) == Some(crate::nodule::STR_TAG) && self.rt.obj_tag(dom, *bh) == Some(crate::nodule::STR_TAG) {
-                            let h = self.rt.str_concat(dom, *ah, *bh).ok_or_else(|| ExecError::Domain("str_concat".into()))?;
+                        if self.is_str(dom, &av) && self.is_str(dom, &bv) {
+                            let mut all = self.as_bytes(dom, &av)?; all.extend_from_slice(&self.as_bytes(dom, &bv)?);
+                            let h = self.rt.str_new(dom, &all).ok_or_else(|| ExecError::Domain("str_new".into()))?;
                             self.execs[id].stack.push(V::Obj(h));
                             continue;
                         }
@@ -292,14 +301,13 @@ impl Interp {
                 Instr::Eq | Instr::Ne | Instr::Lt | Instr::Gt | Instr::Le | Instr::Ge => {
                     let bv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?;
                     let av = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?;
-                    if let (V::Obj(ah), V::Obj(bh)) = (&av, &bv) {
-                        let dom = self.execs[id].dom;
-                        if self.rt.obj_tag(dom, *ah) == Some(crate::nodule::STR_TAG) && self.rt.obj_tag(dom, *bh) == Some(crate::nodule::STR_TAG) {
-                            let ord = self.rt.str_cmp(dom, *ah, *bh);
-                            let r = match ins { Instr::Eq => ord == 0, Instr::Ne => ord != 0, Instr::Lt => ord < 0, Instr::Gt => ord > 0, Instr::Le => ord <= 0, _ => ord >= 0 };
-                            self.execs[id].stack.push(V::Bool(r));
-                            continue;
-                        }
+                    let dom = self.execs[id].dom;
+                    if self.is_str(dom, &av) && self.is_str(dom, &bv) {
+                        let a = self.as_bytes(dom, &av)?; let b = self.as_bytes(dom, &bv)?;
+                        let ord = match a.cmp(&b) { core::cmp::Ordering::Less => -1, core::cmp::Ordering::Equal => 0, core::cmp::Ordering::Greater => 1 };
+                        let r = match ins { Instr::Eq => ord == 0, Instr::Ne => ord != 0, Instr::Lt => ord < 0, Instr::Gt => ord > 0, Instr::Le => ord <= 0, _ => ord >= 0 };
+                        self.execs[id].stack.push(V::Bool(r));
+                        continue;
                     }
                     let b = bv.as_int()?;
                     let a = av.as_int()?;
@@ -324,17 +332,22 @@ impl Interp {
                 Instr::Recv => {
                     let dom = self.execs[id].dom;
                     if let Some(v) = self.rt.recv(dom) {
-                        // A cross-domain reference is materialized into this domain's own
-                        // heap before use (the IR tier's ops are domain-local); the
-                        // capability views in `caps` are the zero-copy path for hosts and
-                        // other-language readers.
-                        let v = match v {
-                            V::Ref(r) => match self.rt.copy_obj(r.dom, dom, r.handle) { Some(nh) => V::Obj(nh), None => V::Ref(r) },
-                            other => other,
-                        };
+                        // Zero-copy: a cross-domain reference stays a `V::Ref` on the stack.
+                        // Reads dispatch against the owner's heap via `own()`; only a
+                        // mutation materializes it (`cow()`), so a plain read pays nothing.
                         self.execs[id].stack.push(v);
                     }
                     else { self.execs[id].frames.last_mut().unwrap().pc -= 1; self.execs[id].state = DState::Blocked; return Ok(()); }
+                }
+                Instr::SendDyn => {
+                    let to = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?.as_int()? as usize;
+                    let v = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?;
+                    let from_dom = self.execs[id].dom;
+                    let to_dom = match self.execs.get(to) { Some(e) => e.dom, None => to };
+                    self.rt.send_value(from_dom, to_dom, v);
+                    if let Some(e) = self.execs.get_mut(to) { if matches!(e.state, DState::Blocked) { e.state = DState::Ready; } }
+                    // `send(...)` is an expression returning 0 in Opal; keep the stack shape.
+                    self.execs[id].stack.push(V::Int(0));
                 }
                 Instr::Call(fi, argc) => {
                     // args are on the stack; new frame locals occupy [base..base+nlocals)
@@ -353,39 +366,84 @@ impl Interp {
         }
     }
 
+    /// Resolve a value to its owning domain + handle WITHOUT copying. A local `Obj` is
+    /// `(dom, h)`; a cross-domain `Ref` is `(owner_dom, h)` — the interop zero-copy path:
+    /// reads dispatch against the owner's heap, no materialization into `dom`.
+    fn own(&self, dom: usize, v: &V) -> Option<(usize, crate::managed::Handle)> {
+        match v { V::Obj(h) => Some((dom, *h)), V::Ref(r) => Some((r.dom, r.handle)), _ => None }
+    }
+
+    /// Materialize a value into `dom` (copying a cross-domain `Ref`). Used when embedding
+    /// a value into a domain-local container (list/dict), which must own its elements.
+    fn to_local(&mut self, dom: usize, v: V) -> V {
+        match v {
+            V::Ref(r) => match self.rt.copy_obj(r.dom, dom, r.handle) { Some(nh) => V::Obj(nh), None => V::Int(0) },
+            V::Str(s) => match self.rt.str_new(dom, s.as_bytes()) { Some(h) => V::Obj(h), None => V::Int(0) },
+            other => other,
+        }
+    }
+
+    /// Copy-on-write for a *mutation* target: a cross-domain `Ref` is materialized into
+    /// `dom` once (deep copy) and thereafter used as a local `Obj`. Returns the value to
+    /// keep on the stack (so repeated mutations don't re-copy).
+    fn cow(&mut self, dom: usize, v: &V) -> V {
+        match v {
+            V::Ref(r) => match self.rt.copy_obj(r.dom, dom, r.handle) { Some(nh) => V::Obj(nh), None => v.clone() },
+            other => other.clone(),
+        }
+    }
+
+    /// Is this value a heap string (local or cross-domain reference)?
+    fn is_str(&self, dom: usize, v: &V) -> bool {
+        match v {
+            V::Str(_) => true,
+            _ => match self.own(dom, v) { Some((od, h)) => self.rt.obj_tag(od, h) == Some(crate::nodule::STR_TAG), None => false },
+        }
+    }
+
+    /// Read the bytes of a string value (local heap string, inline `V::Str`, or a
+    /// cross-domain reference read through its owner's heap).
+    fn as_bytes(&self, dom: usize, v: &V) -> Result<Vec<u8>, ExecError> {
+        match v {
+            V::Str(s) => Ok(s.as_bytes().to_vec()),
+            _ => match self.own(dom, v) { Some((od, h)) => Ok(self.rt.str_get(od, h)), None => Err(ExecError::Type("expected string".into())) },
+        }
+    }
+
     fn index_get(&mut self, dom: usize, cont: &V, idx: &V) -> Result<V, ExecError> {
-        let h = match cont { V::Obj(h) => *h, _ => return Err(ExecError::Type("index of non-object".into())) };
-        let tag = self.rt.obj_tag(dom, h).ok_or_else(|| ExecError::Type("dead object".into()))?;
+        let (hdom, h) = self.own(dom, cont).ok_or_else(|| ExecError::Type("index of non-object".into()))?;
+        let tag = self.rt.obj_tag(hdom, h).ok_or_else(|| ExecError::Type("dead object".into()))?;
         if tag == crate::managed::tags::LIST || tag == crate::managed::tags::TUPLE {
             let i = idx.as_int()?;
-            let vals = self.list_vals(dom, h);
+            let vals = self.list_vals(hdom, h);
             let n = vals.len() as i64;
             let k = if i < 0 { i + n } else { i };
             if k < 0 || k >= n { return Err(ExecError::Type("list index out of range".into())); }
             return Ok(vals[k as usize].clone());
         }
         if tag == crate::managed::tags::DICT {
-            let vals = self.list_vals(dom, h); // flat [k,v,k,v]
+            let vals = self.list_vals(hdom, h); // flat [k,v,k,v]
             let mut p = 0;
             while p + 1 < vals.len() {
-                if self.v_eq(dom, &vals[p], idx) { return Ok(vals[p + 1].clone()); }
+                if self.v_eq(hdom, &vals[p], idx) { return Ok(vals[p + 1].clone()); }
                 p += 2;
             }
             return Err(ExecError::Type("key not found".into()));
         }
         if tag == crate::nodule::VEC_TAG {
             let i = idx.as_int()?;
-            return Ok(V::Int(self.rt.vec_get(dom, h, i)));
+            return Ok(V::Int(self.rt.vec_get(hdom, h, i)));
         }
         if tag == crate::nodule::STR_TAG {
             let i = idx.as_int()?;
-            let bytes = self.rt.str_get(dom, h);
+            let bytes = self.rt.str_get(hdom, h);
             let ch: Vec<char> = alloc::string::String::from_utf8_lossy(&bytes).chars().collect();
             let n = ch.len() as i64;
             let k = if i < 0 { i + n } else { i };
             if k < 0 || k >= n { return Err(ExecError::Type("string index out of range".into())); }
             let mut buf = [0u8; 4];
             let one = ch[k as usize].encode_utf8(&mut buf).as_bytes().to_vec();
+            // a fresh substring is owned by the accessing domain.
             let nh = self.rt.str_new(dom, &one).ok_or_else(|| ExecError::Domain("str_new".into()))?;
             return Ok(V::Obj(nh));
         }
@@ -400,52 +458,55 @@ impl Interp {
 
     /// Content-aware equality (strings compare by bytes, heap handles by identity).
     fn v_eq(&self, dom: usize, a: &V, b: &V) -> bool {
-        match (a, b) {
-            (V::Obj(x), V::Obj(y)) => {
-                let xs = self.rt.obj_tag(dom, *x) == Some(crate::nodule::STR_TAG);
-                let ys = self.rt.obj_tag(dom, *y) == Some(crate::nodule::STR_TAG);
-                if xs && ys { self.rt.str_eq(dom, *x, *y) } else { x == y }
-            }
-            (V::Obj(x), V::Str(s)) | (V::Str(s), V::Obj(x)) if self.rt.obj_tag(dom, *x) == Some(crate::nodule::STR_TAG) => {
-                self.rt.str_get(dom, *x) == s.as_bytes()
-            }
-            _ => v_equal(a, b),
+        let oa = self.own(dom, a); let ob = self.own(dom, b);
+        if let (Some((ad, ah)), Some((bd, bh))) = (oa, ob) {
+            let as_ = self.rt.obj_tag(ad, ah) == Some(crate::nodule::STR_TAG);
+            let bs = self.rt.obj_tag(bd, bh) == Some(crate::nodule::STR_TAG);
+            if as_ && bs { return self.rt.str_get(ad, ah) == self.rt.str_get(bd, bh); }
+            return ah == bh && ad == bd;
         }
+        if let (Some((ad, ah)), Some(s)) = (oa, match b { V::Str(s) => Some(s), _ => None }) {
+            if self.rt.obj_tag(ad, ah) == Some(crate::nodule::STR_TAG) { return self.rt.str_get(ad, ah) == s.as_bytes(); }
+        }
+        if let (Some((bd, bh)), Some(s)) = (ob, match a { V::Str(s) => Some(s), _ => None }) {
+            if self.rt.obj_tag(bd, bh) == Some(crate::nodule::STR_TAG) { return self.rt.str_get(bd, bh) == s.as_bytes(); }
+        }
+        v_equal(a, b)
     }
 
     /// Human-readable rendering of a value for `print` (lists/tuples/dicts expand).
     fn fmt_val(&self, dom: usize, v: &V) -> alloc::string::String {
-        match v {
-            V::Obj(h) => {
-                match self.rt.obj_tag(dom, *h) {
-                    Some(t) if t == crate::nodule::STR_TAG => {
-                        let b = self.rt.str_get(dom, *h);
-                        alloc::string::String::from_utf8_lossy(&b).into_owned()
-                    }
-                    Some(t) if t == crate::managed::tags::LIST || t == crate::managed::tags::TUPLE => {
-                        let vals = self.list_vals(dom, *h);
-                        let parts: Vec<alloc::string::String> = vals.iter().map(|x| self.fmt_val(dom, x)).collect();
-                        alloc::format!("[{}]", parts.join(", "))
-                    }
-                    Some(t) if t == crate::managed::tags::DICT => {
-                        let vals = self.list_vals(dom, *h);
-                        let mut parts = Vec::new();
-                        let mut p = 0;
-                        while p + 1 < vals.len() { parts.push(alloc::format!("{}: {}", self.fmt_val(dom, &vals[p]), self.fmt_val(dom, &vals[p + 1]))); p += 2; }
-                        alloc::format!("{{{}}}", parts.join(", "))
-                    }
-                    _ => v.display(),
+        if let Some((hdom, h)) = self.own(dom, v) {
+            return match self.rt.obj_tag(hdom, h) {
+                Some(t) if t == crate::nodule::STR_TAG => {
+                    let b = self.rt.str_get(hdom, h);
+                    alloc::string::String::from_utf8_lossy(&b).into_owned()
                 }
-            }
-            other => other.display(),
+                Some(t) if t == crate::managed::tags::LIST || t == crate::managed::tags::TUPLE => {
+                    let vals = self.list_vals(hdom, h);
+                    let parts: Vec<alloc::string::String> = vals.iter().map(|x| self.fmt_val(hdom, x)).collect();
+                    alloc::format!("[{}]", parts.join(", "))
+                }
+                Some(t) if t == crate::managed::tags::DICT => {
+                    let vals = self.list_vals(hdom, h);
+                    let mut parts = Vec::new();
+                    let mut p = 0;
+                    while p + 1 < vals.len() { parts.push(alloc::format!("{}: {}", self.fmt_val(hdom, &vals[p]), self.fmt_val(hdom, &vals[p + 1]))); p += 2; }
+                    alloc::format!("{{{}}}", parts.join(", "))
+                }
+                _ => v.display(),
+            };
         }
+        v.display()
     }
 
     fn index_set(&mut self, dom: usize, cont: &V, idx: &V, val: &V) -> Result<(), ExecError> {
-        let h = match cont { V::Obj(h) => *h, _ => return Err(ExecError::Type("index of non-object".into())) };
-        let tag = self.rt.obj_tag(dom, h).ok_or_else(|| ExecError::Type("dead object".into()))?;
+        // copy-on-write: a cross-domain Ref is materialized into `dom` before mutating.
+        let owned = self.cow(dom, cont);
+        let (hdom, h) = self.own(dom, &owned).ok_or_else(|| ExecError::Type("index of non-object".into()))?;
+        let tag = self.rt.obj_tag(hdom, h).ok_or_else(|| ExecError::Type("dead object".into()))?;
         if tag == crate::managed::tags::LIST || tag == crate::managed::tags::DICT {
-            let mut vals = self.list_vals(dom, h);
+            let mut vals = self.list_vals(hdom, h);
             if tag == crate::managed::tags::LIST {
                 let i = idx.as_int()?;
                 let n = vals.len() as i64;
@@ -454,16 +515,16 @@ impl Interp {
                 vals[k as usize] = val.clone();
             } else {
                 let mut p = 0; let mut found = false;
-                while p + 1 < vals.len() { if self.v_eq(dom, &vals[p], idx) { vals[p + 1] = val.clone(); found = true; break; } p += 2; }
+                while p + 1 < vals.len() { if self.v_eq(hdom, &vals[p], idx) { vals[p + 1] = val.clone(); found = true; break; } p += 2; }
                 if !found { vals.push(idx.clone()); vals.push(val.clone()); }
             }
             let data = crate::caps::encode_seq(&vals.iter().map(v_to_wire).collect::<Vec<_>>());
             let kids: Vec<crate::managed::Handle> = vals.iter().filter_map(|v| if let V::Obj(x) = v { Some(*x) } else { None }).collect();
-            self.rt.set_obj(dom, h, data, kids);
+            self.rt.set_obj(hdom, h, data, kids);
             return Ok(());
         }
         if tag == crate::nodule::VEC_TAG {
-            self.rt.vec_set(dom, h, idx.as_int()?, val.as_int()?);
+            self.rt.vec_set(hdom, h, idx.as_int()?, val.as_int()?);
             return Ok(());
         }
         Err(ExecError::Type("cannot assign into this value".into()))
