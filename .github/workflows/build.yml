@@ -1004,6 +1004,15 @@ jobs:
           cargo test --lib opal::tests::opal_list_crosses_domain_zero_copy_via_caps -- --exact
           echo "OK: heap objects cross domains as zero-copy refs, read via as_seq/as_map/as_int/... (no deep copy)"
 
+      - name: Basalt is the go-like language (merged), runs on shared IR + AOT
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --lib geode::tests::basalt_runs_on_shared_ir_tier -- --exact
+          cargo test --bin easyc basalt_merged_into_geode_ir_tier -- --exact
+          printf 'func sq(x) { return x * x }\nfunc main() { print(sq(7) + sq(3)) }\n' > /tmp/bs.bas
+          ./target/debug/easyc --run basalt /tmp/bs.bas 2>/dev/null | grep -qx 58
+          echo "OK: Basalt (go-like) runs via --run on the shared JIT tier (58)"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

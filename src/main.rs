@@ -19,7 +19,7 @@ fn main() {
         eprintln!("  easyc --basalt-jit <file.bas>       # run IR subset on the shared int63 JIT");
         eprintln!("");
         eprintln!("Run / execute:");
-        eprintln!("  easyc --run <golike|kotlinlike|dartlike> <file>   # AOT-first, interp fallback");
+        eprintln!("  easyc --run <basalt|golike|kotlinlike|dartlike> <file>   # AOT-first, interp fallback");
         eprintln!("  easyc --opal <file.op>              # Python-like script (host networking)");
         eprintln!("  easyc --opal-on-runtime <file.op>   # Opal as a Nodule domain");
         eprintln!("  easyc --opal-bc <file.op>           # disassemble Opal bytecode");
@@ -360,9 +360,10 @@ fn main() {
     // dartlike) and run it on the shared runtime (interpreter over Nodule services).
     if argv[0] == "--run" {
         let lang = argv.get(1).cloned().unwrap_or_default();
-        let file = match argv.get(2) { Some(f) => f.clone(), None => { eprintln!("usage: easyc --run <golike|kotlinlike|dartlike> <file>"); std::process::exit(2); } };
+        let file = match argv.get(2) { Some(f) => f.clone(), None => { eprintln!("usage: easyc --run <basalt|golike|kotlinlike|dartlike> <file>"); std::process::exit(2); } };
         let src = std::fs::read_to_string(&file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
         let prog = match lang.as_str() {
+            "basalt" => easy_compiler::basalt::to_ir_program(&src),
             "golike" => easy_compiler::ir::compile_golike_with_std(&src),
             "kotlinlike" => easy_compiler::ir::compile_kotlinlike_with_std(&src),
             "dartlike" => easy_compiler::ir::compile_dartlike_with_std(&src),
@@ -420,14 +421,14 @@ fn main() {
 
     if argv[0] == "--geode-all" {
         let mut g = easy_compiler::geode::default_geode(5_000_000);
-        let gd = g.submit("golike", "go", "print(6 * 7)").unwrap();
+        let gd = g.submit("basalt", "go", "print(6 * 7)").unwrap();
         let kd = g.submit("kotlinlike", "kt", "println((1 + 2) * (3 + 4))").unwrap();
         let dd = g.submit("dartlike", "dart", "write(2 + 3)").unwrap();
         let od = g.submit_opal("py", "let xs = [1, 2, 3]\nxs[0] = 10\nprint(len(xs) + xs[0])").unwrap();
         g.run().unwrap();
         println!("Geode: one runtime, {} domains across {} languages", g.vm.rt.count(),
             g.languages().len() + 1);
-        println!("  golike  6*7      = {:?}", g.output(gd));
+        println!("  basalt  6*7      = {:?}", g.output(gd));
         println!("  kotlin  (1+2)*(3+4) = {:?}", g.output(kd));
         println!("  dart    2+3      = {:?}", g.output(dd));
         println!("  opal    len+[0]  = {:?} (live objs={})", g.output(od), g.live_objects(od));
@@ -1549,6 +1550,24 @@ mod integration_tests {
         let code = std::process::Command::new(&path).status().unwrap().code().unwrap_or(-1);
         let _ = std::fs::remove_file(&path);
         assert_eq!(code, 42, "Geode AOT-emitted ELF runs and returns 40+2");
+    }
+
+    #[test]
+    fn basalt_merged_into_geode_ir_tier() {
+        // golike is merged into Basalt: Basalt registers as a Geode language and runs on
+        // the shared IR/JIT tier, AND keeps its AOT-to-ELF path.
+        use easy_compiler::geode::{default_geode, Mode};
+        // JIT tier: multi-function Basalt program runs via the shared IR.
+        let mut g = default_geode(1_000_000);
+        let id = g.submit("basalt", "bs", "func sq(x) { return x * x }\nfunc main() { print(sq(7) + sq(3)) }").unwrap();
+        g.run().unwrap();
+        assert_eq!(g.vm.output(id), vec!["58".to_string()], "Basalt runs on Geode's shared IR tier");
+        // AOT tier: the same language also emits a standalone ELF.
+        let mut g2 = default_geode(1000);
+        g2.set_mode(Mode::Aot);
+        let _ = g2.submit("basalt", "b", "func main() -> i64 {\nreturn 40 + 2\n}").unwrap();
+        let elf = g2.last_elf().expect("Basalt AOT ELF").to_vec();
+        assert_eq!(&elf[0..4], b"\x7fELF");
     }
 
     #[test]

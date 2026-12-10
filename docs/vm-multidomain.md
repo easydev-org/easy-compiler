@@ -755,3 +755,24 @@ reference_send_is_zero_copy_and_readable_via_caps, exported_reference_is_pinned_
 callable_view}` and `opal::tests::opal_list_crosses_domain_zero_copy_via_caps` (an Opal
 list crosses a domain boundary as a `Ref` and is read via `as_seq` with zero allocations on
 the reader heap).
+
+## golike merged into Basalt (one go-like frontend)
+
+There is exactly **one** go-like language: **Basalt** (`.bas`). It is no longer a separate
+duplicate frontend:
+
+* `basalt::to_ir_program` lowers Basalt source → shared `ir::Program` (stripping the `-> T`
+  return annotations the untyped IR lacks, and wrapping bare statement scripts in
+  `func main { ... }`), so Basalt runs on the **same** Geode JIT/interpreter as every other
+  family language.
+* Geode registers `basalt` as a first-class language (`default_geode`) with `GcPolicy::MarkSweep`.
+  `--run basalt <file>` runs it AOT-first on the shared runtime; `Mode::Aot` + `--basalt`
+  additionally emits a standalone ELF.
+* The legacy `golike` frontend (`ir::compile_golike_with_std`) remains only as a thin
+  IR-level dialect/fixture producer; the go-like *language* a user writes is Basalt.
+* Constructs Basalt's IR tier can't express (structs/refs/arrays/`vec`/`str`) are routed to
+  the Flint backend (`--basalt`), matching the "frontend → shared tiers" story.
+
+Tests: `geode::tests::{hosts_multiple_languages, basalt_runs_on_shared_ir_tier}` and
+`main.rs::basalt_merged_into_geode_ir_tier` (Basalt runs on the shared IR/JIT tier AND emits
+an ELF in `Mode::Aot`).

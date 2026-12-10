@@ -31,6 +31,12 @@ use alloc::vec::Vec;
 /// A language frontend registered with the VM: source -> (nlocals, IR).
 pub type Frontend = fn(&str) -> Result<Program, String>;
 
+/// The **go-like language is Basalt**: registered with Geode under `basalt`, this
+/// frontend lowers Basalt source to the shared mini-IR (see `crate::basalt::to_ir_program`).
+/// Basalt additionally has an AOT path to a standalone ELF (`--basalt`, `Mode::Aot`);
+/// on Geode's JIT tier it runs as one more language over the shared runtime.
+fn compile_basalt_ir(src: &str) -> Result<Program, String> { crate::basalt::to_ir_program(src) }
+
 /// Geode's execution mode. JIT = development (interpret + jit); AOT = release
 /// (compile to native now). Same codegen underlies both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,6 +202,9 @@ unsafe fn run_native_bytes(bytes: &[u8], nod: &mut crate::nodule::Nodule, dom: u
 /// policy — demonstrating "one VM, many languages, per-language policy".
 pub fn default_geode(max_steps: u64) -> Geode {
     let mut g = Geode::new(max_steps);
+    // The go-like language is Basalt (one frontend, not a duplicate): `basalt` lowers to
+    // the shared IR on the JIT tier and also has the AOT-to-ELF path (`Mode::Aot`).
+    g.register("basalt", compile_basalt_ir, GcPolicy::MarkSweep);
     g.register("golike", compile_golike_with_std, GcPolicy::MarkSweep);
     g.register("kotlinlike", compile_kotlinlike_with_std, GcPolicy::RefcountCycle);
     g.register("dartlike", compile_dartlike_with_std, GcPolicy::Generational);
@@ -210,13 +219,26 @@ mod tests {
     #[test]
     fn hosts_multiple_languages() {
         let mut g = default_geode(1_000_000);
-        assert_eq!(g.languages(), vec!["dartlike".to_string(), "golike".to_string(), "kotlinlike".to_string()]);
+        assert_eq!(g.languages(), vec!["basalt".to_string(), "dartlike".to_string(), "golike".to_string(), "kotlinlike".to_string()]);
+        // the go-like tier is Basalt.
+        let b0 = g.run_source("basalt", "bs", "print(6 * 7)").unwrap();
+        assert_eq!(b0, vec!["42".to_string()]);
         let a = g.run_source("golike", "go", "print(6 * 7)").unwrap();
         assert_eq!(a, vec!["42".to_string()]);
         let b = g.run_source("kotlinlike", "kt", "println(100 - 1)").unwrap();
         assert_eq!(b, vec!["99".to_string()]);
         let c = g.run_source("dartlike", "dart", "write(2 + 3)").unwrap();
         assert_eq!(c, vec!["5".to_string()]);
+    }
+
+    #[test]
+    fn basalt_runs_on_shared_ir_tier() {
+        // Basalt is the go-like language and lowers to the shared IR: a multi-function
+        // Basalt program runs on the same Geode JIT/interpreter as every other language.
+        let mut g = default_geode(1_000_000);
+        let id = g.submit("basalt", "bs", "func sq(x) { return x * x }\nfunc main() { print(sq(7) + sq(3)) }").unwrap();
+        g.run().unwrap();
+        assert_eq!(g.vm.output(id), vec!["58".to_string()]);
     }
 
     #[test]

@@ -911,6 +911,50 @@ pub fn to_ir_src(src: &str) -> Result<String, String> {
     Ok(render(&lowered))
 }
 
+/// The **go-like language is Basalt**: this is its IR-tier frontend. It lowers Basalt
+/// source into the shared mini-IR (dropping `-> T` return annotations, which the untyped
+/// IR has no notion of) and compiles it to a shared `ir::Program` — so a Basalt program
+/// runs on the SAME Geode JIT/interpreter as every other family language. Constructs the
+/// IR can't yet express (structs/refs/arrays/vec/str) are routed to the Flint backend
+/// (`--basalt`) by the caller when this returns `Err`.
+pub fn to_ir_program(src: &str) -> Result<crate::ir::Program, String> {
+    // Bare statement scripts get a `func main { ... }` wrapper, like the go-like
+    // frontend has always done, so `print(6*7)` is a complete program.
+    let wrapped = if has_fn(src) { alloc::string::String::from(src) }
+        else { alloc::format!("func main() {{\n{}\n}}", src) };
+    let ir_src = to_ir_src(&wrapped)?;
+    let untyped = strip_return_types(&ir_src);
+    crate::ir::compile_golike_program(&untyped)
+}
+
+fn has_fn(src: &str) -> bool {
+    src.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == "func" || w == "fn")
+}
+
+/// Remove `-> Type` annotations (the IR mini-language has untyped functions).
+fn strip_return_types(src: &str) -> String {
+    let chars: Vec<char> = src.chars().collect();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '-' && i + 1 < chars.len() && chars[i + 1] == '>' {
+            i += 2;
+            while i < chars.len() && chars[i] == ' ' { i += 1; }
+            // skip a bracketed type `[i64; 3]` or a single identifier-ish type token
+            if i < chars.len() && chars[i] == '[' {
+                while i < chars.len() && chars[i] != ']' { i += 1; }
+                if i < chars.len() { i += 1; }
+            } else {
+                while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') { i += 1; }
+            }
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
