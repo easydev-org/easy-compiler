@@ -307,3 +307,13 @@ easyc --run kotlinlike  examples/math.kotlinlike  # sq(3)+sq(4) -> 25
 
 It compiles functions/loops/calls to the shared IR and runs them on the interpreter
 over Nodule services (heaps/GC/mailbox/emit). Multi-function + recursion supported.
+
+### `--run` is AOT-first
+
+`easyc --run <lang> <file>` tries the **AOT path first**: if every function is in the
+service-jittable subset, the entry is compiled to native code (`jit::compile_services`)
+and run against a Nodule domain — printed with `[aot] <n> bytes native`. Otherwise it
+falls back to the interpreter (`[interp]`). So the release-first behavior is visible
+and exercised: a loop program runs as ~153 bytes of native code, while a multi-function
+recursive program currently uses the interpreter (whole-program `Call` JIT is the next
+step).

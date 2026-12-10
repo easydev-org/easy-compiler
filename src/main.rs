@@ -309,10 +309,34 @@ fn main() {
             other => { eprintln!("unknown language: {}", other); std::process::exit(2); }
         };
         let prog = match prog { Ok(p) => p, Err(e) => { eprintln!("compile error: {}", e); std::process::exit(1); } };
+        // AOT-FIRST: if every function is service-jittable, run entry as native code
+        // against a Nodule domain; else fall back to the interpreter.
+        let all_jit = prog.funcs.iter().all(|f| easy_compiler::jit::is_jittable_services(&f.code));
+        if all_jit {
+            if let Ok(bytes) = easy_compiler::jit::compile_services(&prog.funcs[0].code) {
+                let mut nod = easy_compiler::nodule::Nodule::new();
+                let d = nod.spawn("main", easy_compiler::managed::GcPolicy::MarkSweep);
+                let svc = easy_compiler::nodule::Services::new(&mut nod as *mut easy_compiler::nodule::Nodule);
+                unsafe {
+                    let len = bytes.len();
+                    let ret: isize;
+                    core::arch::asm!("syscall", in("rax") 9usize, in("rdi") 0usize, in("rsi") len, in("rdx") 7usize, in("r10") 0x22usize, in("r8") (-1i64), in("r9") 0usize, lateout("rax") ret);
+                    let ptr = ret as usize;
+                    if ptr != 0 {
+                        core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, len);
+                        let f: extern "C" fn(usize, usize, usize) -> i64 = core::mem::transmute(ptr);
+                        f(svc.ctx, &svc as *const easy_compiler::nodule::Services as usize, d);
+                        eprintln!("[aot] {} bytes native", len);
+                        for line in nod.output(d) { println!("{}", line); }
+                        std::process::exit(0);
+                    }
+                }
+            }
+        }
         let mut it = easy_compiler::ir::Interp::new(10_000_000);
         let id = it.spawn_program("main", easy_compiler::managed::GcPolicy::MarkSweep, prog);
         match it.run() {
-            Ok(()) => { for line in it.output(id) { println!("{}", line); } std::process::exit(0); }
+            Ok(()) => { eprintln!("[interp]"); for line in it.output(id) { println!("{}", line); } std::process::exit(0); }
             Err(e) => { eprintln!("runtime error: {:?}", e); std::process::exit(1); }
         }
     }
