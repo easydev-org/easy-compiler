@@ -179,3 +179,41 @@ the boundary".
 These three hold **in addition to** §1 (one paradigm per language): each language
 still picks one memory/error/concurrency/abstraction model; §7 only fixes the
 *interop contract* they all share.
+
+--------------------------------------------------------------------------------
+## 8. Types have one home: the schema IDL (boundary closure)
+
+The generic examples (`struct Box<T>` in Flint) are **private implementation**
+types, not boundary types. The rule that governs *boundary* types:
+
+> A type that crosses a language boundary — appears in an `export fn` signature,
+> an interface method, or a module interface — MUST be defined once in the schema
+> IDL. Languages keep the ability to define **private implementation** structs,
+> but those may not leak into a public boundary. Generic **templates** may live in
+> the schema; their **instantiations** (`Box<i64>`) are produced per-language.
+
+Three enforced rules (`src/boundary.rs`, and `easyc <file> --schema <idl>`):
+
+1. **Injection (no duplication).** `easyc prog.fl --schema types.schema` injects
+   the schema's structs into the program, so Flint uses `Point` without a local
+   `struct Point`. Redeclaring a schema type locally is an **error**
+   ("remove the Flint struct; let the schema own it").
+2. **Boundary closure.** Every `export fn` parameter/return named type must resolve
+   to a schema type; a private impl struct in an export signature is **rejected**
+   ("boundary types must come from the schema IDL").
+3. **Representability honesty.** A schema struct whose fields Flint cannot lay out
+   as a plain value (`str`, `[T]`, `T?`, `Result`) is rejected with a clear message
+   rather than silently miscompiled — those need the marshalled boundary, not an
+   in-image value.
+
+This is *not* "delete the language's ability to define structs" — that would kill
+private implementation types and contradict §2 (each paradigm is a frontend with
+its own internals). It is "**the boundary type set is owned solely by the IDL**".
+
+### Scope / next
+- Today schema structs must be Flint-representable (ints/bool/nested structs).
+  `str`/list/optional/Result-typed schema structs map through the marshalled
+  boundary (stub), not as in-image values; injecting them as values is future work.
+- Generic *templates* in the schema + per-language instantiation is the intended
+  continuation (Flint already monomorphizes; the template just needs to be sourced
+  from the IDL instead of the `.fl`).

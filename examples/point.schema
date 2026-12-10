@@ -1,0 +1,4 @@
+// Single source of truth for a boundary type. Flint imports this; it does NOT
+// re-declare Point locally. Build:
+//   easyc examples/schema_types.fl --schema examples/point.schema --target linux
+struct Point { x: i64, y: i64 }

@@ -344,6 +344,28 @@ jobs:
           echo "generics exit=$r (expect 59)"; test "$r" = "59"
           echo "OK: monomorphized generic structs (incl. nested) compile with exact layout, zero overhead"
 
+
+      - name: Types have one home — schema injection + boundary closure
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --bin easyc
+          # Flint uses a schema type WITHOUT a local struct
+          ./target/debug/easyc examples/schema_types.fl --schema examples/point.schema -o /tmp/st.elf --target linux
+          chmod +x /tmp/st.elf
+          set +e; /tmp/st.elf; r=$?; set -e
+          echo "schema-injected type result=$r (expect 12)"; test "$r" = "12"
+          # local redefinition of a schema type is rejected
+          printf 'struct Point { x: i64, y: i64 }\nfn main() -> i64 { return 0; }\n' > /tmp/redef.fl
+          if ./target/debug/easyc /tmp/redef.fl --schema examples/point.schema -o /tmp/r.elf --target linux; then
+            echo "ERROR: local redefinition of schema type accepted"; exit 1
+          fi
+          # exporting a private (non-schema) type is rejected
+          printf 'struct Priv { a: i64 }\nexport fn leak(p: ref Priv) -> i64 { return p.a; }\nfn main() -> i64 { return 0; }\n' > /tmp/bb.fl
+          if ./target/debug/easyc /tmp/bb.fl --schema examples/point.schema -o /tmp/b.elf --target linux; then
+            echo "ERROR: private type leaked across boundary"; exit 1
+          fi
+          echo "OK: single-source-of-truth types (inject, reject redefinition, boundary closure)"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

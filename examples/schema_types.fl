@@ -1,0 +1,9 @@
+// Uses `Point`, which is defined ONLY in examples/point.schema — no local struct.
+// Boundary closure: `make_point` is exported and may only use schema types.
+export fn origin() -> i64 { return 0; }
+fn area(p: ref Point) -> i64 { return p.x * p.y; }
+fn main() -> i64 {
+  let p: Point;          // Point comes from the schema (injected)
+  p.x = 3; p.y = 4;
+  return area(p);        // 12
+}

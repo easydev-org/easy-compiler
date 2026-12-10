@@ -37,6 +37,7 @@ pub mod callcheck;
 pub mod mock;
 pub mod frontend;
 pub mod mono;
+pub mod boundary;
 pub mod borrow;
 pub mod version;
 pub mod conformance;
@@ -81,6 +82,24 @@ pub fn compile_source_with_modules(
     typecheck::check_with_modules(&program, Some(&set))?;
     borrow::check(&program)?;
     let (code, entry_off) = backend::compile_with_modules(&program, Some(&set), target)?;
+    Ok(easy_elf::build_for(target, &code, entry_off))
+}
+
+/// Compile with a schema IDL as the single source of truth for types: schema
+/// structs are injected (no local duplication) and export boundaries are checked
+/// to use only schema types. This is the "types defined once in the IDL" path.
+pub fn compile_source_with_schema(
+    source: &str,
+    env: &types::TypeEnv,
+    target: easy_elf::Target,
+) -> Result<Vec<u8>, String> {
+    let mut program = frontend::parse(source)?;
+    boundary::inject_schema(&mut program, env)?;
+    mono::monomorphize(&mut program)?;
+    boundary::check_boundary(&program, env)?;
+    typecheck::check(&program)?;
+    borrow::check(&program)?;
+    let (code, entry_off) = backend::compile_with_entry(&program, target)?;
     Ok(easy_elf::build_for(target, &code, entry_off))
 }
 

@@ -192,13 +192,15 @@ fn main() {
     let input = &argv[0];
     let mut output: Option<String> = None;
     let mut imports: Vec<String> = Vec::new();
+    let mut check_schema: Option<String> = None;
     let mut schema_path: Option<String> = None;
     let mut target = easy_elf::Target::Easyos;
     let mut i = 1;
     while i < argv.len() {
         match argv[i].as_str() {
             "-o" => { output = argv.get(i + 1).cloned(); i += 2; }
-            "--check-schema" => { schema_path = argv.get(i + 1).cloned(); i += 2; }
+            "--check-schema" => { check_schema = argv.get(i + 1).cloned(); i += 2; }
+            "--schema" => { schema_path = argv.get(i + 1).cloned(); i += 2; }
             "--import" => {
                 let p = argv.get(i + 1).cloned().unwrap_or_default();
                 imports.push(p); i += 2;
@@ -221,7 +223,7 @@ fn main() {
     };
 
     // Multi-language interop: import a schema's shared types and type-check.
-    if let Some(sp) = schema_path {
+    if let Some(sp) = check_schema {
         let schema_src = match std::fs::read_to_string(&sp) {
             Ok(s) => s,
             Err(e) => { eprintln!("schema read error: {}", e); std::process::exit(1); }
@@ -248,7 +250,15 @@ fn main() {
         let stem = input.strip_suffix(".fl").unwrap_or(input);
         format!("{}.elf", stem)
     });
-    let result = if imports.is_empty() {
+    let result = if let Some(sp) = schema_path.clone() {
+        let schema_src = match std::fs::read_to_string(&sp) {
+            Ok(s) => s, Err(e) => { eprintln!("schema read error: {}", e); std::process::exit(1); }
+        };
+        match easy_compiler::schema::parse(&schema_src) {
+            Ok(env) => easy_compiler::compile_source_with_schema(&src, &env, target),
+            Err(e) => { eprintln!("schema error: {}", e); std::process::exit(1); }
+        }
+    } else if imports.is_empty() {
         easy_compiler::compile_source_for(&src, target)
     } else {
         let mut sources = Vec::new();
