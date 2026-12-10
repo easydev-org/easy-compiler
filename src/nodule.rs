@@ -59,6 +59,9 @@ pub enum V {
     Str(String),
     Obj(Handle),
     Ref(Ref),
+    /// `Result<T,E>`: the family's one error channel (no exceptions). `ok` selects
+    /// whether `payload` is the success or failure value.
+    Result { ok: bool, payload: alloc::boxed::Box<V> },
 }
 
 impl V {
@@ -70,6 +73,7 @@ impl V {
             V::Str(s) => s.clone(),
             V::Obj(h) => alloc::format!("obj#{}", h.0),
             V::Ref(r) => alloc::format!("ref#{}@{}", r.handle.0, r.dom),
+            V::Result { ok, payload } => alloc::format!("{}({})", if *ok { "Ok" } else { "Err" }, payload.display()),
         }
     }
 }

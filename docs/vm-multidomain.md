@@ -894,3 +894,27 @@ Also added `ir::Instr::DictGet` (`d.get(k, default)`) and string `%`-formatting 
 ternaries) which fail in both the IR path and the private VM — not fallbacks, just unsupported
 syntax. Test: `main.rs::opal_lists_bypass_private_vm` (11 builtins on `ir::Interp`); CLI prints
 `[ir]` for a builtin-heavy program.
+
+## The private Opal bytecode VM is removed (Opal runs only on the shared IR)
+
+Opal no longer has a private interpreter. The whole VM (`Vm`/`Task`/`TaskState`, the
+bytecode dispatch loop, and the `run_in_nodule`/`run_task` scheduler) has been **deleted**.
+Every Opal execution path now lowers to the shared `ir::Program` and runs on `ir::Interp`:
+
+* `opal::run` / `run_with_host` / `run_with_host_nodule` / `run_on_nodule` /
+  `run_source_in_nodule` all lower via `to_ir_program` and execute on `ir::Interp`. `run_`
+  takes a `Host` and forwards it to the interpreter for network builtins.
+* `ir::Interp` gained an optional `host` (`Option<Box<dyn opal::Host>>`) and shared builtins
+  `B::NetConnect/NetSend/NetRecvLine/NetClose/NetTryRecv`; `Interp::spawn_program_on(dom,..)`
+  runs a program on an existing (shared) domain.
+* `geode::submit_opal` and `--opal` / `--opal-on-runtime` all go through the shared IR; the
+  `--opal` JIT path skips network programs and attaches the TCP host to the interpreter.
+* The Opal language surface is preserved: generators/async (cooperative tasks in the IR),
+  classes, slicing, comprehensions, Result, and the full string/collection builtins — all
+  implemented once in `ir::Interp` (`Instr::CallB`). The 51 Opal behaviour tests now run
+  through `ir::Interp` and must pass identically.
+* `--opal-bc` still prints the compiled bytecode (a disassembler of the lowering frontend);
+  the bytecode is an intermediate the IR lowering consumes, not a runnable VM.
+
+So the family has **one interpreter, one JIT, one object ABI, one runtime contract** — Opal
+included, with no private VM remaining.

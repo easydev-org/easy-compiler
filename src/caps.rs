@@ -129,16 +129,18 @@ fn read_u64(b: &[u8], p: usize) -> u64 { u64::from_le_bytes(b[p..p + 8].try_into
 
 /// Read one `WireVal` starting at `*p`, advancing it.
 pub fn read_val(b: &[u8], p: &mut usize) -> WireVal {
+    if *p >= b.len() { return WireVal::Int(0); }
     let tag = b[*p]; *p += 1;
+    let need = |p: &mut usize, n: usize| -> bool { if *p + n <= b.len() { true } else { *p = b.len(); false } };
     match tag {
-        0 => { let v = i64::from_le_bytes(b[*p..*p + 8].try_into().unwrap()); *p += 8; WireVal::Int(v) }
-        1 => { let v = b[*p] != 0; *p += 1; WireVal::Bool(v) }
-        2 => { let h = read_u64(b, *p) as usize; *p += 8; WireVal::Str(Handle(h)) }
-        3 => { let h = read_u64(b, *p) as usize; *p += 8; WireVal::List(Handle(h)) }
-        4 => { let h = read_u64(b, *p) as usize; *p += 8; WireVal::Dict(Handle(h)) }
-        6 => { let t = read_u64(b, *p) as usize; *p += 8; WireVal::Gen(t) }
-        7 => { let h = read_u64(b, *p) as usize; *p += 8; WireVal::Tuple(Handle(h)) }
-        _ => { let ok = b[*p] != 0; *p += 1; let v = read_val(b, p); WireVal::Result(ok, alloc::boxed::Box::new(v)) }
+        0 => { if !need(p, 8) { return WireVal::Int(0); } let v = i64::from_le_bytes(b[*p..*p + 8].try_into().unwrap()); *p += 8; WireVal::Int(v) }
+        1 => { if !need(p, 1) { return WireVal::Bool(false); } let v = b[*p] != 0; *p += 1; WireVal::Bool(v) }
+        2 => { if !need(p, 8) { return WireVal::Int(0); } let h = read_u64(b, *p) as usize; *p += 8; WireVal::Str(Handle(h)) }
+        3 => { if !need(p, 8) { return WireVal::Int(0); } let h = read_u64(b, *p) as usize; *p += 8; WireVal::List(Handle(h)) }
+        4 => { if !need(p, 8) { return WireVal::Int(0); } let h = read_u64(b, *p) as usize; *p += 8; WireVal::Dict(Handle(h)) }
+        6 => { if !need(p, 8) { return WireVal::Int(0); } let t = read_u64(b, *p) as usize; *p += 8; WireVal::Gen(t) }
+        7 => { if !need(p, 8) { return WireVal::Int(0); } let h = read_u64(b, *p) as usize; *p += 8; WireVal::Tuple(Handle(h)) }
+        _ => { if !need(p, 1) { return WireVal::Int(0); } let ok = b[*p] != 0; *p += 1; let v = read_val(b, p); WireVal::Result(ok, alloc::boxed::Box::new(v)) }
     }
 }
 

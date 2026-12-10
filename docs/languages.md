@@ -10,7 +10,7 @@ polished gem maps to low-level → high-level, and manual memory → runtime →
 | **Obsidian** `.obs` | obsidian | Rust-like ownership | reserved | planned |
 | **Marble** `.mrb` | marble | Java-like OO | reserved | planned |
 | **Jade** `.jd` | jade | Kotlin/Scala-like | reserved | planned |
-| **Opal** `.op` | opal (欧泊) | Python-like | **bytecode VM** (interpreted) | v0 (this doc) |
+| **Opal** `.op` | opal (欧泊) | Python-like | **shared IR** (lowers to `ir::Instr`) | v0 (this doc) |
 | **Amber** `.amb` | amber | Swift-like ARC | reserved | planned |
 | **Quartz** `.qz` | quartz | pure/dataflow | reserved | planned |
 

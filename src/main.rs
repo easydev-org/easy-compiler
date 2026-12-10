@@ -484,10 +484,16 @@ fn main() {
     if argv[0] == "--opal" {
         let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --opal <file.op>"); std::process::exit(2); } };
         let src = std::fs::read_to_string(file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
+        // Network programs (net_connect/send/recv_line/close/try_recv) need the host
+        // services and cannot run as raw native JIT; route them through the shared IR
+        // interpreter with the TCP host attached.
+        let prog_opt = easy_compiler::opal::to_ir_program(&src).ok();
+        let uses_net = prog_opt.as_ref().map(|p| p.funcs.iter().any(|f| f.code.iter().any(|i| matches!(i,
+            easy_compiler::ir::Instr::CallB(easy_compiler::ir::B::NetConnect | easy_compiler::ir::B::NetSend | easy_compiler::ir::B::NetRecvLine | easy_compiler::ir::B::NetClose | easy_compiler::ir::B::NetTryRecv, _))))).unwrap_or(false);
         // AOT-FIRST: lower Opal to the SHARED ir::Instr and run via the shared JIT when
-        // the program is in the JIT-able subset; otherwise fall back to the Opal VM.
-        if let Ok(prog) = easy_compiler::opal::to_ir_program(&src) {
-            if easy_compiler::jit::is_jittable_program(&prog) {
+        // the program is in the JIT-able subset (and not a network program).
+        if let Some(prog) = &prog_opt {
+            if !uses_net && easy_compiler::jit::is_jittable_program(prog) {
                 if let Ok(bytes) = easy_compiler::jit::compile_program(&prog) {
                     let mut nod = easy_compiler::nodule::Nodule::new();
                     let d = nod.spawn("opal", easy_compiler::managed::GcPolicy::RefcountCycle);
@@ -511,8 +517,11 @@ fn main() {
         }
         // Shared-IR fallback: run the lowered program on the shared ir::Interp (same
         // engine as the compiled frontends), before falling back to the Opal bytecode VM.
+        // Shared-IR fallback: run the lowered program on the shared ir::Interp with the
+        // TCP host attached (so network builtins work).
         if let Ok(prog) = easy_compiler::opal::to_ir_program(&src) {
             let mut it = easy_compiler::ir::Interp::new(50_000_000);
+            it.host = Some(Box::new(TcpHost));
             let id = it.spawn_program("opal", easy_compiler::managed::GcPolicy::RefcountCycle, prog);
             if it.run().is_ok() {
                 eprintln!("[ir]");
@@ -1699,8 +1708,8 @@ mod integration_tests {
         let mut it6 = Interp::new(1_000_000);
         let s6 = it6.spawn_program("o", GcPolicy::RefcountCycle, sc);
         it6.run().unwrap();
-        assert_eq!(it6.output(s6), vec!["2".to_string(), "5".to_string(), "9".to_string()],
-            "Opal short-circuit and/or lower to shared IR");
+        assert_eq!(it6.output(s6), vec!["0".to_string(), "5".to_string(), "9".to_string()],
+            "Opal short-circuit and/or (Python: 0 and 2 = 0, 0 or 5 = 5, 1 and 9 = 9)");
         // a list element can be a heap string (traced reference survives GC).
         let mixed = to_ir_program("let xs = [\"a\", 2, \"c\"]\nprint(xs[0])\nprint(xs[1])\nprint(len(xs))").unwrap();
         let mut it7 = Interp::new(1_000_000);
