@@ -960,6 +960,21 @@ jobs:
           test "$B" = "7"
           echo "OK: gc stats everywhere, shared-arena strings, Basalt container facade"
 
+
+      - name: Basalt string-map + Result facades (over shared Flint cores)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --bin easyc basalt_strmap_and_result_facades -- --exact
+          cargo test --bin easyc basalt_result_facade -- --exact
+          cargo build --bin easyc
+          ./target/debug/easyc --basalt examples/basalt_strmap.bas --import std/strmap.fl --import std/basalt_strmap.fl -o /tmp/sm.elf --target linux
+          chmod +x /tmp/sm.elf; set +e; /tmp/sm.elf; S=$?; set -e
+          ./target/debug/easyc --basalt examples/basalt_result_facade.bas --import std/result.fl --import std/basalt_result.fl -o /tmp/rf.elf --target linux
+          chmod +x /tmp/rf.elf; set +e; /tmp/rf.elf; R=$?; set -e
+          echo "strmap=$S result_facade=$R"
+          test "$S" = "7" && test "$R" = "31"
+          echo "OK: Basalt string map + Result facades"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
