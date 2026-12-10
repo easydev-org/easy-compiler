@@ -29,6 +29,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 pub fn make_isa() -> Result<Arc<dyn TargetIsa>, String> {
     let mut b = settings::builder();
     b.set("is_pic", "true").map_err(|e| alloc::format!("{}", e))?;
+    b.set("opt_level", "speed").map_err(|e| alloc::format!("{}", e))?;
     let flags = settings::Flags::new(b);
     use core::str::FromStr;
     let triple = target_lexicon::Triple::from_str("x86_64-unknown-none")
