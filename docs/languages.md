@@ -482,3 +482,11 @@ declared. Consistent with `for k, v in ...` destructuring. Example
 equality). Operations: `.add(x)` (in place, ignores duplicates), `.contains(x)`,
 `.union(other)`, `.intersection(other)`, `.difference(other)`; `len(set)` and iteration
 work like lists. Example `examples/sets.op`; test `sets`.
+
+## Opal tuples
+
+`(a, b, ...)` builds an immutable **tuple** (distinct from a list: `VTAG_TUPLE`,
+`type()`=tuple, `(1,2)==[1,2]` is `False`), `(e)` is grouping, `(e,)` is a 1-tuple, `()` is
+the empty tuple. Indexing `t[i]`, `len(t)`, structural equality (`(1,2)==(1,2)`), display
+`(1, 2, 3)` / `(5,)`, and tuple unpacking (`a, b = (10, 20)`) all work. Example
+`examples/tuples.op`; test `tuples`.
