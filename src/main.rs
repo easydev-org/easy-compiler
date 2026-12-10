@@ -1767,6 +1767,29 @@ mod integration_tests {
         let o = it2.output(tid);
         assert_eq!(o.last(), Some(&"done".to_string()), "main resumed after awaiting both tasks");
         assert!(o.contains(&"a".to_string()) && o.contains(&"b".to_string()), "both tasks ran");
+        // ---- shared builtins (strings/collections) all run on the shared IR ----
+        let bsrc = to_ir_program(concat!(
+            "print(\"ab\".upper())\n",
+            "print(\",\".join([1,2,3]))\n",
+            "let p = \"a,b,c\".split(\",\")\nprint(len(p))\n",
+            "print(sum([1,2,3]))\n",
+            "print(sorted([3,1,2]))\n",
+            "let d = {\"a\":1, \"b\":2}\nprint(len(d.keys()))\n",
+            "let it = d.items()\nprint(len(it[0]))\n",
+            "let s = set()\ns.add(1)\ns.add(1)\ns.add(2)\nprint(len(s))\n",
+            "print(\"a{}c\".format(9))\n",
+            "print(\"%d-%d\" % (3, 4))\n",
+            "let xs = [x * 2 for x in [1,2,3]]\nprint(xs[2])\n",
+        )).unwrap();
+        let mut ib = Interp::new(2_000_000);
+        let bid = ib.spawn_program("o", GcPolicy::RefcountCycle, bsrc);
+        ib.run().unwrap();
+        assert_eq!(ib.output(bid), vec![
+            "AB".to_string(), "1,2,3".to_string(), "3".to_string(),
+            "6".to_string(), "[1, 2, 3]".to_string(), "2".to_string(),
+            "2".to_string(), "2".to_string(), "a9c".to_string(),
+            "3-4".to_string(), "6".to_string(),
+        ], "Opal string/collection builtins run on the shared IR (CallB)");
     }
 
     #[test]

@@ -46,6 +46,8 @@ pub enum Instr {
     /// stack [.., container, start, end] -> push a sub-slice (list/tuple/str). Sentinels:
     /// start `i64::MIN` = omitted (0), end `i64::MAX` = omitted (len). Negative indices wrap.
     Slice,
+    /// stack [.., dict, key, default] -> push dict[key] or default if absent
+    DictGet,
     /// pop bytes ptr? No — heap string from a string literal already on stack is a
     /// separate path; these operate on heap-string handles.
     /// pop a Box<str> source operand: we encode via StrLit(handle) at compile time.
@@ -98,6 +100,26 @@ pub enum Instr {
     Spawn(u8),
     /// await the task id on TOS: suspend until it finishes, then push its result.
     Await,
+    /// generic language-level builtin: pops `argc` args, runs operation `b`, pushes result.
+    CallB(B, u8),
+}
+
+/// Shared IR builtins (language-level operations the frontends lower to `Instr::CallB`).
+/// They are implemented ONCE in the shared interpreter over `V`, so every frontend gets
+/// identical semantics (and the private Opal VM is not needed for them). `CallB` pops
+/// `argc` values; `b` selects the operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum B {
+    // strings (argc: the receiver is the first popped arg)
+    Upper, Lower, Strip,         // 1
+    Split, Join, Find, StartsWith, EndsWith, Replace, // 2-3
+    Format, // [fmt, args-list] -> formatted string
+    // collections
+    Keys, Values, Items, Sum, Sorted, Enumerate, Reversed, SetNew, Copy, TypeOf, Abs, Pop, // 1
+    Min, Max, Zip, SetAdd, SetUnion, SetIntersection, SetDifference, Count, Any, All, // 2
+    Append, // 2: (list, value) -> in-place push, returns list
+    IndexOf, // 2: (list, value) -> index or -1
+    Replace3, // 3
 }
 
 /// A compiled program: a set of functions (index 0 = entry/main) + a name->index map.
@@ -311,6 +333,22 @@ impl Interp {
                     let v = self.slice(dom, &cv, startv, endv)?;
                     self.execs[id].stack.push(v);
                 }
+                Instr::DictGet => {
+                    let dflt = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?;
+                    let k = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?;
+                    let cv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?;
+                    let dom = self.execs[id].dom;
+                    let v = match self.index_get(dom, &cv, &k) { Ok(v) => v, Err(_) => dflt };
+                    self.execs[id].stack.push(v);
+                }
+                Instr::CallB(b, argc) => {
+                    let mut args = Vec::with_capacity(argc as usize);
+                    for _ in 0..argc { args.push(self.execs[id].stack.pop().ok_or(ExecError::Underflow)?); }
+                    args.reverse();
+                    let dom = self.execs[id].dom;
+                    let r = self.call_builtin(dom, b, &args)?;
+                    self.execs[id].stack.push(r);
+                }
                 Instr::Dup => { let v = self.execs[id].stack.last().cloned().ok_or(ExecError::Underflow)?; self.execs[id].stack.push(v); }
                 Instr::Jnz(t) => { let c = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; if c.truthy() { self.execs[id].frames.last_mut().unwrap().pc = t as usize; } }
                 Instr::StrLen => { let hv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; let n = match &hv { V::Str(s) => s.len() as i64, _ => match self.own(dom, &hv) { Some((od, h)) => self.rt.str_len(od, h), None => 0 } }; self.execs[id].stack.push(V::Int(n)); }
@@ -336,6 +374,19 @@ impl Interp {
                         if self.is_str(dom, &av) && self.is_str(dom, &bv) {
                             let mut all = self.as_bytes(dom, &av)?; all.extend_from_slice(&self.as_bytes(dom, &bv)?);
                             let h = self.rt.str_new(dom, &all).ok_or_else(|| ExecError::Domain("str_new".into()))?;
+                            self.execs[id].stack.push(V::Obj(h));
+                            continue;
+                        }
+                    }
+                    // `"fmt" % args`: percent-format when the left operand is a string.
+                    if let Instr::Mod = ins {
+                        let dom = self.execs[id].dom;
+                        if self.is_str(dom, &av) {
+                            let fmt = self.str_of(dom, &av);
+                            let items = match &bv { V::Obj(_) | V::Ref(_) => { let vals = self.as_list(dom, &bv); if vals.is_empty() { alloc::vec![bv.clone()] } else { vals } }, _ => alloc::vec![bv.clone()] };
+                            let parts: Vec<alloc::string::String> = items.iter().map(|v| self.fmt_val(dom, v)).collect();
+                            let out = simple_format(&fmt, &parts);
+                            let h = self.rt.str_new(dom, out.as_bytes()).ok_or_else(|| ExecError::Domain("str_new".into()))?;
                             self.execs[id].stack.push(V::Obj(h));
                             continue;
                         }
@@ -680,6 +731,130 @@ impl Interp {
         }
     }
 
+    /// Materialize a list/tuple value as `Vec<V>` (reads through a cross-domain ref too).
+    fn as_list(&self, dom: usize, v: &V) -> Vec<V> {
+        match self.own(dom, v) {
+            Some((od, h)) => {
+                let tag = self.rt.obj_tag(od, h);
+                if tag == Some(crate::managed::tags::DICT) {
+                    // flat [k,v,k,v] — return as-is (caller knows the shape)
+                    self.list_vals(od, h)
+                } else { self.list_vals(od, h) }
+            }
+            None => Vec::new(),
+        }
+    }
+
+    fn str_of(&self, dom: usize, v: &V) -> alloc::string::String {
+        match v {
+            V::Str(s) => s.clone(),
+            _ => match self.own(dom, v) {
+                Some((od, h)) => {
+                    let b = self.rt.str_get(od, h);
+                    alloc::string::String::from_utf8_lossy(&b).into_owned()
+                }
+                None => alloc::string::String::new(),
+            },
+        }
+    }
+
+    /// Implement `Instr::CallB` — one shared definition of the language builtins.
+    fn call_builtin(&mut self, dom: usize, b: crate::ir::B, args: &[V]) -> Result<V, ExecError> {
+        use crate::ir::B::*;
+        let arg = |i: usize| -> &V { args.get(i).unwrap_or(&V::Int(0)) };
+        let sarg = |this: &Self, i: usize| -> alloc::string::String { this.str_of(dom, arg(i)) };
+        let iarg = |i: usize| -> i64 { arg(i).as_int().unwrap_or(0) };
+        // count of truthy/equal helper
+        macro_rules! eq { ($x:expr, $y:expr) => { self.v_eq(dom, $x, $y) } }
+        match b {
+            // ---- strings ----
+            Upper => { let s = sarg(self, 0).to_uppercase(); Ok(self.mk_str_str(dom, s)) }
+            Lower => { let s = sarg(self, 0).to_lowercase(); Ok(self.mk_str_str(dom, s)) }
+            Strip => { let s = sarg(self, 0).trim().to_string(); Ok(self.mk_str_str(dom, s)) }
+            Split => {
+                let sv = sarg(self, 0); let sep = args.get(1).map(|_| sarg(self, 1)).unwrap_or_else(|| " ".to_string());
+                let parts: Vec<V> = if sep.is_empty() {
+                    sv.chars().map(|c| self.mk_str_str(dom, c.to_string())).collect()
+                } else {
+                    sv.split(sep.as_str()).map(|p| self.mk_str_str(dom, p.to_string())).collect()
+                };
+                Ok(self.mk_list_from(dom, parts))
+            }
+            Join => {
+                let sep = sarg(self, 0); let items = self.as_list(dom, arg(1));
+                let parts: Vec<alloc::string::String> = items.iter().map(|v| self.fmt_val(dom, v)).collect();
+                Ok(self.mk_str_str(dom, parts.join(&sep)))
+            }
+            Find => { let sv = sarg(self, 0); let nd = sarg(self, 1); Ok(V::Int(sv.find(&nd).map(|b| sv[..b].chars().count() as i64).unwrap_or(-1))) }
+            StartsWith => { Ok(V::Bool(sarg(self, 0).starts_with(&sarg(self, 1)))) }
+            EndsWith => { Ok(V::Bool(sarg(self, 0).ends_with(&sarg(self, 1)))) }
+            Replace => { let sv = sarg(self, 0); let old = sarg(self, 1); let new = sarg(self, 2); Ok(self.mk_str_str(dom, if old.is_empty() { sv } else { sv.replace(&old, &new) })) }
+            Replace3 => { let sv = sarg(self, 0); let old = sarg(self, 1); let new = sarg(self, 2); Ok(self.mk_str_str(dom, if old.is_empty() { sv } else { sv.replace(&old, &new) })) }
+            Format => {
+                let fmt = sarg(self, 0);
+                let items = self.as_list(dom, arg(1));
+                let parts: Vec<alloc::string::String> = items.iter().map(|v| self.fmt_val(dom, v)).collect();
+                Ok(self.mk_str_str(dom, simple_format(&fmt, &parts)))
+            }
+            // ---- collections ----
+            Keys => { let flat = self.as_list(dom, arg(0)); let keys: Vec<V> = flat.chunks(2).filter(|c| c.len()==2).map(|c| c[0].clone()).collect(); Ok(self.mk_list_from(dom, keys)) }
+            Values => { let flat = self.as_list(dom, arg(0)); let vals: Vec<V> = flat.chunks(2).filter(|c| c.len()==2).map(|c| c[1].clone()).collect(); Ok(self.mk_list_from(dom, vals)) }
+            Items => { let flat = self.as_list(dom, arg(0)); let pairs: Vec<V> = flat.chunks(2).filter(|c| c.len()==2).map(|c| { let kv = alloc::vec![c[0].clone(), c[1].clone()]; self.mk_list_from(dom, kv) }).collect(); Ok(self.mk_list_from(dom, pairs)) }
+            Sum => { let items = self.as_list(dom, arg(0)); let mut t: i64 = 0; for v in &items { t = t.wrapping_add(v.as_int().unwrap_or(0)); } Ok(V::Int(t)) }
+            Sorted => { let mut items = self.as_list(dom, arg(0)); items.sort_by(|a, b| a.as_int().unwrap_or(0).cmp(&b.as_int().unwrap_or(0))); Ok(self.mk_list_from(dom, items)) }
+            Enumerate => { let items = self.as_list(dom, arg(0)); let out: Vec<V> = items.into_iter().enumerate().map(|(i, v)| { let pair = alloc::vec![V::Int(i as i64), v]; self.mk_list_from(dom, pair) }).collect(); Ok(self.mk_list_from(dom, out)) }
+            Zip => { let xs = self.as_list(dom, arg(0)); let ys = self.as_list(dom, arg(1)); let n = xs.len().min(ys.len()); let out: Vec<V> = (0..n).map(|i| self.mk_list_from(dom, alloc::vec![xs[i].clone(), ys[i].clone()])).collect(); Ok(self.mk_list_from(dom, out)) }
+            Reversed => { let mut items = self.as_list(dom, arg(0)); items.reverse(); Ok(self.mk_list_from(dom, items)) }
+            SetNew => { let items = self.as_list(dom, arg(0)); let mut out: Vec<V> = Vec::new(); for v in items { if !out.iter().any(|x| self.v_eq(dom, x, &v)) { out.push(v); } } Ok(self.mk_list_from(dom, out)) }
+            SetAdd => {
+                let set = arg(0).clone(); let mut items = self.as_list(dom, arg(0));
+                if !items.iter().any(|x| self.v_eq(dom, x, arg(1))) {
+                    items.push(arg(1).clone());
+                    if let Some((od, h)) = self.own(dom, &set) { let data = crate::caps::encode_seq(&items.iter().map(v_to_wire).collect::<Vec<_>>()); let kids: Vec<crate::managed::Handle> = items.iter().filter_map(|v| if let V::Obj(x)=v {Some(*x)} else {None}).collect(); self.rt.set_obj(od, h, data, kids); }
+                }
+                Ok(set)
+            }
+            SetUnion | SetIntersection | SetDifference => {
+                let a = self.as_list(dom, arg(0)); let bl = self.as_list(dom, arg(1));
+                let mut out: Vec<V> = Vec::new();
+                match b {
+                    SetUnion => { for v in a.into_iter().chain(bl.into_iter()) { if !out.iter().any(|x| self.v_eq(dom, x, &v)) { out.push(v); } } }
+                    SetIntersection => { for v in a { if bl.iter().any(|y| self.v_eq(dom, &v, y)) && !out.iter().any(|x| self.v_eq(dom, x, &v)) { out.push(v); } } }
+                    _ => { for v in a { if !bl.iter().any(|y| self.v_eq(dom, &v, y)) && !out.iter().any(|x| self.v_eq(dom, x, &v)) { out.push(v); } } }
+                }
+                Ok(self.mk_list_from(dom, out))
+            }
+            Append => {
+                let list = arg(0).clone(); let mut items = self.as_list(dom, arg(0));
+                items.push(arg(1).clone());
+                if let Some((od, h)) = self.own(dom, &list) { let data = crate::caps::encode_seq(&items.iter().map(v_to_wire).collect::<Vec<_>>()); let kids: Vec<crate::managed::Handle> = items.iter().filter_map(|v| if let V::Obj(x)=v {Some(*x)} else {None}).collect(); self.rt.set_obj(od, h, data, kids); }
+                Ok(list)
+            }
+            Pop => {
+                let list = arg(0).clone(); let mut items = self.as_list(dom, arg(0));
+                let v = items.pop().unwrap_or(V::Int(0));
+                if let Some((od, h)) = self.own(dom, &list) { let data = crate::caps::encode_seq(&items.iter().map(v_to_wire).collect::<Vec<_>>()); let kids: Vec<crate::managed::Handle> = items.iter().filter_map(|v| if let V::Obj(x)=v {Some(*x)} else {None}).collect(); self.rt.set_obj(od, h, data, kids); }
+                Ok(v)
+            }
+            IndexOf => { let items = self.as_list(dom, arg(0)); let mut found = -1i64; for (i, x) in items.iter().enumerate() { if self.v_eq(dom, x, arg(1)) { found = i as i64; break; } } Ok(V::Int(found)) }
+            Count => { let items = self.as_list(dom, arg(0)); let n = items.iter().filter(|x| self.v_eq(dom, x, arg(1))).count(); Ok(V::Int(n as i64)) }
+            Any => { let items = self.as_list(dom, arg(0)); Ok(V::Bool(items.iter().any(|v| v.as_int().unwrap_or(0) != 0))) }
+            All => { let items = self.as_list(dom, arg(0)); Ok(V::Bool(items.iter().all(|v| v.as_int().unwrap_or(0) != 0))) }
+            // ---- numbers / introspection ----
+            Min => Ok(if iarg(1) < iarg(0) { arg(1).clone() } else { arg(0).clone() }),
+            Max => Ok(if iarg(1) > iarg(0) { arg(1).clone() } else { arg(0).clone() }),
+            Abs => Ok(V::Int(iarg(0).abs())),
+            Copy => Ok(self.mk_list_from(dom, self.as_list(dom, arg(0)))),
+            TypeOf => { let t = match arg(0) { V::Int(_) => "int", V::Bool(_) => "bool", V::Str(_) => "str", _ => match self.own(dom, arg(0)) { Some((od,h)) => match self.rt.obj_tag(od,h) { Some(t) if t==crate::managed::tags::DICT => "dict", Some(t) if t==crate::managed::tags::STR => "str", _ => "list" }, None => "int" } }; Ok(self.mk_str_str(dom, t.to_string())) }
+            #[allow(unreachable_patterns)]
+            _ => Err(ExecError::Type("unhandled builtin".into())),
+        }
+    }
+
+    fn mk_str_str(&mut self, dom: usize, s: alloc::string::String) -> V {
+        match self.rt.str_new(dom, s.as_bytes()) { Some(h) => V::Obj(h), None => V::Int(0) }
+    }
+
     fn do_return(&mut self, id: usize, v: V) {        let fr = self.execs[id].frames.pop();
         match fr {
             Some(f) if self.execs[id].frames.len() >= 1 && !self.execs[id].frames.is_empty() => {
@@ -753,6 +928,31 @@ fn wire_to_v(it: &Interp, dom: usize, w: crate::caps::WireVal) -> V {
         WireVal::Result(_, v) => wire_to_v(it, dom, *v),
         WireVal::Gen(t) => V::Int(t as i64),
     }
+}
+
+/// Simple `str.format` / `%`-format supporting `{}`, `{n}` and `%s`/`%d`/`%%`.
+fn simple_format(fmt: &str, args: &[alloc::string::String]) -> alloc::string::String {
+    let mut out = alloc::string::String::new();
+    let mut auto = 0usize;
+    let mut it = fmt.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '{' {
+            if it.peek() == Some(&'{') { it.next(); out.push('{'); continue; }
+            let mut idx = alloc::string::String::new();
+            while let Some(&n) = it.peek() { if n == '}' { it.next(); break; } idx.push(n); it.next(); }
+            let k = if idx.is_empty() { let k = auto; auto += 1; k } else { idx.trim().parse::<usize>().unwrap_or(0) };
+            out.push_str(args.get(k).map(|s| s.as_str()).unwrap_or(""));
+        } else if c == '%' {
+            let k = auto;
+            match it.next() {
+                Some('%') => { out.push('%'); continue; }
+                Some('d') | Some('i') | Some('s') | Some('f') => { auto += 1; out.push_str(args.get(k).map(|s| s.as_str()).unwrap_or("")); }
+                Some(o) => { out.push('%'); out.push(o); }
+                None => out.push('%'),
+            }
+        } else { out.push(c); }
+    }
+    out
 }
 
 fn v_equal(a: &V, b: &V) -> bool {

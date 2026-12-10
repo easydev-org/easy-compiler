@@ -879,3 +879,18 @@ on it (not the private bytecode VM):
 Tests: `main.rs::opal_lists_bypass_private_vm` now also covers a `for`-over-generator
 (0+1+4+9=14), explicit `next()`, `spawn/await` returning 42, and two concurrent tasks awaited
 before main continues. CLI: `easyc --opal` prints `[ir]` for generator+async programs.
+
+### Opal language builtins implemented once in the shared IR (`Instr::CallB`)
+
+The many Opal stdlib methods (`str.upper/split/join/replace/find/starts/ends`, `list/set`
+ops, `dict.keys/values/items/get`, `sum/min/max/sorted/enumerate/zip/reversed/abs`,
+`str.format`, `%`-format, comprehensions' `append`) previously forced the private VM. They now
+lower to a single `ir::Instr::CallB(B, argc)` whose operations are implemented **once** in
+`ir::Interp::call_builtin` over `V` — so every frontend shares identical semantics and the
+private Opal VM is no longer reached for them.
+
+Also added `ir::Instr::DictGet` (`d.get(k, default)`) and string `%`-formatting in the shared
+`Mod` path. Remaining true gaps are *parser-level* (`x[::2]` step-slices, `a if c else b`
+ternaries) which fail in both the IR path and the private VM — not fallbacks, just unsupported
+syntax. Test: `main.rs::opal_lists_bypass_private_vm` (11 builtins on `ir::Interp`); CLI prints
+`[ir]` for a builtin-heavy program.

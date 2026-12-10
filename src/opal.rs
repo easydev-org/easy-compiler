@@ -2501,7 +2501,7 @@ fn lower_opal_code(code: &[Instr], _main_idx: u16) -> Result<alloc::vec::Vec<cra
         let size: u32 = match ins {
             P::Store(_) => 2,                                   // Stash + Pop
             P::Call(OpalBuiltin::RecvFrom) => 2,                // Pop + Recv
-            P::Call(OpalBuiltin::Str) | P::Call(OpalBuiltin::Int) => 0, // identity, skipped
+            P::Call(OpalBuiltin::Str) | P::Call(OpalBuiltin::Int) | P::Call(OpalBuiltin::TupleNew) => 0, // identity, skipped
             _ => 1,
         };
         pc += size;
@@ -2550,6 +2550,42 @@ fn lower_opal_code(code: &[Instr], _main_idx: u16) -> Result<alloc::vec::Vec<cra
             P::Yield => out.push(O::Yield),
             P::Spawn(argc) => out.push(O::Spawn(*argc)),
             P::Await => out.push(O::Await),
+            // ---- shared builtins (implemented once in ir::Interp::call_builtin) ----
+            P::Call(OpalBuiltin::Upper) => out.push(O::CallB(crate::ir::B::Upper, 1)),
+            P::Call(OpalBuiltin::Lower) => out.push(O::CallB(crate::ir::B::Lower, 1)),
+            P::Call(OpalBuiltin::Strip) => out.push(O::CallB(crate::ir::B::Strip, 1)),
+            P::Call(OpalBuiltin::DictKeys) => out.push(O::CallB(crate::ir::B::Keys, 1)),
+            P::Call(OpalBuiltin::DictValues) => out.push(O::CallB(crate::ir::B::Values, 1)),
+            P::Call(OpalBuiltin::DictItems) => out.push(O::CallB(crate::ir::B::Items, 1)),
+            P::Call(OpalBuiltin::Sum) => out.push(O::CallB(crate::ir::B::Sum, 1)),
+            P::Call(OpalBuiltin::Sorted) => out.push(O::CallB(crate::ir::B::Sorted, 1)),
+            P::Call(OpalBuiltin::Enumerate) => out.push(O::CallB(crate::ir::B::Enumerate, 1)),
+            P::Call(OpalBuiltin::Reversed) => out.push(O::CallB(crate::ir::B::Reversed, 1)),
+            P::Call(OpalBuiltin::SetNew) => out.push(O::CallB(crate::ir::B::SetNew, 1)),
+            P::Call(OpalBuiltin::Copy) => out.push(O::CallB(crate::ir::B::Copy, 1)),
+            P::Call(OpalBuiltin::TypeOf) => out.push(O::CallB(crate::ir::B::TypeOf, 1)),
+            P::Call(OpalBuiltin::Abs) => out.push(O::CallB(crate::ir::B::Abs, 1)),
+            P::Call(OpalBuiltin::ListPop) => out.push(O::CallB(crate::ir::B::Pop, 1)),
+            P::Call2(OpalBuiltin::Split) => out.push(O::CallB(crate::ir::B::Split, 2)),
+            P::Call2(OpalBuiltin::Join) => out.push(O::CallB(crate::ir::B::Join, 2)),
+            P::Call2(OpalBuiltin::Find) => out.push(O::CallB(crate::ir::B::Find, 2)),
+            P::Call2(OpalBuiltin::StartsWith) => out.push(O::CallB(crate::ir::B::StartsWith, 2)),
+            P::Call2(OpalBuiltin::EndsWith) => out.push(O::CallB(crate::ir::B::EndsWith, 2)),
+            P::Call2(OpalBuiltin::Min) => out.push(O::CallB(crate::ir::B::Min, 2)),
+            P::Call2(OpalBuiltin::Max) => out.push(O::CallB(crate::ir::B::Max, 2)),
+            P::Call2(OpalBuiltin::Zip) => out.push(O::CallB(crate::ir::B::Zip, 2)),
+            P::Call2(OpalBuiltin::SetAdd) => out.push(O::CallB(crate::ir::B::SetAdd, 2)),
+            P::Call2(OpalBuiltin::SetUnion) => out.push(O::CallB(crate::ir::B::SetUnion, 2)),
+            P::Call2(OpalBuiltin::SetIntersection) => out.push(O::CallB(crate::ir::B::SetIntersection, 2)),
+            P::Call2(OpalBuiltin::SetDifference) => out.push(O::CallB(crate::ir::B::SetDifference, 2)),
+            P::Call2(OpalBuiltin::ListCount) => out.push(O::CallB(crate::ir::B::Count, 2)),
+            P::Call2(OpalBuiltin::ListAppend) => out.push(O::CallB(crate::ir::B::Append, 2)),
+            P::Call2(OpalBuiltin::ListIndex) => out.push(O::CallB(crate::ir::B::IndexOf, 2)),
+            P::Call(OpalBuiltin::TupleNew) => {} // tuple == list for IR indexing/printing
+            P::Call2(OpalBuiltin::Replace) => out.push(O::CallB(crate::ir::B::Replace, 2)),
+            P::Call3(OpalBuiltin::Replace) => out.push(O::CallB(crate::ir::B::Replace3, 3)),
+            P::StrFormat => out.push(O::CallB(crate::ir::B::Format, 2)),
+            P::DictGet => out.push(O::DictGet),
             _ => return Err(alloc::format!("opal->ir: unsupported for JIT: {:?}", ins)),
         }
     }

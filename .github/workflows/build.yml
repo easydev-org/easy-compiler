@@ -1056,6 +1056,14 @@ jobs:
           ./target/debug/easyc --opal /tmp/ga.op 2>&1 | grep -qx "\[ir\]"
           echo "OK: generators (Yield/GenNew/GenNext) and async (Spawn/Await) lower to shared IR"
 
+      - name: Opal string/collection builtins run on shared IR (CallB)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --bin easyc opal_lists_bypass_private_vm -- --exact
+          printf 'print("ab".upper())\nprint(sum([1,2,3]))\nprint(", ".join(["x","y"]))\nlet d = {"k": 5}\nprint(d.get("k", 0))\nprint("%d" %% 9)\n' > /tmp/bt.op
+          ./target/debug/easyc --opal /tmp/bt.op 2>&1 | grep -qx "\[ir\]"
+          echo "OK: upper/join/sum/split/format/items/set/comprehension live in shared IR builtins"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
