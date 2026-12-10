@@ -30,7 +30,7 @@ fn main() {
         match easy_compiler::abi::struct_layout(&env, &tn, &mut Vec::new()) {
             Ok(sl) => {
                 println!("[{}] struct {}  size={} align={}", kind, tn, sl.layout.size, sl.layout.align);
-                for (f, off, t) in &sl.fields { println!("  +{:<3} {}: {:?}", off, f, t); }
+                for (f, off, t) in &sl.fields { println!("  +{:<3} {}: {}", off, f, easy_compiler::types::type_name(t)); }
             }
             Err(e) => { eprintln!("layout error: {:?}", e); std::process::exit(1); }
         }
@@ -61,7 +61,7 @@ fn main() {
                 Ok(sl) => {
                     println!("struct {}  size={} align={}", tn, sl.layout.size, sl.layout.align);
                     for (f, off, t) in &sl.fields {
-                        println!("  +{:<3} {}: {:?}", off, f, t);
+                        println!("  +{:<3} {}: {}", off, f, easy_compiler::types::type_name(t));
                     }
                 }
                 Err(e) => { eprintln!("layout error: {:?}", e); std::process::exit(1); }
@@ -123,8 +123,8 @@ fn main() {
             Ok(i) => {
                 println!("// generated client+server stubs for interface `{}` ({} methods)", iname, i.methods.len());
                 for (id, m) in i.methods.iter().enumerate() {
-                    let params: Vec<String> = m.params.iter().map(|(n,t)| format!("{}: {:?}", n, t)).collect();
-                    let ret = m.ret.as_ref().map(|t| format!("{:?}", t)).unwrap_or_else(|| "()".into());
+                    let params: Vec<String> = m.params.iter().map(|(n,t)| format!("{}: {}", n, easy_compiler::types::type_name(t))).collect();
+                    let ret = m.ret.as_ref().map(|t| easy_compiler::types::type_name(t)).unwrap_or_else(|| "()".into());
                     println!("//   {id}: {}({}) -> {}", m.name, params.join(", "), ret);
                 }
                 println!("// client: iface.client_encode(method_id, args) -> bytes; send over transport");
@@ -195,7 +195,7 @@ fn main() {
                 println!("OK: {} annotation(s) type-check against {} ({} schema type(s)):",
                          lets.len(), sp, env.names().count());
                 for l in &lets {
-                    println!("  let {}: {:?}", l.name, l.ty);
+                    println!("  let {}: {}", l.name, easy_compiler::types::type_name(&l.ty));
                 }
             }
             Err(e) => { eprintln!("type error: {}", e); std::process::exit(1); }

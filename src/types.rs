@@ -32,6 +32,17 @@ pub enum Type {
     List(alloc::boxed::Box<Type>),
 }
 
+pub fn type_name(t: &Type) -> alloc::string::String {
+    match t {
+        Type::Int { bits, signed } => alloc::format!("{}{}", if *signed { "i" } else { "u" }, bits),
+        Type::Bool => "bool".into(),
+        Type::Str => "str".into(),
+        Type::Named(n) => n.clone(),
+        Type::Optional(i) => alloc::format!("{}?", type_name(i)),
+        Type::List(i) => alloc::format!("[{}]", type_name(i)),
+    }
+}
+
 impl Type {
     pub const I64: Type = Type::Int { bits: 64, signed: true };
     pub const U64: Type = Type::Int { bits: 64, signed: false };
