@@ -225,7 +225,7 @@ pub enum Instr {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OpalBuiltin { Len, Str, Int, NetConnect, NetSend, NetRecvLine, NetClose, NetTryRecv, IsOk, IsErr, Unwrap, UnwrapErr, SendTo, RecvFrom, ListAppend, ListPop, DictKeys, DictValues, Contains, Upper, Lower, Strip, Find, StartsWith, EndsWith, Split, Replace }
+pub enum OpalBuiltin { Len, Str, Int, NetConnect, NetSend, NetRecvLine, NetClose, NetTryRecv, IsOk, IsErr, Unwrap, UnwrapErr, SendTo, RecvFrom, ListAppend, ListPop, DictKeys, DictValues, Contains, Upper, Lower, Strip, Find, StartsWith, EndsWith, Split, Replace, DictItems }
 
 /// Host services an embedding provides (the interpreted language's "stdlib host").
 pub trait Host {
@@ -499,9 +499,14 @@ fn stmt(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
             // for VAR in range(a[,b]) { body }   or   for VAR in listexpr { body }
             p.i += 1;
             let var = match p.bump() { Some(Tok::Ident(s)) => s, o => return Err(OpalError::Parse(format!("for: variable, got {:?}", o))) };
+            // optional second target for `for k, v in d.items()` (destructure each pair)
+            let var2: Option<String> = if matches!(p.peek(), Some(Tok::Comma)) {
+                p.i += 1;
+                match p.bump() { Some(Tok::Ident(s)) => Some(s), o => return Err(OpalError::Parse(format!("for: second variable, got {:?}", o))) }
+            } else { None };
             p.eat(&Tok::In)?;
             // Is it range(...)?
-            let is_range = matches!(p.peek(), Some(Tok::Ident(n)) if n == "range");
+            let is_range = matches!(p.peek(), Some(Tok::Ident(n)) if n == "range") && var2.is_none();
             if is_range {
                 let vslot = c.declare(&var);
                 let etmp = c.declare("__for_end");
@@ -549,14 +554,23 @@ fn stmt(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
                 expr(p, c)?; c.emit(Instr::Store(lslot));
                 c.emit(Instr::PushInt(0)); c.emit(Instr::Store(islot));
                 let vslot = c.declare(&var);
+                let v2slot = var2.as_ref().map(|n| c.declare(n));
                 let head = c.code.len() as u32;
                 // i < len(list)
                 c.emit(Instr::Load(islot));
                 c.emit(Instr::Load(lslot)); c.emit(Instr::Call(OpalBuiltin::Len));
                 c.emit(Instr::Lt);
                 let jz = c.emit(Instr::Jz(0));
-                // var = list[i]
-                c.emit(Instr::Load(lslot)); c.emit(Instr::Load(islot)); c.emit(Instr::IndexGet); c.emit(Instr::Store(vslot));
+                if let Some(v2) = v2slot {
+                    // destructure: pair = list[i]; var = pair[0]; var2 = pair[1]
+                    let pslot = c.declare("__for_pair");
+                    c.emit(Instr::Load(lslot)); c.emit(Instr::Load(islot)); c.emit(Instr::IndexGet); c.emit(Instr::Store(pslot));
+                    c.emit(Instr::Load(pslot)); c.emit(Instr::PushInt(0)); c.emit(Instr::IndexGet); c.emit(Instr::Store(vslot));
+                    c.emit(Instr::Load(pslot)); c.emit(Instr::PushInt(1)); c.emit(Instr::IndexGet); c.emit(Instr::Store(v2));
+                } else {
+                    // var = list[i]
+                    c.emit(Instr::Load(lslot)); c.emit(Instr::Load(islot)); c.emit(Instr::IndexGet); c.emit(Instr::Store(vslot));
+                }
                 c.loops.push((Vec::new(), Vec::new(), 0));
                 c.push_scope(); p.eat(&Tok::LBrace)?;
                 while p.peek() != Some(&Tok::RBrace) { stmt(p, c)?; }
@@ -738,6 +752,7 @@ fn unary(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
             "pop"    => { p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::ListPop)); }
             "keys"   => { p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::DictKeys)); }
             "values" => { p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::DictValues)); }
+            "items"  => { p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::DictItems)); }
             "contains" => { expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call2(OpalBuiltin::Contains)); }
             "get"    => {
                 expr(p, c)?;
@@ -1119,8 +1134,15 @@ impl<'h, 'n> Vm<'h, 'n> {
                     self.mk_list(vals)
                 } else { self.mk_list(Vec::new()) }
             }
+            OpalBuiltin::DictItems => {
+                if let Val::Dict(hd) = a {
+                    let d = opal_dict(&self.nod.domains[self.dom].heap, hd);
+                    let pairs: Vec<Val> = d.into_iter().map(|(k, v)| self.mk_list(alloc::vec![k, v])).collect();
+                    self.mk_list(pairs)
+                } else { self.mk_list(Vec::new()) }
+            }
             OpalBuiltin::Contains | OpalBuiltin::ListAppend | OpalBuiltin::DictKeys | OpalBuiltin::DictValues | OpalBuiltin::ListPop
-            | OpalBuiltin::Find | OpalBuiltin::StartsWith | OpalBuiltin::EndsWith | OpalBuiltin::Split | OpalBuiltin::Replace => unreachable!(),
+            | OpalBuiltin::Find | OpalBuiltin::StartsWith | OpalBuiltin::EndsWith | OpalBuiltin::Split | OpalBuiltin::Replace | OpalBuiltin::DictItems => unreachable!(),
         })
     }
 
@@ -1563,6 +1585,18 @@ mod tests {
         assert_eq!(out("print(7 and 9)"), vec!["9"]);
         assert_eq!(out("print(5 or 99)"), vec!["5"]);
         assert_eq!(out("print(0 and 99)"), vec!["0"]);
+    }
+
+    #[test] fn dict_items_and_kv_for() {
+        // dict.items() returns a list of [key,value] pairs.
+        assert_eq!(out("let d = {\"a\": 1, \"b\": 2}\nprint(len(d.items()))"), vec!["2"]);
+        // multi-target for: k, v visited per pair.
+        assert_eq!(out("let d = {\"a\": 1, \"b\": 2}\nfor k, v in d.items() { print(k) print(v) }"),
+            vec!["a","1","b","2"]);
+        // sum of values via items
+        assert_eq!(out("let d = {\"x\": 10, \"y\": 20}\nlet s = 0\nfor k, v in d.items() { s = s + v }\nprint(s)"), vec!["30"]);
+        // single-var iteration over items yields the [k,v] pair list
+        assert_eq!(out("let d = {\"k\": 9}\nfor pair in d.items() { print(pair[0]) print(pair[1]) }"), vec!["k","9"]);
     }
 
     #[test] fn string_methods() {

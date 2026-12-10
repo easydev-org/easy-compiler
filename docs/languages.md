@@ -346,3 +346,10 @@ normalizer no longer inserts a `;` between `else` and `if` (which previously pro
 `.startswith(p)`, `.endswith(p)`, `.split(sep)` (returns a list; empty sep splits into
 chars), `.replace(old, new)`. Added `Instr::Call3` for the 3-value `replace`
 (receiver+2 args). Test `string_methods`.
+
+## Opal dict.items() and `for k, v`
+
+`d.items()` returns a list of `[key, value]` pair-lists. `for k, v in d.items() { ... }`
+is a multi-target loop: each iteration destructures the pair into `k` and `v`. A
+single-target `for pair in d.items()` yields the pair-lists themselves. Test
+`dict_items_and_kv_for`; example `examples/dict_items.op`.

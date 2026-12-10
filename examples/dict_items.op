@@ -1,0 +1,10 @@
+# dict.items() + multi-target for k, v
+let counts = {"go": 3, "rust": 5, "c": 2}
+for lang, n in counts.items() {
+  print(f"{lang} = {n}")
+}
+let total = 0
+for lang, n in counts.items() {
+  total = total + n
+}
+print(f"total = {total}")
