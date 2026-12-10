@@ -688,3 +688,14 @@ golike/kotlinlike/dartlike now accept `for init; cond; post { body }` (init may 
 or `=`), desugared in the shared IR frontend to `init; head: cond; Jz(end); body; post;
 Jmp(head)`. The lexer gains `:=`. Verified: `for j := 1; j <= 5; j = j + 1 { s += j }`
 sums to 15, native via the int63 JIT; kotlinlike for-loop too.
+
+## IR frontends: and/or/not + break/continue
+
+The golike/kotlinlike/dartlike frontends gain:
+- **`and` / `or` / `not`** (tokens + a boolean grammar level `or < and < not < cmp`),
+  compiled to eager `Instr::And/Or/Not` over truthiness. In the int63 JIT these use a
+  `truthy(v)` helper (int payload vs bool-ref handle) so they stay native.
+- **`break` / `continue`** in `while` and `for`, with per-loop break/continue jump-patch
+  lists (continue -> loop head for while, -> post for for). Verified native: `break`
+  exits at i=3, `continue` skips j=2 (sum 0+1+3+4=8).
+Plus C-style `for init; cond; post { }` (previous increment). All run `[aot]`.

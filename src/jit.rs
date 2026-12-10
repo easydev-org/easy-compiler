@@ -446,7 +446,9 @@ fn stack_heights_services(program: &[Instr]) -> Result<Vec<i32>, String> {
                 Instr::PushInt(_) | Instr::Alloc(_, _) | Instr::HeapCount => (h[i] + 1, alloc::vec![i + 1]),
                 Instr::Neg => (h[i], alloc::vec![i + 1]),
                 Instr::Add | Instr::Sub | Instr::Mul | Instr::Div | Instr::Mod
-                | Instr::Eq | Instr::Ne | Instr::Lt | Instr::Gt | Instr::Le | Instr::Ge => (h[i] - 1, alloc::vec![i + 1]),
+                | Instr::Eq | Instr::Ne | Instr::Lt | Instr::Gt | Instr::Le | Instr::Ge
+                | Instr::And | Instr::Or => (h[i] - 1, alloc::vec![i + 1]),
+                Instr::Not => (h[i], alloc::vec![i + 1]),
                 Instr::Send(_) | Instr::Print | Instr::Pop => (h[i] - 1, alloc::vec![i + 1]),
                 Instr::Stash(_) => (h[i], alloc::vec![i + 1]),
                 Instr::Load(_) => (h[i] + 1, alloc::vec![i + 1]),
@@ -501,6 +503,7 @@ fn jit_ok(i: &Instr) -> bool {
     matches!(i,
         Instr::PushInt(_) | Instr::Add | Instr::Sub | Instr::Mul | Instr::Div | Instr::Mod
         | Instr::Eq | Instr::Ne | Instr::Lt | Instr::Gt | Instr::Le | Instr::Ge | Instr::Neg
+        | Instr::And | Instr::Or | Instr::Not
         | Instr::Jmp(_) | Instr::Jz(_) | Instr::Halt | Instr::Return | Instr::Call(_, _)
         | Instr::Alloc(_, _) | Instr::Collect | Instr::HeapCount | Instr::Send(_) | Instr::Print
         | Instr::Stash(_) | Instr::Load(_) | Instr::LoadIdx(_, _) | Instr::StoreIdx(_, _) | Instr::Pop
@@ -671,6 +674,20 @@ fn compile_one_fn(isa: &dyn TargetIsa, f: &crate::ir::Func, all: &[crate::ir::Fu
     let untag_int = |fb: &mut FunctionBuilder, v: ir::Value| -> ir::Value {
         fb.ins().sshr_imm(v, 1)
     };
+    // truthiness of a tagged value: int -> untagged != 0 ; ref -> handle(low bits) != 0
+    let truthy = |fb: &mut FunctionBuilder, v: ir::Value| -> ir::Value {
+        let isr = { let one = fb.ins().iconst(types::I64, 1); let low = fb.ins().band(v, one); let z = fb.ins().iconst(types::I64, 0); let c = fb.ins().icmp(ir::condcodes::IntCC::Equal, low, z); let cu = fb.ins().uextend(types::I64, c); fb.ins().ineg(cu) };
+        let iv = fb.ins().sshr_imm(v, 1);
+        let iz = fb.ins().icmp_imm(ir::condcodes::IntCC::NotEqual, iv, 0);
+        let iz64 = fb.ins().uextend(types::I64, iz);
+        let mask = fb.ins().iconst(types::I64, 0x0000_7FFF_FFFF_FFFF);
+        let href = fb.ins().band(v, mask);
+        let hz = fb.ins().icmp_imm(ir::condcodes::IntCC::NotEqual, href, 0);
+        let hz64 = fb.ins().uextend(types::I64, hz);
+        let rv = fb.ins().bitselect(isr, hz64, iz64);
+        // rv is 0 or 1 (i64): truthiness is already boolean; return it directly.
+        rv
+    };
 
     let mut i = 0usize;
     while i < n {
@@ -742,6 +759,21 @@ fn compile_one_fn(isa: &dyn TargetIsa, f: &crate::ir::Func, all: &[crate::ir::Fu
                 st.push(res); fb.ins().jump(blocks[i + 1], &st);
             }
             Instr::Neg => { let a = st.pop().ok_or("underflow")?; let ai = untag_int(&mut fb, a); let v0 = fb.ins().ineg(ai); let v = tag_int(&mut fb, v0); st.push(v); fb.ins().jump(blocks[i + 1], &st); }
+            Instr::And | Instr::Or => {
+                let b = st.pop().ok_or("underflow")?; let a = st.pop().ok_or("underflow")?;
+                let az = truthy(&mut fb, a); let bz = truthy(&mut fb, b);
+                let cc = match &program[i] { Instr::And => fb.ins().band(az, bz), _ => fb.ins().bor(az, bz) };
+                let v = tag_ref(&mut fb, TAG_BOOL, cc);
+                st.push(v); fb.ins().jump(blocks[i + 1], &st);
+            }
+            Instr::Not => {
+                let a = st.pop().ok_or("underflow")?;
+                let t = truthy(&mut fb, a);
+                let one = fb.ins().iconst(types::I64, 1);
+                let nv = fb.ins().bxor(t, one);
+                let v = tag_ref(&mut fb, TAG_BOOL, nv);
+                st.push(v); fb.ins().jump(blocks[i + 1], &st);
+            }
             Instr::Eq | Instr::Ne | Instr::Lt | Instr::Gt | Instr::Le | Instr::Ge => {
                 use ir::condcodes::IntCC;
                 let b = st.pop().ok_or("underflow")?; let a = st.pop().ok_or("underflow")?;
