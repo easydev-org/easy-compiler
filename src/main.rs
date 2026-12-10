@@ -717,6 +717,19 @@ mod integration_tests {
     }
 
     #[test]
+    fn basalt_structs() {
+        // Basalt user-defined struct: declare, construct, write/read fields.
+        let src = "struct Point { x: i64, y: i64 }\nfunc main() -> i64 {\nlet p: Point\np.x = 3\np.y = 4\nreturn p.x * 10 + p.y }";
+        assert_eq!(run_basalt(src), 34, "p.x*10 + p.y = 34");
+        // struct-pointer function param + two structs
+        let src2 = "struct Vec2 { x: i64, y: i64 }\nstruct Rect { w: i64, h: i64 }\nfunc area(r: ref Rect) -> i64 { return r.w * r.h }\nfunc main() -> i64 {\nlet v: Vec2\nv.x = 10\nv.y = 20\nlet r: Rect\nr.w = 6\nr.h = 7\nreturn (v.x + v.y) + area(r) }";
+        assert_eq!(run_basalt(src2), 72, "30 + 42 = 72");
+        // overwrite field round-trips
+        let src3 = "struct C { n: i64 }\nfunc main() -> i64 {\nlet c: C\nc.n = 5\nc.n = c.n + 37\nreturn c.n }";
+        assert_eq!(run_basalt(src3), 42, "field update round-trips");
+    }
+
+    #[test]
     fn basalt_else_if() {
         let src = "func main() -> i64 { let x = 2\nlet ok = 0\nif x == 1 { ok = 10 } else if x == 2 { ok = 20 } else { ok = 30 }\nreturn ok }";
         assert_eq!(run_basalt(src), 20, "else-if selects the middle branch");

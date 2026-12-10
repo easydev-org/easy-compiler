@@ -403,3 +403,12 @@ tighter than `*`/`/` (so `2 * 3 ** 2 == 18`, `2 ** 3 ** 2 == 512`); negative exp
 return 0 (we stay in i64). `//` rounds toward negative infinity, matching Python
 (`7//2==3`, `-7//2==-4`, `7//-2==-4`, `-7//-2==3`). Both lowered to `Instr::Pow`/
 `Instr::FloorDiv`. Example `examples/arith_ops.op`; test `power_and_floor_div`.
+
+## Basalt user-defined structs
+
+Basalt programs can declare `struct Name { f: T, ... }`, construct (`let p: Point`),
+and read/write fields (`p.x = 3`, `p.x`), including struct-pointer function params
+(`fn area(r: ref Rect)`). Structs lower straight through to Flint's structs; the
+semicolon normalizer is struct-aware (no `;` inside field lists, trailing `,` dropped).
+Example `examples/basalt_structs.bas`; test `basalt_structs` (field round-trip,
+struct-ref param, field update).

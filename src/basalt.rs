@@ -636,11 +636,25 @@ fn normalize_semis(toks: Vec<Tk>) -> Vec<Tk> {
     };
     let starts_stmt = |t: &Tk| matches!(t, Tk::Word(w) if w != "else" && w != "while");
     let mut out: Vec<Tk> = Vec::new();
+    // Track struct field-list braces: inside a `struct {...}` body, statements are
+    // `field: type,` — no `;` before the closing `}`.
+    let mut struct_pending = false;   // saw `struct`, awaiting its '{'
+    let mut struct_depth = 0i32;      // >0 while inside a struct's field braces
     for (idx, t) in toks.iter().cloned().enumerate() {
+        if matches!(&t, Tk::Word(w) if w == "struct") { struct_pending = true; }
         if let Tk::Op(o) = &t {
-            if o == "}" {
-                // Terminate the statement right before '}' (always needed in Flint).
-                if let Some(prev) = out.last() { if ends_stmt(prev) { out.push(Tk::Op(";".into())); } }
+            if o == "{" {
+                if struct_pending { struct_depth += 1; struct_pending = false; }
+            } else if o == "}" {
+                let in_struct = struct_depth > 0;
+                if in_struct { struct_depth -= 1; }
+                // Terminate the statement right before '}' — EXCEPT in a struct field list.
+                if !in_struct {
+                    if let Some(prev) = out.last() { if ends_stmt(prev) { out.push(Tk::Op(";".into())); } }
+                } else {
+                    // drop a stray trailing ',' before the struct's closing '}'
+                    if let Some(Tk::Op(p)) = out.last() { if p == "," { out.pop(); } }
+                }
             }
         }
         if starts_stmt(&t) {
