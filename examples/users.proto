@@ -1,0 +1,10 @@
+// Network proto IDL — messages lower to the shared Type IR; service methods carry
+// an RPC shape (unary / server-stream / client-stream / bidi).
+message User { id: u64 = 1, name: str = 2, email: str? = 3 }
+enum Role { Admin, Member }
+service UserService {
+  get(id: u64) -> User
+  watch(id: u64) -> stream User
+  upload(stream User) -> u64
+  chat(stream User) -> stream User
+}

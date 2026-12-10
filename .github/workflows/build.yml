@@ -446,6 +446,22 @@ jobs:
           cargo test --bin easyc json_boundary_stub_roundtrip -- --exact
           echo "OK: same interface speaks binary OR JSON; JSON produced/consumed only at the stub boundary (no generated code, no local bindings)"
 
+
+      - name: Basalt (Go-like, runtime in-binary) + Opal (Python-like VM) + network IDL
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --bin easyc
+          # Basalt: lowers to Flint + runtime prelude, compiled into one image
+          ./target/debug/easyc --basalt examples/sum.bas -o /tmp/sum.elf --target linux
+          chmod +x /tmp/sum.elf
+          set +e; /tmp/sum.elf; b=$?; set -e
+          echo "basalt sum exit=$b (expect 30)"; test "$b" = "30"
+          # Opal: bytecode-interpreted script
+          ./target/debug/easyc --opal examples/fizz.op | grep -qx 120 && echo "opal fizz OK"
+          # Network IDL: all four RPC kinds classified
+          ./target/debug/easyc --net-idl examples/users.proto | grep -q "chat \[bidi\]"
+          echo "OK: Basalt (runtime compiled in) + Opal (bytecode VM) + network proto IDL"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

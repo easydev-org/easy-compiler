@@ -93,6 +93,15 @@ pub struct Method {
     pub ret: Option<Type>,
 }
 
+/// The RPC shape of a network service method (proto `stream` mapping).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RpcKind {
+    Unary,        // 1 request -> 1 response
+    ServerStream, // 1 request -> many responses
+    ClientStream, // many requests -> 1 response
+    Bidi,         // many <-> many
+}
+
 /// The set of types available to a unit of compilation (one or more schemas).
 #[derive(Clone, Debug, Default)]
 pub struct TypeEnv {

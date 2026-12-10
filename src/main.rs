@@ -150,6 +150,77 @@ fn main() {
         return;
     }
 
+    // --net-idl <file.proto>: parse the network IDL and describe the services.
+    if argv[0] == "--net-idl" {
+        let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --net-idl <file.proto>"); std::process::exit(2); } };
+        let src = std::fs::read_to_string(file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
+        match easy_compiler::net_idl::parse(&src) {
+            Ok(m) => {
+                println!("messages/enums: {} ; services: {}", m.env.names().count(), m.services.len());
+                for s in &m.services {
+                    println!("service {}", s.name);
+                    for meth in &s.methods {
+                        println!("  {} [{}] {} -> {}", meth.name, easy_compiler::net_idl::NetService::kind_str(meth.kind), easy_compiler::types::type_name(&meth.req), easy_compiler::types::type_name(&meth.resp));
+                    }
+                }
+            }
+            Err(e) => { eprintln!("net: {}", e); std::process::exit(1); }
+        }
+        return;
+    }
+
+    // --basalt <file.bas> [-o out] [--target linux]: compile Basalt (Go-like) by
+    // lowering to Flint + the runtime prelude, then the shared backend. The runtime
+    // is compiled INTO the produced binary (no interpreter, no dynamic lib).
+    if argv[0] == "--basalt" {
+        let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --basalt <file.bas> [-o out] [--target linux]"); std::process::exit(2); } };
+        let src = std::fs::read_to_string(file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
+        let mut out: Option<String> = None;
+        let mut target = easy_elf::Target::Easyos;
+        let mut j = 2;
+        while j < argv.len() {
+            match argv[j].as_str() {
+                "-o" => { out = argv.get(j + 1).cloned(); j += 2; }
+                "--target" => { target = if argv.get(j + 1).map(|s| s == "linux").unwrap_or(false) { easy_elf::Target::Linux } else { easy_elf::Target::Easyos }; j += 2; }
+                other => { eprintln!("unknown arg: {}", other); std::process::exit(2); }
+            }
+        }
+        let flint_src = match easy_compiler::basalt::to_flint(&src) { Ok(f) => f, Err(e) => { eprintln!("basalt: {}", e); std::process::exit(1); } };
+        let out = out.unwrap_or_else(|| format!("{}.elf", file.strip_suffix(".bas").unwrap_or(file)));
+        match easy_compiler::compile_source_for(&flint_src, target) {
+            Ok(elf) => { if let Err(e) = std::fs::write(&out, &elf) { eprintln!("write: {}", e); std::process::exit(1); } println!("compiled {} -> {} ({} bytes, runtime included)", file, out, elf.len()); }
+            Err(e) => { eprintln!("compile error: {}", e); std::process::exit(1); }
+        }
+        return;
+    }
+    // --basalt-flint <file.bas>: print the lowered Flint (inspect the lowering).
+    if argv[0] == "--basalt-flint" {
+        let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --basalt-flint <file.bas>"); std::process::exit(2); } };
+        let src = std::fs::read_to_string(file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
+        match easy_compiler::basalt::to_flint(&src) { Ok(f) => print!("{}", f), Err(e) => { eprintln!("basalt: {}", e); std::process::exit(1); } }
+        return;
+    }
+
+    // --opal <file.op>: run an Opal (Python-like, bytecode-interpreted) script.
+    if argv[0] == "--opal" {
+        let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --opal <file.op>"); std::process::exit(2); } };
+        let src = std::fs::read_to_string(file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
+        match easy_compiler::opal::run(&src, 50_000_000) {
+            Ok(o) => { for line in &o.stdout { println!("{}", line); } std::process::exit((o.exit & 0xff) as i32); }
+            Err(e) => { eprintln!("opal error: {:?}", e); std::process::exit(1); }
+        }
+    }
+    // --opal-bc <file.op>: print the Opal bytecode (disassembly).
+    if argv[0] == "--opal-bc" {
+        let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --opal-bc <file.op>"); std::process::exit(2); } };
+        let src = std::fs::read_to_string(file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
+        match easy_compiler::opal::compile_to_bytecode(&src) {
+            Ok((code, n)) => { for (i, ins) in code.iter().enumerate() { println!("{:4} {:?}", i, ins); } println!("({} slots)", n); }
+            Err(e) => { eprintln!("opal error: {:?}", e); std::process::exit(1); }
+        }
+        return;
+    }
+
     // --json-roundtrip <schema> <type>: demonstrate the SHARED, schema-driven JSON
     // codec (one implementation serves every language and every schema type).
     if argv[0] == "--json-roundtrip" {
