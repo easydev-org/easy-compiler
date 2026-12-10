@@ -224,6 +224,20 @@ mod tests {
         assert!(!bytes.is_empty());
     }
     #[test]
+    fn unrelated_nonjittable_funcs_do_not_block_jit() {
+        // A program whose entry only calls jittable funcs should JIT even if an
+        // unrelated function (e.g. string-based stdlib) is present.
+        use crate::ir::{Func, Program};
+        let entry = Func { name: "main".into(), nparams: 0, nlocals: 1,
+            code: vec![Instr::PushInt(7), Instr::Print, Instr::Halt] };
+        let stringy = Func { name: "greet".into(), nparams: 1, nlocals: 1,
+            code: vec![Instr::StrLit("hi".into()), Instr::Return] };
+        let prog = Program { funcs: vec![entry, stringy] };
+        assert!(is_jittable_program(&prog), "reachable-only: stringy func is unreachable");
+        assert!(compile_program(&prog).is_ok());
+    }
+
+    #[test]
     fn rejects_non_jittable() {
         let prog = vec![Instr::PushStr("x".into()), Instr::Halt];
         assert!(compile(&prog).is_err());
@@ -477,17 +491,39 @@ struct CompiledFn2 { bytes: Vec<u8>, /// (field_off, target_func_idx)
 
 /// Can this multi-function program be JIT-compiled whole? (service-jittable bodies,
 /// ≤3 params per function, no strings.)
-pub fn is_jittable_program(p: &crate::ir::Program) -> bool {
-    fn ok(i: &Instr) -> bool {
-        matches!(i,
-            Instr::PushInt(_) | Instr::Add | Instr::Sub | Instr::Mul | Instr::Div | Instr::Mod
-            | Instr::Eq | Instr::Ne | Instr::Lt | Instr::Gt | Instr::Le | Instr::Ge | Instr::Neg
-            | Instr::Jmp(_) | Instr::Jz(_) | Instr::Halt | Instr::Return | Instr::Call(_, _)
-            | Instr::Alloc(_, _) | Instr::Collect | Instr::HeapCount | Instr::Send(_) | Instr::Print
-            | Instr::Stash(_) | Instr::Load(_) | Instr::LoadIdx(_) | Instr::StoreIdx(_) | Instr::Pop
-            | Instr::VecNew | Instr::VecPush | Instr::VecLen | Instr::VecGet | Instr::VecSet)
+fn jit_ok(i: &Instr) -> bool {
+    matches!(i,
+        Instr::PushInt(_) | Instr::Add | Instr::Sub | Instr::Mul | Instr::Div | Instr::Mod
+        | Instr::Eq | Instr::Ne | Instr::Lt | Instr::Gt | Instr::Le | Instr::Ge | Instr::Neg
+        | Instr::Jmp(_) | Instr::Jz(_) | Instr::Halt | Instr::Return | Instr::Call(_, _)
+        | Instr::Alloc(_, _) | Instr::Collect | Instr::HeapCount | Instr::Send(_) | Instr::Print
+        | Instr::Stash(_) | Instr::Load(_) | Instr::LoadIdx(_) | Instr::StoreIdx(_) | Instr::Pop
+        | Instr::VecNew | Instr::VecPush | Instr::VecLen | Instr::VecGet | Instr::VecSet)
+}
+
+/// Functions reachable from the entry (function 0) via direct `Call`s. A program is
+/// "whole-jittable" iff every *reachable* function is jittable — unrelated functions
+/// (e.g. a string-based stdlib) don't force the whole program to fall back.
+fn reachable_funcs(p: &crate::ir::Program) -> Vec<bool> {
+    let n = p.funcs.len();
+    let mut seen = alloc::vec![false; n];
+    let mut stack = alloc::vec![0usize];
+    seen[0] = true;
+    while let Some(fi) = stack.pop() {
+        for ins in &p.funcs[fi].code {
+            if let Instr::Call(t, _) = ins {
+                let t = *t as usize;
+                if t < n && !seen[t] { seen[t] = true; stack.push(t); }
+            }
+        }
     }
-    p.funcs.iter().all(|f| f.nparams <= 3 && f.code.iter().all(ok))
+    seen
+}
+
+pub fn is_jittable_program(p: &crate::ir::Program) -> bool {
+    if p.funcs.is_empty() { return false; }
+    let reach = reachable_funcs(p);
+    p.funcs.iter().enumerate().all(|(fi, f)| !reach[fi] || (f.nparams <= 3 && f.code.iter().all(jit_ok)))
 }
 
 /// Compile a whole program to native code; entry is function 0. Returns (bytes, entry_offset=0).
@@ -495,21 +531,30 @@ pub fn compile_program(p: &crate::ir::Program) -> Result<Vec<u8>, String> {
     let _guard = JitGuard::acquire();
     if !is_jittable_program(p) { return Err("program not whole-jittable".into()); }
     let isa = make_isa()?;
+    let reach = reachable_funcs(p);
+    // Compile only reachable functions, in original order, tracked by original index.
+    let mut order: Vec<usize> = Vec::new();
     let mut compiled: Vec<CompiledFn2> = Vec::new();
     for (fi, f) in p.funcs.iter().enumerate() {
+        if !reach[fi] { continue; }
+        order.push(fi);
         compiled.push(compile_one_fn(&*isa, f, &p.funcs, fi as u16)?);
     }
+    // remap original func index -> compact index
+    let mut remap: Vec<u16> = alloc::vec![u16::MAX; p.funcs.len()];
+    for (ci, &orig) in order.iter().enumerate() { remap[orig] = ci as u16; }
     // layout
     let mut starts: Vec<usize> = Vec::new();
     let mut off = 0usize;
     for cf in &compiled { starts.push(off); off += cf.bytes.len(); }
     let mut body: Vec<u8> = Vec::with_capacity(off);
     for cf in &compiled { body.extend_from_slice(&cf.bytes); }
-    // patch inter-function call relocs
-    for (fi, cf) in compiled.iter().enumerate() {
+    // patch inter-function call relocs (targets are original indices -> remap)
+    for (ci, cf) in compiled.iter().enumerate() {
         for &(field_off, target) in &cf.call_fixups {
-            let field_pos = starts[fi] + field_off;
-            let rel = starts[target as usize] as i64 - (field_pos as i64 + 4);
+            let field_pos = starts[ci] + field_off;
+            let tcompact = remap[target as usize] as usize;
+            let rel = starts[tcompact] as i64 - (field_pos as i64 + 4);
             body[field_pos..field_pos + 4].copy_from_slice(&(rel as i32).to_le_bytes());
         }
     }
