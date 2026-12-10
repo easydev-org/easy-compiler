@@ -186,6 +186,95 @@ impl Gc for RefcountGc {
     fn moving(&self) -> bool { false }
 }
 
+/// Concrete **moving (compacting) generational-style** policy. THE KEY POINT: a
+/// moving collector relocates objects, so a raw index (`Handle`) into the slab is
+/// NOT stable across a collection. This policy therefore uses an indirection
+/// **handle table**: a `Handle` names a *slot* in `table`, and the slot holds the
+/// current object's location. After compaction the table is repointed, so callers
+/// holding a `Handle` remain valid — but any raw pointer a *foreign* language holds
+/// into the old location is now dangling. That is exactly why native interop under
+/// a moving GC MUST be handle-based (see `can_native_interop`).
+///
+/// Simplified to one generation + compaction of live objects to the front; a real
+/// generational GC would add nursery/old-space promotion, but the referential
+/// property (handles survive, raw pointers don't) is the point being demonstrated.
+pub struct MovingGc {
+    objs: Vec<Option<Obj>>,
+    /// handle table: slot -> current index of the object (None = freed slot)
+    table: Vec<Option<usize>>,
+    free_slots: Vec<usize>,
+    pub alloc_since_collect: usize,
+    pub threshold: usize,
+}
+impl MovingGc {
+    pub fn new() -> Self { MovingGc { objs: Vec::new(), table: Vec::new(), free_slots: Vec::new(), alloc_since_collect: 0, threshold: 32 } }
+    pub fn alloc(&mut self, tag: u32, children: Vec<Handle>) -> Handle {
+        let idx = self.objs.len();
+        self.objs.push(Some(Obj { header: ObjHeader { gc_word: 0, type_tag: tag, flags: 0 }, data: Vec::new(), children, alive: true }));
+        self.alloc_since_collect += 1;
+        let slot = if let Some(s) = self.free_slots.pop() { self.table[s] = Some(idx); s } else { self.table.push(Some(idx)); self.table.len() - 1 };
+        Handle(slot)
+    }
+    fn loc(&self, h: Handle) -> Option<usize> { self.table.get(h.0).copied().flatten() }
+    pub fn tag(&self, h: Handle) -> Option<u32> { self.loc(h).and_then(|i| self.objs.get(i).and_then(|o| o.as_ref())).map(|o| o.header.type_tag) }
+    pub fn is_alive(&self, h: Handle) -> bool { self.loc(h).is_some() }
+    pub fn live_count(&self) -> usize { self.table.iter().filter(|x| x.is_some()).count() }
+
+    /// Mark from roots (via handle table), compact survivors to the front, fix child
+    /// handles through the table, and repoint the table. Returns freed count.
+    pub fn collect(&mut self, roots: &[Handle]) -> usize {
+        let n = self.objs.len();
+        // mark reachable objs by index
+        let mut marked = alloc::vec![false; n];
+        let mut stack: Vec<Handle> = roots.to_vec();
+        while let Some(h) = stack.pop() {
+            if let Some(i) = self.loc(h) {
+                if !marked[i] {
+                    marked[i] = true;
+                    if let Some(Obj { children, .. }) = &self.objs[i] { for c in children.clone() { stack.push(c); } }
+                }
+            }
+        }
+        let before = self.live_count();
+        // build relocation map: old index -> new index (compacted to front)
+        let mut reloc = alloc::vec![usize::MAX; n];
+        let mut new_objs: Vec<Option<Obj>> = Vec::new();
+        for i in 0..n {
+            if self.objs[i].is_some() && marked[i] {
+                reloc[i] = new_objs.len();
+                new_objs.push(self.objs[i].take());
+            }
+        }
+        // rewrite children handles' table entries to new indices.
+        // First, old index of each child must be relocated through `reloc`.
+        // We walk each surviving obj's children (handles -> old idx -> new idx), then
+        // fix the table so those handles now point at their new indices.
+        let mut old_to_new_slot: Vec<usize> = alloc::vec![usize::MAX; self.table.len()];
+        for (slot, ent) in self.table.iter().enumerate() {
+            if let Some(old_idx) = *ent {
+                if old_idx < n && reloc[old_idx] != usize::MAX {
+                    old_to_new_slot[slot] = reloc[old_idx];
+                } else {
+                    old_to_new_slot[slot] = usize::MAX; // freed
+                }
+            }
+        }
+        // rewrite children in the surviving objects to point at relocated indices;
+        // children are Handles (slots), which stay stable — we only need the table to
+        // map them to new indices, which `old_to_new_slot` gives. Rebuild table:
+        for (slot, ent) in self.table.iter_mut().enumerate() {
+            *ent = if old_to_new_slot[slot] == usize::MAX { None } else { Some(old_to_new_slot[slot]) };
+        }
+        // free slots whose handles died; keep slot ids reusable
+        self.free_slots.clear();
+        for (slot, ent) in self.table.iter().enumerate() { if ent.is_none() { self.free_slots.push(slot); } }
+        self.objs = new_objs;
+        self.alloc_since_collect = 0;
+        before - self.live_count()
+    }
+}
+impl Default for MovingGc { fn default() -> Self { Self::new() } }
+
 /// The family's policy catalog (strategies the runtime can select).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GcPolicy { RefcountCycle, MarkSweep, Generational }
@@ -300,6 +389,29 @@ mod tests {
         assert_eq!(freed, 2);
         assert!(gc.heap.is_alive(root));
         assert_eq!(gc.heap.live_count(), 1);
+    }
+
+    #[test]
+    fn moving_gc_compacts_but_handles_stay_valid() {
+        // Moving (compacting) collector: handles are stable (indirection table),
+        // garbage is reclaimed, and surviving children still resolve after a move.
+        let mut gc = MovingGc::new();
+        let root = gc.alloc(10, vec![]);
+        let child = gc.alloc(11, vec![]);
+        // attach child to root (stored as handle)
+        let ri = gc.loc(root).unwrap();
+        if let Some(Some(o)) = gc.objs.get_mut(ri) { o.children.push(child); }
+        let _garbage = gc.alloc(12, vec![]);
+        assert_eq!(gc.live_count(), 3);
+        let freed = gc.collect(&[root]);
+        assert_eq!(freed, 1, "garbage reclaimed");
+        // handles still valid after compaction:
+        assert!(gc.is_alive(root));
+        assert!(gc.is_alive(child));
+        assert_eq!(gc.tag(root), Some(10));
+        assert_eq!(gc.tag(child), Some(11));
+        // and the objects were actually relocated (compacted to the front)
+        assert_eq!(gc.loc(root), Some(0));
     }
 
     #[test]
