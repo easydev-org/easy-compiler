@@ -512,11 +512,18 @@ fn stmt(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
                 let inc_pc = c.code.len() as u32;
                 c.emit(Instr::Load(vslot)); c.emit(Instr::PushInt(1)); c.emit(Instr::Add); c.emit(Instr::Store(vslot));
                 c.emit(Instr::Jmp(head));
+                let else_start = c.code.len() as u32;
+                if let Some(Tok::Else) = p.peek() {
+                    p.i += 1;
+                    c.push_scope(); p.eat(&Tok::LBrace)?;
+                    while p.peek() != Some(&Tok::RBrace) { stmt(p, c)?; }
+                    p.eat(&Tok::RBrace)?; c.pop_scope();
+                }
                 let end = c.code.len() as u32;
                 let (breaks, conts, _) = c.loops.pop().unwrap();
                 for j in breaks { if let Instr::Jmp(t) = &mut c.code[j] { *t = end; } }
                 for j in conts { if let Instr::Jmp(t) = &mut c.code[j] { *t = inc_pc; } }
-                if let Instr::Jz(t) = &mut c.code[jz] { *t = end; }
+                if let Instr::Jz(t) = &mut c.code[jz] { *t = else_start; }
                 Ok(())
             } else {
                 // for VAR in <listexpr>: iterate elements
@@ -540,11 +547,18 @@ fn stmt(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
                 let inc_pc = c.code.len() as u32;
                 c.emit(Instr::Load(islot)); c.emit(Instr::PushInt(1)); c.emit(Instr::Add); c.emit(Instr::Store(islot));
                 c.emit(Instr::Jmp(head));
+                let else_start = c.code.len() as u32;
+                if let Some(Tok::Else) = p.peek() {
+                    p.i += 1;
+                    c.push_scope(); p.eat(&Tok::LBrace)?;
+                    while p.peek() != Some(&Tok::RBrace) { stmt(p, c)?; }
+                    p.eat(&Tok::RBrace)?; c.pop_scope();
+                }
                 let end = c.code.len() as u32;
                 let (breaks, conts, _) = c.loops.pop().unwrap();
                 for j in breaks { if let Instr::Jmp(t) = &mut c.code[j] { *t = end; } }
                 for j in conts { if let Instr::Jmp(t) = &mut c.code[j] { *t = inc_pc; } }
-                if let Instr::Jz(t) = &mut c.code[jz] { *t = end; }
+                if let Instr::Jz(t) = &mut c.code[jz] { *t = else_start; }
                 Ok(())
             }
         }
@@ -564,7 +578,7 @@ fn stmt(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
             p.i += 1;
             let head = c.code.len() as u32;
             expr(p, c)?;
-            let jz = c.emit(Instr::Jz(0));
+            let jz = c.emit(Instr::Jz(0));   // normal exit -> else_start
             c.loops.push((Vec::new(), Vec::new(), head));
             c.push_scope();
             p.eat(&Tok::LBrace)?;
@@ -572,11 +586,19 @@ fn stmt(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
             p.eat(&Tok::RBrace)?;
             c.pop_scope();
             c.emit(Instr::Jmp(head));
+            // optional `else { ... }`: runs on normal completion, skipped on break.
+            let else_start = c.code.len() as u32;
+            if let Some(Tok::Else) = p.peek() {
+                p.i += 1;
+                c.push_scope(); p.eat(&Tok::LBrace)?;
+                while p.peek() != Some(&Tok::RBrace) { stmt(p, c)?; }
+                p.eat(&Tok::RBrace)?; c.pop_scope();
+            }
             let end = c.code.len() as u32;
             let (breaks, conts, _) = c.loops.pop().unwrap();
-            for j in breaks { if let Instr::Jmp(t) = &mut c.code[j] { *t = end; } }
+            for j in breaks { if let Instr::Jmp(t) = &mut c.code[j] { *t = end; } }  // break skips else
             for j in conts { if let Instr::Jmp(t) = &mut c.code[j] { *t = head; } }
-            if let Instr::Jz(t) = &mut c.code[jz] { *t = end; }
+            if let Instr::Jz(t) = &mut c.code[jz] { *t = else_start; }
             Ok(())
         }
         Some(Tok::Ident(name)) => {
@@ -1444,6 +1466,23 @@ mod tests {
         assert_eq!(out("print(7 and 9)"), vec!["9"]);
         assert_eq!(out("print(5 or 99)"), vec!["5"]);
         assert_eq!(out("print(0 and 99)"), vec!["0"]);
+    }
+
+    #[test] fn loop_else() {
+        // Python semantics: loop-else runs on normal completion, skipped on break;
+        // continue does NOT skip else.
+        // while: normal exit -> else runs.
+        assert_eq!(out("let i = 0\nwhile i < 3 { i = i + 1 } else { print(\"E\") }"), vec!["E"]);
+        // while: break -> else skipped.
+        assert_eq!(out("let j = 0\nwhile j < 10 { if j == 2 { break }\nj = j + 1 } else { print(\"NO\") }\nprint(j)"), vec!["2"]);
+        // for-range: normal -> else.
+        assert_eq!(out("for k in range(2) { print(k) } else { print(\"E\") }"), vec!["0","1","E"]);
+        // for-range: break -> else skipped.
+        assert_eq!(out("for k in range(9) { if k == 1 { break } } else { print(\"NO\") }\nprint(\"done\")"), vec!["done"]);
+        // for-list: normal -> else.
+        assert_eq!(out("for x in [1,2] { } else { print(\"E\") }"), vec!["E"]);
+        // continue does not skip else.
+        assert_eq!(out("for k in range(3) { if k == 1 { continue }\nprint(k) } else { print(\"E\") }"), vec!["0","2","E"]);
     }
 
     #[test] fn dict_get_with_default() {

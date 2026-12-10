@@ -307,3 +307,11 @@ and the right side is skipped when short-circuited.
 `d.get(k)` indexes (raises if missing, like `d[k]`); `d.get(k, default)` returns the
 value if present else `default` (new `Instr::DictGet`, pops key+default+dict). Works on
 dicts; 1-arg `.get` also works on lists.
+
+## Opal loop-else (Python semantics)
+
+`while cond { ... } else { ... }` and `for x in ... { ... } else { ... }` run the `else`
+block only when the loop finishes by its normal termination test — **not** when it exits
+via `break`. `continue` does not suppress `else`. Codegen: the loop's condition-false jump
+targets the else block; `break` jumps past it to the loop end. Test `loop_else` covers
+while/for-range/for-list, break-skips-else, and continue-keeps-else.
