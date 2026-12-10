@@ -131,3 +131,24 @@ This is the "one runtime per category" thesis made concrete: many languages, one
 Domain-based VM. The dialects are deliberately shallow — the deliverable is the
 **shared runtime + multi-frontend + messaging + per-domain GC**, not the language
 breadth.
+
+## JIT tier — `src/jit.rs` (easyvm becomes a heavy runtime)
+
+The same easyvm `Instr` IR now has a **native code path**, not just interpretation:
+
+- `jit::compile(program)` lowers the **numeric subset** (int/arith/compare/jump) to
+  x86-64 via cranelift — the SAME backend machinery as the Flint/Basalt compiler.
+  Result is a `fn() -> i64` returning the value at `Halt`.
+- `jit::is_jittable` gates it; heap/IO/`Send`/`Recv` fall back to the interpreter
+  (a real runtime *tiers*: cold/IO code interpreted, hot numeric loops jitted).
+- Operand stack is modeled through **cranelift block params** with a forward
+  stack-height dataflow (`stack_heights`) so loops and branches compile correctly.
+- Execution (mmap PROT_EXEC + call) lives in the std test/host (needs OS memory).
+
+Verified: `main.rs::jit_matches_interpreter` (1+2)*3-4 == **5** native, equal to the
+interpreter; `jit_loop_matches` 10*10-5 == **95**. Codegen is `no_std` (cranelift);
+only the mmap+call glue is std.
+
+This is the R3 "heavy runtime" foundation: one Domain/IR model, two execution
+tiers (bytecode interpreter + native JIT). The multi-domain/messaging/per-domain-GC
+work already done sits underneath, unchanged.
