@@ -85,6 +85,19 @@ pub enum Instr {
     Return,
     Print,
     Halt,
+    /// create a lazy generator from function `idx` with `argc` args; push a task id (int)
+    GenNew(u16, u8),
+    /// drive the generator (task id on TOS): push (value, ok) — ok=1 if a value was
+    /// produced, 0 at end.
+    GenNext,
+    /// suspend the current (generator) task, capturing TOS as the yielded value, and
+    /// push a placeholder 0 (so the `yield` expression evaluates to something).
+    Yield,
+    /// spawn function `idx` (func index on TOS, then `argc` args) as a concurrent task;
+    /// push its task id.
+    Spawn(u8),
+    /// await the task id on TOS: suspend until it finishes, then push its result.
+    Await,
 }
 
 /// A compiled program: a set of functions (index 0 = entry/main) + a name->index map.
@@ -117,6 +130,14 @@ struct Exec {
     stack: Vec<V>,
     state: DState,
     dom: usize,
+    /// cooperative task state (generators + async). `gen` marks a generator task;
+    /// `yielded` holds the value produced by the last `Yield`; `done` marks a task that
+    /// has finished and whose result sits on top of `stack`.
+    gen: bool,
+    yielded: Option<V>,
+    done: bool,
+    /// for `Await`: the task id we are blocked on (resume when it finishes).
+    waiting_on: Option<usize>,
 }
 
 /// Geode's interpreter over a set of Nodule domains.
@@ -162,7 +183,7 @@ impl Interp {
         self.progs.push(prog);
         let mut stack = Vec::with_capacity(nlocals);
         for _ in 0..nlocals { stack.push(V::Int(0)); }
-        self.execs.push(Exec { prog: pi, frames: alloc::vec![Frame { func: 0, pc: 0, base: 0 }], stack, state: DState::Ready, dom });
+        self.execs.push(Exec { prog: pi, frames: alloc::vec![Frame { func: 0, pc: 0, base: 0 }], stack, state: DState::Ready, dom, gen: false, yielded: None, done: false, waiting_on: None });
         self.execs.len() - 1
     }
 
@@ -173,7 +194,22 @@ impl Interp {
             let mut all_done = true;
             for i in 0..self.execs.len() {
                 if matches!(self.execs[i].state, DState::Done) { continue; }
+                // generator tasks are lazy: they advance only when driven by GenNext, and an
+                // un-exhausted generator must not block program completion.
+                if self.execs[i].gen { continue; }
                 all_done = false;
+                // a blocked task waiting on another: if that one finished, unblock.
+                if self.execs[i].state == DState::Blocked {
+                    if let Some(t) = self.execs[i].waiting_on {
+                        if self.execs.get(t).map(|e| e.done).unwrap_or(true) {
+                            self.execs[i].state = DState::Ready;
+                            self.execs[i].waiting_on = None;
+                        }
+                    }
+                    if self.execs[i].state == DState::Blocked { continue; }
+                }
+                // generator tasks only advance when driven by GenNext (skip here).
+                if self.execs[i].gen { continue; }
                 self.run_domain(i)?;
             }
             if all_done { return Ok(()); }
@@ -371,7 +407,69 @@ impl Interp {
                 }
                 Instr::Return => { let v = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; self.do_return(id, v); }
                 Instr::Print => { let v = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; let s = self.fmt_val(dom, &v); self.rt.emit(dom, s); }
-                Instr::Halt => { self.execs[id].state = DState::Done; return Ok(()); }
+                Instr::Halt => { self.execs[id].state = DState::Done; self.execs[id].done = true; return Ok(()); }
+                Instr::GenNew(idx, argc) => {
+                    // args on the stack (below); spawn a suspended generator task.
+                    let mut args = Vec::new();
+                    for _ in 0..argc { args.push(self.execs[id].stack.pop().ok_or(ExecError::Underflow)?); }
+                    args.reverse();
+                    let gid = self.spawn_task(id, idx as usize, args, true)?;
+                    self.execs[id].stack.push(V::Int(gid as i64));
+                }
+                Instr::GenNext => {
+                    let g = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?.as_int()? as usize;
+                    if g >= self.execs.len() { self.execs[id].stack.push(V::Int(0)); self.execs[id].stack.push(V::Int(0)); continue; }
+                    // a generator that already has a pending yield hands it out now
+                    if let Some(v) = self.execs[g].yielded.take() {
+                        self.execs[id].stack.push(v); self.execs[id].stack.push(V::Int(1)); continue;
+                    }
+                    if self.execs[g].done {
+                        self.execs[id].stack.push(V::Int(0)); self.execs[id].stack.push(V::Int(0)); continue;
+                    }
+                    // run the generator until it yields or finishes
+                    self.execs[g].state = DState::Ready;
+                    let saved = self.steps;
+                    self.run_domain(g)?;
+                    self.steps = saved;
+                    if let Some(v) = self.execs[g].yielded.take() {
+                        self.execs[id].stack.push(v); self.execs[id].stack.push(V::Int(1));
+                    } else {
+                        self.execs[id].stack.push(V::Int(0)); self.execs[id].stack.push(V::Int(0));
+                    }
+                }
+                Instr::Yield => {
+                    // capture the yielded value (top of stack), then suspend the generator.
+                    // (Opal emits a `PushInt(0)` after Yield to occupy the expression slot on
+                    // resume, matching the private VM.)
+                    let v = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?;
+                    self.execs[id].yielded = Some(v);
+                    self.execs[id].state = DState::Blocked;
+                    return Ok(());
+                }
+                Instr::Spawn(argc) => {
+                    let idx = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?.as_int()? as usize;
+                    let mut args = Vec::new();
+                    for _ in 0..argc { args.push(self.execs[id].stack.pop().ok_or(ExecError::Underflow)?); }
+                    args.reverse();
+                    let tid = self.spawn_task(id, idx, args, false)?;
+                    self.execs[id].stack.push(V::Int(tid as i64));
+                }
+                Instr::Await => {
+                    let t = self.execs[id].stack.last().cloned().ok_or(ExecError::Underflow)?.as_int()? as usize;
+                    // if the target is already done, consume the handle and push its result
+                    if self.execs.get(t).map(|e| e.done).unwrap_or(true) {
+                        let _ = self.execs[id].stack.pop();
+                        let v = self.execs.get(t).and_then(|e| e.stack.last().cloned()).unwrap_or(V::Int(0));
+                        self.execs[id].stack.push(v);
+                        continue;
+                    }
+                    // otherwise block (without consuming the handle) and let the scheduler
+                    // resume us: re-execute this Await once `t` is done.
+                    self.execs[id].waiting_on = Some(t);
+                    self.execs[id].frames.last_mut().unwrap().pc -= 1;
+                    self.execs[id].state = DState::Blocked;
+                    return Ok(());
+                }
             }
             if slice >= 64 { return Ok(()); }
         }
@@ -592,8 +690,28 @@ impl Interp {
                 self.execs[id].stack.clear();
                 self.execs[id].stack.push(v);
                 self.execs[id].state = DState::Done;
+                self.execs[id].done = true;
             }
         }
+    }
+
+    /// Spawn a task running function `func` with `args` in the same program as exec `caller`.
+    /// A generator task starts suspended (driven by GenNext); a normal task is Ready.
+    fn spawn_task(&mut self, caller: usize, func: usize, args: Vec<V>, gen: bool) -> Result<usize, ExecError> {
+        let prog = self.execs[caller].prog;
+        let pi = prog as usize;
+        if func >= self.progs[pi].funcs.len() { return Err(ExecError::Type("spawn: bad func".into())); }
+        let f = &self.progs[pi].funcs[func];
+        let nloc = f.nlocals as usize;
+        let mut stack: Vec<V> = Vec::with_capacity(nloc);
+        for k in 0..nloc { stack.push(args.get(k).cloned().unwrap_or(V::Int(0))); }
+        let dom = self.execs[caller].dom;
+        self.execs.push(Exec {
+            prog, frames: alloc::vec![Frame { func: func as u16, pc: 0, base: 0 }],
+            stack, state: if gen { DState::Blocked } else { DState::Ready }, dom,
+            gen, yielded: None, done: false, waiting_on: None,
+        });
+        Ok(self.execs.len() - 1)
     }
 }
 impl V {

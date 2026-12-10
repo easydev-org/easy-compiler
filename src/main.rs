@@ -1741,6 +1741,32 @@ mod integration_tests {
         isl.run().unwrap();
         assert_eq!(isl.output(slid), vec!["[2, 3]".to_string(), "ell".to_string()],
             "Opal list + string slicing lower to shared IR (Slice)");
+        // generators: for-loop over a lazy generator (GenNew/GenNext/Yield) on IR.
+        let gen = to_ir_program("fn g(n) { let i = 0\nwhile i < n { yield i * i\ni = i + 1 } }\nlet s = 0\nfor v in g(4) { s = s + v }\nprint(s)").unwrap();
+        let mut ig = Interp::new(2_000_000);
+        let gid = ig.spawn_program("o", GcPolicy::RefcountCycle, gen);
+        ig.run().unwrap();
+        assert_eq!(ig.output(gid), vec!["14".to_string()], "generator 0+1+4+9 via shared IR");
+        // explicit next() also drives the generator on IR.
+        let nx = to_ir_program("fn g() { yield 10\nyield 20 }\nlet it = g()\nprint(next(it))\nprint(next(it))").unwrap();
+        let mut inx = Interp::new(1_000_000);
+        let nxid = inx.spawn_program("o", GcPolicy::RefcountCycle, nx);
+        inx.run().unwrap();
+        assert_eq!(inx.output(nxid), vec!["10".to_string(), "20".to_string()], "explicit next() on shared IR");
+        // async: spawn/await scheduling on IR (Spawn/Await) — await the task's return value.
+        let aw = to_ir_program("async fn f() { return 42 }\nlet h = spawn(f())\nlet r = await h\nprint(r)").unwrap();
+        let mut ia = Interp::new(1_000_000);
+        let awid = ia.spawn_program("o", GcPolicy::RefcountCycle, aw);
+        ia.run().unwrap();
+        assert_eq!(ia.output(awid), vec!["42".to_string()], "async spawn/await result on shared IR");
+        // two concurrent tasks both run, then main continues after awaiting both.
+        let two = to_ir_program("async fn a() { print(\"a\") }\nasync fn b() { print(\"b\") }\nlet ha = spawn(a())\nlet hb = spawn(b())\nawait ha\nawait hb\nprint(\"done\")").unwrap();
+        let mut it2 = Interp::new(1_000_000);
+        let tid = it2.spawn_program("o", GcPolicy::RefcountCycle, two);
+        it2.run().unwrap();
+        let o = it2.output(tid);
+        assert_eq!(o.last(), Some(&"done".to_string()), "main resumed after awaiting both tasks");
+        assert!(o.contains(&"a".to_string()) && o.contains(&"b".to_string()), "both tasks ran");
     }
 
     #[test]

@@ -2464,9 +2464,26 @@ pub fn to_ir_program(src: &str) -> Result<crate::ir::Program, alloc::string::Str
     let mut reordered: alloc::vec::Vec<IR::Func> = alloc::vec::Vec::new();
     for &old_i in &order {
         let mut f = funcs[old_i].clone();
-        // remap Call targets
+        // remap Call targets and generator-construction targets
         for ins in f.code.iter_mut() {
-            if let IR::Instr::Call(t, argc) = ins { *ins = IR::Instr::Call(remap[*t as usize], *argc); }
+            match ins {
+                IR::Instr::Call(t, argc) => *ins = IR::Instr::Call(remap[*t as usize], *argc),
+                IR::Instr::GenNew(t, argc) => *ins = IR::Instr::GenNew(remap[*t as usize], *argc),
+                // `spawn` pushes the target func index as an int right before Spawn(argc);
+                // remap that literal. (idx is always the immediately preceding PushInt.)
+                _ => {}
+            }
+        }
+        // remap Spawn target (the PushInt just before Spawn(argc))
+        let n = f.code.len();
+        for i in 0..n {
+            if let IR::Instr::Spawn(_) = f.code[i] {
+                if i > 0 {
+                    if let IR::Instr::PushInt(v) = f.code[i - 1] {
+                        if (v as usize) < remap.len() { f.code[i - 1] = IR::Instr::PushInt(remap[v as usize] as i64); }
+                    }
+                }
+            }
         }
         reordered.push(f);
     }
@@ -2528,6 +2545,11 @@ fn lower_opal_code(code: &[Instr], _main_idx: u16) -> Result<alloc::vec::Vec<cra
             // Opal send(value, to) -> SendDyn; recv() -> Recv (domain mailbox).
             P::Call2(OpalBuiltin::SendTo) => out.push(O::SendDyn),
             P::Call(OpalBuiltin::RecvFrom) => { out.push(O::Pop); out.push(O::Recv); }
+            P::GenNew(idx, argc) => out.push(O::GenNew(*idx, *argc)),
+            P::GenNext => out.push(O::GenNext),
+            P::Yield => out.push(O::Yield),
+            P::Spawn(argc) => out.push(O::Spawn(*argc)),
+            P::Await => out.push(O::Await),
             _ => return Err(alloc::format!("opal->ir: unsupported for JIT: {:?}", ins)),
         }
     }

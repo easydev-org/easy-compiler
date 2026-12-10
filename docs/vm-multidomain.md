@@ -860,3 +860,22 @@ sends `[10,20,30]` to another domain, which reads `got[0]+got[2]=40` and `len=3`
   alloc 4 → live 4; trace from `root` keeps the chain (live 3) and frees garbage; unrooted
   collect frees all (live 0). This proves "two instances, one contract" at the *semantic* level,
   not just the tag table.
+
+### Opal generators + async lowered to the shared IR (private VM now fallback-only)
+
+The shared `ir::Interp` gained a cooperative task model, so Opal generators and async run
+on it (not the private bytecode VM):
+
+* `Exec` carries `gen` / `yielded` / `done` / `waiting_on`; `spawn_task` creates a child task
+  in the same program; the `run` scheduler cooperates across them.
+* `ir::Instr::GenNew(idx,n)` / `GenNext` / `Yield`: generators are lazy — `GenNew` starts a
+  suspended task, `GenNext` drives it to the next `Yield` (pushing `value, ok`), and an
+  un-exhausted generator never blocks program completion.
+* `ir::Instr::Spawn(argc)` / `Await`: `Await` blocks on a task id (rewinding pc so it re-runs
+  on resume) and the scheduler unblocks it when the awaited task finishes, pushing its result.
+* Opal `GenNew/GenNext/Yield/Spawn/Await` lower directly; the function-index remap pass also
+  fixes generator construction and the `PushInt` target before `Spawn`.
+
+Tests: `main.rs::opal_lists_bypass_private_vm` now also covers a `for`-over-generator
+(0+1+4+9=14), explicit `next()`, `spawn/await` returning 42, and two concurrent tasks awaited
+before main continues. CLI: `easyc --opal` prints `[ir]` for generator+async programs.

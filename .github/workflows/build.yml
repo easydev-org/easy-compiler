@@ -1048,6 +1048,14 @@ jobs:
           cargo test --bin easyc gc_contract_agrees_across_instances -- --exact
           echo "OK: Opal classes/slicing run on ir::Interp; MarkSweep and Basalt MANAGED_RT agree on alloc/trace/collect"
 
+      - name: Opal generators + async run on shared IR (no private VM)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --bin easyc opal_lists_bypass_private_vm -- --exact
+          printf 'fn g(n) { let i = 0\nwhile i < n { yield i * i\ni = i + 1 } }\nfor v in g(4) { print(v) }\nasync fn f() { return 7 }\nlet h = spawn(f())\nprint(await h)\n' > /tmp/ga.op
+          ./target/debug/easyc --opal /tmp/ga.op 2>&1 | grep -qx "\[ir\]"
+          echo "OK: generators (Yield/GenNew/GenNext) and async (Spawn/Await) lower to shared IR"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
