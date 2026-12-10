@@ -340,8 +340,8 @@ fn main() {
         let src = std::fs::read_to_string(&file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
         let prog = match lang.as_str() {
             "golike" => easy_compiler::ir::compile_golike_with_std(&src),
-            "kotlinlike" => easy_compiler::ir::compile_kotlinlike_program(&src),
-            "dartlike" => easy_compiler::ir::compile_dartlike_program(&src),
+            "kotlinlike" => easy_compiler::ir::compile_kotlinlike_with_std(&src),
+            "dartlike" => easy_compiler::ir::compile_dartlike_with_std(&src),
             other => { eprintln!("unknown language: {}", other); std::process::exit(2); }
         };
         let prog = match prog { Ok(p) => p, Err(e) => { eprintln!("compile error: {}", e); std::process::exit(1); } };

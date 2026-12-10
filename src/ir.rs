@@ -731,6 +731,19 @@ pub fn compile_golike_with_std(src: &str) -> Result<Program, String> {
 pub fn compile_golike_program(src: &str) -> Result<Program, String> { mini::compile_program(src, &mini::Dialect { print_kw: "print" }) }
 pub fn compile_kotlinlike_program(src: &str) -> Result<Program, String> { mini::compile_program(src, &mini::Dialect { print_kw: "println" }) }
 pub fn compile_dartlike_program(src: &str) -> Result<Program, String> { mini::compile_program(src, &mini::Dialect { print_kw: "write" }) }
+
+/// Like the above, but prepend the shared core stdlib (abs/min/max/gcd/pow/fib/clamp,
+/// array/string/vec helpers) so every dialect has the same standard library.
+pub fn compile_kotlinlike_with_std(src: &str) -> Result<Program, String> {
+    let mut full = alloc::string::String::from(CORE_STDLIB);
+    full.push_str(src);
+    mini::compile_program(&full, &mini::Dialect { print_kw: "println" })
+}
+pub fn compile_dartlike_with_std(src: &str) -> Result<Program, String> {
+    let mut full = alloc::string::String::from(CORE_STDLIB);
+    full.push_str(src);
+    mini::compile_program(&full, &mini::Dialect { print_kw: "write" })
+}
 pub fn compile_kotlinlike(src: &str) -> Result<(u16, Vec<Instr>), String> { mini::compile(src, &mini::Dialect { print_kw: "println" }) }
 pub fn compile_dartlike(src: &str) -> Result<(u16, Vec<Instr>), String> { mini::compile(src, &mini::Dialect { print_kw: "write" }) }
 
@@ -788,6 +801,15 @@ mod tests {
         let id = it.spawn_program("g", GcPolicy::MarkSweep, prog);
         it.run().unwrap();
         assert_eq!(it.output(id), vec!["120".to_string()]);
+    }
+
+    #[test]
+    fn kotlinlike_has_stdlib() {
+        let prog = compile_kotlinlike_with_std("func main() { println(fib(10))\nprintln(gcd(48,36)) }").unwrap();
+        let mut it = Interp::new(5_000_000);
+        let id = it.spawn_program("k", GcPolicy::MarkSweep, prog);
+        it.run().unwrap();
+        assert_eq!(it.output(id), vec!["55".to_string(), "12".to_string()]);
     }
 
     #[test]
