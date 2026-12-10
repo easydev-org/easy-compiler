@@ -120,6 +120,7 @@ fn bs_heap_init() -> i64 {
   let c: ref [i64; 512] = BCTL();
   c[0] = 0; c[1] = 0; c[2] = 4096; c[3] = 0; c[4] = 0;
   c[5] = base; c[6] = base; c[7] = OBJ_HI(); c[8] = 0;
+  let f = 64; while f < 98 { c[f] = 0; f = f + 1; }
   return 0;
 }
 fn bs_set_threshold(n: i64) { let c: ref [i64; 512] = BCTL(); c[2] = n; }
@@ -128,19 +129,45 @@ fn bs_set_threshold(n: i64) { let c: ref [i64; 512] = BCTL(); c[2] = n; }
 fn bs_root_push(v: i64) { let c: ref [i64; 512] = BCTL(); let n = c[8]; c[16 + n] = v; c[8] = n + 1; }
 fn bs_root_pop() { let c: ref [i64; 512] = BCTL(); if c[8] > 0 { c[8] = c[8] - 1; } }
 
+// Segregated free list by size class (words 3..36). Heads live at c[64..98];
+// a freed object's word[0] chains the free list for its class. This lets sweeps
+// actually REUSE reclaimed space instead of only bumping forward.
+fn bs_free_slot(words: i64) -> i64 { let idx = words - 3; if idx < 0 { return -1; } if idx >= 34 { return -1; } return 64 + idx; }
+fn bs_free_push(addr: i64, words: i64) {
+  let slot = bs_free_slot(words); if slot < 0 { return; }
+  let c: ref [i64; 512] = BCTL();
+  let h: ref [i64; 4] = addr; h[0] = c[slot]; c[slot] = addr;
+}
+fn bs_free_pop(words: i64) -> i64 {
+  let slot = bs_free_slot(words); if slot < 0 { return 0; }
+  let c: ref [i64; 512] = BCTL();
+  let a = c[slot]; if a == 0 { return 0; }
+  let h: ref [i64; 4] = a; c[slot] = h[0];
+  return a;
+}
+
 fn bs_alloc(tag: i64, payload_words: i64) -> i64 {
-  // automatic collection: when the allocation budget is exhausted, collect using the
-  // registered root stack (the new object doesn't exist yet, so this is safe).
+  // automatic collection when the allocation budget is exhausted (safe: the new
+  // object does not exist yet). Then try to reuse a swept block of this size class.
   if bs_should_collect() == 1 { bs_collect_stack(); }
   let c: ref [i64; 512] = BCTL();
   let words = payload_words + 3;
   let bytes = words * 8;
-  let addr = c[6];
-  if addr + bytes > c[7] { return 0; }
-  c[6] = addr + bytes;
+  let addr = bs_alloc_place(words, bytes);
+  if addr == 0 { return 0; }
   let h: ref [i64; 4] = addr;
   h[0] = c[0]; h[1] = tag * 16; h[2] = words;
   c[0] = addr; c[3] = c[3] + 1; c[4] = c[4] + 1; c[1] = c[1] + 1;
+  return addr;
+}
+// Pick an address: reuse a freed block of `words` if available, else bump-allocate.
+fn bs_alloc_place(words: i64, bytes: i64) -> i64 {
+  let reused = bs_free_pop(words);
+  if reused != 0 { return reused; }
+  let c: ref [i64; 512] = BCTL();
+  let addr = c[6];
+  if addr + bytes > c[7] { return 0; }
+  c[6] = addr + bytes;
   return addr;
 }
 
@@ -180,6 +207,10 @@ fn bs_collect_roots(roots: i64, n: i64) {
       if newhead == -1 { newhead = cur; }
       if prev != 0 { let pw: ref [i64; 4] = prev; pw[0] = cur; }
       prev = cur;
+    } else {
+      // reclaim: push the block onto its size-class free list for reuse
+      let sz: ref [i64; 4] = cur + 16;
+      bs_free_push(cur, sz[0]);
     }
     cur = next;
   }
@@ -622,9 +653,49 @@ pub fn to_flint(src: &str) -> Result<String, String> {
     Ok(out)
 }
 
+/// Lower the **IR-compatible subset** of Basalt (func/let/var/while/if/return,
+/// arithmetic, comparisons, calls, print) to the `mini` IR language, so a Basalt
+/// program can run on the shared int63 tagged-value JIT/interpreter — the SAME
+/// engine the compiled frontends use — instead of only the Flint AOT backend.
+///
+/// This is deliberately the subset that the IR VM expresses (no structs/refs/arrays:
+/// those still go through the Flint backend). `print(x)` is the sink; C-style `for`
+/// is desugared; `func`->`func` (same keyword in the IR language).
+pub fn to_ir_src(src: &str) -> Result<String, String> {
+    // Reuse the token-level lowering (func/var/:=/for), but WITHOUT the runtime
+    // prelude (the IR has its own services).
+    let toks = tokenize(src)?;
+    let lowered = normalize_semis(clean_semis(lower(&toks)?));
+    // The IR mini-language uses `print` already; `func` is its keyword too, so the
+    // rendered text is directly consumable. Reject constructs the IR can't express.
+    for t in &lowered {
+        if let Tk::Word(w) = t {
+            if w == "struct" || w == "ref" || w == "import" || w == "export" || w == "defer" {
+                return Err(alloc::format!("basalt->ir: `{}` not supported on the IR tier (use the Flint backend)", w));
+            }
+        }
+    }
+    Ok(render(&lowered))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ir_subset_runs_on_shared_jit() {
+        // A Basalt program in the IR subset lowers to the mini IR language and runs on
+        // the shared int63 JIT/interpreter (not the Flint AOT path).
+        let ir_src = to_ir_src("func main() -> i64 { var s = 0 for i := 0; i < 5; i = i + 1 { s = s + i } print(s) return s }").unwrap();
+        // strip the `-> i64` return type: the IR language has untyped funcs.
+        let cleaned = ir_src.replace("-> i64", "").replace("->i64","");
+        let prog = crate::ir::compile_golike_program(&cleaned).unwrap();
+        assert!(crate::jit::is_jittable_program(&prog), "Basalt IR subset should be whole-jittable");
+        let mut it = crate::ir::Interp::new(100_000);
+        let id = it.spawn_program("b", crate::managed::GcPolicy::MarkSweep, prog);
+        it.run().unwrap();
+        assert_eq!(it.output(id), alloc::vec!["10".to_string()]);
+    }
 
     #[test]
     fn lowers_func_var_calls() {

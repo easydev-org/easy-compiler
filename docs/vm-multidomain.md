@@ -566,3 +566,30 @@ Also fixed a real concurrency bug: the AOT backend and the JIT each had their *o
 global compile lock, but both drive cranelift's process-global timing RefCell. Unified
 them onto one lock (`backend::CompileGuard`), so parallel test compilation is now
 race-free (was intermittently failing 7 tests under `cargo test`).
+
+## Basalt GC free-list, Opal cross-domain messaging, Basalt on the shared JIT
+
+Three more steps toward tier maturity:
+
+1. **Basalt GC free-list** — sweeping now pushes reclaimed blocks onto a size-class
+   free list (heads at control-block words 64..98, ≤34-word classes); `bs_alloc` pops
+   a matching freed block before bump-allocating. So reclaimed bump space is actually
+   **reused**: a stress test does 200,000 string allocations in the 16 MiB heap with a
+   tiny GC threshold and never OOMs (`examples/basalt_gc_stress.bas`), while a rooted
+   vec stays intact.
+
+2. **Opal cross-domain object messaging** — Opal gains `send(value, domain)` and
+   `recv()` builtins. Values marshal to `nodule::V` (containers as Obj handles); the
+   receiver gets a **deep copy on its own domain heap** via `send_value`. Verified: an
+   Opal list `[10,20,30]` sent from domain A to domain B; B prints `len=3`, `[1]=20`,
+   and the copy lives on B's heap independent of A.
+
+3. **Basalt on the shared int63 JIT** — `basalt::to_ir_src` lowers the **IR-compatible
+   subset** of Basalt (func/let/var/for/while/if/return/arithmetic/calls/print) to the
+   `mini` IR language; `easyc --basalt-jit prog.bas` then runs it on the SAME int63
+   tagged-value JIT as the compiled frontends (native code), not the Flint AOT backend.
+   Programs that need structs/refs/arrays still use the Flint backend (`--basalt`).
+   Verified: a summing loop reports `[aot] ... 45`.
+
+So Basalt has two honest paths — the Flint AOT backend for its full surface (structs,
+managed Vec/String, GC) and the shared int63 JIT for its IR subset — both native.

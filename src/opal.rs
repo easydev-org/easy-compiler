@@ -204,7 +204,7 @@ pub enum Instr {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OpalBuiltin { Len, Str, Int, NetConnect, NetSend, NetRecvLine, NetClose, NetTryRecv, IsOk, IsErr, Unwrap, UnwrapErr }
+pub enum OpalBuiltin { Len, Str, Int, NetConnect, NetSend, NetRecvLine, NetClose, NetTryRecv, IsOk, IsErr, Unwrap, UnwrapErr, SendTo, RecvFrom }
 
 /// Host services an embedding provides (the interpreted language's "stdlib host").
 pub trait Host {
@@ -596,6 +596,8 @@ fn atom(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
                     "unwrap" => { p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::Unwrap)); return Ok(()); }
                     "unwrap_err" => { p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::UnwrapErr)); return Ok(()); }
                     "net_try_recv" => { p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::NetTryRecv)); return Ok(()); }
+                    "send" => { p.i += 1; expr(p, c)?; p.eat(&Tok::Comma)?; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call2(OpalBuiltin::SendTo)); return Ok(()); }
+                    "recv" => { p.i += 1; p.eat(&Tok::RParen)?; c.emit(Instr::PushInt(0)); c.emit(Instr::Call(OpalBuiltin::RecvFrom)); return Ok(()); }
                     _ => {
                         // user function call
                         if let Some(&idx) = c.fns.get(&name) {
@@ -720,7 +722,10 @@ impl<'h, 'n> Vm<'h, 'n> {
                     // let the scheduler run others (including h)
                     return Ok(());
                 }
-                Instr::Call2(b) => { let a2 = self.tpop(tid)?; let a1 = self.tpop(tid)?; let r = match b { OpalBuiltin::NetSend => { let fd = match a1 { Val::Int(v) => v, _ => -1 }; let n = self.host.net_send(fd, &a2.display(&self.nod.domains[self.dom].heap)); if n < 0 { Val::Result { ok: false, val: alloc::boxed::Box::new(Val::Str("send failed".into())) } } else { Val::Result { ok: true, val: alloc::boxed::Box::new(Val::Int(n)) } } }, _ => unreachable!() }; self.tasks[tid].stack.push(r); }
+                Instr::Call2(b) => { let a2 = self.tpop(tid)?; let a1 = self.tpop(tid)?; let r = match b {
+                    OpalBuiltin::NetSend => { let fd = match a1 { Val::Int(v) => v, _ => -1 }; let n = self.host.net_send(fd, &a2.display(&self.nod.domains[self.dom].heap)); if n < 0 { Val::Result { ok: false, val: alloc::boxed::Box::new(Val::Str("send failed".into())) } } else { Val::Result { ok: true, val: alloc::boxed::Box::new(Val::Int(n)) } } }
+                    OpalBuiltin::SendTo => { let to = match a2 { Val::Int(v) => v as usize, _ => 0 }; let mv = self.val_to_nodule(&a1); self.nod.send_value(self.dom, to, mv); Val::Int(0) }
+                    _ => unreachable!() }; self.tasks[tid].stack.push(r); }
                 Instr::Call(b) => { let a = self.tpop(tid)?; let r = self.builtin(b, a)?; self.tasks[tid].stack.push(r); }
                 Instr::Pop => { let _ = self.tpop(tid)?; }
                 Instr::Print => { let v = self.tpop(tid)?; let s2 = v.display(&self.nod.domains[self.dom].heap); self.out.push(s2); }
@@ -786,7 +791,7 @@ impl<'h, 'n> Vm<'h, 'n> {
                     None => Val::Result { ok: false, val: alloc::boxed::Box::new(Val::Str("WouldBlock".into())) },
                 }
             }
-            OpalBuiltin::NetSend => unreachable!(),
+            OpalBuiltin::NetSend | OpalBuiltin::SendTo => unreachable!(),
             OpalBuiltin::IsOk => match a { Val::Result { ok, .. } => Val::Bool(ok), _ => Val::Bool(false) },
             OpalBuiltin::Unwrap => match a {
                 Val::Result { ok: true, val } => *val,
@@ -795,6 +800,7 @@ impl<'h, 'n> Vm<'h, 'n> {
             },
             OpalBuiltin::UnwrapErr => match a { Val::Result { ok: false, val } => *val, Val::Result { val, .. } => *val, other => other },
             OpalBuiltin::IsErr => match a { Val::Result { ok, .. } => Val::Bool(!ok), _ => Val::Bool(true) },
+            OpalBuiltin::RecvFrom => { let _ = a; match self.nod.recv(self.dom) { Some(v) => self.nodule_to_val(v), None => Val::Int(0) } },
         })
     }
 
@@ -813,6 +819,38 @@ impl<'h, 'n> Vm<'h, 'n> {
     fn maybe_collect(&mut self) {
         self.gc_since += 1;
         if self.gc_since >= self.gc_threshold { self.collect(); }
+    }
+
+    /// Marshal an Opal value to a runtime message value. Containers become Obj
+    /// handles (their underlying heap object); send_value deep-copies them into the
+    /// receiver's domain. Scalars pass by value.
+    fn val_to_nodule(&self, v: &Val) -> crate::nodule::V {
+        use crate::nodule::V;
+        match v {
+            Val::Int(i) => V::Int(*i),
+            Val::Bool(b) => V::Bool(*b),
+            Val::Str(s) => V::Str(s.clone()),
+            Val::List(h) | Val::Dict(h) => V::Obj(*h),
+            Val::Result { val, .. } => self.val_to_nodule(val),
+        }
+    }
+    /// Marshal a runtime message value back into an Opal value. Obj handles arrive
+    /// already copied into this VM's domain heap (send_value), so they're usable here.
+    fn nodule_to_val(&self, v: crate::nodule::V) -> Val {
+        use crate::nodule::V;
+        match v {
+            V::Int(i) => Val::Int(i),
+            V::Bool(b) => Val::Bool(b),
+            V::Str(s) => Val::Str(s),
+            V::Obj(h) => {
+                // classify by tag: Opal list/dict tags are VTAG_LIST/VTAG_DICT.
+                match self.nod.obj_tag(self.dom, h) {
+                    Some(t) if t == VTAG_DICT => Val::Dict(h),
+                    Some(t) if t == VTAG_LIST => Val::List(h),
+                    _ => Val::List(h),
+                }
+            }
+        }
     }
 
     fn tpop(&mut self, tid: usize) -> Result<Val, OpalError> {
@@ -1100,6 +1138,21 @@ mod tests {
         let (nod, d) = run_on_nodule("let a = [1, 2, 3]\nlet b = {\"x\": 1}\nprint(len(a) + len(b))", 1_000_000).unwrap();
         assert_eq!(nod.output(d), vec!["4".to_string()]);
         assert!(nod.live_count(d) >= 2, "list + dict are heap objects on the domain heap");
+    }
+
+    #[test]
+    fn cross_domain_send_recv() {
+        // Two Opal domains on ONE Nodule: domain 0 sends a list to domain 1's mailbox
+        // (deep-copied onto domain 1's heap); domain 1 receives it and reports length.
+        let mut nod = Nodule::new();
+        let d0 = nod.spawn("a", GcPolicy::RefcountCycle);
+        let d1 = nod.spawn("b", GcPolicy::RefcountCycle);
+        let _ = run_source_in_nodule("let xs = [10, 20, 30]\nsend(xs, 1)\nprint(len(xs))", 1_000_000, &mut nod, d0).unwrap();
+        let out = run_source_in_nodule("let got = recv()\nprint(len(got))\nprint(got[1])", 1_000_000, &mut nod, d1).unwrap();
+        assert_eq!(out.stdout, vec!["3".to_string(), "20".to_string()]);
+        // the received list is an independent copy living on domain 1's heap
+        assert!(nod.live_count(d1) >= 1);
+        assert!(nod.live_count(d0) >= 1);
     }
 
     #[test] fn div_by_zero() { assert!(matches!(run("print(1 / 0)", 1000), Err(OpalError::Runtime(_)))); }

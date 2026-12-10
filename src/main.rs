@@ -227,6 +227,41 @@ fn main() {
         }
         return;
     }
+    // --basalt-jit <file.bas>: run the IR-compatible Basalt subset on the SHARED int63
+    // JIT (the same engine the compiled frontends use), instead of the Flint AOT path.
+    if argv[0] == "--basalt-jit" {
+        let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --basalt-jit <file.bas>"); std::process::exit(2); } };
+        let src = std::fs::read_to_string(&file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
+        let ir_src = match easy_compiler::basalt::to_ir_src(&src) { Ok(s) => s, Err(e) => { eprintln!("basalt->ir: {}", e); std::process::exit(1); } };
+        // The IR language is untyped: drop `-> T` return annotations (incl. `-> i64`).
+        let cleaned = strip_return_types(&ir_src);
+        let prog = match easy_compiler::ir::compile_golike_program(&cleaned) { Ok(p) => p, Err(e) => { eprintln!("compile error: {}", e); std::process::exit(1); } };
+        if easy_compiler::jit::is_jittable_program(&prog) {
+            if let Ok(bytes) = easy_compiler::jit::compile_program(&prog) {
+                let mut nod = easy_compiler::nodule::Nodule::new();
+                let d = nod.spawn("basalt", easy_compiler::managed::GcPolicy::MarkSweep);
+                let svc = easy_compiler::nodule::Services::new(&mut nod as *mut easy_compiler::nodule::Nodule);
+                unsafe {
+                    let len = bytes.len(); let ret: isize;
+                    core::arch::asm!("syscall", in("rax") 9usize, in("rdi") 0usize, in("rsi") len, in("rdx") 7usize, in("r10") 0x22usize, in("r8") (-1i64), in("r9") 0usize, lateout("rax") ret);
+                    let ptr = ret as usize;
+                    if ptr != 0 {
+                        core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, len);
+                        let f: extern "C" fn(usize, usize, usize, i64, i64, i64) -> i64 = core::mem::transmute(ptr);
+                        f(svc.ctx, &svc as *const easy_compiler::nodule::Services as usize, d, 0, 0, 0);
+                        eprintln!("[aot] {} bytes native (basalt via shared JIT)", len);
+                        for line in nod.output(d) { println!("{}", line); }
+                        std::process::exit(0);
+                    }
+                }
+            }
+        }
+        let mut it = easy_compiler::ir::Interp::new(10_000_000);
+        let id = it.spawn_program("basalt", easy_compiler::managed::GcPolicy::MarkSweep, prog);
+        match it.run() { Ok(()) => { eprintln!("[interp]"); for line in it.output(id) { println!("{}", line); } } Err(e) => eprintln!("runtime error: {:?}", e) }
+        return;
+    }
+
     // --basalt-flint <file.bas>: print the lowered Flint (inspect the lowering).
     if argv[0] == "--basalt-flint" {
         let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --basalt-flint <file.bas>"); std::process::exit(2); } };
@@ -585,6 +620,26 @@ fn main() {
         }
         Err(e) => { eprintln!("compile error: {}", e); std::process::exit(1); }
     }
+}
+
+/// Remove `-> Type` return annotations so typed languages can lower to the untyped IR.
+fn strip_return_types(src: &str) -> String {
+    let mut out = String::new();
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'>' {
+            i += 2;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() { i += 1; }
+            // skip the type token: word chars, and `[..]`/`ref` handled loosely
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') { i += 1; }
+            out.push(' '); // keep token separation
+            continue;
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
 }
 
 #[cfg(test)]

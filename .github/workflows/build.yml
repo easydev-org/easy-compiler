@@ -871,6 +871,23 @@ jobs:
           test "$R" = "7"
           echo "OK: managed String, auto-GC roots, and cross-domain deep-copy messaging"
 
+
+      - name: Basalt GC free-list reuse + Opal cross-domain messaging + Basalt on shared JIT
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --lib opal::tests::cross_domain_send_recv -- --exact
+          cargo test --lib basalt::tests::ir_subset_runs_on_shared_jit -- --exact
+          cargo build --bin easyc
+          # GC free-list: 200k allocs in 16MiB, tiny threshold, no OOM
+          ./target/debug/easyc --basalt examples/basalt_gc_stress.bas -o /tmp/st.elf --target linux
+          chmod +x /tmp/st.elf
+          set +e; /tmp/st.elf; S=$?; set -e
+          test "$S" = "3"
+          # Basalt IR subset on the shared int63 JIT (native)
+          ./target/debug/easyc --basalt-jit examples/basalt_jit.bas > /tmp/bj.out 2>/tmp/bj.err
+          grep -qx 45 /tmp/bj.out && grep -q "\[aot\]" /tmp/bj.err
+          echo "OK: free-list reuse, Opal cross-domain copy, Basalt-on-shared-JIT"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
