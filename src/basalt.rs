@@ -670,13 +670,21 @@ pub fn to_ir_src(src: &str) -> Result<String, String> {
     // Reuse the token-level lowering (func/var/:=/for), but WITHOUT the runtime
     // prelude (the IR has its own services).
     let toks = tokenize(src)?;
+    // Reject managed-container constructs BEFORE lowering (lower() rewrites vec->bs_vec_new,
+    // which the IR tier cannot resolve). These go through the Flint backend instead.
+    for t in &toks {
+        if let Tk::Word(w) = t {
+            if w == "vec" || w == "str" { return Err(alloc::format!("basalt->ir: `{}` needs the Flint backend (--basalt)", w)); }
+        }
+    }
     let lowered = normalize_semis(clean_semis(lower(&toks)?));
     // The IR mini-language uses `print` already; `func` is its keyword too, so the
     // rendered text is directly consumable. Reject constructs the IR can't express.
     for t in &lowered {
         if let Tk::Word(w) = t {
-            if w == "struct" || w == "ref" || w == "import" || w == "export" || w == "defer" {
-                return Err(alloc::format!("basalt->ir: `{}` not supported on the IR tier (use the Flint backend)", w));
+            if w == "struct" || w == "ref" || w == "import" || w == "export" || w == "defer"
+               || w == "vec" || w == "str" {
+                return Err(alloc::format!("basalt->ir: `{}` not supported on the IR tier (use the Flint backend: --basalt)", w));
             }
         }
     }
@@ -700,6 +708,16 @@ mod tests {
         let id = it.spawn_program("b", crate::managed::GcPolicy::MarkSweep, prog);
         it.run().unwrap();
         assert_eq!(it.output(id), alloc::vec!["10".to_string()]);
+    }
+
+    #[test]
+    fn ir_tier_rejects_managed_containers() {
+        // vec()/str() belong to the Flint backend; the IR tier must refuse them rather
+        // than silently miscompile.
+        assert!(to_ir_src("func main() -> i64 { let v = vec(4) return 0 }").is_err());
+        assert!(to_ir_src("func main() -> i64 { let s = str(8) return 0 }").is_err());
+        // plain arithmetic still lowers fine
+        assert!(to_ir_src("func main() -> i64 { let x = 1 + 2 return x }").is_ok());
     }
 
     #[test]
