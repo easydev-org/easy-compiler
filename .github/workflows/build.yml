@@ -87,8 +87,11 @@ jobs:
           ./target/debug/easyc examples/answer.easy -o /tmp/a_linux.elf --target linux
           ./target/debug/easyc examples/arith.easy  -o /tmp/r_linux.elf --target linux
           chmod +x /tmp/a_linux.elf /tmp/r_linux.elf
-          /tmp/a_linux.elf; a=$?; echo "linux answer exit=$a"; test "$a" = "42"
-          /tmp/r_linux.elf; r=$?; echo "linux arith exit=$r";  test "$r" = "7"
+          set +e
+          /tmp/a_linux.elf; a=$?; echo "linux answer exit=$a"
+          /tmp/r_linux.elf; r=$?; echo "linux arith exit=$r"
+          set -e
+          test "$a" = "42" && test "$r" = "7"
           # easyos target still has the easyos entry
           ./target/debug/easyc examples/answer.easy -o /tmp/a_easyos.elf --target easyos
           readelf -h /tmp/a_easyos.elf | grep -q "0x800000"
