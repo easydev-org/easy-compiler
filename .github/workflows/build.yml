@@ -489,6 +489,17 @@ jobs:
           echo "round-robin fibers exit=$r (expect 6)"; test "$r" = "6"
           echo "OK: func_addr Abs8 reloc fixed; ctx_switch runs two fibers over mmap stacks"
 
+
+      - name: Basalt goroutines (go f() -> cooperative fiber scheduler)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --bin easyc
+          ./target/debug/easyc --basalt examples/goroutines.bas -o /tmp/go.elf --target linux
+          chmod +x /tmp/go.elf
+          set +e; /tmp/go.elf; g=$?; set -e
+          echo "basalt go() fibers exit=$g (expect 33)"; test "$g" = "33"
+          echo "OK: go f() spawns fibers; rt_run drives them round-robin over mmap stacks"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

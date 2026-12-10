@@ -42,6 +42,52 @@ fn rt_arena_free(a: ref RtArena) -> i64 {
   return syscall(11, a.base, a.len, 0, 0, 0, 0);
 }
 
+// --- fiber runtime (cooperative goroutines) ---
+fn rt_bit(i: i64) -> i64 { if i == 0 { return 1; } if i == 1 { return 2; } if i == 2 { return 4; } if i == 3 { return 8; } return 16; }
+fn rt_init() -> i64 {
+  syscall(9, 268435456, 4096, 3, 50, -1, 0);
+  syscall(9, 536870912, 1048576, 3, 50, -1, 0);
+  let c: ref [i64; 64] = 268435456;
+  let i = 0; while i < 64 { c[i] = 0; i = i + 1; }
+  c[4] = 536870912;
+  return 0;
+}
+fn rt_go(entry: i64) -> i64 {
+  let c: ref [i64; 64] = 268435456;
+  let idx = c[0]; c[0] = idx + 1;
+  let top = c[4] + (idx + 1) * 65536;
+  let fr = (top - 128) / 16 * 16;
+  let pr: ref [i64; 1] = fr + 48; pr[0] = entry;
+  c[8 + idx] = fr;
+  return idx;
+}
+fn rt_yield() -> i64 {
+  let c: ref [i64; 64] = 268435456;
+  let cur = c[1];
+  ctx_switch(&c[8 + cur], c[2]);
+  return 0;
+}
+fn rt_finish() -> i64 {
+  let c: ref [i64; 64] = 268435456;
+  let cur = c[1];
+  c[3] = c[3] + rt_bit(cur);
+  ctx_switch(&c[8 + cur], c[2]);
+  return 0;
+}
+fn rt_run() -> i64 {
+  let c: ref [i64; 64] = 268435456;
+  let n = c[0];
+  let all = 0; let j = 0; while j < n { all = all + rt_bit(j); j = j + 1; }
+  while c[3] != all {
+    let i = 0;
+    while i < n {
+      let b = rt_bit(i);
+      if (c[3] / b) % 2 == 0 { c[1] = i; ctx_switch(&c[2], c[8 + i]); }
+      i = i + 1;
+    }
+  }
+  return 0;
+}
 "#;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -60,6 +106,7 @@ fn tokenize(src: &str) -> Result<Vec<Tk>, String> {
                            "<", ">", "=", "(", ")", "{", "}", "[", "]", ";", ",", ":", "&"];
     while i < b.len() {
         let c = b[i];
+        if c == b'\n' { out.push(Tk::Op(";".into())); i += 1; continue; }
         if c.is_ascii_whitespace() { i += 1; continue; }
         if c == b'/' && i + 1 < b.len() && b[i + 1] == b'/' { while i < b.len() && b[i] != b'\n' { i += 1; } continue; }
         if c.is_ascii_digit() {
@@ -135,6 +182,28 @@ fn lower(toks: &[Tk]) -> Result<Vec<Tk>, String> {
                 continue;
             }
         }
+        // `go f()` -> `rt_go(faddr_of(f));`  (spawn a fiber; no args in v0)
+        if is_word(&toks[i], "go") {
+            // go Ident ( ) -> rt_go(faddr_of(Ident))
+            if let (Tk::Word(fname), Some(Tk::Op(p))) = (toks.get(i + 1).unwrap_or(&Tk::Op(String::new())).clone(), toks.get(i + 2)) {
+                if p == "(" {
+                    out.push(Tk::Word("rt_go".into()));
+                    out.push(Tk::Op("(".into()));
+                    out.push(Tk::Word("faddr_of".into()));
+                    out.push(Tk::Op("(".into()));
+                    out.push(Tk::Word(fname));
+                    out.push(Tk::Op(")".into()));
+                    out.push(Tk::Op(")".into()));
+                    out.push(Tk::Op(";".into()));
+                    // skip: go Ident ( )  => i+4
+                    let mut j = i + 3;
+                    if matches!(toks.get(j), Some(Tk::Op(o)) if o == ")") { j += 1; }
+                    i = j;
+                    continue;
+                }
+            }
+            // fall through if not the expected shape
+        }
         // for init; cond; post { body }  ->  { init ; while cond { body; post } }
         if is_word(&toks[i], "for") {
             i = lower_for(toks, i, &mut out)?;
@@ -191,6 +260,33 @@ fn lower_for(toks: &[Tk], for_idx: usize, out: &mut Vec<Tk>) -> Result<usize, St
     Ok(after)
 }
 
+/// Collapse redundant `;` introduced by newline handling: remove `;` right after
+/// `{`, before `}`, `;` before `else`/`while`(loop header), collapse `;;`, and
+/// drop `;` after a `)` that opens a block-less construct is left alone.
+fn clean_semis(toks: Vec<Tk>) -> Vec<Tk> {
+    let mut out: Vec<Tk> = Vec::new();
+    for t in toks {
+        if let Tk::Op(o) = &t {
+            if o == ";" {
+                // skip if previous is '{', ';', ';' or an operator needing continuation
+                if let Some(prev) = out.last() {
+                    match prev {
+                        Tk::Op(p) if p == "{" || p == ";" => continue,
+                        Tk::Word(w) if w == "else" || w == "while" || w == "for" || w == "if" => continue,
+                        _ => {}
+                    }
+                } else { continue; }
+            }
+            if o == "}" {
+                // drop a trailing ';' before '}'
+                if let Some(Tk::Op(p)) = out.last() { if p == ";" { out.pop(); } }
+            }
+        }
+        out.push(t);
+    }
+    out
+}
+
 /// Insert `;` statement separators where Flint requires them, since Basalt's
 /// brace-and-newline rules are looser. Heuristic: before `}` if the prior token
 /// ends a statement; and before a statement keyword/`let` when the prior token
@@ -239,7 +335,7 @@ fn normalize_semis(toks: Vec<Tk>) -> Vec<Tk> {
 /// Full Basalt -> Flint lowering including the runtime prelude.
 pub fn to_flint(src: &str) -> Result<String, String> {
     let toks = tokenize(src)?;
-    let lowered = normalize_semis(lower(&toks)?);
+    let lowered = normalize_semis(clean_semis(lower(&toks)?));
     let mut out = String::new();
     out.push_str(RUNTIME_PRELUDE);
     out.push('\n');
