@@ -1160,6 +1160,19 @@ fn arith(nod: &mut Nodule, dom: usize, ins: &Instr, a: Val, b: Val) -> Result<Va
             _ => {}
         }
     }
+    if let Mul = ins {
+        // string repetition: "ab" * 3
+        match (&a, &b) {
+            (Val::Str(x), Val::Int(n)) | (Val::Int(n), Val::Str(x)) => {
+                let xs = heap_str(&nod.domains[dom].heap, *x);
+                let mut out = String::new();
+                let mut i = 0; while i < *n { out.push_str(&xs); i += 1; }
+                let hh = nod.str_new(dom, out.as_bytes()).ok_or_else(|| OpalError::Runtime("str alloc".into()))?;
+                return Ok(Val::Str(hh));
+            }
+            _ => {}
+        }
+    }
     let to_i = |v: &Val| -> Result<i64, OpalError> { match v { Val::Int(i) => Ok(*i), Val::Bool(b) => Ok(*b as i64), _ => Err(OpalError::Runtime(format!("expected number, got {}", v.type_name()))) } };
     let (x, y) = (to_i(&a)?, to_i(&b)?);
     Ok(match ins {
@@ -1375,6 +1388,11 @@ mod tests {
         assert_eq!(out("print(5 == 0 or 5 == 5)"), vec!["True"]);
         assert_eq!(out("print(not (5 == 5))"), vec!["False"]);
         assert_eq!(out("if 1 < 2 and 2 < 3 { print(7) }"), vec!["7"]);
+    }
+
+    #[test] fn string_repeat_and_dict_iter() {
+        assert_eq!(out("print(\"ab\" * 3)"), vec!["ababab"]);
+        assert_eq!(out("let ks = []\nfor k in {\"a\":1,\"b\":2}.keys() { ks.append(k) }\nprint(len(ks))"), vec!["2"]);
     }
 
     #[test] fn div_by_zero() { assert!(matches!(run("print(1 / 0)", 1000), Err(OpalError::Runtime(_)))); }
