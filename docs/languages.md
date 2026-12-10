@@ -251,3 +251,22 @@ many runtimes we actually need to build.
   pragmatic variant, not an external-VM deployment.
 - **BEAM does fit R3** — via the multi-domain architecture, NOT a shared-heap JVM.
   See docs/vm-multidomain.md for the full argument.
+
+## Memory model by tier (correcting a common confusion)
+
+The family has **four memory tiers**; do not conflate them:
+
+| Tier | Languages | GC? | Runtime |
+|---|---|---|---|
+| **Systems / no-GC** | **Flint** | **No** — manual + `defer`, bump arena (`std/arena.fl`) | none (bare metal / OS syscalls) |
+| **Embedded-managed** | **Basalt** | **Yes** — GC compiled INTO the binary | Nodule-style heap+GC statically linked |
+| **Embedded script VM** | Opal | Yes | Nodule domain, bytecode VM |
+| **External heavy VM** | Geode-hosted frontends | Yes | Geode (JIT/AOT), shared per-domain heap |
+
+**Basalt is NOT no-GC.** "runtime compiled into the binary" *means* it carries a GC —
+just linked in (like `dart compile exe`), not loaded from a library. Only **Flint** is
+the no-GC/manual tier. So there are two container implementations on purpose:
+- `std/vec.fl` — the **Flint (no-GC)** value Vec: mmap + manual `vec_destroy`.
+- `src/basalt.rs` `MANAGED_RT` — the **Basalt (managed)** Vec: `bs_vec_*` on the GC
+  heap, with a mark-sweep collector (`bs_collect_roots`) linked into the image.
+Same algorithm, one per tier — "write once per tier", matching each tier's memory model.

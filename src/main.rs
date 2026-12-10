@@ -603,6 +603,55 @@ mod integration_tests {
         st.code().unwrap_or(-1)
     }
 
+    /// Compile a Basalt program (via its Flint lowering incl. managed runtime) and
+    /// run the resulting Linux ELF, returning its exit code.
+    fn run_basalt(src: &str) -> i32 {
+        let flint_src = easy_compiler::basalt::to_flint(src).expect("basalt lowering");
+        let elf = easy_compiler::compile_source_for(&flint_src, Target::Linux).expect("compile ok");
+        let path = format!("/tmp/easyc_bas_{}.elf", elf.len());
+        std::fs::write(&path, &elf).unwrap();
+        std::process::Command::new("chmod").arg("+x").arg(&path).status().unwrap();
+        let st = std::process::Command::new(&path).status().unwrap();
+        let _ = std::fs::remove_file(&path);
+        st.code().unwrap_or(-1)
+    }
+
+    #[test]
+    fn basalt_managed_vec_and_gc() {
+        // Basalt is embedded-managed: vec() allocates on the GC heap compiled into the
+        // binary; a rooted Vec survives a collection, an unrooted one is reclaimed.
+        let src = "func main() -> i64 {
+          bs_heap_init()
+          let v = vec(2)
+          v.push(10)
+ v.push(20)
+ v.push(30)
+ v.push(40)
+          let ok = 0
+          if v.len() == 4 { ok = ok + 1 }
+          if v.get(0) == 10 { ok = ok + 2 }
+          if v.get(3) == 40 { ok = ok + 4 }
+          if v.sum() == 100 { ok = ok + 8 }
+          let junk = vec(4)
+ junk.push(999)
+          let roots = bs_alloc(0, 2)
+          bs_set(roots, 0, v)
+          bs_collect_roots(roots, 1)
+          if bs_live() == 1 { ok = ok + 16 }
+          if v.sum() == 100 { ok = ok + 32 }
+          return ok
+        }";
+        assert_eq!(run_basalt(src), 63, "Basalt managed Vec + GC: 6 checks (bits 0-5 => 63)");
+    }
+
+    #[test]
+    fn flint_value_vec() {
+        // Flint-tier value Vec (no-GC, mmap + manual free): sort/sum/contains.
+        let m = include_str!("../std/vec.fl");
+        let main = "fn main() -> i64 { import vec; let v: Vec; vec.vec_init(v, 2);           vec.vec_push(v, 5); vec.vec_push(v, 3); vec.vec_push(v, 9); vec.vec_push(v, 1);           vec.vec_sort(v); let ok = 0;           if vec.vec_get(v, 0) == 1 { ok = ok + 1; }           if vec.vec_get(v, 3) == 9 { ok = ok + 2; }           if vec.vec_sum(v) == 18 { ok = ok + 4; }           vec.vec_destroy(v); return ok; }";
+        assert_eq!(run_linux(main, &[("vec", m)]), 7);
+    }
+
     #[test]
     fn cross_module_call_links_and_runs() {
         let m = "struct Pair { a: i64, b: i64 } fn sum(p: ref Pair) -> i64 { return p.a + p.b; } fn triple(x: i64) -> i64 { return x * 3; }";

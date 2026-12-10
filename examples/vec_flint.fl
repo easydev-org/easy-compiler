@@ -1,0 +1,19 @@
+fn main() -> i64 {
+  import vec;
+  let v: Vec;
+  vec.vec_init(v, 2);
+  vec.vec_push(v, 5);
+  vec.vec_push(v, 3);
+  vec.vec_push(v, 9);
+  vec.vec_push(v, 1);
+  vec.vec_push(v, 7);
+  vec.vec_sort(v);
+  let ok = 0;
+  if vec.vec_get(v, 0) == 1 { ok = ok + 1; }
+  if vec.vec_get(v, 4) == 9 { ok = ok + 2; }
+  if vec.vec_len(v) == 5 { ok = ok + 4; }
+  if vec.vec_contains(v, 5) == 1 { ok = ok + 8; }
+  if vec.vec_sum(v) == 25 { ok = ok + 16; }
+  vec.vec_destroy(v);
+  return ok;   // 31
+}

@@ -839,6 +839,23 @@ jobs:
           grep -q "42" /tmp/ga.out && grep -q "21" /tmp/ga.out && grep -q "5" /tmp/ga.out && grep -q "13" /tmp/ga.out
           echo "OK: Geode runs golike/kotlinlike/dartlike/opal as domains on one Nodule"
 
+
+      - name: Basalt managed (GC) Vec vs Flint no-GC value Vec — two tiers, two impls
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --bin easyc basalt_managed_vec_and_gc -- --exact
+          cargo test --bin easyc flint_value_vec -- --exact
+          cargo build --bin easyc
+          ./target/debug/easyc --basalt examples/basalt_managed_vec.bas -o /tmp/bv.elf --target linux
+          chmod +x /tmp/bv.elf
+          set +e; /tmp/bv.elf; B=$?; set -e
+          ./target/debug/easyc examples/vec_flint.fl --import std/vec.fl -o /tmp/fv.elf --target linux
+          chmod +x /tmp/fv.elf
+          set +e; /tmp/fv.elf; F=$?; set -e
+          echo "basalt(managed)=$B flint(no-gc)=$F"
+          test "$B" = "15" && test "$F" = "31"
+          echo "OK: Basalt managed Vec (GC in-binary) and Flint value Vec (no-GC) both work"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
