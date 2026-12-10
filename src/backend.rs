@@ -88,15 +88,37 @@ pub fn compile_with_entry(program: &Program, target: easy_elf::Target) -> Result
         for (_, t) in &f.params { ps.push(parse_ty(t)?); }
         sigs.insert(f.name.clone(), (ps, Ty::I64));
     }
+    // Synthetic callee: syscall(n, a, b, c) -> i64. Its body is an appended stub.
+    let syscall_idx = program.funcs.len();
+    index.insert("syscall".to_string(), syscall_idx);
+    arity.insert("syscall".to_string(), 7);
+    sigs.insert("syscall".to_string(), (alloc::vec![Ty::I64, Ty::I64, Ty::I64, Ty::I64, Ty::I64, Ty::I64, Ty::I64], Ty::I64));
 
     let mut compiled = Vec::with_capacity(program.funcs.len());
     for f in &program.funcs { compiled.push(compile_one(&*isa, f, &index, &arity, &sigs, &tyctx)?); }
 
-    let mut starts = Vec::with_capacity(compiled.len());
+    let mut starts = Vec::with_capacity(compiled.len() + 1);
     let mut off = 0usize;
     for cf in &compiled { starts.push(off); off += cf.bytes.len(); }
-    let mut body = Vec::with_capacity(off);
+    let mut body = Vec::with_capacity(off + 32);
     for cf in &compiled { body.extend_from_slice(&cf.bytes); }
+    // Append the x86-64 syscall trampoline; record its offset as starts[syscall_idx].
+    // SysV in: rdi=nr, rsi=a, rdx=b, rcx=c, r8=d, r9=e
+    // syscall ABI: rax=nr, rdi=a, rsi=b, rdx=c, r10=d, r8=e
+    starts.push(body.len());
+    body.extend_from_slice(&[
+        0x4d, 0x89, 0xc2,             // mov r10, r8       (a4)
+        0x4d, 0x89, 0xcb,             // mov r11, r9       (save a5)
+        0x4c, 0x8b, 0x4c, 0x24, 0x08, // mov r9, [rsp+8]   (a6)
+        0x4d, 0x89, 0xd8,             // mov r8, r11       (a5)
+        0x49, 0x89, 0xfb,             // mov r11, rdi      (nr)
+        0x48, 0x89, 0xf7,             // mov rdi, rsi      (a1)
+        0x48, 0x89, 0xd6,             // mov rsi, rdx      (a2)
+        0x48, 0x89, 0xca,             // mov rdx, rcx      (a3)
+        0x4c, 0x89, 0xd8,             // mov rax, r11      (nr)
+        0x0f, 0x05,                   // syscall
+        0xc3,                         // ret
+    ]);
     for (fi, cf) in compiled.iter().enumerate() {
         let base = starts[fi];
         for &(field_off, target_idx) in &cf.fixups {

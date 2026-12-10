@@ -1,0 +1,10 @@
+fn main() -> i64 {
+  let len = 4096;
+  let p = syscall(9, 0, len, 3, 34, -1, 0);   // mmap RW anon
+  if p < 0 { return 1; }
+  // p is a pointer (i64). store 12345 at [p], read back — but we have no raw ptr deref.
+  // Use it as an address? Flint has ref/struct/array on stack only. For now, verify mmap works
+  // by munmap success (11 returns 0).
+  let r = syscall(11, p, len, 0, 0, 0, 0);    // munmap
+  return r;   // 0 on success
+}
