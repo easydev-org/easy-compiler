@@ -46,6 +46,7 @@ pub mod mono;
 pub mod boundary;
 pub mod borrow;
 pub mod version;
+pub mod managed;
 pub mod conformance;
 pub mod typecheck;
 pub mod backend;
