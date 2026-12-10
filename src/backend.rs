@@ -67,7 +67,16 @@ pub fn compile_with_entry(program: &Program, target: easy_elf::Target) -> Result
 /// is emitted as a real function in the SAME image (direct typed call, zero
 /// marshalling) — the family module system. Modules must be runtime-compatible
 /// (same family ABI); that is the caller's contract (see docs/modules.md).
+/// Global compile lock: the vendored cranelift timing uses a global RefCell that is
+/// not safe under concurrent compiles (parallel tests). Serialize compiler runs.
+static COMPILE_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+struct CompileGuard;
+impl CompileGuard { fn acquire() -> Self { use core::sync::atomic::Ordering;
+    while COMPILE_LOCK.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() { core::hint::spin_loop(); } CompileGuard } }
+impl Drop for CompileGuard { fn drop(&mut self) { COMPILE_LOCK.store(false, core::sync::atomic::Ordering::Release); } }
+
 pub fn compile_with_modules(program: &Program, modules: Option<&crate::module::ModuleSet>, target: easy_elf::Target) -> Result<(Vec<u8>, u64), String> {
+    let _guard = CompileGuard::acquire();
     let isa = make_isa()?;
     let tyctx = build_tyctx(program)?;
 

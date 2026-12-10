@@ -23,6 +23,22 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 
 use crate::ir::Instr;
 
+/// Serialize cranelift compiles: the vendored timing uses a global RefCell that is
+/// not thread-safe under concurrent compiles (tests run in parallel). A no_std spin
+/// lock makes compilation deterministic.
+static JIT_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+struct JitGuard;
+impl JitGuard {
+    fn acquire() -> JitGuard {
+        use core::sync::atomic::Ordering;
+        while JIT_LOCK.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            core::hint::spin_loop();
+        }
+        JitGuard
+    }
+}
+impl Drop for JitGuard { fn drop(&mut self) { JIT_LOCK.store(false, core::sync::atomic::Ordering::Release); } }
+
 fn make_isa() -> Result<Arc<dyn TargetIsa>, String> {
     let mut b = settings::builder();
     b.set("is_pic", "false").map_err(|e| alloc::format!("{}", e))?;
@@ -47,7 +63,8 @@ pub fn is_jittable_services(program: &[Instr]) -> bool {
         Instr::PushInt(_) | Instr::Add | Instr::Sub | Instr::Mul | Instr::Div | Instr::Mod
         | Instr::Eq | Instr::Ne | Instr::Lt | Instr::Gt | Instr::Le | Instr::Ge | Instr::Neg
         | Instr::Jmp(_) | Instr::Jz(_) | Instr::Halt
-        | Instr::Alloc(_, _) | Instr::Collect | Instr::HeapCount | Instr::Send(_) | Instr::Print))
+        | Instr::Alloc(_, _) | Instr::Collect | Instr::HeapCount | Instr::Send(_) | Instr::Print
+        | Instr::Stash(_) | Instr::Load(_) | Instr::Pop))
 }
 
 /// Compile a jittable program to native-code bytes. The result is a function with
@@ -55,6 +72,7 @@ pub fn is_jittable_services(program: &[Instr]) -> bool {
 /// Uses a real machine stack of `V`-slots for pushes so the JIT matches the
 /// interpreter's stack semantics for the numeric subset.
 pub fn compile(program: &[Instr]) -> Result<Vec<u8>, String> {
+    let _guard = JitGuard::acquire();
     if !is_jittable(program) { return Err("program not jittable (numeric subset only)".into()); }
     let isa = make_isa()?;
     let mut sig = Signature::new(isa.default_call_conv());
@@ -223,6 +241,7 @@ mod tests {
 ///   Send(to):     v=pop; send(ctx, to, v)
 ///   Print:        v=pop; emit_int(ctx, dom, v)
 pub fn compile_services(program: &[Instr]) -> Result<Vec<u8>, String> {
+    let _guard = JitGuard::acquire();
     if !is_jittable_services(program) { return Err("program not service-jittable".into()); }
     let isa = make_isa()?;
     let mut sig = Signature::new(isa.default_call_conv());
@@ -233,6 +252,14 @@ pub fn compile_services(program: &[Instr]) -> Result<Vec<u8>, String> {
     let mut fb = FunctionBuilder::new(&mut func, &mut ctx2);
 
     let n = program.len();
+    // locals array on the machine stack: max slot index + 1 words.
+    let mut nslots: usize = 1;
+    for ins in program { match ins { Instr::Stash(slot) | Instr::Load(slot) => { let s = *slot as usize + 1; if s > nslots { nslots = s; } }, _ => {} } }
+    let locals_slot = fb.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData {
+        kind: cranelift_codegen::ir::StackSlotKind::ExplicitSlot,
+        size: (nslots * 8) as u32,
+        align_shift: 3,
+    });
     let entry = fb.create_block();
     fb.append_block_params_for_function_params(entry);
     let mut blocks: Vec<ir::Block> = Vec::with_capacity(n);
@@ -320,6 +347,18 @@ pub fn compile_services(program: &[Instr]) -> Result<Vec<u8>, String> {
                 fb.ins().call_indirect(call_sig, f, &[ctx, dom, v]);
                 fb.ins().jump(blocks[i + 1], &st);
             }
+            Instr::Pop => { let _ = st.pop(); fb.ins().jump(blocks[i + 1], &st); }
+            Instr::Stash(slot) => {
+                let v = *st.last().ok_or("underflow")?;
+                let base = fb.ins().stack_addr(types::I64, locals_slot, 0);
+                fb.ins().store(ir::MemFlags::trusted(), v, base, (*slot as i32) * 8);
+                fb.ins().jump(blocks[i + 1], &st);
+            }
+            Instr::Load(slot) => {
+                let base = fb.ins().stack_addr(types::I64, locals_slot, 0);
+                let v = fb.ins().load(types::I64, ir::MemFlags::trusted(), base, (*slot as i32) * 8);
+                st.push(v); fb.ins().jump(blocks[i + 1], &st);
+            }
             Instr::Jmp(t) => { fb.ins().jump(blocks[*t as usize], &st); }
             Instr::Jz(t) => {
                 let c = st.pop().ok_or("underflow")?;
@@ -354,7 +393,9 @@ fn stack_heights_services(program: &[Instr]) -> Result<Vec<i32>, String> {
                 Instr::Neg => (h[i], alloc::vec![i + 1]),
                 Instr::Add | Instr::Sub | Instr::Mul | Instr::Div | Instr::Mod
                 | Instr::Eq | Instr::Ne | Instr::Lt | Instr::Gt | Instr::Le | Instr::Ge => (h[i] - 1, alloc::vec![i + 1]),
-                Instr::Send(_) | Instr::Print => (h[i] - 1, alloc::vec![i + 1]),
+                Instr::Send(_) | Instr::Print | Instr::Pop => (h[i] - 1, alloc::vec![i + 1]),
+                Instr::Stash(_) => (h[i], alloc::vec![i + 1]),
+                Instr::Load(_) => (h[i] + 1, alloc::vec![i + 1]),
                 Instr::Collect => (h[i], alloc::vec![i + 1]),
                 Instr::Jmp(t) => (h[i], alloc::vec![*t as usize]),
                 Instr::Jz(t) => (h[i] - 1, alloc::vec![i + 1, *t as usize]),

@@ -248,3 +248,17 @@ So the full picture:
 - **Geode (dev, JIT)**: interpret + JIT, in-process, drives Nodule services.
 - **AOT/release**: `jit::compile_services` → native code that calls Nodule services.
 - **Nodule**: unchanged — just the services (heap/GC/mailbox/emit), ~services only.
+
+## AOT runs REAL frontend programs (locals supported in the JIT)
+
+The JIT/AOT path now compiles actual frontend output, not just hand-written numeric
+IR: `jit::compile_services` supports `Stash`/`Load`/`Pop` via a machine-stack locals
+array (per-slot addressing), alongside `Alloc/Collect/HeapCount/Send/Print` service
+calls and inline numerics. So a real `golike` program like
+`let x = 5; print(x * 2)` lowers to IR → native code → runs against Nodule and
+captures "10" (`main.rs::aot_runs_real_frontend_program`).
+
+Also: cranelift's (vendored, no_std) timing profiler uses a global `RefCell` that is
+**not safe under concurrent compiles**, so parallel test threads could race. We now
+serialize compiler/JIT runs behind a global spin lock (`backend::CompileGuard`,
+`jit::JitGuard`) — deterministic, and harmless for a single-threaded AOT build.

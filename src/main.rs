@@ -852,6 +852,33 @@ mod integration_tests {
     }
 
     #[test]
+    fn aot_runs_real_frontend_program() {
+        // Take a REAL frontend program (golike `let x = 5  print(x*2)`), compile to
+        // IR, JIT it to native code, and run native against a Nodule domain. Expect
+        // Nodule to capture "10" — i.e. an actual language program ran as AOT.
+        use easy_compiler::ir::compile_golike;
+        use easy_compiler::nodule::{Nodule, Services};
+        use easy_compiler::managed::GcPolicy;
+        use easy_compiler::jit;
+        let (_n, ir) = compile_golike("let x = 5\nprint(x * 2)").unwrap();
+        assert!(jit::is_jittable_services(&ir), "frontend IR should be service-jittable");
+        let bytes = jit::compile_services(&ir).unwrap();
+        let mut nod = Nodule::new();
+        let d = nod.spawn("g", GcPolicy::MarkSweep);
+        let svc = Services::new(&mut nod as *mut Nodule);
+        unsafe {
+            let len = bytes.len();
+            let ret: isize;
+            core::arch::asm!("syscall", in("rax") 9usize, in("rdi") 0usize, in("rsi") len, in("rdx") 7usize, in("r10") 0x22usize, in("r8") (-1i64), in("r9") 0usize, lateout("rax") ret);
+            let p = ret as usize; assert!(p != 0);
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), p as *mut u8, len);
+            let f: extern "C" fn(usize, usize, usize) -> i64 = core::mem::transmute(p);
+            f(svc.ctx, &svc as *const Services as usize, d);
+        }
+        assert_eq!(nod.output(d), vec!["10".to_string()], "AOT ran a real golike program via Nodule");
+    }
+
+    #[test]
     fn aot_calls_nodule_services() {
         use easy_compiler::ir::Instr;
         use easy_compiler::nodule::{Nodule, Services};
