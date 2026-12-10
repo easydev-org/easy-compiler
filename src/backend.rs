@@ -28,7 +28,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 
 pub fn make_isa() -> Result<Arc<dyn TargetIsa>, String> {
     let mut b = settings::builder();
-    b.set("is_pic", "true").map_err(|e| alloc::format!("{}", e))?;
+    b.set("is_pic", "false").map_err(|e| alloc::format!("{}", e))?;
     // opt level: default (none) for now
     let flags = settings::Flags::new(b);
     use core::str::FromStr;
@@ -38,7 +38,7 @@ pub fn make_isa() -> Result<Arc<dyn TargetIsa>, String> {
     isa_builder.finish(flags).map_err(|e| alloc::format!("{}", e))
 }
 
-struct CompiledFn { bytes: Vec<u8>, fixups: Vec<(usize, usize)> }
+struct CompiledFn { bytes: Vec<u8>, fixups: Vec<(usize, usize, u8)> }
 
 /// Build a TyCtx from the program's struct declarations.
 fn build_tyctx(program: &Program) -> Result<TyCtx, String> {
@@ -123,10 +123,16 @@ pub fn compile_with_modules(program: &Program, modules: Option<&crate::module::M
     }
     // Synthetic callee: syscall. Appended stub; give it an index after everything.
     let syscall_idx = idx;
+    let idx = idx + 1;
     name_to_idx.insert("syscall".to_string(), syscall_idx);
     ext_index.insert("syscall".to_string(), syscall_idx as u32);
     arity.insert("syscall".to_string(), 7);
     sigs.insert("syscall".to_string(), (alloc::vec![Ty::I64, Ty::I64, Ty::I64, Ty::I64, Ty::I64, Ty::I64, Ty::I64], Ty::I64));
+    let ctx_idx = idx;
+    name_to_idx.insert("ctx_switch".to_string(), ctx_idx);
+    ext_index.insert("ctx_switch".to_string(), ctx_idx as u32);
+    arity.insert("ctx_switch".to_string(), 2);
+    sigs.insert("ctx_switch".to_string(), (alloc::vec![Ty::I64, Ty::I64], Ty::I64));
     let index = name_to_idx;
 
     // (re)build tyctx with module structs so layouts match.
@@ -160,12 +166,28 @@ pub fn compile_with_modules(program: &Program, modules: Option<&crate::module::M
         0x0f, 0x05,                   // syscall
         0xc3,                         // ret
     ]);
+    // ctx_switch(&save_slot, next_sp): save callee-saved + rsp, switch stack, restore.
+    starts.push(body.len());
+    body.extend_from_slice(&[
+        0x55, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, // push rbp,rbx,r12,r13,r14,r15
+        0x48, 0x89, 0x27,             // mov [rdi], rsp
+        0x48, 0x89, 0xf4,             // mov rsp, rsi
+        0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5b, 0x5d, // pop r15,r14,r13,r12,rbx,rbp
+        0xc3,                         // ret
+    ]);
     for (fi, cf) in compiled.iter().enumerate() {
         let base = starts[fi];
-        for &(field_off, target_idx) in &cf.fixups {
+        for &(field_off, target_idx, kind) in &cf.fixups {
             let field_pos = base + field_off;
-            let rel = starts[target_idx] as i64 - (field_pos as i64 + 4);
-            body[field_pos..field_pos + 4].copy_from_slice(&(rel as i32).to_le_bytes());
+            if kind == 1 {
+                // Abs8: final runtime VA (ET_EXEC mapped at target.base(); body sits at
+                // base + ELF header size 120 in the file mapping).
+                let va = target.base() + 120 + starts[target_idx] as u64;
+                body[field_pos..field_pos + 8].copy_from_slice(&va.to_le_bytes());
+            } else {
+                let rel = starts[target_idx] as i64 - (field_pos as i64 + 4);
+                body[field_pos..field_pos + 4].copy_from_slice(&(rel as i32).to_le_bytes());
+            }
         }
     }
 
@@ -277,9 +299,14 @@ fn compile_one(
         use cranelift_codegen::binemit::Reloc;
         use cranelift_codegen::FinalizedRelocTarget;
         if let FinalizedRelocTarget::ExternalName(ir::ExternalName::User(target_ref)) = &r.target {
-            if matches!(r.kind, Reloc::X86CallPCRel4) {
+            let kind = match r.kind {
+                Reloc::X86CallPCRel4 => Some(0u8), // pc-relative 4-byte (call / lea)
+                Reloc::Abs8 => Some(1u8),          // absolute 8-byte (movabs $sym)
+                _ => None,
+            };
+            if let Some(k) = kind {
                 if let Some(&idx) = user_idx.get(&target_ref.as_u32()) {
-                    fixups.push((r.offset as usize, idx));
+                    fixups.push((r.offset as usize, idx, k));
                 }
             }
         }
@@ -843,6 +870,26 @@ impl<'a> BuildState<'a> {
 
     /// Emit a call to a local or imported-module function by its resolved key.
     fn call_named(&mut self, fb: &mut FunctionBuilder, name: &str, args: &[Expr]) -> Result<(Value, Ty), String> {
+        // `faddr_of(f)` — address of function `f` (for indirect calls / fibers).
+        if name == "faddr_of" {
+            let fname = match args.get(0) {
+                Some(crate::frontend::Expr::Var(n)) => n.clone(),
+                _ => return Err("faddr_of expects a function name".to_string()),
+            };
+            let fr = *self.funcrefs.get(&fname).ok_or_else(|| alloc::format!("faddr_of: unknown fn {}", fname))?;
+            let addr = fb.ins().func_addr(types::I64, fr);
+            return Ok((addr, Ty::I64));
+        }
+        // `call_fn(addr)` — indirect call of a 0-arg fn returning i64.
+        if name == "call_fn" {
+            let addr = self.expr(fb, args.get(0).ok_or("call_fn needs an address")?)?;
+            let mut csig = ir::Signature::new(fb.func.signature.call_conv);
+            csig.returns.push(ir::AbiParam::new(types::I64));
+            let sig_ref = fb.import_signature(csig);
+            let call = fb.ins().call_indirect(sig_ref, addr, &[]);
+            let r = fb.inst_results(call).get(0).copied().unwrap_or(addr);
+            return Ok((r, Ty::I64));
+        }
         // Atomic intrinsics: neutral machine primitives (sequentially consistent).
         // `p` is a `ref i64` (an address). These are family-wide reusable primitives;
         // per-language std wraps them (AtomicU64, Spinlock, ...).

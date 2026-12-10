@@ -1,0 +1,25 @@
+// Correct fiber protocol: a fiber NEVER returns; it ends by ctx_switch back to main.
+fn worker() -> i64 {
+  let s: ref [i64; 4] = 268435456;
+  s[0] = s[0] + 1;              // step 1
+  ctx_switch(&s[1], s[3]);      // -> main
+  s[0] = s[0] + 1;              // step 3
+  s[1] = -1;                    // mark done
+  ctx_switch(&s[1], s[3]);      // -> main (final)
+  return 0;
+}
+fn main() -> i64 {
+  let stk = syscall(9, 536870912, 65536, 3, 50, -1, 0);
+  if stk != 536870912 { return 3; }
+  syscall(9, 268435456, 4096, 3, 50, -1, 0);
+  let s: ref [i64; 4] = 268435456;
+  s[0] = 0;
+  let fr = ((536870912 + 65536) - 128) / 16 * 16;
+  let pr: ref [i64; 1] = fr + 48;
+  pr[0] = faddr_of(worker);
+  s[2] = fr;
+  ctx_switch(&s[3], s[2]);       // enter worker -> step1, back
+  s[0] = s[0] + 1;               // step 2
+  ctx_switch(&s[3], s[1]);       // resume worker -> step3, mark done, back
+  return s[0];                   // expect 3
+}

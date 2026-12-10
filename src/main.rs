@@ -520,6 +520,19 @@ mod integration_tests {
     }
 
     #[test]
+    fn fiber_context_switch_runs() {
+        // Compile + run the fiber example: two stacks, cooperative ctx_switch.
+        let src = std::fs::read_to_string("examples/fiber.fl").unwrap();
+        let elf = easy_compiler::compile_source_for(&src, easy_elf::Target::Linux).expect("compile");
+        let path = format!("/tmp/easyc_fiber_{}.elf", elf.len());
+        std::fs::write(&path, &elf).unwrap();
+        std::process::Command::new("chmod").arg("+x").arg(&path).status().unwrap();
+        let st = std::process::Command::new(&path).status().unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(st.code(), Some(3), "fiber ping-pong should yield steps=3");
+    }
+
+    #[test]
     fn json_boundary_stub_roundtrip() {
         use easy_compiler::{schema, marshal::Value};
         use easy_compiler::stub::{Interface, TextTransport};

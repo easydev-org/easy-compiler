@@ -1,0 +1,35 @@
+fn f0() -> i64 {
+  let s: ref [i64; 8] = 268435456;
+  s[5] = s[5] + 1; ctx_switch(&s[0], s[3]);
+  s[5] = s[5] + 1; ctx_switch(&s[0], s[3]);
+  s[5] = s[5] + 1; s[2] = 1; ctx_switch(&s[0], s[3]);
+  return 0;
+}
+fn f1() -> i64 {
+  let s: ref [i64; 8] = 268435456;
+  s[6] = s[6] + 1; ctx_switch(&s[1], s[3]);
+  s[6] = s[6] + 1; ctx_switch(&s[1], s[3]);
+  s[6] = s[6] + 1; s[2] = s[2] + 2; ctx_switch(&s[1], s[3]);
+  return 0;
+}
+fn main() -> i64 {
+  let base = 536870912;
+  let stk = syscall(9, base, 131072, 3, 50, -1, 0);
+  if stk != base { return 9; }
+  syscall(9, 268435456, 4096, 3, 50, -1, 0);
+  let s: ref [i64; 8] = 268435456;
+  let i = 0; while i < 8 { s[i] = 0; i = i + 1; }
+  let fr0 = ((base + 65536) - 128) / 16 * 16;
+  let pr0: ref [i64; 1] = fr0 + 48; pr0[0] = faddr_of(f0);
+  let fr1 = ((base + 131072) - 128) / 16 * 16;
+  let pr1: ref [i64; 1] = fr1 + 48; pr1[0] = faddr_of(f1);
+  s[0] = fr0; s[1] = fr1;
+  let done = 0;
+  while done == 0 {
+    if s[2] % 2 == 0 { ctx_switch(&s[3], s[0]); }   // fiber0 until done-bit0 set
+    let d1 = s[2] / 2;
+    if d1 % 2 == 0 { ctx_switch(&s[3], s[1]); }     // fiber1 until done-bit1 set
+    if s[2] == 3 { done = 1; }
+  }
+  return s[5] + s[6];
+}

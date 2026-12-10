@@ -41,6 +41,7 @@ fn rt_arena_free(a: ref RtArena) -> i64 {
   if a.base < 0 { return 0; }
   return syscall(11, a.base, a.len, 0, 0, 0, 0);
 }
+
 "#;
 
 #[derive(Clone, Debug, PartialEq)]

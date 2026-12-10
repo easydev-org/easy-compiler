@@ -474,6 +474,21 @@ jobs:
           grep -q "go count = 3" /tmp/wf.txt
           echo "OK: Opal strings/lists/dicts + reference aliasing + builtins"
 
+
+      - name: Fibers — function addresses + context switch (two stacks)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --bin easyc
+          ./target/debug/easyc examples/fiber.fl -o /tmp/fiber.elf --target linux
+          chmod +x /tmp/fiber.elf
+          set +e; /tmp/fiber.elf; f=$?; set -e
+          echo "fiber ping-pong exit=$f (expect 3)"; test "$f" = "3"
+          ./target/debug/easyc examples/fibers_rr.fl -o /tmp/rr.elf --target linux
+          chmod +x /tmp/rr.elf
+          set +e; /tmp/rr.elf; r=$?; set -e
+          echo "round-robin fibers exit=$r (expect 6)"; test "$r" = "6"
+          echo "OK: func_addr Abs8 reloc fixed; ctx_switch runs two fibers over mmap stacks"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
