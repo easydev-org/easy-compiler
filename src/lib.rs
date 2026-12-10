@@ -60,6 +60,7 @@ pub mod jade;
 pub mod graphite;
 pub mod quartz;
 pub mod diamond;
+pub mod amber;
 pub mod backend;
 
 use alloc::string::String;

@@ -577,6 +577,15 @@ fn main() {
             Err(e) => { eprintln!("diamond error: {}", e); std::process::exit(1); }
         }
     }
+    // --amber <file.amb>: run Amber (event loop + microtasks + generational GC).
+    if argv[0] == "--amber" {
+        let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --amber <file.amb>"); std::process::exit(2); } };
+        let src = std::fs::read_to_string(file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
+        match easy_compiler::amber::run(&src) {
+            Ok(lines) => { for l in lines { println!("{}", l); } std::process::exit(0); }
+            Err(e) => { eprintln!("amber error: {}", e); std::process::exit(1); }
+        }
+    }
     // --opal-bc <file.op>: print the Opal bytecode (disassembly).
     if argv[0] == "--opal-bc" {
         let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --opal-bc <file.op>"); std::process::exit(2); } };
@@ -2144,6 +2153,23 @@ mod integration_tests {
         let pb = easy_compiler::module::ModuleIr::parse(&b).unwrap();
         assert_eq!(pa.structs, pb.structs);
         assert_eq!(pa.funcs, pb.funcs);
+    }
+
+    #[test]
+    fn amber_eventloop_generational_gc() {
+        // Amber has a REAL event loop with a microtask queue (observable ordering) and a
+        // generational GC (young survivors are promoted to the old generation).
+        use easy_compiler::amber;
+        // microtasks run AFTER synchronous code: 1, 3 (sync) then 2 (microtask)
+        assert_eq!(amber::run("func main() { print(1); scheduleMicrotask { print(2) }; print(3); }").unwrap(),
+            vec!["1".to_string(), "3".to_string(), "2".to_string(), "young=0 old=0".to_string()], "microtask ordering");
+        // generational GC: two live young objects are promoted to old gen
+        assert_eq!(amber::run("func main() { var a = new Obj(); var b = new Obj(); print(0); }").unwrap(),
+            vec!["0".to_string(), "young=0 old=2".to_string()], "young survivors promoted to old");
+        // static typing rejects Int := Bool
+        assert!(amber::run("func main() { var x: Int = true; }").is_err(), "type mismatch rejected");
+        // `await` outside an async function is rejected
+        assert!(amber::run("func main() { await foo(); }").is_err(), "await outside async rejected");
     }
 
     #[test]
