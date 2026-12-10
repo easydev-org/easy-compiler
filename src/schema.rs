@@ -24,6 +24,7 @@ use alloc::vec::Vec;
 enum Tok {
     Struct, Enum, Ident(String), Colon, Comma, LBrace, RBrace, LBracket, RBracket, Question,
     I64, U64, Int(String), Bool, Str, Interface, Library, Arrow, Semi, LParen, RParen,
+    Result, Async, Lt, Gt,
 }
 
 fn lex(src: &str) -> Result<Vec<Tok>, String> {
@@ -41,6 +42,8 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
             b'[' => { out.push(Tok::LBracket); i += 1; }
             b']' => { out.push(Tok::RBracket); i += 1; }
             b'?' => { out.push(Tok::Question); i += 1; }
+            b'<' => { out.push(Tok::Lt); i += 1; }
+            b'>' => { out.push(Tok::Gt); i += 1; }
             b';' => { out.push(Tok::Semi); i += 1; }
             b'(' => { out.push(Tok::LParen); i += 1; }
             b')' => { out.push(Tok::RParen); i += 1; }
@@ -57,6 +60,8 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                     "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "usize" | "isize" | "size" | "uint" | "int" | "byte"
                         => out.push(Tok::Int(w.to_string())),
                     "bool" => out.push(Tok::Bool),
+                    "async" => out.push(Tok::Async),
+                    "Result" => out.push(Tok::Result),
                     "str" => out.push(Tok::Str),
                     _ => out.push(Tok::Ident(w.to_string())),
                 }
@@ -96,13 +101,39 @@ fn parse_type(p: &mut P) -> Result<Type, String> {
         Some(Tok::U64) => { p.i += 1; Type::U64 }
         Some(Tok::Bool) => { p.i += 1; Type::Bool }
         Some(Tok::Str) => { p.i += 1; Type::Str }
+        Some(Tok::Result) => {
+            p.i += 1;
+            p.eat(&Tok::Lt)?;
+            let ok = parse_type(p)?;
+            p.eat(&Tok::Comma)?;
+            let err = parse_type(p)?;
+            p.eat(&Tok::Gt)?;
+            Type::Result(Box::new(ok), Box::new(err))
+        }
         Some(Tok::LBracket) => {
             p.i += 1;
             let inner = parse_type(p)?;
             p.eat(&Tok::RBracket)?;
             Type::List(Box::new(inner))
         }
-        Some(Tok::Ident(n)) => { p.i += 1; Type::Named(n) }
+        Some(Tok::Ident(n)) => {
+            p.i += 1;
+            // generic type application `Page<User>` / `Map<str, User>`: parse and
+            // discard the arguments for the boundary IR (nominal head type).
+            if let Some(Tok::Lt) = p.peek() {
+                p.i += 1;
+                let mut depth = 1;
+                while depth > 0 {
+                    match p.peek().cloned() {
+                        Some(Tok::Lt) => { depth += 1; p.i += 1; }
+                        Some(Tok::Gt) => { depth -= 1; p.i += 1; }
+                        Some(_) => { p.i += 1; }
+                        None => break,
+                    }
+                }
+            }
+            Type::Named(n)
+        }
         other => return Err(alloc::format!("schema: expected type, got {:?}", other)),
     };
     // trailing '?' = optional
@@ -123,6 +154,18 @@ pub fn parse_into(src: &str, env: &mut TypeEnv) -> Result<(), String> {
             Some(Tok::Struct) => {
                 p.i += 1;
                 let name = p.ident()?;
+                // optional generic parameters: `struct Page<T, U>` (carried as
+                // placeholders; instantiation is per-language).
+                let mut _params: Vec<String> = Vec::new();
+                if let Some(Tok::Lt) = p.peek() {
+                    p.i += 1;
+                    while p.peek() != Some(&Tok::Gt) {
+                        _params.push(p.ident()?);
+                        if let Some(Tok::Comma) = p.peek() { p.i += 1; }
+                    }
+                    p.eat(&Tok::Gt)?;
+                }
+                if !_params.is_empty() { env.declare_generics(&_params); }
                 p.eat(&Tok::LBrace)?;
                 let mut fields = Vec::new();
                 while p.peek() != Some(&Tok::RBrace) {
@@ -155,7 +198,9 @@ pub fn parse_into(src: &str, env: &mut TypeEnv) -> Result<(), String> {
                 p.eat(&Tok::LBrace)?;
                 let mut methods = Vec::new();
                 while p.peek() != Some(&Tok::RBrace) {
+                    let is_async = if let Some(Tok::Async) = p.peek() { p.i += 1; true } else { false };
                     let mname = p.ident()?;
+                    let _ = is_async;
                     p.eat(&Tok::LParen)?;
                     let mut params = Vec::new();
                     while p.peek() != Some(&Tok::RParen) {

@@ -38,6 +38,7 @@ pub mod mock;
 pub mod frontend;
 pub mod borrow;
 pub mod version;
+pub mod conformance;
 pub mod typecheck;
 pub mod backend;
 

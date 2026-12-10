@@ -1,0 +1,14 @@
+// A schema written to the FAMILY invariants (docs/family-charter.md §7):
+//  - errors are Result<T,E>, never throw
+//  - the boundary is fully statically typed (no any/dynamic)
+//  - methods may be async; generic-parameterized types are expressible
+struct User { id: u64, name: str, active: bool }
+struct Page<T> { items: [T], next: str? }          // parameterized type
+
+interface Repo {
+  get(id: u64) -> Result<User, str>;
+  async list(page: u64) -> Result<Page<User>, str>;
+  async save(u: User) -> Result<u64, str>;
+}
+
+interface Cache { lookup(key: str) -> Result<User?, str>; }

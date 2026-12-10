@@ -33,6 +33,7 @@ fn type_name(t: &Type) -> String {
         Type::Named(n) => format!("named {}", n),
         Type::Optional(inner) => format!("optional {}", type_name(inner)),
         Type::List(inner) => format!("list {}", type_name(inner)),
+        Type::Result(ok, err) => format!("result {} {}", type_name(ok), type_name(err)),
     }
 }
 

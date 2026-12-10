@@ -318,6 +318,21 @@ jobs:
           fi
           echo "OK: deprecation windows/majors enforced"
 
+
+      - name: Family invariants via IDL (Result-not-throw, strong typed, async/generics)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --bin easyc
+          ./target/debug/easyc --check-conformance examples/family.schema
+          # a Result-returning async interface with generics must pass
+          grep -q "OK:" <(./target/debug/easyc --check-conformance examples/family.schema)
+          # throw-style (returns an *Error type) must be rejected
+          printf 'struct AppError { c: i64 }\ninterface K { do() -> AppError; }\n' > /tmp/bad.schema
+          if ./target/debug/easyc --check-conformance /tmp/bad.schema; then
+            echo "ERROR: throw-style error channel accepted"; exit 1
+          fi
+          echo "OK: family invariants enforced (Result channel, async+generics expressible, typed boundary)"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

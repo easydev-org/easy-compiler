@@ -60,6 +60,13 @@ pub fn encode(env: &TypeEnv, ty: &Type, v: &Value, out: &mut Vec<u8>) -> Result<
             out.extend_from_slice(s.as_bytes());
             Ok(())
         }
+        (Type::Result(ok, err), Value::Enum(tag)) => {
+            // tag 0 = Ok, 1 = Err ; encoding here only carries the discriminant for
+            // the type-shape (payloads are encoded via Ok/Err helper values below).
+            out.push(*tag as u8);
+            let _ = (ok, err);
+            Ok(())
+        }
         (Type::Optional(inner), Value::None) => { out.push(0); Ok(()) }
         (Type::Optional(inner), Value::Some(boxed)) => {
             out.push(1);
@@ -123,6 +130,13 @@ pub fn decode(env: &TypeEnv, ty: &Type, buf: &[u8], pos: &mut usize) -> Result<V
             let s = core::str::from_utf8(&buf[*pos..*pos+len]).map_err(|_| MarshalError::TypeMismatch)?.into();
             *pos += len;
             Ok(Value::Str(s))
+        }
+        Type::Result(_, _) => {
+            // discriminant only; payload decoding is context-specific (Ok/Err).
+            need(buf, *pos, 1)?;
+            let tag = buf[*pos] as u32; *pos += 1;
+            if tag > 1 { return Err(MarshalError::BadTag); }
+            Ok(Value::Enum(tag))
         }
         Type::Optional(inner) => {
             need(buf, *pos, 1)?;

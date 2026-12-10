@@ -145,3 +145,37 @@ Generation policy (per §4):
 5. Define its edition, deprecation metadata, and migration tooling (§4).
 6. Prove cross-language interop with a test that links/runs against a module of
    another family language.
+
+--------------------------------------------------------------------------------
+## 7. The three family-wide invariants (enforced by the IDL)
+
+Regardless of how much languages differ, the **schema/IDL** unifies three things
+across every family language. `easyc --check-conformance <schema>` enforces them
+(`src/conformance.rs`).
+
+### 7.1 Generics + async are *expressible* (capability, not paradigm)
+The IDL can declare parameterized types (`struct Page<T> { items: [T] }`) and
+`async` methods (`async list(page: u64) -> Result<Page<User>, str>`). Each target
+language implements them its own way — monomorphization vs erasure for generics;
+`async/await` vs actor vs callback for async. **The IDL unifies what can be
+*said*, not how it is *implemented*.** (Hard-wiring one async/generics model would
+violate §1's one-paradigm rule.)
+
+### 7.2 Errors are `Result<T, E>`, never `throw`
+One cross-runtime error channel: `Result<Ok, Err>` (wire: `tag 0/1` + payload).
+Exceptions require unwinding semantics that a GC runtime and a manual runtime
+cannot align, so they are forbidden. A method that can fail returns `Result`;
+returning a type named `*Error`/`*Exception` as the result is rejected as a
+throw-style channel. **No exceptions, no `throw`, anywhere in the family.**
+
+### 7.3 Strong types at the boundary (gradual typing stays *inside* a language)
+The IDL/ABI layer is **fully, statically typed**. No `any`/`Any`/`dynamic`/
+`Object` may cross the boundary (rejected). A language *may* be gradually typed
+internally, but its boundary values are static schema types and a dynamic runtime
+must validate them at the boundary (runtime tag check) — never pass an untyped
+`any` across. This keeps "gradually typed language" from becoming "any escapes
+the boundary".
+
+These three hold **in addition to** §1 (one paradigm per language): each language
+still picks one memory/error/concurrency/abstraction model; §7 only fixes the
+*interop contract* they all share.

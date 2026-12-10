@@ -64,6 +64,15 @@ fn layout_rec(env: &TypeEnv, ty: &Type, stack: &mut Vec<String>) -> Result<Layou
         Type::Bool => Ok(Layout::new(1, 1)),
         Type::Str => Ok(Layout::new(16, 8)),    // ptr + len
         Type::List(_) => Ok(Layout::new(16, 8)), // ptr + len (elements laid out as T)
+        Type::Result(ok, err) => {
+            // tag byte + pad + max(payload) sized/align-merged union of ok and err.
+            let lo = layout_rec(env, ok, stack)?;
+            let le = layout_rec(env, err, stack)?;
+            let align = lo.align.max(le.align);
+            let pay = lo.size.max(le.size);
+            let payload_off = align_up(1, align);
+            Ok(Layout::new(align_up(payload_off + pay, align), align.max(1)))
+        }
         Type::Optional(inner) => {
             let l = layout_rec(env, inner, stack)?;
             // tag byte + padding to inner align, then payload

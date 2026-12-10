@@ -30,6 +30,9 @@ pub enum Type {
     Optional(alloc::boxed::Box<Type>),
     /// `[T]` — a sequence; bridges repeated/array columns and lists.
     List(alloc::boxed::Box<Type>),
+    /// `Result<T, E>` — the family's ONE error channel (no exceptions/throw).
+    /// On the wire: { tag: 0=Ok(payload T) | 1=Err(payload E) }.
+    Result(alloc::boxed::Box<Type>, alloc::boxed::Box<Type>),
 }
 
 pub fn type_name(t: &Type) -> alloc::string::String {
@@ -40,6 +43,7 @@ pub fn type_name(t: &Type) -> alloc::string::String {
         Type::Named(n) => n.clone(),
         Type::Optional(i) => alloc::format!("{}?", type_name(i)),
         Type::List(i) => alloc::format!("[{}]", type_name(i)),
+        Type::Result(ok, err) => alloc::format!("Result<{}, {}>", type_name(ok), type_name(err)),
     }
 }
 
@@ -89,6 +93,10 @@ pub struct Method {
 #[derive(Clone, Debug, Default)]
 pub struct TypeEnv {
     defs: BTreeMap<String, TypeDef>,
+    /// Generic type-parameter names declared by `struct X<T, ...>`. They are valid
+    /// placeholders in field types at the IDL level; each language instantiates
+    /// them. They are never concrete boundary types on their own.
+    generics: alloc::collections::BTreeSet<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -102,7 +110,7 @@ pub enum TypeError {
 
 impl TypeEnv {
     pub fn new() -> Self {
-        TypeEnv { defs: BTreeMap::new() }
+        TypeEnv { defs: BTreeMap::new(), generics: alloc::collections::BTreeSet::new() }
     }
 
     /// Register a definition, rejecting duplicates.
@@ -129,6 +137,11 @@ impl TypeEnv {
         }
         self.defs.insert(name.to_string(), def);
         Ok(())
+    }
+
+    /// Register generic type-parameter names valid as placeholders.
+    pub fn declare_generics(&mut self, ps: &[alloc::string::String]) {
+        for p in ps { self.generics.insert(p.clone()); }
     }
 
     pub fn get(&self, name: &str) -> Option<&TypeDef> {
@@ -173,13 +186,14 @@ impl TypeEnv {
         match t {
             Type::Int { .. } | Type::Bool | Type::Str => Ok(()),
             Type::Named(n) => {
-                if self.defs.contains_key(n) {
+                if self.defs.contains_key(n) || self.generics.contains(n) {
                     Ok(())
                 } else {
                     Err(TypeError::Unknown(n.clone()))
                 }
             }
             Type::Optional(inner) | Type::List(inner) => self.check_type(inner),
+            Type::Result(ok, err) => { self.check_type(ok)?; self.check_type(err) }
         }
     }
 }

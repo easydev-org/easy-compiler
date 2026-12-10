@@ -135,6 +135,21 @@ fn main() {
         return;
     }
 
+    // --check-conformance <schema>: enforce the family invariants (Result-not-throw,
+    // strong typed boundary, async/generics expressible). docs/family-charter.md §7.
+    if argv[0] == "--check-conformance" {
+        let sp = match argv.get(1) { Some(a) => a, None => { eprintln!("usage: easyc --check-conformance <schema>"); std::process::exit(2); } };
+        let src = std::fs::read_to_string(sp).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
+        let env = match easy_compiler::schema::parse(&src) {
+            Ok(env) => env, Err(e) => { eprintln!("schema: {}", e); std::process::exit(1); }
+        };
+        match easy_compiler::conformance::check_env(&env) {
+            Ok(()) => println!("OK: {} type(s) conform (Result-not-throw, strong typed boundary, async/generics expressible)", env.names().count()),
+            Err(vs) => { for v in &vs { eprintln!("conformance error: {:?}", v); } std::process::exit(1); }
+        }
+        return;
+    }
+
     // --check-version <deprecations-file> <at-version> [present-item,...]:
     // enforce the family version/deprecation policy (docs/family-charter.md §4).
     if argv[0] == "--check-version" {
