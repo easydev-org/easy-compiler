@@ -47,6 +47,7 @@ pub mod boundary;
 pub mod borrow;
 pub mod version;
 pub mod managed;
+pub mod easyvm;
 pub mod conformance;
 pub mod typecheck;
 pub mod backend;

@@ -599,6 +599,18 @@ jobs:
           cargo test --lib managed:: -- --nocapture | grep -E "test result"
           echo "OK: object ABI + Trace + Gc; mark-sweep & refcount+cycle over one Heap"
 
+
+      - name: easyvm — one multi-domain runtime, three language frontends
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --bin easyc
+          cargo test --lib easyvm:: | grep -E "test result"
+          ./target/debug/easyc --easyvm-demo | tee /tmp/vm.txt
+          grep -q "golike: 42" /tmp/vm.txt
+          grep -q "kotlinlike: 121" /tmp/vm.txt
+          grep -q "dartlike: 42" /tmp/vm.txt
+          echo "OK: Go/Kotlin/Dart-like frontends on ONE runtime; cross-domain messaging + per-domain GC"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

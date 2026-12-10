@@ -96,3 +96,38 @@ The only non-negotiable: **build it domain-first.** Then "heavy runtime" is one
 implementation with several configurations — matching the family rule that the
 *higher* the memory/object model, the *higher* the reuse bar and the more the
 architecture must be designed for it up front.
+
+## v0 is real: `src/easyvm.rs` — one multi-domain VM, three language frontends
+
+Concrete, tested implementation of the model above (the shared *embedded* tier;
+the heavy JIT tier reuses the same Domain/IR and is future work):
+
+- **Domain** = { own `managed::Heap`, own `GcPolicy`, own mailbox, own program,
+  own stack, own output }. The VM runs domains **round-robin**, interleaving them.
+- **Shared core IR** (`Instr`): a small typed stack machine (arith/compare/jumps,
+  `Alloc`/`Collect`/`HeapCount`, `Send`/`Recv`, `Print`).
+- **Cross-domain messaging**: `send v to N` / `recv x` — a recipient with an empty
+  mailbox **blocks** and is woken when a message arrives. No shared mutable
+  pointers between domains (the isolation the JVM-config vs BEAM-config difference
+  hinges on).
+- **Per-domain GC**: each domain allocates into its own heap and collects with its
+  own policy (`MarkSweep` / `RefcountCycle` / `Generational` selectable per domain),
+  proving policy pluggability and heap isolation.
+- **Three DISTINCT language frontends compile to the same IR and run on the same
+  VM**: `compile_golike` (prints via `print`), `compile_kotlinlike` (`println`),
+  `compile_dartlike` (`write`). Different surfaces; one runtime.
+
+Verified (`easyc --easyvm-demo`):
+```
+golike: 42          # received 41 from kotlinlike, added 1
+kotlinlike: 121     # 100 + 21
+dartlike: 42        # 6 * 7
+```
+Tests: one-program run; three languages on one VM; cross-domain message passing
+(go domain computes 42 from a Kotlin-like domain's message); per-domain GC isolation
+(A collects to 0, B untouched at 1).
+
+This is the "one runtime per category" thesis made concrete: many languages, one
+Domain-based VM. The dialects are deliberately shallow — the deliverable is the
+**shared runtime + multi-frontend + messaging + per-domain GC**, not the language
+breadth.

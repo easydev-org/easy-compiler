@@ -296,6 +296,29 @@ fn main() {
     }
     thread_local! { static HOST_CONNS: std::cell::RefCell<Vec<Option<std::net::TcpStream>>> = std::cell::RefCell::new(Vec::new()); }
 
+    // --easyvm-demo: run THREE language frontends (Go/Kotlin/Dart-like) on the ONE
+    // shared multi-domain runtime, with cross-domain message passing.
+    if argv[0] == "--easyvm-demo" {
+        use easy_compiler::easyvm::{Vm, compile_golike, compile_kotlinlike, compile_dartlike};
+        use easy_compiler::managed::GcPolicy;
+        let mut vm = Vm::new(1_000_000);
+        // Go-like: recv a message, add 1, print (expects 42)
+        let (n0, c0) = compile_golike("recv got\nprint(got + 1)").unwrap();
+        // Kotlin-like: send 41 to domain 0, print its own value
+        let (n1, c1) = compile_kotlinlike("send 41 to 0\nprintln(100 + 21)").unwrap();
+        // Dart-like: prints 6*7
+        let (n2, c2) = compile_dartlike("write(6 * 7)").unwrap();
+        vm.spawn("golike", GcPolicy::MarkSweep, n0, c0);
+        vm.spawn("kotlinlike", GcPolicy::RefcountCycle, n1, c1);
+        vm.spawn("dartlike", GcPolicy::Generational, n2, c2);
+        vm.run().unwrap();
+        for (i, d) in vm.domains.iter().enumerate() {
+            for line in &d.out { println!("{}: {}", d.name, line); }
+            let _ = i;
+        }
+        return;
+    }
+
     // --opal <file.op>: run an Opal (Python-like, bytecode-interpreted) script.
     if argv[0] == "--opal" {
         let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --opal <file.op>"); std::process::exit(2); } };
