@@ -292,3 +292,10 @@ function. Verified: range(3) -> 0,1,2; range(1,4) -> 1,2,3; list iteration sums.
 stack (break-jump and continue-jump patch lists, plus the continue target): `break`
 patches to the loop end, `continue` to the head (while) or the increment (for). Verified
 in while, range-for, and list-for.
+
+## Opal boolean operators
+
+`and`, `or`, `not` are supported. Precedence: `or` < `and` < comparison < arithmetic;
+`not` is a prefix unary operator. `and`/`or` emit And/Or instructions that test
+truthiness of both operands (eager, not short-circuit in v0). Verified in conditions and
+as boolean expression values.

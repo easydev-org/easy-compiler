@@ -195,7 +195,7 @@ pub enum Instr {
     IndexSet,
     Add, Sub, Mul, Div, Rem,
     Eq, Ne, Lt, Gt, Le, Ge,
-    Neg, Not,
+    Neg, Not, And, Or,
     Jmp(u32),
     Jz(u32),
     /// call user function `idx` with `argc` args (args are on the stack).
@@ -249,7 +249,7 @@ enum Tok {
     Int(i64),
     Str(String),
     Ident(String),
-    Let, If, Else, Elif, While, For, In, Break, Continue, Print, True, False, Len,
+    Let, If, Else, Elif, While, For, In, Break, Continue, And, Or, Not, Print, True, False, Len,
     Fn, Async, Await, Spawn, Return, Yield,
     Plus, Minus, Star, Slash, Percent,
     EqEq, Ne, Lt, Gt, Le, Ge, Assign,
@@ -305,6 +305,7 @@ fn lex(src: &str) -> Result<Vec<Tok>, OpalError> {
                     "let" => Tok::Let, "if" => Tok::If, "else" => Tok::Else, "elif" => Tok::Elif,
                     "while" => Tok::While, "for" => Tok::For, "in" => Tok::In,
                     "break" => Tok::Break, "continue" => Tok::Continue,
+                    "and" => Tok::And, "or" => Tok::Or, "not" => Tok::Not,
                     "print" => Tok::Print, "len" => Tok::Len,
                     "fn" | "def" => Tok::Fn, "async" => Tok::Async, "await" => Tok::Await,
                     "spawn" => Tok::Spawn, "return" => Tok::Return, "yield" => Tok::Yield,
@@ -626,7 +627,20 @@ fn patch_all(c: &mut Compiler, jmps: &[usize]) {
     for &j in jmps { if let Instr::Jmp(t) = &mut c.code[j] { *t = end; } }
 }
 
-fn expr(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> { cmp(p, c) }
+fn expr(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
+    // or-level (then and-level, then cmp)
+    p_or(p, c)
+}
+fn p_or(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
+    p_and(p, c)?;
+    while let Some(Tok::Or) = p.peek() { p.i += 1; p_and(p, c)?; c.emit(Instr::Or); }
+    Ok(())
+}
+fn p_and(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
+    cmp(p, c)?;
+    while let Some(Tok::And) = p.peek() { p.i += 1; cmp(p, c)?; c.emit(Instr::And); }
+    Ok(())
+}
 fn cmp(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
     add(p, c)?;
     let op = match p.peek() { Some(Tok::EqEq) => Some(Instr::Eq), Some(Tok::Ne) => Some(Instr::Ne), Some(Tok::Lt) => Some(Instr::Lt), Some(Tok::Gt) => Some(Instr::Gt), Some(Tok::Le) => Some(Instr::Le), Some(Tok::Ge) => Some(Instr::Ge), _ => None };
@@ -645,6 +659,7 @@ fn mul(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
 }
 fn unary(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
     if let Some(Tok::Minus) = p.peek() { p.i += 1; unary(p, c)?; c.emit(Instr::Neg); return Ok(()); }
+    if let Some(Tok::Not) = p.peek() { p.i += 1; unary(p, c)?; c.emit(Instr::Not); return Ok(()); }
     atom(p, c)?;
     // postfix method calls: recv.method(args) — receiver value already pushed by atom.
     while let Some(Tok::Dot) = p.peek() {
@@ -810,6 +825,8 @@ impl<'h, 'n> Vm<'h, 'n> {
                 Instr::Add | Instr::Sub | Instr::Mul | Instr::Div | Instr::Rem | Instr::Eq | Instr::Ne | Instr::Lt | Instr::Gt | Instr::Le | Instr::Ge => { let b = self.tpop(tid)?; let a = self.tpop(tid)?; let v = arith(&mut self.nod, self.dom, &ins, a, b)?; self.tasks[tid].stack.push(v); }
                 Instr::Neg => { let a = self.tpop(tid)?; match a { Val::Int(v) => self.tasks[tid].stack.push(Val::Int(-v)), Val::Bool(b) => self.tasks[tid].stack.push(Val::Int(-(b as i64))), _ => return Err(OpalError::Runtime("unary - on non-number".into())) } }
                 Instr::Not => { let a = self.tpop(tid)?; let heap = &self.nod.domains[self.dom].heap; self.tasks[tid].stack.push(Val::Bool(!a.truthy(heap))); }
+                Instr::And => { let b = self.tpop(tid)?; let a = self.tpop(tid)?; let heap = &self.nod.domains[self.dom].heap; self.tasks[tid].stack.push(Val::Bool(a.truthy(heap) && b.truthy(heap))); }
+                Instr::Or => { let b = self.tpop(tid)?; let a = self.tpop(tid)?; let heap = &self.nod.domains[self.dom].heap; self.tasks[tid].stack.push(Val::Bool(a.truthy(heap) || b.truthy(heap))); }
                 Instr::Jmp(t) => { self.tasks[tid].frames.last_mut().unwrap().pc = t as usize; }
                 Instr::Jz(t) => { let c = self.tpop(tid)?; let heap = &self.nod.domains[self.dom].heap; if !c.truthy(heap) { self.tasks[tid].frames.last_mut().unwrap().pc = t as usize; } }
                 Instr::CallUser(idx, argc) => {
@@ -1351,6 +1368,13 @@ mod tests {
         assert_eq!(out("let i = 0\nwhile i < 10 { if i == 3 { break }\nprint(i)\ni = i + 1 }"), vec!["0","1","2"]);
         assert_eq!(out("for j in range(6) { if j == 2 { continue }\nif j == 5 { break }\nprint(j) }"), vec!["0","1","3","4"]);
         assert_eq!(out("let s = 0\nfor x in [1,2,3,4,5] { if x == 3 { continue }\ns = s + x }\nprint(s)"), vec!["12"]);
+    }
+
+    #[test] fn boolean_ops() {
+        assert_eq!(out("print(5 > 0 and 5 < 10)"), vec!["True"]);
+        assert_eq!(out("print(5 == 0 or 5 == 5)"), vec!["True"]);
+        assert_eq!(out("print(not (5 == 5))"), vec!["False"]);
+        assert_eq!(out("if 1 < 2 and 2 < 3 { print(7) }"), vec!["7"]);
     }
 
     #[test] fn div_by_zero() { assert!(matches!(run("print(1 / 0)", 1000), Err(OpalError::Runtime(_)))); }
