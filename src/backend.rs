@@ -8,7 +8,7 @@
 
 use crate::frontend::{BinOp, Block, Expr, Func, Program, Stmt};
 use alloc::collections::BTreeMap;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use cranelift_codegen::control::ControlPlane;
@@ -120,12 +120,12 @@ fn compile_one(isa: &dyn TargetIsa, f: &Func, index: &BTreeMap<String, usize>, a
 
     let mut vars: BTreeMap<String, Variable> = BTreeMap::new();
     // bind params to vars
-    for (i, p) in f.params.iter().enumerate() {
+    for (i, (pname, _pty)) in f.params.iter().enumerate() {
         let var = Variable::from_u32(i as u32);
         fb.declare_var(var, types::I64);
         let val = fb.block_params(entry)[i];
         fb.def_var(var, val);
-        vars.insert(p.clone(), var);
+        vars.insert(pname.clone(), var);
     }
 
     {
@@ -212,6 +212,7 @@ impl<'a> BuildState<'a> {
                 fb.seal_block(dead);
             }
             Stmt::Expr(e) => { self.expr(fb, e)?; }
+            Stmt::FieldAssign { .. } => { return Err("flint: field assignment (M2) not yet implemented".to_string()); }
             Stmt::If { cond, then, els } => {
                 let c = self.expr(fb, cond)?;
                 let then_b = fb.create_block();
@@ -275,6 +276,8 @@ impl<'a> BuildState<'a> {
                     BinOp::Ge => fb.ins().icmp(ir::condcodes::IntCC::SignedGreaterThanOrEqual, l, r),
                 })
             }
+            Expr::Field { .. } => Err("flint: struct field access (M2) not yet implemented".to_string()),
+            Expr::AddrOf(_) => Err("flint: address-of (M2) not yet implemented".to_string()),
             Expr::Call { name, args } => {
                 let fr = *self.funcrefs.get(name).ok_or_else(|| alloc::format!("undef fn {}", name))?;
                 let mut vals = Vec::with_capacity(args.len());

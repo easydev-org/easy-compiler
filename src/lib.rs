@@ -23,6 +23,7 @@ extern crate alloc;
 
 pub mod types;
 pub mod abi;
+pub mod flint_ty;
 pub mod ddl;
 pub mod proto;
 pub mod schema;

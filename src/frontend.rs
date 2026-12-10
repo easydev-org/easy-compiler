@@ -26,12 +26,21 @@ use alloc::vec::Vec;
 
 pub struct Program {
     pub funcs: Vec<Func>,
+    /// struct declarations: name -> ordered (field, type-name) where type-name is
+    /// "i64"/"bool"/"<Struct>" or "ref <T>" resolved later.
+    pub structs: Vec<StructDecl>,
     pub entry_off: u64,
+}
+
+pub struct StructDecl {
+    pub name: String,
+    pub fields: Vec<(String, String)>, // (field, type text like "i64","ref Vec","Pair")
 }
 
 pub struct Func {
     pub name: String,
-    pub params: Vec<String>,
+    /// (param name, type text) — type text like "i64", "ref Vec".
+    pub params: Vec<(String, String)>,
     pub body: Block,
 }
 
@@ -44,6 +53,8 @@ pub struct Block {
 pub enum Stmt {
     Let { name: String, init: Expr },
     Assign { name: String, value: Expr },
+    /// `base.field = value;` (base may be a ref; auto-deref)
+    FieldAssign { base: Expr, field: String, value: Expr },
     If { cond: Expr, then: Block, els: Option<Block> },
     While { cond: Expr, body: Block },
     Return(Option<Expr>),
@@ -58,6 +69,10 @@ pub enum Expr {
     Call { name: String, args: Vec<Expr> },
     Binary { op: BinOp, lhs: alloc::boxed::Box<Expr>, rhs: alloc::boxed::Box<Expr> },
     Unary { neg: bool, e: alloc::boxed::Box<Expr> },
+    /// `base.field` — auto-deref if base is a ref.
+    Field { base: alloc::boxed::Box<Expr>, field: String },
+    /// `&expr` — explicit address-of (usually inserted automatically).
+    AddrOf(alloc::boxed::Box<Expr>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,10 +81,10 @@ pub enum BinOp { Add, Sub, Mul, Div, Rem, Eq, Ne, Lt, Gt, Le, Ge }
 // ---------------- lexer ----------------
 #[derive(Clone, PartialEq, Debug)]
 enum Tok {
-    Fn, Let, If, Else, While, Return, True, False,
+    Fn, Let, If, Else, While, Return, True, False, Struct, Ref,
     Ident(String), Int(i64),
     LParen, RParen, LBrace, RBrace, Semi, Comma, Colon, Arrow,
-    Plus, Minus, Star, Slash, Percent, Assign,
+    Plus, Minus, Star, Slash, Percent, Assign, Dot, Amp,
     EqEq, Ne, Lt, Gt, Le, Ge,
 }
 
@@ -92,6 +107,8 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
             b'+' => { out.push(Tok::Plus); i += 1; }
             b'*' => { out.push(Tok::Star); i += 1; }
             b'%' => { out.push(Tok::Percent); i += 1; }
+            b'.' => { out.push(Tok::Dot); i += 1; }
+            b'&' => { out.push(Tok::Amp); i += 1; }
             b'-' if i + 1 < b.len() && b[i + 1] == b'>' => { out.push(Tok::Arrow); i += 2; }
             b'-' => { out.push(Tok::Minus); i += 1; }
             b'/' => { out.push(Tok::Slash); i += 1; }
@@ -115,6 +132,7 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                     "fn" => Tok::Fn, "let" => Tok::Let, "if" => Tok::If, "else" => Tok::Else,
                     "while" => Tok::While, "return" => Tok::Return,
                     "true" => Tok::True, "false" => Tok::False,
+                    "struct" => Tok::Struct, "ref" => Tok::Ref,
                     _ => Tok::Ident(w.to_string()),
                 });
             }
@@ -141,28 +159,57 @@ impl P {
 }
 
 /// Parse Flint source into a Program.
+
+fn parse_type_text(p: &mut P) -> Result<String, String> {
+    if let Some(Tok::Ref) = p.peek() {
+        p.i += 1;
+        // `ref T` where T may be a name; also allow `ref [T]`-ish later. For now name.
+        let inner = p.ident()?;
+        return Ok(alloc::format!("ref {}", inner));
+    }
+    let n = p.ident()?;
+    Ok(n)
+}
+
 pub fn parse(src: &str) -> Result<Program, String> {
     let toks = lex(src)?;
     let mut p = P { t: toks, i: 0 };
     let mut funcs = Vec::new();
+    let mut structs = Vec::new();
     while p.peek().is_some() {
+        if let Some(Tok::Struct) = p.peek() {
+            p.i += 1;
+            let name = p.ident()?;
+            p.eat(&Tok::LBrace)?;
+            let mut fields = Vec::new();
+            while p.peek() != Some(&Tok::RBrace) {
+                let f = p.ident()?;
+                p.eat(&Tok::Colon)?;
+                let ty = parse_type_text(&mut p)?;
+                fields.push((f, ty));
+                if let Some(Tok::Comma) = p.peek() { p.i += 1; }
+            }
+            p.eat(&Tok::RBrace)?;
+            structs.push(StructDecl { name, fields });
+            continue;
+        }
         p.eat(&Tok::Fn)?;
         let name = p.ident()?;
         p.eat(&Tok::LParen)?;
         let mut params = Vec::new();
         while p.peek() != Some(&Tok::RParen) {
             let pn = p.ident()?;
-            if let Some(Tok::Colon) = p.peek() { p.i += 1; let _ty = p.ident()?; }
-            params.push(pn);
+            let ty = if let Some(Tok::Colon) = p.peek() { p.i += 1; parse_type_text(&mut p)? } else { "i64".into() };
+            params.push((pn, ty));
             if let Some(Tok::Comma) = p.peek() { p.i += 1; }
         }
         p.eat(&Tok::RParen)?;
-        if let Some(Tok::Arrow) = p.peek() { p.i += 1; let _rt = p.ident()?; }
+        if let Some(Tok::Arrow) = p.peek() { p.i += 1; let _rt = parse_type_text(&mut p)?; }
         let body = parse_block(&mut p)?;
         funcs.push(Func { name, params, body });
     }
     if funcs.is_empty() { return Err("flint: no functions".to_string()); }
-    Ok(Program { funcs, entry_off: 0 })
+    Ok(Program { funcs, structs, entry_off: 0 })
 }
 
 fn parse_block(p: &mut P) -> Result<Block, String> {
@@ -216,12 +263,32 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, String> {
         }
         // assignment: ident "=" ...   (lookahead: ident followed by '=')
         Some(Tok::Ident(_)) => {
-            if let (Some(Tok::Ident(name)), Some(Tok::Assign)) = (p.t.get(p.i).cloned(), p.t.get(p.i + 1)) {
-                p.i += 2;
+            // Detect assignment forms: `name = expr;` or `name.field... = expr;`
+            let start = p.i;
+            let mut j = p.i;
+            let mut base_name = None;
+            if let Some(Tok::Ident(n)) = p.t.get(j).cloned() { base_name = Some(n); j += 1; }
+            let mut fields = Vec::new();
+            while let Some(Tok::Dot) = p.t.get(j) {
+                j += 1;
+                if let Some(Tok::Ident(f)) = p.t.get(j).cloned() { fields.push(f); j += 1; } else { break; }
+            }
+            if let Some(Tok::Assign) = p.t.get(j) {
+                // it's an assignment
+                let nm = base_name.unwrap();
+                p.i = j + 1;
                 let value = parse_expr(p)?;
                 p.eat(&Tok::Semi)?;
-                return Ok(Stmt::Assign { name, value });
+                if fields.is_empty() {
+                    return Ok(Stmt::Assign { name: nm, value });
+                } else {
+                    // build base expr = var then field chain (leave last field for the assign target)
+                    let mut base = Expr::Var(nm);
+                    for f in &fields[..fields.len()-1] { base = Expr::Field { base: base.into(), field: f.clone() }; }
+                    return Ok(Stmt::FieldAssign { base, field: fields[fields.len()-1].clone(), value });
+                }
             }
+            let _ = start;
             let e = parse_expr(p)?;
             p.eat(&Tok::Semi)?;
             Ok(Stmt::Expr(e))
@@ -284,10 +351,31 @@ fn parse_unary(p: &mut P) -> Result<Expr, String> {
         let e = parse_unary(p)?;
         return Ok(Expr::Unary { neg: true, e: e.into() });
     }
+    if let Some(Tok::Amp) = p.peek() {
+        p.i += 1;
+        let e = parse_unary(p)?;
+        return Ok(Expr::AddrOf(e.into()));
+    }
     parse_primary(p)
 }
 
 fn parse_primary(p: &mut P) -> Result<Expr, String> {
+    let base = parse_primary_atom(p)?;
+    Ok(parse_field_chain(p, base))
+}
+
+fn parse_field_chain(p: &mut P, mut base: Expr) -> Expr {
+    while let Some(Tok::Dot) = p.peek() {
+        p.i += 1;
+        match p.peek().cloned() {
+            Some(Tok::Ident(f)) => { p.i += 1; base = Expr::Field { base: base.into(), field: f }; }
+            _ => break,
+        }
+    }
+    base
+}
+
+fn parse_primary_atom(p: &mut P) -> Result<Expr, String> {
     match p.bump() {
         Some(Tok::Int(v)) => Ok(Expr::Int(v)),
         Some(Tok::True) => Ok(Expr::Bool(true)),
@@ -321,7 +409,7 @@ mod tests {
         let p = parse("fn add(a: i64, b: i64) -> i64 { return a + b; }").unwrap();
         assert_eq!(p.funcs.len(), 1);
         assert_eq!(p.funcs[0].name, "add");
-        assert_eq!(p.funcs[0].params, vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(p.funcs[0].params, vec![("a".to_string(), "i64".to_string()), ("b".to_string(), "i64".to_string())]);
     }
 
     #[test]
