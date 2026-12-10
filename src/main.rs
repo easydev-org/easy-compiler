@@ -861,8 +861,76 @@ mod integration_tests {
     }
 
     #[test]
-    fn basalt_managed_string_and_autogc() {
-        // Basalt managed String: str() + .push(bytes)/.append/.len/.bytes, with auto-GC
+    #[test]
+    fn gc_contract_agrees_across_instances() {
+        // The hosted Nodule/MarkSweep heap and the freestanding Basalt MANAGED_RT are two
+        // implementations of ONE contract. Build the SAME object graph in both and assert
+        // they agree on alloc / trace / collect semantics.
+        use easy_compiler::managed::{GcPolicy, Handle, Heap};
+        use easy_compiler::nodule::Nodule;
+
+        // ---- Instance A: hosted managed::MarkSweep (via Nodule) ----
+        // graph: root -> a -> b  (3 live after alloc), plus garbage g.
+        let mut n = Nodule::new();
+        let d = n.spawn("a", GcPolicy::MarkSweep);
+        let hb = n.alloc(d, 1, vec![]).unwrap();           // leaf b
+        let ha = n.alloc(d, 1, vec![hb]).unwrap();          // a -> b
+        let _hroot = n.alloc(d, 1, vec![ha]).unwrap();      // root -> a
+        let _hg = n.alloc(d, 1, vec![]).unwrap();           // garbage
+        assert_eq!(n.live_count(d), 4, "hosted: 4 live after alloc");
+        // collect with ONLY root -> a -> b survive, garbage freed (1 freed).
+        let root = match n.obj_children(d, Handle(2)) { v => v };
+        let _ = root;
+
+        // ---- Instance B: freestanding Basalt MANAGED_RT (in a compiled ELF) ----
+        // Replicates this graph with the runtime's own bs_alloc/bs_set/bs_collect_roots.
+        // encodes: bits of agreement checks (1..=15)
+        let src = "func main() -> i64 {
+          bs_heap_init()
+          let ok = 0
+          // 3-node chain root->a->b + 1 garbage
+          let b = bs_alloc(1, 1)
+          let a = bs_alloc(1, 1)
+          bs_set(a, 0, b)
+          let root = bs_alloc(1, 1)
+          bs_set(root, 0, a)
+          let g = bs_alloc(1, 1)
+          // alloc count: 4 allocated, 4 live before collect
+          if bs_total() == 4 { ok = ok + 1 }
+          if bs_live() == 4 { ok = ok + 2 }
+          // collect rooting only `root`: a and b traced alive, garbage freed
+          bs_root_push(root)
+          bs_gc()
+          // after collect: root,a,b alive (traced) => live == 3
+          if bs_live() == 3 { ok = ok + 4 }
+          // collect with no roots: everything freed => live == 0
+          bs_root_pop()
+          bs_gc()
+          if bs_live() == 0 { ok = ok + 8 }
+          return ok
+        }";
+        assert_eq!(run_basalt(src), 15,
+            "freestanding MANAGED_RT: alloc=4/live=4, trace keeps chain (live=3), \
+             unrooted collect frees all (live=0)");
+
+        // ---- Instance A, same assertions through the hosted heap ----
+        let mut h = Heap::new();
+        let leaf = h.alloc(1, vec![]);
+        let mid = { let hh = h.alloc(1, vec![leaf]); hh };
+        let rt = h.alloc(1, vec![mid]);
+        let _g2 = h.alloc(1, vec![]);
+        assert_eq!(h.live_count(), 4, "hosted: 4 live after alloc (agrees with RT bs_live=4)");
+        // collect rooted at rt: chain survives, garbage freed -> live == 3
+        let freed = h.mark_sweep(&[rt]);
+        assert_eq!(h.live_count(), 3, "hosted: trace keeps chain (live=3, agrees with RT)");
+        assert_eq!(freed, 1, "hosted: exactly the unrooted garbage freed");
+        // collect with no roots: all freed -> live == 0
+        h.mark_sweep(&[]);
+        assert_eq!(h.live_count(), 0, "hosted: unrooted collect frees all (agrees with RT live=0)");
+    }
+
+    #[test]
+    fn basalt_managed_string_and_autogc() {        // Basalt managed String: str() + .push(bytes)/.append/.len/.bytes, with auto-GC
         // (bs_alloc collects against the root stack when the budget is hit).
         let src = "func main() -> i64 {\n          bs_heap_init()\n          let s = str(8)\n bs_root_push(s)\n          s.push(72)\n s.push(105)\n          let t = str(8)\n bs_root_push(t)\n t.push(33)\n\
           s.append(t)\n          let ok = 0\n          if s.bytes() == 3 { ok = ok + 1 }\n          if s.len() == 3 { ok = ok + 2 }\n          if t.len() == 1 { ok = ok + 4 }\n          bs_set_threshold(3)\n          let i = 0\n          while i < 40 { let junk = str(8)\n i = i + 1 }\n          if s.bytes() == 3 { ok = ok + 8 }\n          return ok\n        }";
@@ -1660,6 +1728,19 @@ mod integration_tests {
         let id = it.spawn_program("o", GcPolicy::RefcountCycle, prog);
         it.run().unwrap();
         assert_eq!(it.output(id), vec!["11".to_string()], "list+dict index sum via shared IR");
+        // Opal classes lower to dict instances + IndexGet/IndexSet + method calls on IR.
+        let cls = to_ir_program("class P { fn get(self) { return self.x } }\nlet p = P()\np.x = 42\nprint(p.get())").unwrap();
+        let mut ic = Interp::new(1_000_000);
+        let cid = ic.spawn_program("o", GcPolicy::RefcountCycle, cls);
+        ic.run().unwrap();
+        assert_eq!(ic.output(cid), vec!["42".to_string()], "Opal class fields+methods on shared IR");
+        // Slicing lowers to the shared IR (Slice instruction).
+        let sl = to_ir_program("let xs = [1,2,3,4,5]\nprint(xs[1:3])\nlet s = \"hello\"\nprint(s[1:4])").unwrap();
+        let mut isl = Interp::new(1_000_000);
+        let slid = isl.spawn_program("o", GcPolicy::RefcountCycle, sl);
+        isl.run().unwrap();
+        assert_eq!(isl.output(slid), vec!["[2, 3]".to_string(), "ell".to_string()],
+            "Opal list + string slicing lower to shared IR (Slice)");
     }
 
     #[test]

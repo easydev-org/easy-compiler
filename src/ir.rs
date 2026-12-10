@@ -43,6 +43,9 @@ pub enum Instr {
     IndexGet,
     /// stack [.., container, idx, value] -> store element (no push); pushes value
     IndexSet,
+    /// stack [.., container, start, end] -> push a sub-slice (list/tuple/str). Sentinels:
+    /// start `i64::MIN` = omitted (0), end `i64::MAX` = omitted (len). Negative indices wrap.
+    Slice,
     /// pop bytes ptr? No — heap string from a string literal already on stack is a
     /// separate path; these operate on heap-string handles.
     /// pop a Box<str> source operand: we encode via StrLit(handle) at compile time.
@@ -263,6 +266,14 @@ impl Interp {
                     let dom = self.execs[id].dom;
                     self.index_set(dom, &cv, &iv, &vv)?;
                     self.execs[id].stack.push(vv);
+                }
+                Instr::Slice => {
+                    let endv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?.as_int()?;
+                    let startv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?.as_int()?;
+                    let cv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?;
+                    let dom = self.execs[id].dom;
+                    let v = self.slice(dom, &cv, startv, endv)?;
+                    self.execs[id].stack.push(v);
                 }
                 Instr::Dup => { let v = self.execs[id].stack.last().cloned().ok_or(ExecError::Underflow)?; self.execs[id].stack.push(v); }
                 Instr::Jnz(t) => { let c = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; if c.truthy() { self.execs[id].frames.last_mut().unwrap().pc = t as usize; } }
@@ -528,6 +539,47 @@ impl Interp {
             return Ok(());
         }
         Err(ExecError::Type("cannot assign into this value".into()))
+    }
+
+    /// Python-style slice `[start:end]` (step 1) of a list/tuple/string. Sentinels:
+    /// start `i64::MIN` (omitted → 0), end `i64::MAX` (omitted → len); negatives wrap.
+    fn slice(&mut self, dom: usize, cont: &V, start: i64, end: i64) -> Result<V, ExecError> {
+        let (hdom, h) = self.own(dom, cont).ok_or_else(|| ExecError::Type("slice of non-object".into()))?;
+        let tag = self.rt.obj_tag(hdom, h).ok_or_else(|| ExecError::Type("dead object".into()))?;
+        let norm = |i: i64, n: i64, is_start: bool| -> i64 {
+            if is_start && i == i64::MIN { return 0; }
+            if !is_start && i == i64::MAX { return n; }
+            let mut x = if i < 0 { i + n } else { i };
+            if x < 0 { x = 0; } if x > n { x = n; }
+            x
+        };
+        if tag == crate::managed::tags::LIST || tag == crate::managed::tags::TUPLE {
+            let vals = self.list_vals(hdom, h);
+            let n = vals.len() as i64;
+            let (s, e) = (norm(start, n, true), norm(end, n, false));
+            let sub: Vec<V> = if s >= e { Vec::new() } else { vals[s as usize..e as usize].to_vec() };
+            Ok(self.mk_list_from(dom, sub))
+        } else if tag == crate::nodule::STR_TAG {
+            let bytes = self.rt.str_get(hdom, h);
+            let ch: Vec<char> = alloc::string::String::from_utf8_lossy(&bytes).chars().collect();
+            let n = ch.len() as i64;
+            let (s, e) = (norm(start, n, true), norm(end, n, false));
+            let sub: alloc::string::String = if s >= e { alloc::string::String::new() } else { ch[s as usize..e as usize].iter().collect() };
+            let nh = self.rt.str_new(dom, sub.as_bytes()).ok_or_else(|| ExecError::Domain("str_new".into()))?;
+            Ok(V::Obj(nh))
+        } else {
+            Err(ExecError::Type("cannot slice this value".into()))
+        }
+    }
+
+    /// Build a family list from already-domain-local values.
+    fn mk_list_from(&mut self, dom: usize, items: Vec<V>) -> V {
+        let data = crate::caps::encode_seq(&items.iter().map(v_to_wire).collect::<Vec<_>>());
+        let kids: Vec<crate::managed::Handle> = items.iter().filter_map(|v| if let V::Obj(h) = v { Some(*h) } else { None }).collect();
+        match self.rt.heap_alloc(dom, crate::managed::tags::LIST, kids.clone()) {
+            Some(h) => { self.rt.set_obj(dom, h, data, kids); V::Obj(h) }
+            None => V::Int(0),
+        }
     }
 
     fn do_return(&mut self, id: usize, v: V) {        let fr = self.execs[id].frames.pop();

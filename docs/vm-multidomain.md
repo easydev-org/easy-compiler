@@ -848,3 +848,15 @@ sends `[10,20,30]` to another domain, which reads `got[0]+got[2]=40` and `len=3`
 `stats(reader).total_alloc` is unchanged (no `copy_obj` materialization). The private Opal VM
 (now only the fallback for classes/generators/slicing/async) still materializes because its
 `Val` has no domain field — but the primary shared-IR path is zero-copy.
+
+### Opal classes + slicing on the shared IR; GC contract across instances
+
+* Slicing: `ir::Instr::Slice` (stack `[container, start, end]`, sentinels `i64::MIN`/`i64::MAX`,
+  negative wrap) lowers Opal `x[a:b]` for lists/tuples/strings; classes already lowered via
+  `Dict(0)` instances + `IndexGet/IndexSet` + `UserCall` methods — both now run on `ir::Interp`.
+* GC contract: `main.rs::gc_contract_agrees_across_instances` builds the SAME graph
+  (`root→a→b` + garbage) in **both** the hosted `managed::MarkSweep` heap and the freestanding
+  Basalt `MANAGED_RT` (compiled into a real ELF and executed), asserting they agree:
+  alloc 4 → live 4; trace from `root` keeps the chain (live 3) and frees garbage; unrooted
+  collect frees all (live 0). This proves "two instances, one contract" at the *semantic* level,
+  not just the tag table.
