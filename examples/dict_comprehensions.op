@@ -1,0 +1,6 @@
+# Opal dict comprehensions: {k: v for x in iterable (if cond)}
+let xs = [1, 2, 3, 4, 5]
+print(len({x: x * x for x in xs}))
+print(len({x: x for x in xs if x % 2 == 0}))
+let names = {f"k{i}": i * 10 for i in range(3)}
+print(names["k2"])

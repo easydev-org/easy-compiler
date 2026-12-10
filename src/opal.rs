@@ -869,6 +869,76 @@ fn comprehension_ahead(p: &Parser) -> bool {
     false
 }
 
+/// Compile a dict comprehension `{K: V for VAR in ITER (if COND)}`. The opening `{` is
+/// already consumed; consumes through `}` and leaves the accumulator dict on the stack.
+/// Lowers to: acc={}; for VAR in ITER { if COND { acc[K] = V } }.
+fn compile_dict_comprehension(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
+    // Find the top-level `for`; the K:V tokens are the slice before it.
+    let pair_start = p.i;
+    let mut depth = 0i32; let mut k = p.i;
+    while k < p.t.len() {
+        match &p.t[k] {
+            Tok::LParen | Tok::LBracket | Tok::LBrace => depth += 1,
+            Tok::RParen | Tok::RBracket | Tok::RBrace => { if depth == 0 { break; } depth -= 1; }
+            Tok::For if depth == 0 => break,
+            _ => {}
+        }
+        k += 1;
+    }
+    let pair_end = k;
+    p.i = k + 1;                                   // skip `for`
+    let var = match p.bump() { Some(Tok::Ident(s)) => s, o => return Err(OpalError::Parse(format!("dict comp: variable, got {:?}", o))) };
+    p.eat(&Tok::In)?;
+    // accumulator dict
+    c.emit(Instr::Dict(0));
+    let accslot = c.declare("__dcomp_acc");
+    c.emit(Instr::Store(accslot));
+    let lslot = c.declare("__dcomp_list");
+    let islot = c.declare("__dcomp_i");
+    expr(p, c)?; c.emit(Instr::Store(lslot));
+    c.emit(Instr::PushInt(0)); c.emit(Instr::Store(islot));
+    let vslot = c.declare(&var);
+    let head = c.code.len() as u32;
+    c.emit(Instr::Load(islot));
+    c.emit(Instr::Load(lslot)); c.emit(Instr::Call(OpalBuiltin::Len));
+    c.emit(Instr::Lt);
+    let jz = c.emit(Instr::Jz(0));
+    c.emit(Instr::Load(lslot)); c.emit(Instr::Load(islot)); c.emit(Instr::IndexGet); c.emit(Instr::Store(vslot));
+    c.loops.push((Vec::new(), Vec::new(), 0));
+    let mut cond_jz: Option<usize> = None;
+    if matches!(p.peek(), Some(Tok::If)) {
+        p.i += 1;
+        expr(p, c)?;
+        cond_jz = Some(c.emit(Instr::Jz(0)));
+    }
+    // K : V  (compile with VAR in scope). Split the pair slice at the top-level ':'.
+    let pairtoks: Vec<Tok> = p.t[pair_start..pair_end].to_vec();
+    let cpos = pairtoks.iter().position(|t| matches!(t, Tok::Colon))
+        .ok_or_else(|| OpalError::Parse("dict comprehension needs `key: value`".into()))?;
+    let mut kp = Parser { t: pairtoks[..cpos].to_vec(), i: 0 };
+    let mut vp = Parser { t: pairtoks[cpos+1..].to_vec(), i: 0 };
+    // acc[key] = value  -> push dict, key, value; IndexSet pops v,i,dict.
+    c.emit(Instr::Load(accslot));
+    expr(&mut kp, c)?;
+    if kp.peek().is_some() { return Err(OpalError::Parse("dict comprehension: trailing tokens in key".into())); }
+    expr(&mut vp, c)?;
+    if vp.peek().is_some() { return Err(OpalError::Parse("dict comprehension: trailing tokens in value".into())); }
+    c.emit(Instr::IndexSet);
+    c.emit(Instr::Pop);                            // IndexSet pushes the value back; discard
+    if let Some(j) = cond_jz { let here = c.code.len() as u32; if let Instr::Jz(t) = &mut c.code[j] { *t = here; } }
+    let inc_pc = c.code.len() as u32;
+    c.emit(Instr::Load(islot)); c.emit(Instr::PushInt(1)); c.emit(Instr::Add); c.emit(Instr::Store(islot));
+    c.emit(Instr::Jmp(head));
+    let end = c.code.len() as u32;
+    let (breaks, conts, _) = c.loops.pop().unwrap();
+    for j in breaks { if let Instr::Jmp(t) = &mut c.code[j] { *t = end; } }
+    for j in conts { if let Instr::Jmp(t) = &mut c.code[j] { *t = inc_pc; } }
+    if let Instr::Jz(t) = &mut c.code[jz] { *t = end; }
+    p.eat(&Tok::RBrace)?;
+    c.emit(Instr::Load(accslot));
+    Ok(())
+}
+
 /// Compile a list comprehension `[EXPR for VAR in ITER (if COND)]`. The opening `[` is
 /// already consumed; this consumes through `]` and leaves the accumulator list on the
 /// stack. Lowers to: acc=[]; for VAR in ITER { if COND { acc.append(EXPR) } }.
@@ -975,8 +1045,10 @@ fn atom(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
             p.eat(&Tok::RBracket)?; c.emit(Instr::List(n)); Ok(())
         }
         Some(Tok::LBrace) => {
+            if p.peek() == Some(&Tok::RBrace) { p.i += 1; c.emit(Instr::Dict(0)); return Ok(()); }
+            if comprehension_ahead(p) { return compile_dict_comprehension(p, c); }
             let mut n = 0;
-            if p.peek() != Some(&Tok::RBrace) { loop { expr(p, c)?; p.eat(&Tok::Colon)?; expr(p, c)?; n += 1; if let Some(Tok::Comma) = p.peek() { p.i += 1; if p.peek() == Some(&Tok::RBrace) { break; } } else { break; } } }
+            loop { expr(p, c)?; p.eat(&Tok::Colon)?; expr(p, c)?; n += 1; if let Some(Tok::Comma) = p.peek() { p.i += 1; if p.peek() == Some(&Tok::RBrace) { break; } } else { break; } }
             p.eat(&Tok::RBrace)?; c.emit(Instr::Dict(n)); Ok(())
         }
         Some(Tok::Len) => { p.eat(&Tok::LParen)?; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::Len)); Ok(()) }
@@ -1720,6 +1792,21 @@ mod tests {
         assert_eq!(out("print(7 and 9)"), vec!["9"]);
         assert_eq!(out("print(5 or 99)"), vec!["5"]);
         assert_eq!(out("print(0 and 99)"), vec!["0"]);
+    }
+
+    #[test] fn dict_comprehensions() {
+        // transform: {x: x*x}
+        assert_eq!(out("let d = {x: x * x for x in [2, 3]}\nprint(d[2])\nprint(d[3])"), vec!["4","9"]);
+        // filter
+        assert_eq!(out("let d = {x: x for x in [1,2,3,4] if x % 2 == 0}\nprint(len(d))"), vec!["2"]);
+        // f-string keys + range source
+        assert_eq!(out("let d = {f\"k{i}\": i * 10 for i in range(3)}\nprint(d[\"k2\"])\nprint(d[\"k0\"])"), vec!["20","0"]);
+        // empty source
+        assert_eq!(out("let d = {x: x for x in []}\nprint(len(d))"), vec!["0"]);
+        // values sum via items
+        assert_eq!(out("let d = {x: x * 2 for x in range(4)}\nlet s = 0\nfor k, v in d.items() { s = s + v }\nprint(s)"), vec!["12"]);
+        // plain dict literal still works alongside
+        assert_eq!(out("let d = {\"a\": 1}\nprint(d[\"a\"])"), vec!["1"]);
     }
 
     #[test] fn list_comprehensions() {

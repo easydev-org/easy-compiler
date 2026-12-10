@@ -368,3 +368,12 @@ list literals are disambiguated by a depth-aware lookahead for a top-level `for`
 `range(a[,b])` is now also a **value** (a list), so it works as a comprehension source
 and `for x in range(...)` still works. Nesting is supported. Example
 `examples/comprehensions.op`; test `list_comprehensions`.
+
+## Opal dict comprehensions
+
+`{K: V for VAR in ITER (if COND)}` is supported, lowered to an accumulator dict + a loop
+that inserts `acc[K] = V` (when `COND` passes). The `[`/`{`-literal vs comprehension
+ambiguity is resolved by the same depth-aware `for` lookahead; the K:V slice is split at
+its top-level `:`. Works with transform, filter, f-string keys, `range()` source, empty
+sources; plain dict literals are unaffected. Example `examples/dict_comprehensions.op`;
+test `dict_comprehensions`.
