@@ -718,7 +718,23 @@ fn compile_one_fn(isa: &dyn TargetIsa, f: &crate::ir::Func, all: &[crate::ir::Fu
                 fb.ins().jump(mblk, &[st_expr]);
                 fb.switch_to_block(nblk);
                 let ai = untag_int(&mut fb, a); let bi = untag_int(&mut fb, b);
-                let nv0 = match &program[i] { Instr::Add => fb.ins().iadd(ai, bi), Instr::Sub => fb.ins().isub(ai, bi), Instr::Mul => fb.ins().imul(ai, bi), Instr::Div => fb.ins().sdiv(ai, bi), _ => fb.ins().srem(ai, bi) };
+                // Division/modulo: guard divisor==0 -> result 0 (JIT cannot trap; the
+                // interpreter returns a div0 runtime error for the same program).
+                let is_div = matches!(&program[i], Instr::Div | Instr::Mod);
+                let nv0 = if is_div {
+                    let dz = fb.ins().icmp_imm(ir::condcodes::IntCC::Equal, bi, 0);
+                    let zblk = fb.create_block(); let dblk = fb.create_block(); let dmb = fb.create_block();
+                    fb.append_block_param(dmb, types::I64);
+                    fb.ins().brif(dz, zblk, &[], dblk, &[]);
+                    fb.switch_to_block(zblk); let z = fb.ins().iconst(types::I64, 0); fb.ins().jump(dmb, &[z]);
+                    fb.switch_to_block(dblk);
+                    let dv = match &program[i] { Instr::Div => fb.ins().sdiv(ai, bi), _ => fb.ins().srem(ai, bi) };
+                    fb.ins().jump(dmb, &[dv]);
+                    fb.switch_to_block(dmb);
+                    fb.block_params(dmb)[0]
+                } else {
+                    match &program[i] { Instr::Add => fb.ins().iadd(ai, bi), Instr::Sub => fb.ins().isub(ai, bi), _ => fb.ins().imul(ai, bi) }
+                };
                 let nv = tag_int(&mut fb, nv0);
                 fb.ins().jump(mblk, &[nv]);
                 fb.switch_to_block(mblk);
