@@ -66,6 +66,7 @@ pub mod onyx;
 pub mod tourmaline;
 pub mod slate;
 pub mod mica;
+pub mod spinel;
 pub mod backend;
 
 use alloc::string::String;

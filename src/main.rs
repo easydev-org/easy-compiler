@@ -631,6 +631,15 @@ fn main() {
             Err(e) => { eprintln!("mica error: {}", e); std::process::exit(1); }
         }
     }
+    // --spinel <file.spn>: run Spinel (implicit/`given` type-class resolution).
+    if argv[0] == "--spinel" {
+        let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --spinel <file.spn>"); std::process::exit(2); } };
+        let src = std::fs::read_to_string(file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
+        match easy_compiler::spinel::run(&src) {
+            Ok(lines) => { for l in lines { println!("{}", l); } std::process::exit(0); }
+            Err(e) => { eprintln!("spinel error: {}", e); std::process::exit(1); }
+        }
+    }
     // --opal-bc <file.op>: print the Opal bytecode (disassembly).
     if argv[0] == "--opal-bc" {
         let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --opal-bc <file.op>"); std::process::exit(2); } };
@@ -2198,6 +2207,24 @@ mod integration_tests {
         let pb = easy_compiler::module::ModuleIr::parse(&b).unwrap();
         assert_eq!(pa.structs, pb.structs);
         assert_eq!(pa.funcs, pb.funcs);
+    }
+
+    #[test]
+    fn spinel_implicit_typeclass_resolution() {
+        // Spinel has REAL implicit/`given` resolution: a function requesting `using s: C[T]`
+        // gets the in-scope `given C[T]` passed implicitly; no matching given is rejected.
+        use easy_compiler::spinel;
+        // resolution finds Show[Int] (the given's value 100 flows in as __dict)
+        let ok = "given ShowInt: Show[Int] = 100\nfn showv(x: Int)(using s: Show[Int]) -> Str {\nreturn __dict\n}\nfn main() {\nprintln(showv(42))\n}";
+        assert_eq!(spinel::run(ok).unwrap(), vec!["100".to_string()], "given Show[Int] resolved");
+        // a different given value resolves for a different type
+        let ok2 = "given ShowInt: Show[Int] = 7\ngiven ShowBool: Show[Bool] = 9\nfn showv(x: Bool)(using s: Show[Bool]) -> Str {\nreturn __dict\n}\nfn main() {\nprintln(showv(true))\n}";
+        assert_eq!(spinel::run(ok2).unwrap(), vec!["9".to_string()], "given Show[Bool] resolved");
+        // no matching given => rejected
+        let bad = "given ShowInt: Show[Int] = 100\nfn showv(x: Bool)(using s: Show[Bool]) -> Str {\nreturn __dict\n}\nfn main() {\nprintln(showv(true))\n}";
+        assert!(spinel::run(bad).is_err(), "missing given rejected");
+        // plain type mismatch also rejected
+        assert!(spinel::run("fn f(x: Int) -> Int {\nreturn x\n}\nfn main() {\nprintln(f(true))\n}").is_err(), "arg type mismatch rejected");
     }
 
     #[test]

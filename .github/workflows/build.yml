@@ -1150,6 +1150,14 @@ jobs:
           if ./target/debug/easyc --mica /tmp/me.mic 2>/dev/null; then echo "FAIL: type error not rejected"; exit 1; fi
           echo "OK: Mica structural subtyping + gradual any; concrete mismatch rejected"
 
+      - name: Spinel implicit/given typeclass resolution
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --bin easyc spinel_implicit_typeclass_resolution -- --exact
+          printf 'given ShowInt: Show[Int] = 100\nfn showv(x: Bool)(using s: Show[Bool]) -> Str {\nreturn __dict\n}\nfn main() {\nprintln(showv(true))\n}\n' > /tmp/spm.spn
+          if ./target/debug/easyc --spinel /tmp/spm.spn 2>/dev/null; then echo "FAIL: missing given not rejected"; exit 1; fi
+          echo "OK: Spinel resolves in-scope givens by type; missing given rejected"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
