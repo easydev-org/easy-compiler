@@ -20,6 +20,7 @@
 use crate::http::{serve_http_request, build_response};
 use crate::net_idl::NetService;
 use crate::stub::{serve_one, Handler, Interface, StubError};
+use crate::marshal::Value;
 use crate::types::RpcKind;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -84,6 +85,49 @@ fn kind_str(k: RpcKind) -> &'static str {
 
 /// Convenience for a 404 when a route is unknown at the HTTP layer.
 pub fn not_found() -> Vec<u8> { build_response(404, "text/plain", b"not found") }
+
+/// CLIENT — typed dispatch over a schema interface, by method NAME. Encodes args
+/// per the interface (shared codec) and sends through any `Transport` (TCP, HTTP,
+/// in-memory). The client-side twin of `serve_http`. Language-neutral: callers in
+/// any family language just supply `Value`s.
+pub struct NetClient<'a> {
+    iface: &'a Interface<'a>,
+}
+
+impl<'a> NetClient<'a> {
+    pub fn new(iface: &'a Interface<'a>) -> Self { NetClient { iface } }
+
+    /// Resolve a method name to its id (services are ordered in the IDL).
+    pub fn method_id(&self, name: &str) -> Option<u32> {
+        self.iface.methods.iter().position(|m| m.name == name).map(|i| i as u32)
+    }
+
+    /// Unary call by name over a `Transport`.
+    pub fn call<T: crate::stub::Transport>(&self, t: &mut T, name: &str, args: &[Value]) -> Result<Option<Value>, crate::stub::StubError> {
+        let id = self.method_id(name).ok_or(crate::stub::StubError::UnknownMethod(0))?;
+        self.iface.call(t, id, args)
+    }
+}
+
+/// Generated client scaffold: a typed method stub per RPC the developer wraps.
+pub fn scaffold_client(svc: &NetService, lang: &str) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("// Client scaffold for service `{}` (lang: {})\n", svc.name, lang));
+    out.push_str("// Each method sends a stub frame over a Transport (TCP/HTTP) and decodes the reply.\n\n");
+    if lang == "rust" {
+        out.push_str(&format!("struct {}Client<T: Transport> {{ iface: Interface<'static>, t: T }}\n", svc.name));
+        for m in &svc.methods {
+            let star = if m.kind == RpcKind::Unary { "" } else { "  // * streaming (HTTP/2)" };
+            out.push_str(&format!("// fn {}(&mut self, ...) -> {}{}\n", m.name, crate::types::type_name(&m.resp), star));
+        }
+    } else {
+        for (id, m) in svc.methods.iter().enumerate() {
+            out.push_str(&format!("// client {}: {}  [{}] -> {}\n", id, m.name, kind_str(m.kind), crate::types::type_name(&m.resp)));
+        }
+        out.push_str("// call: client.call(transport, \"name\", args)\n");
+    }
+    out
+}
 
 #[cfg(test)]
 mod tests {

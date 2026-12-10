@@ -161,7 +161,10 @@ fn main() {
         let src = std::fs::read_to_string(&file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
         let m = match easy_compiler::net_idl::parse(&src) { Ok(m) => m, Err(e) => { eprintln!("net: {}", e); std::process::exit(1); } };
         match m.services.iter().find(|s| s.name == svc) {
-            Some(s) => print!("{}", easy_compiler::netserver::scaffold(s, &lang)),
+            Some(s) => {
+                if lang == "client" { print!("{}", easy_compiler::netserver::scaffold_client(s, "rust")); }
+                else { print!("{}", easy_compiler::netserver::scaffold(s, &lang)); }
+            }
             None => { eprintln!("service `{}` not found", svc); std::process::exit(1); }
         }
         return;
@@ -584,6 +587,73 @@ mod integration_tests {
         let req = parse_request(&wire).unwrap();
         assert_eq!(req.method, "POST");
         let _ = build_response(200, "x", b"y");
+    }
+
+    #[test]
+    fn schema_rpc_over_real_tcp() {
+        use easy_compiler::{schema, marshal::Value};
+        use easy_compiler::stub::{Interface, Transport, Handler};
+        use easy_compiler::netserver::{serve_http, NetClient};
+        use easy_compiler::http::{build_request, parse_response};
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+
+        // read a full HTTP message (headers + Content-Length body) from a socket.
+        fn recv_http(conn: &mut TcpStream) -> Vec<u8> {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 1024];
+            loop {
+                let n = conn.read(&mut tmp).unwrap();
+                if n == 0 { break; }
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+                    let cl = head.split("\r\n")
+                        .find_map(|l| l.strip_prefix("Content-Length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+                        .unwrap_or(0);
+                    if buf.len() >= pos + 4 + cl { break; }
+                }
+            }
+            buf
+        }
+
+        let schema_src = "struct User { id: u64, name: str } interface Repo { echo(u: User) -> User; }";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+
+        // SERVER thread: accept one conn, read full HTTP, serve_http, write reply.
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let raw = recv_http(&mut conn);
+            let env = schema::parse("struct User { id: u64, name: str } interface Repo { echo(u: User) -> User; }").unwrap();
+            let iface = Interface::new(&env, "Repo").unwrap();
+            struct Echo;
+            impl Handler for Echo { fn invoke(&mut self, _m: u32, a: &[Value]) -> Option<Value> { Some(a[0].clone()) } }
+            let resp = serve_http(&iface, &mut Echo, &raw);
+            conn.write_all(&resp).unwrap();
+            conn.flush().unwrap();
+        });
+
+        // CLIENT: a Transport that does HTTP over a fresh TCP connection each call.
+        struct TcpHttp { addr: String }
+        impl Transport for TcpHttp {
+            fn request(&mut self, frame: &[u8]) -> Vec<u8> {
+                let mut s = TcpStream::connect(&self.addr).unwrap();
+                s.write_all(&build_request("POST", "/repo", "application/octet-stream", frame)).unwrap();
+                s.flush().unwrap();
+                let buf = recv_http(&mut s);
+                parse_response(&buf).unwrap().1
+            }
+        }
+
+        let env = schema::parse(schema_src).unwrap();
+        let iface = Interface::new(&env, "Repo").unwrap();
+        let client = NetClient::new(&iface);
+        let user = Value::Struct(vec![Value::U64(42), Value::Str("bob".into())]);
+        let mut t = TcpHttp { addr };
+        let out = client.call(&mut t, "echo", &[user.clone()]).unwrap();
+        server.join().unwrap();
+        assert_eq!(out, Some(user));
     }
 
     #[test]

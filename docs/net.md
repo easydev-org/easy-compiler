@@ -86,3 +86,26 @@ with an identical value; and a raw HTTP request through `serve_http` yields a 20
 So a full server is: `std/net.fl` (TCP) + request loop + `serve_http(iface, handler)`
 + a filled-in `Handler` from the scaffold. Unary over HTTP/1.1 today; streaming
 methods are flagged and land with HTTP/2.
+
+## Client side (`NetClient` + client scaffold)
+
+The boundary is symmetric. `NetClient::new(&iface)` gives a **client by method
+name** over any `Transport` (TCP/HTTP/in-memory): `client.call(&mut t, "echo",
+&[value])` encodes args with the shared codec, sends, decodes the reply — the twin
+of `serve_http`.
+
+- `easyc --gen-handlers <proto> <service> client` emits a typed **client scaffold**
+  (one method per RPC the developer wraps over a Transport).
+- Full path verified end-to-end over a REAL socket:
+  `main.rs::schema_rpc_over_real_tcp` — a `TcpHttp` Transport (HTTP POST over a fresh
+  TCP connection) + `NetClient::call("echo", …)` → real server thread running
+  `serve_http` + `Handler` → identical value back. (Content-Length-framed reads on
+  both sides; no EOF race.)
+
+So a complete client is: `std/net.fl` (TCP) + `HttpTransport`/`TcpHttp` +
+`NetClient` + a filled-in client scaffold. Same schema, same codec, both directions:
+
+```
+server:  accept -> recv HTTP -> serve_http(iface, handler) -> send HTTP
+client:  NetClient::call(t, "method", args) -> encode -> send -> decode -> Value
+```

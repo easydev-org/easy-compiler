@@ -523,6 +523,15 @@ jobs:
           cargo test --bin easyc netserver_serve_http_dispatches -- --exact
           echo "OK: scaffold generated from net IDL; serve_http dispatches schema RPC over HTTP"
 
+
+      - name: Net client + real-TCP schema RPC (client <-> server)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --bin easyc
+          ./target/debug/easyc --gen-handlers examples/users.proto UserService client | grep -q "Client scaffold"
+          cargo test --bin easyc schema_rpc_over_real_tcp -- --exact
+          echo "OK: NetClient by-name + serve_http over a real TCP socket, both directions"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
