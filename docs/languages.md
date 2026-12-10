@@ -359,3 +359,12 @@ single-target `for pair in d.items()` yields the pair-lists themselves. Test
 `print(a, b, c)` joins arguments with single spaces (each converted via `str()`),
 so `print("x", 1 + 2, "y")` -> `x 3 y`. `print()` is a blank line; single-arg unchanged.
 Test `print_multiple_args`.
+
+## Opal list comprehensions
+
+`[EXPR for VAR in ITER]` and `[EXPR for VAR in ITER if COND]` are supported, lowered to an
+accumulator list + a loop that appends `EXPR` (when `COND` passes). Comprehensions and
+list literals are disambiguated by a depth-aware lookahead for a top-level `for`.
+`range(a[,b])` is now also a **value** (a list), so it works as a comprehension source
+and `for x in range(...)` still works. Nesting is supported. Example
+`examples/comprehensions.op`; test `list_comprehensions`.

@@ -225,7 +225,7 @@ pub enum Instr {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OpalBuiltin { Len, Str, Int, NetConnect, NetSend, NetRecvLine, NetClose, NetTryRecv, IsOk, IsErr, Unwrap, UnwrapErr, SendTo, RecvFrom, ListAppend, ListPop, DictKeys, DictValues, Contains, Upper, Lower, Strip, Find, StartsWith, EndsWith, Split, Replace, DictItems }
+pub enum OpalBuiltin { Len, Str, Int, NetConnect, NetSend, NetRecvLine, NetClose, NetTryRecv, IsOk, IsErr, Unwrap, UnwrapErr, SendTo, RecvFrom, ListAppend, ListPop, DictKeys, DictValues, Contains, Upper, Lower, Strip, Find, StartsWith, EndsWith, Split, Replace, DictItems, Range }
 
 /// Host services an embedding provides (the interpreted language's "stdlib host").
 pub trait Host {
@@ -852,6 +852,92 @@ fn compile_print_args(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError>
     Ok(())
 }
 
+/// Lookahead: is there a top-level `for` between the current position (just after `[`)
+/// and the matching `]`? Tracks bracket/paren/brace depth.
+fn comprehension_ahead(p: &Parser) -> bool {
+    let mut depth = 0i32;
+    let mut j = p.i;
+    while j < p.t.len() {
+        match &p.t[j] {
+            Tok::LParen | Tok::LBracket | Tok::LBrace => depth += 1,
+            Tok::RParen | Tok::RBracket | Tok::RBrace => { if depth == 0 { return false; } depth -= 1; }
+            Tok::For if depth == 0 => return true,
+            _ => {}
+        }
+        j += 1;
+    }
+    false
+}
+
+/// Compile a list comprehension `[EXPR for VAR in ITER (if COND)]`. The opening `[` is
+/// already consumed; this consumes through `]` and leaves the accumulator list on the
+/// stack. Lowers to: acc=[]; for VAR in ITER { if COND { acc.append(EXPR) } }.
+fn compile_comprehension(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
+    // Locate the top-level `for`; the element EXPR is the token slice before it.
+    let expr_start = p.i;
+    let mut depth = 0i32; let mut k = p.i;
+    while k < p.t.len() {
+        match &p.t[k] {
+            Tok::LParen | Tok::LBracket | Tok::LBrace => depth += 1,
+            Tok::RParen | Tok::RBracket | Tok::RBrace => { if depth == 0 { break; } depth -= 1; }
+            Tok::For if depth == 0 => break,
+            _ => {}
+        }
+        k += 1;
+    }
+    let expr_end = k;
+    p.i = k + 1;                                   // skip `for`
+    let var = match p.bump() { Some(Tok::Ident(s)) => s, o => return Err(OpalError::Parse(format!("comprehension: variable, got {:?}", o))) };
+    p.eat(&Tok::In)?;
+    // accumulator
+    c.emit(Instr::List(0));
+    let accslot = c.declare("__comp_acc");
+    c.emit(Instr::Store(accslot));
+    // iterable setup
+    let lslot = c.declare("__comp_list");
+    let islot = c.declare("__comp_i");
+    expr(p, c)?; c.emit(Instr::Store(lslot));
+    c.emit(Instr::PushInt(0)); c.emit(Instr::Store(islot));
+    let vslot = c.declare(&var);
+    let head = c.code.len() as u32;
+    c.emit(Instr::Load(islot));
+    c.emit(Instr::Load(lslot)); c.emit(Instr::Call(OpalBuiltin::Len));
+    c.emit(Instr::Lt);
+    let jz = c.emit(Instr::Jz(0));
+    c.emit(Instr::Load(lslot)); c.emit(Instr::Load(islot)); c.emit(Instr::IndexGet); c.emit(Instr::Store(vslot));
+    // optional `if COND`
+    c.loops.push((Vec::new(), Vec::new(), 0));
+    let mut cond_jz: Option<usize> = None;
+    if matches!(p.peek(), Some(Tok::If)) {
+        p.i += 1;
+        expr(p, c)?;
+        cond_jz = Some(c.emit(Instr::Jz(0)));
+    }
+    // element EXPR with VAR in scope; stash to temp so we can order acc below value.
+    let elemtoks: Vec<Tok> = p.t[expr_start..expr_end].to_vec();
+    let mut ep = Parser { t: elemtoks, i: 0 };
+    expr(&mut ep, c)?;
+    if ep.peek().is_some() { return Err(OpalError::Parse(format!("comprehension: trailing tokens: {:?}", ep.peek()))); }
+    let tmp = c.declare("__comp_val");
+    c.emit(Instr::Store(tmp));                     // pop value into tmp
+    c.emit(Instr::Load(accslot));                  // recv (acc)
+    c.emit(Instr::Load(tmp));                      // value
+    c.emit(Instr::Call2(OpalBuiltin::ListAppend)); // pops value, recv; pushes handle
+    c.emit(Instr::Pop);
+    if let Some(j) = cond_jz { let here = c.code.len() as u32; if let Instr::Jz(t) = &mut c.code[j] { *t = here; } }
+    let inc_pc = c.code.len() as u32;
+    c.emit(Instr::Load(islot)); c.emit(Instr::PushInt(1)); c.emit(Instr::Add); c.emit(Instr::Store(islot));
+    c.emit(Instr::Jmp(head));
+    let end = c.code.len() as u32;
+    let (breaks, conts, _) = c.loops.pop().unwrap();
+    for j in breaks { if let Instr::Jmp(t) = &mut c.code[j] { *t = end; } }
+    for j in conts { if let Instr::Jmp(t) = &mut c.code[j] { *t = inc_pc; } }
+    if let Instr::Jz(t) = &mut c.code[jz] { *t = end; }
+    p.eat(&Tok::RBracket)?;
+    c.emit(Instr::Load(accslot));                  // result
+    Ok(())
+}
+
 fn atom(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
     match p.bump() {
         Some(Tok::Int(v)) => { c.emit(Instr::PushInt(v)); Ok(()) }
@@ -879,8 +965,13 @@ fn atom(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
             Ok(())
         }
         Some(Tok::LBracket) => {
+            // empty list
+            if p.peek() == Some(&Tok::RBracket) { p.i += 1; c.emit(Instr::List(0)); return Ok(()); }
+            // list comprehension?
+            if comprehension_ahead(p) { return compile_comprehension(p, c); }
+            // plain list literal
             let mut n = 0;
-            if p.peek() != Some(&Tok::RBracket) { loop { expr(p, c)?; n += 1; if let Some(Tok::Comma) = p.peek() { p.i += 1; if p.peek() == Some(&Tok::RBracket) { break; } } else { break; } } }
+            loop { expr(p, c)?; n += 1; if let Some(Tok::Comma) = p.peek() { p.i += 1; if p.peek() == Some(&Tok::RBracket) { break; } } else { break; } }
             p.eat(&Tok::RBracket)?; c.emit(Instr::List(n)); Ok(())
         }
         Some(Tok::LBrace) => {
@@ -896,6 +987,19 @@ fn atom(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
         Some(Tok::Ident(name)) => {
             // builtin 1-arg
             if p.peek() == Some(&Tok::LParen) {
+                // range(a[,b]) -> list [a..b)  (used directly and in comprehensions)
+                if name == "range" {
+                    p.eat(&Tok::LParen)?;
+                    expr(p, c)?;
+                    if matches!(p.peek(), Some(Tok::Comma)) {
+                        p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?;
+                        c.emit(Instr::Call2(OpalBuiltin::Range));
+                    } else {
+                        p.eat(&Tok::RParen)?;
+                        c.emit(Instr::Call(OpalBuiltin::Range));
+                    }
+                    return Ok(());
+                }
                 match name.as_str() {
                     "str" => { p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::Str)); return Ok(()); }
                     "int" => { p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::Int)); return Ok(()); }
@@ -1043,6 +1147,7 @@ impl<'h, 'n> Vm<'h, 'n> {
                     OpalBuiltin::NetSend => { let fd = match a1 { Val::Int(v) => v, _ => -1 }; let n = self.host.net_send(fd, &a2.display(&self.nod.domains[self.dom].heap)); if n < 0 { let m = self.mk_str_owned("send failed".into()); Val::Result { ok: false, val: alloc::boxed::Box::new(m) } } else { Val::Result { ok: true, val: alloc::boxed::Box::new(Val::Int(n)) } } }
                     OpalBuiltin::SendTo => { let to = match a2 { Val::Int(v) => v as usize, _ => 0 }; let mv = self.val_to_nodule(&a1); self.nod.send_value(self.dom, to, mv); Val::Int(0) }
                     OpalBuiltin::ListAppend => { if let Val::List(hd) = a1 { let mut l = opal_list(&self.nod.domains[self.dom].heap, hd); l.push(a2); opal_list_set(&mut self.nod, self.dom, hd, &l); } Val::Int(0) }
+                    OpalBuiltin::Range => { let start = match a1 { Val::Int(v) => v, _ => 0 }; let end = match a2 { Val::Int(v) => v, _ => 0 }; let mut items = Vec::new(); let mut i = start; while i < end { items.push(Val::Int(i)); i += 1; } self.mk_list(items) }
                     OpalBuiltin::Contains => { let heap_hd = match &a1 { Val::List(hd) => Some(*hd), _ => None }; match heap_hd { Some(hd) => { let l = opal_list(&self.nod.domains[self.dom].heap, hd); let h = &self.nod.domains[self.dom].heap; Val::Bool(l.iter().any(|x| x.eq(&a2, h))) }, None => Val::Bool(false) } }
                     OpalBuiltin::Find => { let heap = &self.nod.domains[self.dom].heap; let sv = match &a1 { Val::Str(h) => heap_str(heap, *h), _ => String::new() }; let nd = match &a2 { Val::Str(h) => heap_str(heap, *h), _ => String::new() }; Val::Int(sv.find(&nd).map(|b| sv[..b].chars().count() as i64).unwrap_or(-1)) }
                     OpalBuiltin::StartsWith => { let heap = &self.nod.domains[self.dom].heap; let sv = match &a1 { Val::Str(h) => heap_str(heap, *h), _ => String::new() }; let p = match &a2 { Val::Str(h) => heap_str(heap, *h), _ => String::new() }; Val::Bool(sv.starts_with(&p)) }
@@ -1105,6 +1210,11 @@ impl<'h, 'n> Vm<'h, 'n> {
             OpalBuiltin::Upper => { let sv = heap_str(&self.nod.domains[self.dom].heap, match &a { Val::Str(h) => *h, _ => return Ok(Val::Int(0)) }); self.mk_str_owned(sv.to_uppercase()) }
             OpalBuiltin::Lower => { let sv = heap_str(&self.nod.domains[self.dom].heap, match &a { Val::Str(h) => *h, _ => return Ok(Val::Int(0)) }); self.mk_str_owned(sv.to_lowercase()) }
             OpalBuiltin::Strip => { let sv = heap_str(&self.nod.domains[self.dom].heap, match &a { Val::Str(h) => *h, _ => return Ok(Val::Int(0)) }); self.mk_str_owned(sv.trim().to_string()) }
+            OpalBuiltin::Range => {
+                let n = match a { Val::Int(v) => v, _ => 0 };
+                let mut items = Vec::new(); let mut i = 0; while i < n { items.push(Val::Int(i)); i += 1; }
+                self.mk_list(items)
+            }
             OpalBuiltin::Int => match &a {
                 Val::Int(v) => Val::Int(*v), Val::Bool(b) => Val::Int(*b as i64),
                 Val::Str(hd) => { let sv = heap_str(&self.nod.domains[self.dom].heap, *hd); Val::Int(sv.trim().parse().map_err(|_| OpalError::Runtime("int() of non-numeric".into()))?) }
@@ -1167,7 +1277,7 @@ impl<'h, 'n> Vm<'h, 'n> {
                 } else { self.mk_list(Vec::new()) }
             }
             OpalBuiltin::Contains | OpalBuiltin::ListAppend | OpalBuiltin::DictKeys | OpalBuiltin::DictValues | OpalBuiltin::ListPop
-            | OpalBuiltin::Find | OpalBuiltin::StartsWith | OpalBuiltin::EndsWith | OpalBuiltin::Split | OpalBuiltin::Replace | OpalBuiltin::DictItems => unreachable!(),
+            | OpalBuiltin::Find | OpalBuiltin::StartsWith | OpalBuiltin::EndsWith | OpalBuiltin::Split | OpalBuiltin::Replace | OpalBuiltin::DictItems | OpalBuiltin::Range => unreachable!(),
         })
     }
 
@@ -1610,6 +1720,21 @@ mod tests {
         assert_eq!(out("print(7 and 9)"), vec!["9"]);
         assert_eq!(out("print(5 or 99)"), vec!["5"]);
         assert_eq!(out("print(0 and 99)"), vec!["0"]);
+    }
+
+    #[test] fn list_comprehensions() {
+        // transform
+        assert_eq!(out("print([x * x for x in [1,2,3,4]])"), vec!["[1, 4, 9, 16]"]);
+        // filter
+        assert_eq!(out("print([x for x in [1,2,3,4,5] if x % 2 == 0])"), vec!["[2, 4]"]);
+        // transform + filter
+        assert_eq!(out("print([x * 10 for x in [1,2,3,4] if x > 2])"), vec!["[30, 40]"]);
+        // range source + expression element (f-string)
+        assert_eq!(out("print([f\"n={x}\" for x in range(3)])"), vec!["[\"n=0\", \"n=1\", \"n=2\"]"]);
+        // nested comprehension
+        assert_eq!(out("print([[y for y in range(2)] for x in range(2)])"), vec!["[[0, 1], [0, 1]]"]);
+        // range() as a value
+        assert_eq!(out("print(range(3))"), vec!["[0, 1, 2]"]);
     }
 
     #[test] fn print_multiple_args() {
