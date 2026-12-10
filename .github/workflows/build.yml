@@ -288,6 +288,18 @@ jobs:
           echo "ints demo exit=$r (expect 10)"; test "$r" = "10"
           echo "OK: true field widths (no overlap), unsigned compare/div, byte wrap"
 
+
+      - name: Schema integers — three surfaces agree byte-for-byte
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --bin easyc
+          ./target/debug/easyc --layout examples/widths.schema Packed | grep -q "size=24"
+          printf 'table Packed { a: u8, b: u16, c: i32, d: u64, e: bool }\n' > /tmp/w.ddl
+          printf 'message Packed { a: u8 = 1, b: u16 = 2, c: i32 = 3, d: u64 = 4, e: bool = 5 }\n' > /tmp/w.proto
+          ./target/debug/easyc --surface-layout ddl   /tmp/w.ddl   Packed | grep -q "size=24"
+          ./target/debug/easyc --surface-layout proto /tmp/w.proto Packed | grep -q "size=24"
+          echo "OK: schema/ddl/proto all lay out u8,u16,i32,u64,bool identically (size=24)"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

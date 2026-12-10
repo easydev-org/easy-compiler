@@ -122,7 +122,7 @@ pub enum CallError {
 
 fn tname(t: &Type) -> String {
     match t {
-        Type::I64 => "i64".into(), Type::U64 => "u64".into(), Type::Bool => "bool".into(),
+        Type::Int { bits, signed } => alloc::format!("{}{}", if *signed {"i"} else {"u"}, bits), Type::Bool => "bool".into(),
         Type::Str => "str".into(), Type::Named(n) => n.clone(),
         Type::Optional(_) => "optional".into(), Type::List(_) => "list".into(),
     }

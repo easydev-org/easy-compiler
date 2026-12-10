@@ -46,8 +46,14 @@ pub enum MarshalError {
 /// Encode `v` as `ty` into `out` (canonical LE layout).
 pub fn encode(env: &TypeEnv, ty: &Type, v: &Value, out: &mut Vec<u8>) -> Result<(), MarshalError> {
     match (ty, v) {
-        (Type::I64, Value::I64(x)) => { out.extend_from_slice(&x.to_le_bytes()); Ok(()) }
-        (Type::U64, Value::U64(x)) => { out.extend_from_slice(&x.to_le_bytes()); Ok(()) }
+        (Type::Int { bits, signed }, v) => {
+            // Take the integer (from I64 or U64), emit `bits/8` little-endian bytes.
+            let raw: u64 = match v { Value::I64(x) => *x as u64, Value::U64(x) => *x, _ => return Err(MarshalError::TypeMismatch) };
+            let n = (*bits as usize) / 8;
+            let bytes = raw.to_le_bytes();
+            out.extend_from_slice(&bytes[..n]);
+            Ok(())
+        }
         (Type::Bool, Value::Bool(b)) => { out.push(if *b { 1 } else { 0 }); Ok(()) }
         (Type::Str, Value::Str(s)) => {
             out.extend_from_slice(&(s.len() as u32).to_le_bytes());
@@ -95,8 +101,19 @@ pub fn decode(env: &TypeEnv, ty: &Type, buf: &[u8], pos: &mut usize) -> Result<V
         if pos + n > buf.len() { Err(MarshalError::Truncated) } else { Ok(()) }
     }
     match ty {
-        Type::I64 => { need(buf, *pos, 8)?; let mut a=[0u8;8]; a.copy_from_slice(&buf[*pos..*pos+8]); *pos+=8; Ok(Value::I64(i64::from_le_bytes(a))) }
-        Type::U64 => { need(buf, *pos, 8)?; let mut a=[0u8;8]; a.copy_from_slice(&buf[*pos..*pos+8]); *pos+=8; Ok(Value::U64(u64::from_le_bytes(a))) }
+        Type::Int { bits, signed } => {
+            let n = (*bits as usize) / 8;
+            need(buf, *pos, n)?;
+            let mut a = [0u8; 8];
+            a[..n].copy_from_slice(&buf[*pos..*pos + n]);
+            *pos += n;
+            let raw = u64::from_le_bytes(a);
+            if *signed {
+                // sign-extend from the actual width (32-bit -2 must decode to -2).
+                let shift = 64 - (*bits as u32);
+                Ok(Value::I64(((raw << shift) as i64) >> shift))
+            } else { Ok(Value::U64(raw)) }
+        }
         Type::Bool => { need(buf, *pos, 1)?; let b = buf[*pos] != 0; *pos+=1; Ok(Value::Bool(b)) }
         Type::Str => {
             need(buf, *pos, 4)?;
@@ -162,6 +179,28 @@ mod tests {
     use super::*;
     use crate::schema;
     use alloc::vec;
+
+    #[test]
+    fn width_int_roundtrip() {
+        let env = schema::parse("struct Dummy { x: i64 }").unwrap();
+        // u8: 1 byte on the wire, value preserved
+        let mut out = Vec::new();
+        encode(&env, &Type::int(8, false), &Value::U64(255), &mut out).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0], 255);
+        let mut pos = 0;
+        assert_eq!(decode(&env, &Type::int(8, false), &out, &mut pos).unwrap(), Value::U64(255));
+        // i32 negative: 4 bytes, sign preserved
+        let mut out2 = Vec::new();
+        encode(&env, &Type::int(32, true), &Value::I64(-2), &mut out2).unwrap();
+        assert_eq!(out2.len(), 4);
+        let mut p2 = 0;
+        assert_eq!(decode(&env, &Type::int(32, true), &out2, &mut p2).unwrap(), Value::I64(-2));
+        // u16: exactly 2 bytes
+        let mut out3 = Vec::new();
+        encode(&env, &Type::int(16, false), &Value::U64(60000), &mut out3).unwrap();
+        assert_eq!(out3.len(), 2);
+    }
 
     #[test]
     fn scalar_roundtrip() {

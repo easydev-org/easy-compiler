@@ -23,7 +23,7 @@ use alloc::vec::Vec;
 #[derive(Clone, PartialEq, Debug)]
 enum Tok {
     Struct, Enum, Ident(String), Colon, Comma, LBrace, RBrace, LBracket, RBracket, Question,
-    I64, U64, Bool, Str, Interface, Library, Arrow, Semi, LParen, RParen,
+    I64, U64, Int(String), Bool, Str, Interface, Library, Arrow, Semi, LParen, RParen,
 }
 
 fn lex(src: &str) -> Result<Vec<Tok>, String> {
@@ -54,8 +54,8 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                     "enum" => out.push(Tok::Enum),
                     "interface" => out.push(Tok::Interface),
                     "library" => out.push(Tok::Library),
-                    "i64" => out.push(Tok::I64),
-                    "u64" => out.push(Tok::U64),
+                    "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "usize" | "isize" | "size" | "uint" | "int" | "byte"
+                        => out.push(Tok::Int(w.to_string())),
                     "bool" => out.push(Tok::Bool),
                     "str" => out.push(Tok::Str),
                     _ => out.push(Tok::Ident(w.to_string())),
@@ -85,8 +85,13 @@ impl P {
     }
 }
 
+fn to_shared_int(t: crate::flint_ty::Ty) -> Type {
+    match t { crate::flint_ty::Ty::Int { bits, signed } => Type::Int { bits, signed }, _ => Type::I64 }
+}
+
 fn parse_type(p: &mut P) -> Result<Type, String> {
     let base = match p.peek().cloned() {
+        Some(Tok::Int(name)) => { p.i += 1; crate::flint_ty::int_ty_from_name(&name).map(to_shared_int).unwrap_or(Type::I64) }
         Some(Tok::I64) => { p.i += 1; Type::I64 }
         Some(Tok::U64) => { p.i += 1; Type::U64 }
         Some(Tok::Bool) => { p.i += 1; Type::Bool }

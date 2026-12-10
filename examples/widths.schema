@@ -1,0 +1,5 @@
+// Width-carrying integers in the shared schema. All three surfaces (schema, DDL,
+// proto) lower these to the same Type IR with the same layout:
+//   u8@0 u16@2 i32@4 u64@8 bool@16  size=24 align=8
+struct Packed { a: u8, b: u16, c: i32, d: u64, e: bool }
+struct Reading { temp: i16, ticks: u32, ok: bool, note: str? }

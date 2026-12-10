@@ -60,7 +60,7 @@ pub fn layout_of(env: &TypeEnv, ty: &Type) -> Result<Layout, LayoutError> {
 
 fn layout_rec(env: &TypeEnv, ty: &Type, stack: &mut Vec<String>) -> Result<Layout, LayoutError> {
     match ty {
-        Type::I64 | Type::U64 => Ok(Layout::new(8, 8)),
+        Type::Int { bits, .. } => { let n = (*bits as usize)/8; Ok(Layout::new(n, n.max(1))) }
         Type::Bool => Ok(Layout::new(1, 1)),
         Type::Str => Ok(Layout::new(16, 8)),    // ptr + len
         Type::List(_) => Ok(Layout::new(16, 8)), // ptr + len (elements laid out as T)

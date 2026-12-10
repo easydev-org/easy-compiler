@@ -267,6 +267,27 @@ mod integration_tests {
     }
 
     #[test]
+    fn three_surfaces_agree_on_width_layout() {
+        use easy_compiler::{schema, ddl, proto, abi};
+        let fields = "a: u8, b: u16, c: i32, d: u64, e: bool";
+        let s_env = schema::parse(&format!("struct Packed {{ {} }}", fields)).unwrap();
+        let d_env = ddl::parse(&format!("table Packed {{ {} }}", fields)).unwrap();
+        let p_env = proto::parse(&format!("message Packed {{ {} }}", fields)).unwrap();
+        let sl = abi::struct_layout(&s_env, "Packed", &mut Vec::new()).unwrap();
+        let dl = abi::struct_layout(&d_env, "Packed", &mut Vec::new()).unwrap();
+        let pl = abi::struct_layout(&p_env, "Packed", &mut Vec::new()).unwrap();
+        assert_eq!(sl, dl);
+        assert_eq!(sl, pl);
+        assert_eq!(sl.layout.size, 24);
+        // exact per-field offsets
+        assert_eq!(sl.fields[0].1, 0);   // u8
+        assert_eq!(sl.fields[1].1, 2);   // u16
+        assert_eq!(sl.fields[2].1, 4);   // i32
+        assert_eq!(sl.fields[3].1, 8);   // u64
+        assert_eq!(sl.fields[4].1, 16);  // bool
+    }
+
+    #[test]
     fn module_ir_is_neutral_across_languages() {
         let src = "struct Point { x: i64, y: i64 } fn manhattan(p: ref Point) -> i64 { return p.x + p.y; }";
         let a = module_ir_text("geo", src, "flint").unwrap();

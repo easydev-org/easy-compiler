@@ -24,7 +24,7 @@ use alloc::vec::Vec;
 #[derive(Clone, PartialEq, Debug)]
 enum T {
     Table, Enum, Ident(String), Colon, Comma, LBrace, RBrace, LBracket, RBracket, Question,
-    Primary, Key, Unique, Not, Null, I64, U64, Bool, Str,
+    Primary, Key, Unique, Not, Null, I64, U64, IntTy(String), Bool, Str,
 }
 
 fn lex(src: &str) -> Result<Vec<T>, String> {
@@ -51,7 +51,8 @@ fn lex(src: &str) -> Result<Vec<T>, String> {
                     "table" => T::Table, "enum" => T::Enum,
                     "primary" => T::Primary, "key" => T::Key, "unique" => T::Unique,
                     "not" => T::Not, "null" => T::Null,
-                    "i64" => T::I64, "u64" => T::U64, "bool" => T::Bool, "str" => T::Str,
+                    "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "usize" | "isize" | "size" | "uint" | "int" | "byte" => T::IntTy(w.to_string()),
+                    "bool" => T::Bool, "str" => T::Str,
                     _ => T::Ident(w.to_string()),
                 });
             }
@@ -78,8 +79,7 @@ impl P {
 
 fn parse_type(p: &mut P) -> Result<Type, String> {
     let base = match p.peek().cloned() {
-        Some(T::I64) => { p.i += 1; Type::I64 }
-        Some(T::U64) => { p.i += 1; Type::U64 }
+        Some(T::IntTy(name)) => { p.i += 1; crate::flint_ty::int_ty_from_name(&name).map(|t| match t { crate::flint_ty::Ty::Int { bits, signed } => Type::Int { bits, signed }, _ => Type::I64 }).unwrap_or(Type::I64) }
         Some(T::Bool) => { p.i += 1; Type::Bool }
         Some(T::Str) => { p.i += 1; Type::Str }
         Some(T::LBracket) => { p.i += 1; let e = parse_type(p)?; p.eat(&T::RBracket)?; Type::List(alloc::boxed::Box::new(e)) }

@@ -27,8 +27,7 @@ use alloc::string::String;
 
 fn type_name(t: &Type) -> String {
     match t {
-        Type::I64 => "i64".into(),
-        Type::U64 => "u64".into(),
+        Type::Int { bits, signed } => format!("{}{}", if *signed { "i" } else { "u" }, bits),
         Type::Bool => "bool".into(),
         Type::Str => "str".into(),
         Type::Named(n) => format!("named {}", n),

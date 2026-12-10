@@ -18,8 +18,10 @@ use alloc::vec::Vec;
 /// A type expression.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Type {
-    I64,
-    U64,
+    /// Integer of `bits` width (8/16/32/64), signed or unsigned. i128/u128 are
+    /// rejected upstream (they need a two-register ABI; the "closed unsigned
+    /// range" trick that a Python-like runtime uses doesn't apply to 128-bit).
+    Int { bits: u8, signed: bool },
     Bool,
     Str,
     /// Reference to a nominal type defined in a schema (struct/enum).
@@ -28,6 +30,19 @@ pub enum Type {
     Optional(alloc::boxed::Box<Type>),
     /// `[T]` — a sequence; bridges repeated/array columns and lists.
     List(alloc::boxed::Box<Type>),
+}
+
+impl Type {
+    pub const I64: Type = Type::Int { bits: 64, signed: true };
+    pub const U64: Type = Type::Int { bits: 64, signed: false };
+    pub fn int(bits: u8, signed: bool) -> Type { Type::Int { bits, signed } }
+    pub fn is_int(&self) -> bool { matches!(self, Type::Int { .. }) }
+    pub fn bits(&self) -> Option<u8> { match self { Type::Int { bits, .. } => Some(*bits), _ => None } }
+    pub fn signed(&self) -> bool { matches!(self, Type::Int { signed: true, .. }) }
+    /// Storage width in bytes of a scalar primitive.
+    pub fn scalar_bytes(&self) -> Option<usize> {
+        match self { Type::Int { bits, .. } => Some((*bits as usize) / 8), Type::Bool => Some(1), _ => None }
+    }
 }
 
 /// A named type definition in a schema.
@@ -145,7 +160,7 @@ impl TypeEnv {
     /// optional/list.
     pub fn check_type(&self, t: &Type) -> Result<(), TypeError> {
         match t {
-            Type::I64 | Type::U64 | Type::Bool | Type::Str => Ok(()),
+            Type::Int { .. } | Type::Bool | Type::Str => Ok(()),
             Type::Named(n) => {
                 if self.defs.contains_key(n) {
                     Ok(())
