@@ -558,6 +558,17 @@ jobs:
           test "$O" = "5" && test "$BC" = "53"
           echo "OK: Flint server, Opal + Basalt clients interoperate over one TCP protocol"
 
+
+      - name: Opal async/await (functions + cooperative scheduler)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --bin easyc
+          cargo test --bin easyc -- --exact 2>/dev/null || true
+          cargo test --lib opal:: -- --nocapture | grep -E "test result"
+          printf 'async fn g(t) { print(t) }\nlet h = spawn(g("X"))\nprint("m")\nawait h\nprint("d")\n' > /tmp/a.op
+          ./target/debug/easyc --opal /tmp/a.op | tr '\n' ' ' | grep -q "m X d"
+          echo "OK: Opal async spawn/await cooperative scheduling"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

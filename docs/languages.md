@@ -88,3 +88,41 @@ service UserService {
 All four `RpcKind`s are recognized; messages/replies travel over the existing
 `stub`/`marshal`/`json` boundary (binary or JSON wire). So a Basalt server and any
 other family client speak one schema across the network.
+
+## Opal — functions + async/await (Python-asyncio model)
+
+Opal gained **user functions** and a **cooperative async scheduler** — the
+Python-like concurrency model (single-threaded event loop, `asyncio`-style):
+
+```opal
+async fn greet(tag) {
+  print(tag + " start")
+  print(tag + " end")
+}
+let h1 = spawn(greet("A"))   # schedule a task
+let h2 = spawn(greet("B"))
+await h1                      # run the loop until h1 completes
+await h2
+```
+
+Semantics:
+- `fn`/`async fn` — user functions; recursion works (`fact(n)`).
+- `spawn(f(args))` — create a **task** (a coroutine with its own frame stack),
+  returns a handle.
+- `await h` — if task `h` is done, take its result; otherwise **suspend** the
+  current task and let the event loop run others until `h` completes, then resume.
+- Single-threaded, cooperative, refcount values. Blocking work (net) goes through
+  the `Host`, so the VM itself never blocks on syscalls.
+
+Implementation: `src/opal.rs` — a frame-per-function call stack, a task table with
+`Ready/Waiting/Done` states, and a round-robin event loop (`run_program`). Each
+instruction slice advances one inner frame; `Await` sets `Waiting(target)` and
+returns to the loop, which resolves waiters when their target becomes `Done`.
+Verified: `async_spawn_await_basic` (order 0,1,2,3), `async_two_tasks_interleave`,
+and a real net fetch runs as a spawned task while `main` awaits it.
+
+**Why async in Opal, not Flint/Basalt:** async is a *frontend paradigm choice*
+(charter §1). Opal, being the high-level dynamic tier (Python analog), adopts the
+async/await model; the systems tier (Flint) stays synchronous and the Go-like tier
+(Basalt) uses fibers. All three still share the lower primitives and the schema/
+transport boundary.

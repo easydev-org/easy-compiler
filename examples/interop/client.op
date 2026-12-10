@@ -1,6 +1,13 @@
-let fd = net_connect(18765)
-if fd < 0 { print("FAIL connect") }
-let n = net_send(fd, "hello")
-let reply = net_recv_line(fd)
-print(reply)
-net_close(fd)
+# Opal client (Python-like) — async style: the network request runs as a task and
+# main awaits it, the asyncio idiom. Connects to the Flint server, sends "hello",
+# prints the reply (the byte length, "5").
+async fn fetch() {
+  let fd = net_connect(18765)
+  if fd < 0 { print("FAIL") }
+  let n = net_send(fd, "hello")
+  let reply = net_recv_line(fd)
+  print(reply)
+  net_close(fd)
+}
+let h = spawn(fetch())
+await h

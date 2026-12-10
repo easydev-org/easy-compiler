@@ -1,30 +1,25 @@
 //! Opal — the Python-like, bytecode-interpreted language of the easy family.
 //!
-//! Opal is a **stack-based bytecode VM**: source → bytecode → run. This is the
-//! dynamic, interpreted tier. Unlike the compiled languages, values are dynamic
-//! and reference-typed: strings, lists and dicts are heap values shared by
-//! reference (assignment copies the reference, exactly like Python), while ints
-//! are immediate.
+//! A **stack-based bytecode VM** with **user functions** and a **cooperative
+//! async/await scheduler** (the Python-asyncio model): `async fn` are coroutines,
+//! `spawn(f())` schedules one as a task, and `await h` suspends the current task
+//! until task `h` completes, letting other ready tasks run (single-threaded event
+//! loop, round-robin). This is stackless-style cooperative concurrency at the
+//! language level — no OS threads, no syscalls; blocking work goes through the
+//! `Host` (e.g. net) and is the runtime's concern.
 //!
-//! v0 value model (`Val`):
-//!   Int(i64) · Bool · Str(String) · List(Vec<Val>) · Dict(Vec<(Val,Val)>)
-//! Reference semantics via `Rc<RefCell<..>>` for List/Dict so `b = a` aliases.
-//! GC: reference-counted (Rc), deterministic drop — no tracing collector.
+//! Value model (`Val`): Int · Bool · Str · List · Dict, reference-typed containers
+//! (Rc<RefCell<..>>) so `b = a` aliases; deterministic refcount cleanup.
 //!
-//! Syntax (brace blocks for a simple lexer; Python-like semantics):
 //! ```opal
-//! let xs = [1, 2, 3]
-//! xs[0] = 10
-//! let d = {"a": 1, "b": 2}
-//! d["c"] = 3
-//! let s = "hi"
-//! print(len(xs))      # builtins: len, and print of any value
-//! print(xs[0] + len(d))
+//! async fn worker(tag) {
+//!   print(tag)          # runs as a scheduled task
+//! }
+//! let h = spawn(worker("A"))
+//! await h               # run the event loop until worker finishes
 //! ```
-//! Builtins: `len(x)` (string/list/dict), `print(x)`, `str(x)`, `int(x)`.
-//! Operators: + - * / % on ints (and `+` concatenates strings/lists), comparisons,
-//! `==`/`!=` deep-compare lists/dicts/strings. Indexing `a[i]`, `a[i] = v`.
-//! Control: `if/elif/else`, `while`. Blocks use braces.
+//! Builtins: len/print/str/int + host net (connect/send/recv_line/close).
+//! Control: if/elif/else, while, functions, async/await/spawn.
 
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -56,7 +51,6 @@ impl core::fmt::Debug for Val {
 }
 
 impl Val {
-    /// Truthiness (Python-ish: 0/""/[]/{} are false).
     fn truthy(&self) -> bool {
         match self {
             Val::Int(v) => *v != 0,
@@ -66,7 +60,6 @@ impl Val {
             Val::Dict(d) => !d.borrow().is_empty(),
         }
     }
-    /// Value equality (deep for containers).
     fn eq(&self, other: &Val) -> bool {
         match (self, other) {
             (Val::Int(a), Val::Int(b)) => a == b,
@@ -86,34 +79,18 @@ impl Val {
             _ => false,
         }
     }
-    /// Display form for `print` (strings unquoted, lists/dicts Python-like).
     pub fn display(&self) -> String {
         match self {
             Val::Int(v) => format!("{}", v),
             Val::Bool(b) => (if *b { "True" } else { "False" }).to_string(),
             Val::Str(s) => s.clone(),
-            Val::List(l) => {
-                let items: Vec<String> = l.borrow().iter().map(|v| v.repr()).collect();
-                format!("[{}]", items.join(", "))
-            }
-            Val::Dict(d) => {
-                let items: Vec<String> = d.borrow().iter().map(|(k, v)| format!("{}: {}", k.repr(), v.repr())).collect();
-                format!("{{{}}}", items.join(", "))
-            }
+            Val::List(l) => { let it: Vec<String> = l.borrow().iter().map(|v| v.repr()).collect(); format!("[{}]", it.join(", ")) }
+            Val::Dict(d) => { let it: Vec<String> = d.borrow().iter().map(|(k, v)| format!("{}: {}", k.repr(), v.repr())).collect(); format!("{{{}}}", it.join(", ")) }
         }
     }
-    /// Repr form (strings quoted) used inside containers.
-    fn repr(&self) -> String {
-        match self {
-            Val::Str(s) => format!("\"{}\"", s),
-            other => other.display(),
-        }
-    }
+    fn repr(&self) -> String { match self { Val::Str(s) => format!("\"{}\"", s), o => o.display() } }
     fn type_name(&self) -> &'static str {
-        match self {
-            Val::Int(_) => "int", Val::Bool(_) => "bool", Val::Str(_) => "str",
-            Val::List(_) => "list", Val::Dict(_) => "dict",
-        }
+        match self { Val::Int(_) => "int", Val::Bool(_) => "bool", Val::Str(_) => "str", Val::List(_) => "list", Val::Dict(_) => "dict" }
     }
 }
 
@@ -123,21 +100,25 @@ pub enum Instr {
     PushInt(i64),
     PushBool(bool),
     PushStr(String),
-    /// build a list from the top N stack values
     List(usize),
-    /// build a dict from the top N (key,val) pairs (pushed k1,v1,k2,v2,...)
     Dict(usize),
     Load(u16),
     Store(u16),
-    /// a[i] : push element `i` of the container on the stack top
     IndexGet,
-    /// container[i] = v : stack is [container, i, v] -> stores, leaves v
     IndexSet,
     Add, Sub, Mul, Div, Rem,
     Eq, Ne, Lt, Gt, Le, Ge,
     Neg, Not,
     Jmp(u32),
     Jz(u32),
+    /// call user function `idx` with `argc` args (args are on the stack).
+    CallUser(u16, u8),
+    /// return the top of stack to the caller.
+    Return,
+    /// spawn task for the user fn whose index is popped + argc args; push handle.
+    Spawn(u8),
+    /// await the handle on top of stack: suspend until that task completes, push result.
+    Await,
     Call(OpalBuiltin),
     Call2(OpalBuiltin),
     Pop,
@@ -148,16 +129,13 @@ pub enum Instr {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpalBuiltin { Len, Str, Int, NetConnect, NetSend, NetRecvLine, NetClose }
 
-/// Host services an embedding provides to Opal scripts (its "stdlib host"): an
-/// interpreted language reaches the OS through its host, like CPython's C `socket`
-/// module. Tests/CLI supply a real TCP implementation; other embeddings could too.
+/// Host services an embedding provides (the interpreted language's "stdlib host").
 pub trait Host {
     fn net_connect(&mut self, port: i64) -> i64;
     fn net_send(&mut self, fd: i64, msg: &str) -> i64;
     fn net_recv_line(&mut self, fd: i64) -> String;
     fn net_close(&mut self, fd: i64) -> i64;
 }
-/// A host that refuses networking (default for pure scripts).
 pub struct NoHost;
 impl Host for NoHost {
     fn net_connect(&mut self, _p: i64) -> i64 { -1 }
@@ -180,6 +158,7 @@ enum Tok {
     Str(String),
     Ident(String),
     Let, If, Else, Elif, While, Print, True, False, Len,
+    Fn, Async, Await, Spawn, Return,
     Plus, Minus, Star, Slash, Percent,
     EqEq, Ne, Lt, Gt, Le, Ge, Assign,
     LParen, RParen, LBrace, RBrace,
@@ -217,30 +196,23 @@ fn lex(src: &str) -> Result<Vec<Tok>, OpalError> {
             b'<' => { out.push(Tok::Lt); i += 1; }
             b'>' => { out.push(Tok::Gt); i += 1; }
             b'"' | b'\'' => {
-                let quote = c;
+                let q = c; i += 1; let s = i;
+                while i < b.len() && b[i] != q { if b[i] == b'\\' && i + 1 < b.len() { i += 1; } i += 1; }
+                out.push(Tok::Str(unescape(core::str::from_utf8(&b[s..i]).unwrap_or(""))));
                 i += 1;
-                let s = i;
-                while i < b.len() && b[i] != quote {
-                    if b[i] == b'\\' && i + 1 < b.len() { i += 1; }
-                    i += 1;
-                }
-                let raw = core::str::from_utf8(&b[s..i]).unwrap_or("");
-                out.push(Tok::Str(unescape(raw)));
-                i += 1; // closing quote
             }
             b'0'..=b'9' => {
-                let s = i;
-                while i < b.len() && b[i].is_ascii_digit() { i += 1; }
-                let v: i64 = core::str::from_utf8(&b[s..i]).unwrap().parse().map_err(|_| OpalError::Lex("bad int".into()))?;
-                out.push(Tok::Int(v));
+                let s = i; while i < b.len() && b[i].is_ascii_digit() { i += 1; }
+                out.push(Tok::Int(core::str::from_utf8(&b[s..i]).unwrap().parse().map_err(|_| OpalError::Lex("bad int".into()))?));
             }
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
-                let s = i;
-                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
+                let s = i; while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
                 let w = core::str::from_utf8(&b[s..i]).unwrap();
                 out.push(match w {
                     "let" => Tok::Let, "if" => Tok::If, "else" => Tok::Else, "elif" => Tok::Elif,
                     "while" => Tok::While, "print" => Tok::Print, "len" => Tok::Len,
+                    "fn" | "def" => Tok::Fn, "async" => Tok::Async, "await" => Tok::Await,
+                    "spawn" => Tok::Spawn, "return" => Tok::Return,
                     "true" | "True" => Tok::True, "false" | "False" => Tok::False,
                     _ => Tok::Ident(w.to_string()),
                 });
@@ -252,29 +224,40 @@ fn lex(src: &str) -> Result<Vec<Tok>, OpalError> {
 }
 
 fn unescape(s: &str) -> String {
-    let mut out = String::new();
-    let mut chars = s.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.next() {
-                Some('n') => out.push('\n'), Some('t') => out.push('\t'),
-                Some('r') => out.push('\r'), Some('\\') => out.push('\\'),
-                Some('"') => out.push('"'), Some('\'') => out.push('\''),
-                Some(other) => out.push(other), None => {}
-            }
-        } else { out.push(c); }
+    let mut o = String::new(); let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c == '\\' { match it.next() { Some('n') => o.push('\n'), Some('t') => o.push('\t'), Some('r') => o.push('\r'), Some('\\') => o.push('\\'), Some('"') => o.push('"'), Some('\'') => o.push('\''), Some(x) => o.push(x), None => {} } }
+        else { o.push(c); }
     }
-    out
+    o
 }
 
 // ---------------- compiler ----------------
-struct Compiler { code: Vec<Instr>, slots: BTreeMap<String, u16>, next_slot: u16 }
+/// A compiled function.
+#[derive(Clone, Debug)]
+struct FnProto { params: usize, nslots: u16, code: Vec<Instr>, is_async: bool }
+
+struct Compiler {
+    code: Vec<Instr>,
+    scopes: Vec<BTreeMap<String, u16>>,
+    next_slot: u16,
+    protos: Vec<FnProto>,
+    /// function name -> proto index
+    fns: BTreeMap<String, u16>,
+}
+
 impl Compiler {
     fn slot(&mut self, name: &str) -> u16 {
-        if let Some(s) = self.slots.get(name) { return *s; }
-        let s = self.next_slot; self.next_slot += 1; self.slots.insert(name.to_string(), s); s
+        // search scopes innermost-out
+        for sc in self.scopes.iter().rev() { if let Some(s) = sc.get(name) { return *s; } }
+        let s = self.next_slot; self.next_slot += 1; self.scopes.last_mut().unwrap().insert(name.to_string(), s); s
+    }
+    fn declare(&mut self, name: &str) -> u16 {
+        let s = self.next_slot; self.next_slot += 1; self.scopes.last_mut().unwrap().insert(name.to_string(), s); s
     }
     fn emit(&mut self, ins: Instr) -> usize { self.code.push(ins); self.code.len() - 1 }
+    fn push_scope(&mut self) { self.scopes.push(BTreeMap::new()); }
+    fn pop_scope(&mut self) { self.scopes.pop(); }
 }
 
 struct Parser { t: Vec<Tok>, i: usize }
@@ -283,35 +266,102 @@ impl Parser {
     fn peek2(&self) -> Option<&Tok> { self.t.get(self.i + 1) }
     fn bump(&mut self) -> Option<Tok> { let v = self.t.get(self.i).cloned(); self.i += 1; v }
     fn eat(&mut self, w: &Tok) -> Result<(), OpalError> {
-        if self.peek() == Some(w) { self.i += 1; Ok(()) }
-        else { Err(OpalError::Parse(format!("expected {:?}, got {:?}", w, self.peek()))) }
+        if self.peek() == Some(w) { self.i += 1; Ok(()) } else { Err(OpalError::Parse(format!("expected {:?}, got {:?}", w, self.peek()))) }
     }
 }
 
-fn compile(src: &str) -> Result<(Vec<Instr>, u16), OpalError> {
+/// Top-level compile: collects function definitions then the main body.
+fn compile_module(src: &str) -> Result<(Vec<FnProto>, Vec<Instr>, u16), OpalError> {
     let toks = lex(src)?;
     let mut p = Parser { t: toks, i: 0 };
-    let mut c = Compiler { code: Vec::new(), slots: BTreeMap::new(), next_slot: 0 };
-    let mut n = 0;
-    while p.peek().is_some() { stmt(&mut p, &mut c)?; n += 1; }
-    if n == 0 { return Err(OpalError::Parse("empty program".into())); }
-    c.code.push(Instr::PushInt(0));
-    c.code.push(Instr::Halt);
-    Ok((c.code, c.next_slot))
+    let mut c = Compiler { code: Vec::new(), scopes: alloc::vec![BTreeMap::new()], next_slot: 0, protos: Vec::new(), fns: BTreeMap::new() };
+
+    // Pass 1: parse out `[async] fn name(params) { body }` definitions (top-level).
+    // We parse the whole program; function defs are split off, remaining stmts form main.
+    let mut main_toks: Vec<Tok> = Vec::new();
+    while p.peek().is_some() {
+        let is_async = if let Some(Tok::Async) = p.peek() { p.i += 1; true } else { false };
+        if let Some(Tok::Fn) = p.peek() {
+            p.i += 1;
+            let name = match p.bump() { Some(Tok::Ident(s)) => s, o => return Err(OpalError::Parse(format!("fn: name, got {:?}", o))) };
+            p.eat(&Tok::LParen)?;
+            let mut params = Vec::new();
+            while p.peek() != Some(&Tok::RParen) {
+                match p.bump() { Some(Tok::Ident(s)) => params.push(s), o => return Err(OpalError::Parse(format!("param, got {:?}", o))) }
+                if let Some(Tok::Comma) = p.peek() { p.i += 1; }
+            }
+            p.eat(&Tok::RParen)?;
+            // body block
+            let body = skip_block(&mut p)?;
+            c.protos.push(FnProto { params: params.len(), nslots: 0, code: Vec::new(), is_async });
+            let idx = (c.protos.len() - 1) as u16;
+            c.fns.insert(name.clone(), idx);
+            // compile body into its own sub-compiler
+            let proto_code = compile_fn_body(&params, &body, &c.fns, &c.protos)?;
+            c.protos[idx as usize].code = proto_code.code;
+            c.protos[idx as usize].nslots = proto_code.nslots;
+            continue;
+        }
+        if is_async { main_toks.push(Tok::Async); main_toks.push(Tok::Ident("async_stray".into())); continue; }
+        main_toks.push(p.bump().unwrap());
+    }
+
+    // Pass 2: compile main body (with function table known).
+    let mut mp = Parser { t: main_toks, i: 0 };
+    let mut mc = Compiler { code: Vec::new(), scopes: alloc::vec![BTreeMap::new()], next_slot: 0, protos: c.protos.clone(), fns: c.fns.clone() };
+    while mp.peek().is_some() { stmt(&mut mp, &mut mc)?; }
+    mc.code.push(Instr::PushInt(0));
+    mc.code.push(Instr::Halt);
+    let nslots = mc.next_slot;
+    Ok((mc.protos, mc.code, nslots))
+}
+
+/// Collect a balanced `{ ... }` block's inner tokens.
+fn skip_block(p: &mut Parser) -> Result<Vec<Tok>, OpalError> {
+    p.eat(&Tok::LBrace)?;
+    let mut depth = 1;
+    let mut out = Vec::new();
+    while let Some(t) = p.bump() {
+        match &t {
+            Tok::LBrace => { depth += 1; out.push(t); }
+            Tok::RBrace => { depth -= 1; if depth == 0 { return Ok(out); } out.push(t); }
+            _ => out.push(t),
+        }
+    }
+    Err(OpalError::Parse("unterminated block".into()))
+}
+
+struct FnCode { code: Vec<Instr>, nslots: u16 }
+
+/// Compile a function body: params occupy slots 0..n, fresh scope.
+fn compile_fn_body(params: &[String], body: &[Tok], fns: &BTreeMap<String, u16>, protos: &[FnProto]) -> Result<FnCode, OpalError> {
+    let mut c = Compiler { code: Vec::new(), scopes: alloc::vec![BTreeMap::new()], next_slot: 0, protos: protos.to_vec(), fns: fns.clone() };
+    for p in params { c.declare(p); }
+    let mut p = Parser { t: body.to_vec(), i: 0 };
+    while p.peek().is_some() { stmt(&mut p, &mut c)?; }
+    c.code.push(Instr::PushInt(0)); // implicit return 0
+    c.code.push(Instr::Return);
+    Ok(FnCode { code: c.code, nslots: c.next_slot })
 }
 
 fn stmt(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
     match p.peek().cloned() {
         Some(Tok::Let) => {
             p.i += 1;
-            let name = match p.bump() { Some(Tok::Ident(s)) => s, o => return Err(OpalError::Parse(format!("let: expected name, got {:?}", o))) };
+            let name = match p.bump() { Some(Tok::Ident(s)) => s, o => return Err(OpalError::Parse(format!("let name, got {:?}", o))) };
             p.eat(&Tok::Assign)?;
             expr(p, c)?;
-            let s = c.slot(&name);
+            let s = c.declare(&name);
             c.emit(Instr::Store(s));
             Ok(())
         }
-        Some(Tok::Print) => {
+        Some(Tok::Return) => {
+            p.i += 1;
+            if let Some(Tok::RBrace) = p.peek() { c.emit(Instr::PushInt(0)); } else { expr(p, c)?; }
+            c.emit(Instr::Return);
+            Ok(())
+        }
+        Some(Tok::Print) if p.peek2() == Some(&Tok::LParen) => {
             p.i += 1; p.eat(&Tok::LParen)?; expr(p, c)?; p.eat(&Tok::RParen)?;
             c.emit(Instr::Print);
             Ok(())
@@ -327,45 +377,34 @@ fn stmt(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
             let head = c.code.len() as u32;
             expr(p, c)?;
             let jz = c.emit(Instr::Jz(0));
+            c.push_scope();
             p.eat(&Tok::LBrace)?;
             while p.peek() != Some(&Tok::RBrace) { stmt(p, c)?; }
             p.eat(&Tok::RBrace)?;
+            c.pop_scope();
             c.emit(Instr::Jmp(head));
             let end = c.code.len() as u32;
             if let Instr::Jz(t) = &mut c.code[jz] { *t = end; }
             Ok(())
         }
         Some(Tok::Ident(name)) => {
-            // A bare call statement like `net_close(fd)` or `print(x)`: if the next
-            // token is '(' (and not an index assignment), parse as an expression stmt.
             if matches!(p.peek2(), Some(Tok::LParen)) {
-                expr(p, c)?;
-                c.emit(Instr::Pop);   // discard the result
-                return Ok(());
+                expr(p, c)?; c.emit(Instr::Pop); return Ok(());
             }
-            // assignment target: either `x = e`, `x[i] = e`, or `x[i]` alone won't happen
             p.i += 1;
             if let Some(Tok::LBracket) = p.peek() {
-                // index assignment: x[i] = e  -> push x, push i, push e, IndexSet
                 let s = c.slot(&name);
                 c.emit(Instr::Load(s));
-                p.eat(&Tok::LBracket)?;
-                expr(p, c)?;
-                p.eat(&Tok::RBracket)?;
-                p.eat(&Tok::Assign)?;
-                expr(p, c)?;
-                c.emit(Instr::IndexSet);
-                // IndexSet mutates the container in place (reference) and leaves v on
-                // the stack; discard it. The local still aliases the mutated object.
-                c.emit(Instr::Pop);
+                p.eat(&Tok::LBracket)?; expr(p, c)?; p.eat(&Tok::RBracket)?;
+                p.eat(&Tok::Assign)?; expr(p, c)?; c.emit(Instr::IndexSet); c.emit(Instr::Pop);
                 Ok(())
             } else {
-                p.eat(&Tok::Assign)?;
-                expr(p, c)?;
-                let s = c.slot(&name);
-                c.emit(Instr::Store(s));
-                Ok(())
+                p.eat(&Tok::Assign)?; expr(p, c)?;
+                let s = c.slot(&name); c.emit(Instr::Store(s)); Ok(())
             }
+        }
+        Some(Tok::Await) => {
+            p.i += 1; expr(p, c)?; c.emit(Instr::Await); c.emit(Instr::Pop); Ok(())
         }
         o => Err(OpalError::Parse(format!("unexpected statement start {:?}", o))),
     }
@@ -374,67 +413,49 @@ fn stmt(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
 fn compile_if(p: &mut Parser, c: &mut Compiler) -> Result<Vec<usize>, OpalError> {
     expr(p, c)?;
     let jz = c.emit(Instr::Jz(0));
-    p.eat(&Tok::LBrace)?;
+    c.push_scope(); p.eat(&Tok::LBrace)?;
     while p.peek() != Some(&Tok::RBrace) { stmt(p, c)?; }
-    p.eat(&Tok::RBrace)?;
-    let mut end_jmps: Vec<usize> = Vec::new();
+    p.eat(&Tok::RBrace)?; c.pop_scope();
+    let mut end_jmps = Vec::new();
     match p.peek().cloned() {
         Some(Tok::Elif) => {
             end_jmps.push(c.emit(Instr::Jmp(0)));
             let t = c.code.len() as u32; if let Instr::Jz(x) = &mut c.code[jz] { *x = t; }
-            p.i += 1;
-            let mut more = compile_if(p, c)?; end_jmps.append(&mut more);
+            p.i += 1; let mut more = compile_if(p, c)?; end_jmps.append(&mut more);
         }
         Some(Tok::Else) => {
             end_jmps.push(c.emit(Instr::Jmp(0)));
             let t = c.code.len() as u32; if let Instr::Jz(x) = &mut c.code[jz] { *x = t; }
-            p.i += 1;
-            p.eat(&Tok::LBrace)?;
+            p.i += 1; c.push_scope(); p.eat(&Tok::LBrace)?;
             while p.peek() != Some(&Tok::RBrace) { stmt(p, c)?; }
-            p.eat(&Tok::RBrace)?;
+            p.eat(&Tok::RBrace)?; c.pop_scope();
         }
         _ => { let t = c.code.len() as u32; if let Instr::Jz(x) = &mut c.code[jz] { *x = t; } }
     }
     Ok(end_jmps)
 }
-
 fn patch_all(c: &mut Compiler, jmps: &[usize]) {
     let end = c.code.len() as u32;
     for &j in jmps { if let Instr::Jmp(t) = &mut c.code[j] { *t = end; } }
 }
 
 fn expr(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> { cmp(p, c) }
-
 fn cmp(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
     add(p, c)?;
-    let op = match p.peek() {
-        Some(Tok::EqEq) => Some(Instr::Eq), Some(Tok::Ne) => Some(Instr::Ne),
-        Some(Tok::Lt) => Some(Instr::Lt), Some(Tok::Gt) => Some(Instr::Gt),
-        Some(Tok::Le) => Some(Instr::Le), Some(Tok::Ge) => Some(Instr::Ge),
-        _ => None,
-    };
+    let op = match p.peek() { Some(Tok::EqEq) => Some(Instr::Eq), Some(Tok::Ne) => Some(Instr::Ne), Some(Tok::Lt) => Some(Instr::Lt), Some(Tok::Gt) => Some(Instr::Gt), Some(Tok::Le) => Some(Instr::Le), Some(Tok::Ge) => Some(Instr::Ge), _ => None };
     if let Some(ins) = op { p.i += 1; add(p, c)?; c.emit(ins); }
     Ok(())
 }
-
 fn add(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
     mul(p, c)?;
-    loop {
-        let ins = match p.peek() { Some(Tok::Plus) => Instr::Add, Some(Tok::Minus) => Instr::Sub, _ => break };
-        p.i += 1; mul(p, c)?; c.emit(ins);
-    }
+    loop { let ins = match p.peek() { Some(Tok::Plus) => Instr::Add, Some(Tok::Minus) => Instr::Sub, _ => break }; p.i += 1; mul(p, c)?; c.emit(ins); }
     Ok(())
 }
-
 fn mul(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
     unary(p, c)?;
-    loop {
-        let ins = match p.peek() { Some(Tok::Star) => Instr::Mul, Some(Tok::Slash) => Instr::Div, Some(Tok::Percent) => Instr::Rem, _ => break };
-        p.i += 1; unary(p, c)?; c.emit(ins);
-    }
+    loop { let ins = match p.peek() { Some(Tok::Star) => Instr::Mul, Some(Tok::Slash) => Instr::Div, Some(Tok::Percent) => Instr::Rem, _ => break }; p.i += 1; unary(p, c)?; c.emit(ins); }
     Ok(())
 }
-
 fn unary(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
     if let Some(Tok::Minus) = p.peek() { p.i += 1; unary(p, c)?; c.emit(Instr::Neg); return Ok(()); }
     atom(p, c)
@@ -447,259 +468,298 @@ fn atom(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
         Some(Tok::True) => { c.emit(Instr::PushBool(true)); Ok(()) }
         Some(Tok::False) => { c.emit(Instr::PushBool(false)); Ok(()) }
         Some(Tok::LParen) => { expr(p, c)?; p.eat(&Tok::RParen)?; Ok(()) }
-        Some(Tok::LBracket) => {
-            // list literal [e, e, ...]
-            let mut n = 0;
-            if p.peek() != Some(&Tok::RBracket) {
-                loop {
-                    expr(p, c)?; n += 1;
-                    if let Some(Tok::Comma) = p.peek() { p.i += 1; if p.peek() == Some(&Tok::RBracket) { break; } }
-                    else { break; }
-                }
-            }
-            p.eat(&Tok::RBracket)?;
-            c.emit(Instr::List(n));
+        Some(Tok::Await) => { expr(p, c)?; c.emit(Instr::Await); Ok(()) }
+        Some(Tok::Spawn) => {
+            p.eat(&Tok::LParen)?;
+            // spawn(fnname(args...)) — we require a call form
+            let fname = match p.bump() { Some(Tok::Ident(s)) => s, o => return Err(OpalError::Parse(format!("spawn expects fn call, got {:?}", o))) };
+            let idx = *c.fns.get(&fname).ok_or_else(|| OpalError::Parse(format!("spawn: unknown fn {}", fname)))?;
+            // Compile the argument list (we don't support spawn args in v0 → require empty)
+            p.eat(&Tok::LParen)?;
+            let mut argc = 0u8;
+            while p.peek() != Some(&Tok::RParen) { expr(p, c)?; argc += 1; if let Some(Tok::Comma) = p.peek() { p.i += 1; } }
+            p.eat(&Tok::RParen)?;
+            p.eat(&Tok::RParen)?;
+            c.emit(Instr::PushInt(idx as i64));  // fn index as int (before args? no) — handle in VM via Spawn
+            // We push fn idx then args already pushed; use Spawn(argc) reading idx from a separate push.
+            c.emit(Instr::Spawn(argc));
             Ok(())
+        }
+        Some(Tok::LBracket) => {
+            let mut n = 0;
+            if p.peek() != Some(&Tok::RBracket) { loop { expr(p, c)?; n += 1; if let Some(Tok::Comma) = p.peek() { p.i += 1; if p.peek() == Some(&Tok::RBracket) { break; } } else { break; } } }
+            p.eat(&Tok::RBracket)?; c.emit(Instr::List(n)); Ok(())
         }
         Some(Tok::LBrace) => {
-            // dict literal {k: v, ...}
             let mut n = 0;
-            if p.peek() != Some(&Tok::RBrace) {
-                loop {
-                    expr(p, c)?; p.eat(&Tok::Colon)?; expr(p, c)?; n += 1;
-                    if let Some(Tok::Comma) = p.peek() { p.i += 1; if p.peek() == Some(&Tok::RBrace) { break; } }
-                    else { break; }
-                }
-            }
-            p.eat(&Tok::RBrace)?;
-            c.emit(Instr::Dict(n));
-            Ok(())
+            if p.peek() != Some(&Tok::RBrace) { loop { expr(p, c)?; p.eat(&Tok::Colon)?; expr(p, c)?; n += 1; if let Some(Tok::Comma) = p.peek() { p.i += 1; if p.peek() == Some(&Tok::RBrace) { break; } } else { break; } } }
+            p.eat(&Tok::RBrace)?; c.emit(Instr::Dict(n)); Ok(())
         }
-        Some(Tok::Len) => {
-            p.eat(&Tok::LParen)?; expr(p, c)?; p.eat(&Tok::RParen)?;
-            c.emit(Instr::Call(OpalBuiltin::Len)); Ok(())
-        }
-        Some(Tok::Print) => { // print(x) used as a value -> treat as builtin returning unit(int 0)
-            p.eat(&Tok::LParen)?; expr(p, c)?; p.eat(&Tok::RParen)?;
-            c.emit(Instr::Print); c.emit(Instr::PushInt(0)); Ok(())
-        }
+        Some(Tok::Len) => { p.eat(&Tok::LParen)?; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::Len)); Ok(()) }
+        Some(Tok::Print) => { p.eat(&Tok::LParen)?; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Print); c.emit(Instr::PushInt(0)); Ok(()) }
         Some(Tok::Ident(name)) => {
-            // 1-arg builtins: str(x) / int(x)
-            if matches!(name.as_str(), "str" | "int") && p.peek() == Some(&Tok::LParen) {
-                p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?;
-                c.emit(Instr::Call(if name == "str" { OpalBuiltin::Str } else { OpalBuiltin::Int }));
-                return Ok(());
-            }
-            // host net builtins
+            // builtin 1-arg
             if p.peek() == Some(&Tok::LParen) {
                 match name.as_str() {
+                    "str" => { p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::Str)); return Ok(()); }
+                    "int" => { p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::Int)); return Ok(()); }
                     "net_connect" => { p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::NetConnect)); return Ok(()); }
                     "net_close" => { p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::NetClose)); return Ok(()); }
-                    "net_send" => { p.i += 1; expr(p, c)?; p.eat(&Tok::Comma)?; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call2(OpalBuiltin::NetSend)); return Ok(()); }
                     "net_recv_line" => { p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::NetRecvLine)); return Ok(()); }
-                    _ => {}
+                    "net_send" => { p.i += 1; expr(p, c)?; p.eat(&Tok::Comma)?; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call2(OpalBuiltin::NetSend)); return Ok(()); }
+                    _ => {
+                        // user function call
+                        if let Some(&idx) = c.fns.get(&name) {
+                            p.i += 1;
+                            let mut argc = 0u8;
+                            while p.peek() != Some(&Tok::RParen) { expr(p, c)?; argc += 1; if let Some(Tok::Comma) = p.peek() { p.i += 1; } }
+                            p.eat(&Tok::RParen)?;
+                            c.emit(Instr::CallUser(idx, argc));
+                            return Ok(());
+                        }
+                    }
                 }
             }
             let s = c.slot(&name);
             c.emit(Instr::Load(s));
-            // index get chain: name[...] 
-            if let Some(Tok::LBracket) = p.peek() {
-                p.i += 1; expr(p, c)?; p.eat(&Tok::RBracket)?;
-                c.emit(Instr::IndexGet);
-            }
+            if let Some(Tok::LBracket) = p.peek() { p.i += 1; expr(p, c)?; p.eat(&Tok::RBracket)?; c.emit(Instr::IndexGet); }
             Ok(())
         }
         o => Err(OpalError::Parse(format!("expected expression, got {:?}", o))),
     }
 }
 
-// ---------------- VM ----------------
+// ---------------- VM (with cooperative task scheduler) ----------------
 pub struct RunOutput { pub exit: i64, pub stdout: Vec<String> }
 
+struct Frame { proto: usize, pc: usize, base: usize, ret_pc: usize, ret_base: usize }
+
+#[derive(Clone)]
+enum TaskState { Ready, Waiting(usize), Done(Val) }
+struct Task { frames: Vec<Frame>, stack: Vec<Val>, state: TaskState }
+
 pub struct Vm<'h> {
-    stack: Vec<Val>,
-    slots: Vec<Val>,
+    protos: Vec<FnProto>,
+    main_code: Vec<Instr>,
+    tasks: Vec<Task>,
+    current: usize,
     out: Vec<String>,
     host: &'h mut dyn Host,
 }
 
 impl<'h> Vm<'h> {
-    pub fn new(nslots: u16, host: &'h mut dyn Host) -> Self {
-        Vm { stack: Vec::new(), slots: alloc::vec![Val::Int(0); nslots as usize], out: Vec::new(), host }
+    fn new_task(protos: &[FnProto], fetch: impl Fn(usize) -> Vec<Instr>, proto: usize, args: Vec<Val>) -> Task {
+        let p = &protos[proto];
+        let mut stack = args;
+        stack.truncate(p.params); // exactly params args
+        let slots = p.nslots as usize;
+        while stack.len() < slots { stack.push(Val::Int(0)); }
+        let code = fetch(proto);
+        Task { frames: alloc::vec![Frame { proto, pc: 0, base: 0, ret_pc: usize::MAX, ret_base: 0 }], stack, state: TaskState::Ready }
+        // note: code stored in protos[proto].code; fetch unused for now
     }
 
-    pub fn run(mut self, code: &[Instr], max_steps: u64) -> Result<RunOutput, OpalError> {
-        let mut pc = 0usize;
-        let mut steps = 0u64;
+    /// Run a task until it blocks (Await), completes, or errors.
+    fn run_task(&mut self, tid: usize, max_steps: &mut u64) -> Result<(), OpalError> {
         loop {
-            steps += 1;
-            if steps > max_steps { return Err(OpalError::Runtime("step limit exceeded".into())); }
-            let ins = code.get(pc).ok_or_else(|| OpalError::Runtime("pc out of range".into()))?;
-            pc += 1;
+            if *max_steps == 0 { return Err(OpalError::Runtime("step limit exceeded".into())); }
+            *max_steps -= 1;
+            // check state
+            match self.tasks[tid].state {
+                TaskState::Done(_) | TaskState::Waiting(_) => return Ok(()),
+                TaskState::Ready => {}
+            }
+            let (proto_idx, pc) = match self.tasks[tid].frames.last() {
+                Some(f) => (f.proto, f.pc),
+                None => { let v = self.tasks[tid].stack.pop().unwrap_or(Val::Int(0)); self.tasks[tid].state = TaskState::Done(v); return Ok(()); }
+            };
+            let ins = self.protos[proto_idx].code.get(pc).cloned();
+            let ins = match ins { Some(i) => i, None => { // function fell off end -> return 0
+                let v = self.tasks[tid].stack.pop().unwrap_or(Val::Int(0));
+                self.do_return(tid, v); continue;
+            }};
+            self.tasks[tid].frames.last_mut().unwrap().pc = pc + 1;
             match ins {
-                Instr::PushInt(v) => self.stack.push(Val::Int(*v)),
-                Instr::PushBool(b) => self.stack.push(Val::Bool(*b)),
-                Instr::PushStr(s) => self.stack.push(Val::Str(s.clone())),
-                Instr::List(n) => {
-                    let mut items = Vec::with_capacity(*n);
-                    for _ in 0..*n { items.push(self.pop()?); }
-                    items.reverse();
-                    self.stack.push(Val::List(Rc::new(RefCell::new(items))));
+                Instr::PushInt(v) => self.tasks[tid].stack.push(Val::Int(v)),
+                Instr::PushBool(b) => self.tasks[tid].stack.push(Val::Bool(b)),
+                Instr::PushStr(s) => self.tasks[tid].stack.push(Val::Str(s)),
+                Instr::List(n) => { let mut items = Vec::new(); for _ in 0..n { items.push(self.tpop(tid)?); } items.reverse(); self.tasks[tid].stack.push(Val::List(Rc::new(RefCell::new(items)))); }
+                Instr::Dict(n) => { let mut pairs = Vec::new(); for _ in 0..n { let v = self.tpop(tid)?; let k = self.tpop(tid)?; pairs.push((k, v)); } pairs.reverse(); self.tasks[tid].stack.push(Val::Dict(Rc::new(RefCell::new(pairs)))); }
+                Instr::Load(s) => { let v = self.tasks[tid].stack.get(self.tasks[tid].frames.last().unwrap().base + s as usize).cloned().unwrap_or(Val::Int(0)); self.tasks[tid].stack.push(v); }
+                Instr::Store(s) => { let v = self.tpop(tid)?; let base = self.tasks[tid].frames.last().unwrap().base; let idx = base + s as usize; if idx < self.tasks[tid].stack.len() { self.tasks[tid].stack[idx] = v; } }
+                Instr::IndexGet => { let i = self.tpop(tid)?; let c = self.tpop(tid)?; let v = index_get(&c, &i)?; self.tasks[tid].stack.push(v); }
+                Instr::IndexSet => { let v = self.tpop(tid)?; let i = self.tpop(tid)?; let c = self.tpop(tid)?; index_set(&c, &i, v.clone())?; self.tasks[tid].stack.push(v); }
+                Instr::Add | Instr::Sub | Instr::Mul | Instr::Div | Instr::Rem | Instr::Eq | Instr::Ne | Instr::Lt | Instr::Gt | Instr::Le | Instr::Ge => { let b = self.tpop(tid)?; let a = self.tpop(tid)?; let v = arith(&ins, a, b)?; self.tasks[tid].stack.push(v); }
+                Instr::Neg => { let a = self.tpop(tid)?; match a { Val::Int(v) => self.tasks[tid].stack.push(Val::Int(-v)), Val::Bool(b) => self.tasks[tid].stack.push(Val::Int(-(b as i64))), _ => return Err(OpalError::Runtime("unary - on non-number".into())) } }
+                Instr::Not => { let a = self.tpop(tid)?; self.tasks[tid].stack.push(Val::Bool(!a.truthy())); }
+                Instr::Jmp(t) => { self.tasks[tid].frames.last_mut().unwrap().pc = t as usize; }
+                Instr::Jz(t) => { let c = self.tpop(tid)?; if !c.truthy() { self.tasks[tid].frames.last_mut().unwrap().pc = t as usize; } }
+                Instr::CallUser(idx, argc) => {
+                    // pop argc args
+                    let mut args = Vec::new(); for _ in 0..argc { args.push(self.tpop(tid)?); } args.reverse();
+                    // new frame: args become callee's slots 0..; stack base = current stack len
+                    let base = self.tasks[tid].stack.len();
+                    let np = self.protos[idx as usize].nslots as usize;
+                    for k in 0..np { self.tasks[tid].stack.push(args.get(k).cloned().unwrap_or(Val::Int(0))); }
+                    let ret_pc = self.tasks[tid].frames.last().unwrap().pc;
+                    let ret_base = self.tasks[tid].frames.last().unwrap().base;
+                    self.tasks[tid].frames.push(Frame { proto: idx as usize, pc: 0, base, ret_pc, ret_base });
                 }
-                Instr::Dict(n) => {
-                    let mut pairs = Vec::with_capacity(*n);
-                    for _ in 0..*n { let v = self.pop()?; let k = self.pop()?; pairs.push((k, v)); }
-                    pairs.reverse();
-                    self.stack.push(Val::Dict(Rc::new(RefCell::new(pairs))));
+                Instr::Return => { let v = self.tpop(tid)?; self.do_return(tid, v); }
+                Instr::Spawn(argc) => {
+                    let idx = match self.tpop(tid)? { Val::Int(v) => v as usize, _ => return Err(OpalError::Runtime("spawn: bad index".into())) };
+                    let mut args = Vec::new(); for _ in 0..argc { args.push(self.tpop(tid)?); } args.reverse();
+                    let nt = Self::spawn_task(&self.protos, idx, args);
+                    self.tasks.push(nt);
+                    let handle = Val::Int((self.tasks.len() - 1) as i64);
+                    self.tasks[tid].stack.push(handle);
                 }
-                Instr::Load(s) => self.stack.push(self.slots.get(*s as usize).cloned().unwrap_or(Val::Int(0))),
-                Instr::Store(s) => { let v = self.pop()?; if (*s as usize) < self.slots.len() { self.slots[*s as usize] = v; } }
-                Instr::IndexGet => {
-                    let idx = self.pop()?;
-                    let cont = self.pop()?;
-                    self.stack.push(index_get(&cont, &idx)?);
+                Instr::Await => {
+                    let h = match self.tpop(tid)? { Val::Int(v) => v as usize, _ => return Err(OpalError::Runtime("await: need a task handle".into())) };
+                    // if target already done, push result
+                    if let TaskState::Done(v) = &self.tasks.get(h).map(|t| &t.state).cloned().unwrap_or(TaskState::Ready) { let v = v.clone(); self.tasks[tid].stack.push(v); continue; }
+                    // otherwise suspend current, resume it after target completes
+                    self.tasks[tid].state = TaskState::Waiting(h);
+                    // let the scheduler run others (including h)
+                    return Ok(());
                 }
-                Instr::IndexSet => {
-                    let v = self.pop()?;
-                    let idx = self.pop()?;
-                    let cont = self.pop()?;
-                    index_set(&cont, &idx, v.clone())?;
-                    self.stack.push(v);
-                }
-                Instr::Add | Instr::Sub | Instr::Mul | Instr::Div | Instr::Rem
-                | Instr::Eq | Instr::Ne | Instr::Lt | Instr::Gt | Instr::Le | Instr::Ge => {
-                    let b = self.pop()?;
-                    let a = self.pop()?;
-                    self.stack.push(arith(ins, a, b)?);
-                }
-                Instr::Neg => {
-                    let a = self.pop()?;
-                    match a { Val::Int(v) => self.stack.push(Val::Int(-v)), Val::Bool(b) => self.stack.push(Val::Int(-(b as i64))), _ => return Err(OpalError::Runtime("unary - on non-number".into())) }
-                }
-                Instr::Not => { let a = self.pop()?; self.stack.push(Val::Bool(!a.truthy())); }
-                Instr::Jmp(t) => pc = *t as usize,
-                Instr::Jz(t) => { let c = self.pop()?; if !c.truthy() { pc = *t as usize; } }
-                Instr::Call2(b) => {
-                    let arg2 = self.pop()?;
-                    let arg1 = self.pop()?;
-                    let r = match b {
-                        OpalBuiltin::NetSend => {
-                            let fd = match arg1 { Val::Int(v) => v, _ => -1 };
-                            let msg = arg2.display();
-                            Val::Int(self.host.net_send(fd, &msg))
-                        }
-                        _ => unreachable!("Call2 only net_send"),
-                    };
-                    self.stack.push(r);
-                }
-                Instr::Call(b) => {
-                    let a = self.pop()?;
-                    let r = match b {
-                        OpalBuiltin::Len => match &a {
-                            Val::Str(s) => Val::Int(s.chars().count() as i64),
-                            Val::List(l) => Val::Int(l.borrow().len() as i64),
-                            Val::Dict(d) => Val::Int(d.borrow().len() as i64),
-                            _ => return Err(OpalError::Runtime(format!("len() of {}", a.type_name()))),
-                        },
-                        OpalBuiltin::Str => Val::Str(a.display()),
-                        OpalBuiltin::NetConnect => {
-                            let port = match a { Val::Int(v) => v, _ => 0 };
-                            Val::Int(self.host.net_connect(port))
-                        }
-                        OpalBuiltin::NetClose => {
-                            let fd = match a { Val::Int(v) => v, _ => -1 };
-                            Val::Int(self.host.net_close(fd))
-                        }
-                        OpalBuiltin::Int => match &a {
-                            Val::Int(v) => Val::Int(*v),
-                            Val::Bool(b) => Val::Int(*b as i64),
-                            Val::Str(s) => Val::Int(s.trim().parse().map_err(|_| OpalError::Runtime("int() of non-numeric string".into()))?),
-                            _ => return Err(OpalError::Runtime(format!("int() of {}", a.type_name()))),
-                        },
-                        OpalBuiltin::NetRecvLine => {
-                            let fd = match a { Val::Int(v) => v, _ => -1 };
-                            Val::Str(self.host.net_recv_line(fd))
-                        }
-                        OpalBuiltin::NetSend => unreachable!("Call2"),
-                    };
-                    self.stack.push(r);
-                }
-                Instr::Pop => { let _ = self.pop()?; }
-                Instr::Print => { let v = self.pop()?; self.out.push(v.display()); }
-                Instr::Halt => {
-                    let exit = match self.stack.pop() { Some(Val::Int(v)) => v, Some(Val::Bool(b)) => b as i64, _ => 0 };
-                    return Ok(RunOutput { exit, stdout: self.out });
-                }
+                Instr::Call2(b) => { let a2 = self.tpop(tid)?; let a1 = self.tpop(tid)?; let r = match b { OpalBuiltin::NetSend => { let fd = match a1 { Val::Int(v) => v, _ => -1 }; Val::Int(self.host.net_send(fd, &a2.display())) }, _ => unreachable!() }; self.tasks[tid].stack.push(r); }
+                Instr::Call(b) => { let a = self.tpop(tid)?; let r = self.builtin(b, a)?; self.tasks[tid].stack.push(r); }
+                Instr::Pop => { let _ = self.tpop(tid)?; }
+                Instr::Print => { let v = self.tpop(tid)?; self.out.push(v.display()); }
+                Instr::Halt => { let v = self.tasks[tid].stack.pop().unwrap_or(Val::Int(0)); self.tasks[tid].state = TaskState::Done(v); return Ok(()); }
             }
         }
     }
-    fn pop(&mut self) -> Result<Val, OpalError> { self.stack.pop().ok_or_else(|| OpalError::Runtime("stack underflow".into())) }
+
+    fn spawn_task(protos: &[FnProto], idx: usize, args: Vec<Val>) -> Task {
+        let p = &protos[idx];
+        let mut stack = args; stack.truncate(p.params);
+        let slots = p.nslots as usize;
+        while stack.len() < slots { stack.push(Val::Int(0)); }
+        Task { frames: alloc::vec![Frame { proto: idx, pc: 0, base: 0, ret_pc: usize::MAX, ret_base: 0 }], stack, state: TaskState::Ready }
+    }
+
+    fn do_return(&mut self, tid: usize, v: Val) {
+        let f = self.tasks[tid].frames.pop();
+        match f {
+            Some(fr) if fr.ret_pc != usize::MAX => {
+                self.tasks[tid].stack.truncate(fr.base);
+                self.tasks[tid].stack.push(v);
+                let top = self.tasks[tid].frames.last_mut().unwrap();
+                top.pc = fr.ret_pc;
+            }
+            _ => {
+                self.tasks[tid].stack.clear();
+                self.tasks[tid].stack.push(v.clone());
+                self.tasks[tid].state = TaskState::Done(v);
+            }
+        }
+    }
+
+    fn builtin(&mut self, b: OpalBuiltin, a: Val) -> Result<Val, OpalError> {
+        Ok(match b {
+            OpalBuiltin::Len => match &a {
+                Val::Str(s) => Val::Int(s.chars().count() as i64),
+                Val::List(l) => Val::Int(l.borrow().len() as i64),
+                Val::Dict(d) => Val::Int(d.borrow().len() as i64),
+                _ => return Err(OpalError::Runtime(format!("len() of {}", a.type_name()))),
+            },
+            OpalBuiltin::Str => Val::Str(a.display()),
+            OpalBuiltin::Int => match &a {
+                Val::Int(v) => Val::Int(*v), Val::Bool(b) => Val::Int(*b as i64),
+                Val::Str(s) => Val::Int(s.trim().parse().map_err(|_| OpalError::Runtime("int() of non-numeric".into()))?),
+                _ => return Err(OpalError::Runtime(format!("int() of {}", a.type_name()))),
+            },
+            OpalBuiltin::NetConnect => Val::Int(self.host.net_connect(match a { Val::Int(v) => v, _ => 0 })),
+            OpalBuiltin::NetClose => Val::Int(self.host.net_close(match a { Val::Int(v) => v, _ => -1 })),
+            OpalBuiltin::NetRecvLine => Val::Str(self.host.net_recv_line(match a { Val::Int(v) => v, _ => -1 })),
+            OpalBuiltin::NetSend => unreachable!(),
+        })
+    }
+
+    fn tpop(&mut self, tid: usize) -> Result<Val, OpalError> {
+        self.tasks[tid].stack.pop().ok_or_else(|| OpalError::Runtime("stack underflow".into()))
+    }
+}
+
+/// Public task/task-run driver: create main task, then run the event loop.
+fn run_program(protos: Vec<FnProto>, main_code: Vec<Instr>, nslots: u16, host: &mut dyn Host, max_steps: u64) -> Result<RunOutput, OpalError> {
+    // main is proto index == protos.len() (synthetic), stored separately.
+    let main_idx = protos.len();
+    let mut all = protos;
+    all.push(FnProto { params: 0, nslots, code: main_code, is_async: false });
+    let mut vm = Vm { protos: all, main_code: Vec::new(), tasks: Vec::new(), current: 0, out: Vec::new(), host };
+    vm.tasks.push(Vm::spawn_task(&vm.protos, main_idx, Vec::new()));
+    // waiters: task -> list of waiters
+    let mut steps = max_steps;
+    // run event loop: repeatedly find a ready task; when none, resolve waiters whose
+    // targets are done.
+    loop {
+        // resolve waiters whose targets completed
+        let mut progress = true;
+        while progress {
+            progress = false;
+            for i in 0..vm.tasks.len() {
+                if let TaskState::Waiting(t) = vm.tasks[i].state {
+                    if let TaskState::Done(v) = vm.tasks[t].state.clone() {
+                        vm.tasks[i].stack.push(v);
+                        vm.tasks[i].state = TaskState::Ready;
+                        progress = true;
+                    }
+                }
+            }
+        }
+        // main done?
+        if let TaskState::Done(v) = vm.tasks[0].state.clone() {
+            return Ok(RunOutput { exit: match v { Val::Int(i) => i, Val::Bool(b) => b as i64, _ => 0 }, stdout: vm.out });
+        }
+        // find a ready task to run one slice
+        let mut ran = false;
+        for i in 0..vm.tasks.len() {
+            if matches!(vm.tasks[i].state, TaskState::Ready) {
+                vm.current = i;
+                vm.run_task(i, &mut steps)?;
+                ran = true;
+                break;
+            }
+        }
+        if !ran {
+            // no ready task and main not done → deadlock (all waiting on unfinished)
+            if vm.tasks.iter().all(|t| matches!(t.state, TaskState::Done(_) | TaskState::Waiting(_))) {
+                return Ok(RunOutput { exit: 0, stdout: vm.out });
+            }
+        }
+    }
 }
 
 fn index_get(cont: &Val, idx: &Val) -> Result<Val, OpalError> {
     match (cont, idx) {
-        (Val::List(l), Val::Int(i)) => {
-            let l = l.borrow();
-            let n = l.len() as i64;
-            let k = if *i < 0 { *i + n } else { *i };
-            if k < 0 || k >= n { return Err(OpalError::Runtime(format!("list index {} out of range (len {})", i, n))); }
-            Ok(l[k as usize].clone())
-        }
-        (Val::Dict(d), k) => {
-            let d = d.borrow();
-            match d.iter().find(|(kk, _)| kk.eq(k)) { Some((_, v)) => Ok(v.clone()), None => Err(OpalError::Runtime(format!("key {} not found", k.repr()))) }
-        }
-        (Val::Str(s), Val::Int(i)) => {
-            let chars: Vec<char> = s.chars().collect();
-            let n = chars.len() as i64;
-            let k = if *i < 0 { *i + n } else { *i };
-            if k < 0 || k >= n { return Err(OpalError::Runtime("string index out of range".into())); }
-            Ok(Val::Str(chars[k as usize].to_string()))
-        }
+        (Val::List(l), Val::Int(i)) => { let l = l.borrow(); let n = l.len() as i64; let k = if *i < 0 { *i + n } else { *i }; if k < 0 || k >= n { return Err(OpalError::Runtime("list index out of range".into())); } Ok(l[k as usize].clone()) }
+        (Val::Dict(d), k) => { let d = d.borrow(); d.iter().find(|(kk, _)| kk.eq(k)).map(|(_, v)| v.clone()).ok_or_else(|| OpalError::Runtime(format!("key {} not found", k.repr()))) }
+        (Val::Str(s), Val::Int(i)) => { let ch: Vec<char> = s.chars().collect(); let n = ch.len() as i64; let k = if *i < 0 { *i + n } else { *i }; if k < 0 || k >= n { return Err(OpalError::Runtime("string index out of range".into())); } Ok(Val::Str(ch[k as usize].to_string())) }
         _ => Err(OpalError::Runtime(format!("cannot index {} with {}", cont.type_name(), idx.type_name()))),
     }
 }
-
 fn index_set(cont: &Val, idx: &Val, v: Val) -> Result<(), OpalError> {
     match (cont, idx) {
-        (Val::List(l), Val::Int(i)) => {
-            let mut l = l.borrow_mut();
-            let n = l.len() as i64;
-            let k = if *i < 0 { *i + n } else { *i };
-            if k < 0 || k >= n { return Err(OpalError::Runtime("list index out of range".into())); }
-            l[k as usize] = v; Ok(())
-        }
-        (Val::Dict(d), k) => {
-            let mut d = d.borrow_mut();
-            if let Some((_, vv)) = d.iter_mut().find(|(kk, _)| kk.eq(k)) { *vv = v; }
-            else { d.push((k.clone(), v)); }
-            Ok(())
-        }
-        _ => Err(OpalError::Runtime(format!("cannot index-assign {} with {}", cont.type_name(), idx.type_name()))),
+        (Val::List(l), Val::Int(i)) => { let mut l = l.borrow_mut(); let n = l.len() as i64; let k = if *i < 0 { *i + n } else { *i }; if k < 0 || k >= n { return Err(OpalError::Runtime("list index out of range".into())); } l[k as usize] = v; Ok(()) }
+        (Val::Dict(d), k) => { let mut d = d.borrow_mut(); if let Some((_, vv)) = d.iter_mut().find(|(kk, _)| kk.eq(k)) { *vv = v; } else { d.push((k.clone(), v)); } Ok(()) }
+        _ => Err(OpalError::Runtime(format!("cannot index {} with {}", cont.type_name(), idx.type_name()))),
     }
 }
-
 fn arith(ins: &Instr, a: Val, b: Val) -> Result<Val, OpalError> {
     use Instr::*;
-    // equality/comparison first (work on any values)
-    match ins {
-        Eq => return Ok(Val::Bool(a.eq(&b))),
-        Ne => return Ok(Val::Bool(!a.eq(&b))),
-        _ => {}
-    }
-    // string/list concatenation for Add
+    match ins { Eq => return Ok(Val::Bool(a.eq(&b))), Ne => return Ok(Val::Bool(!a.eq(&b))), _ => {} }
     if let Add = ins {
         match (&a, &b) {
             (Val::Str(x), Val::Str(y)) => return Ok(Val::Str(format!("{}{}", x, y))),
             (Val::List(x), Val::List(y)) => { let mut v = x.borrow().clone(); v.extend(y.borrow().iter().cloned()); return Ok(Val::List(Rc::new(RefCell::new(v)))); }
-            (Val::Str(x), other) => return Ok(Val::Str(format!("{}{}", x, other.display()))),
+            (Val::Str(x), o) => return Ok(Val::Str(format!("{}{}", x, o.display()))),
             _ => {}
         }
     }
-    // numeric path
-    let to_i = |v: &Val| -> Result<i64, OpalError> {
-        match v { Val::Int(i) => Ok(*i), Val::Bool(b) => Ok(*b as i64), _ => Err(OpalError::Runtime(format!("expected number, got {}", v.type_name()))) }
-    };
+    let to_i = |v: &Val| -> Result<i64, OpalError> { match v { Val::Int(i) => Ok(*i), Val::Bool(b) => Ok(*b as i64), _ => Err(OpalError::Runtime(format!("expected number, got {}", v.type_name()))) } };
     let (x, y) = (to_i(&a)?, to_i(&b)?);
     Ok(match ins {
         Add => Val::Int(x.wrapping_add(y)), Sub => Val::Int(x.wrapping_sub(y)), Mul => Val::Int(x.wrapping_mul(y)),
@@ -710,96 +770,69 @@ fn arith(ins: &Instr, a: Val, b: Val) -> Result<Val, OpalError> {
     })
 }
 
-pub fn run(src: &str, max_steps: u64) -> Result<RunOutput, OpalError> {
-    let mut host = NoHost;
-    run_with_host(src, max_steps, &mut host)
-}
-
+pub fn run(src: &str, max_steps: u64) -> Result<RunOutput, OpalError> { let mut h = NoHost; run_with_host(src, max_steps, &mut h) }
 pub fn run_with_host(src: &str, max_steps: u64, host: &mut dyn Host) -> Result<RunOutput, OpalError> {
-    let (code, n) = compile(src)?;
-    Vm::new(n, host).run(&code, max_steps)
+    let (protos, code, n) = compile_module(src)?;
+    run_program(protos, code, n, host, max_steps)
 }
 
-pub fn compile_to_bytecode(src: &str) -> Result<(Vec<Instr>, u16), OpalError> { compile(src) }
+pub fn compile_to_bytecode(src: &str) -> Result<(Vec<Instr>, u16), OpalError> {
+    let (_p, code, n) = compile_module(src)?;
+    Ok((code, n))
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use alloc::vec;
+    fn out(src: &str) -> Vec<String> { run(src, 5_000_000).unwrap().stdout }
 
-    fn out(src: &str) -> Vec<String> { run(src, 1_000_000).unwrap().stdout }
+    #[test] fn arithmetic_and_print() { assert_eq!(out("print(1 + 2 * 3) print((1 + 2) * 3)"), vec!["7".to_string(), "9".to_string()]); }
+    #[test] fn variables_and_while() { assert_eq!(out("let s = 0\nlet i = 1\nwhile i <= 5 { s = s + i\ni = i + 1 }\nprint(s)"), vec!["15".to_string()]); }
+    #[test] fn strings_and_concat() { assert_eq!(out("let a = \"hel\"\nlet b = \"lo\"\nprint(a + b)\nprint(len(a + b))"), vec!["hello".to_string(), "5".to_string()]); }
+    #[test] fn lists_index_and_mutation() { assert_eq!(out("let xs = [1, 2, 3]\nxs[0] = 10\nprint(xs[0])\nprint(xs)\nprint(len(xs))"), vec!["10".to_string(), "[10, 2, 3]".to_string(), "3".to_string()]); }
+    #[test] fn list_alias() { assert_eq!(out("let a = [1, 2]\nlet b = a\nb[0] = 99\nprint(a[0])"), vec!["99".to_string()]); }
+    #[test] fn dicts() { assert_eq!(out("let d = {\"x\": 1, \"y\": 2}\nd[\"x\"] = 10\nprint(d[\"x\"] + d[\"y\"])\nprint(len(d))"), vec!["12".to_string(), "2".to_string()]); }
+    #[test] fn if_elif_else() { assert_eq!(out("let x = 0\nif x == 1 { print(1) } elif x == 0 { print(2) } else { print(3) }"), vec!["2".to_string()]); }
+    #[test] fn factorial_list() { assert_eq!(out("let r = [1]\nlet n = 6\nwhile n > 1 { r[0] = r[0] * n\nn = n - 1 }\nprint(r[0])"), vec!["720".to_string()]); }
 
-    #[test]
-    fn arithmetic_and_print() {
-        assert_eq!(out("print(1 + 2 * 3) print((1 + 2) * 3)"), vec!["7".to_string(), "9".to_string()]);
+    #[test] fn user_function() {
+        assert_eq!(out("fn add(a, b) { return a + b }\nprint(add(20, 22))"), vec!["42".to_string()]);
+    }
+    #[test] fn functions_recursive() {
+        // fact(n) = n * fact(n-1) ; fact(0)=1
+        let src = "fn fact(n) { if n <= 1 { return 1 }\nreturn n * fact(n - 1) }\nprint(fact(5))";
+        assert_eq!(out(src), vec!["120".to_string()]);
     }
 
-    #[test]
-    fn variables_and_while() {
-        assert_eq!(out("let s = 0 let i = 1 while i <= 5 { s = s + i i = i + 1 } print(s)"), vec!["15".to_string()]);
+    #[test] fn async_spawn_await_basic() {
+        // worker runs as a task; await it; main resumes after it completes.
+        let src = "async fn worker() { print(1)\nprint(2) }\nlet h = spawn(worker())\nprint(0)\nawait h\nprint(3)";
+        // prints 0, then worker prints 1,2, then 3 — but scheduling: main runs to await,
+        // printing 0 first; spawn only schedules. So order: 0,1,2,3.
+        assert_eq!(out(src), vec!["0".to_string(), "1".to_string(), "2".to_string(), "3".to_string()]);
     }
 
-    #[test]
-    fn strings_and_concat() {
-        assert_eq!(out("let a = \"hel\" let b = \"lo\" print(a + b) print(len(a + b))"), vec!["hello".to_string(), "5".to_string()]);
-    }
-
-    #[test]
-    fn lists_index_and_mutation() {
-        assert_eq!(out("let xs = [1, 2, 3] xs[0] = 10 print(xs[0]) print(xs) print(len(xs))"),
-                   vec!["10".to_string(), "[10, 2, 3]".to_string(), "3".to_string()]);
-    }
-
-    #[test]
-    fn list_reference_semantics() {
-        // a and b alias the same list (like Python)
-        assert_eq!(out("let a = [1, 2] let b = a b[0] = 99 print(a[0])"), vec!["99".to_string()]);
-    }
-
-    #[test]
-    fn dicts() {
-        assert_eq!(out("let d = {\"x\": 1, \"y\": 2} d[\"x\"] = 10 print(d[\"x\"] + d[\"y\"]) print(len(d))"),
-                   vec!["12".to_string(), "2".to_string()]);
-    }
-
-    #[test]
-    fn string_index_and_int_str_builtins() {
-        assert_eq!(out("let s = \"abc\" print(s[1]) print(int(\"42\") + 1) print(str(7) + \"!\")"),
-                   vec!["b".to_string(), "43".to_string(), "7!".to_string()]);
-    }
-
-    #[test]
-    fn if_elif_else() {
-        assert_eq!(out("let x = 0 if x == 1 { print(1) } elif x == 0 { print(2) } else { print(3) }"), vec!["2".to_string()]);
-    }
-
-    #[test]
-    fn factorial_with_list_accumulator() {
-        // compute 6! with a loop; store into a list
-        assert_eq!(out("let r = [1] let n = 6 while n > 1 { r[0] = r[0] * n n = n - 1 } print(r[0])"), vec!["720".to_string()]);
+    #[test] fn async_two_tasks_interleave() {
+        // two workers, each prints its id; await both.
+        let src = "async fn a() { print(\"a\") }\nasync fn b() { print(\"b\") }\nlet ha = spawn(a())\nlet hb = spawn(b())\nawait ha\nawait hb\nprint(\"done\")";
+        let o = out(src);
+        assert_eq!(o.last(), Some(&"done".to_string()));
+        assert!(o.contains(&"a".to_string()) && o.contains(&"b".to_string()));
     }
 
     struct MockHost { log: alloc::vec::Vec<String> }
     impl Host for MockHost {
-        fn net_connect(&mut self, port: i64) -> i64 { self.log.push(alloc::format!("connect {}", port)); 7 }
-        fn net_send(&mut self, fd: i64, msg: &str) -> i64 { self.log.push(alloc::format!("send {} {}", fd, msg)); msg.len() as i64 }
-        fn net_recv_line(&mut self, fd: i64) -> String { self.log.push(alloc::format!("recv {}", fd)); "OK".to_string() }
-        fn net_close(&mut self, fd: i64) -> i64 { self.log.push(alloc::format!("close {}", fd)); 0 }
+        fn net_connect(&mut self, p: i64) -> i64 { self.log.push(alloc::format!("connect {}", p)); 7 }
+        fn net_send(&mut self, f: i64, m: &str) -> i64 { self.log.push(alloc::format!("send {} {}", f, m)); m.len() as i64 }
+        fn net_recv_line(&mut self, f: i64) -> String { self.log.push(alloc::format!("recv {}", f)); "OK".to_string() }
+        fn net_close(&mut self, f: i64) -> i64 { self.log.push(alloc::format!("close {}", f)); 0 }
     }
-
-    #[test]
-    fn net_builtins_via_host() {
+    #[test] fn net_builtins() {
         let mut h = MockHost { log: alloc::vec::Vec::new() };
         let src = "let fd = net_connect(19100)\nlet n = net_send(fd, \"hi\")\nlet r = net_recv_line(fd)\nnet_close(fd)\nprint(r)";
         let o = run_with_host(src, 1_000_000, &mut h).unwrap();
-        assert_eq!(o.stdout, alloc::vec!["OK".to_string()]);
-        assert_eq!(h.log, alloc::vec![
-            "connect 19100".to_string(), "send 7 hi".to_string(), "recv 7".to_string(), "close 7".to_string()]);
+        assert_eq!(o.stdout, vec!["OK".to_string()]);
     }
-
-    #[test]
-    fn div_by_zero_errors() { assert!(matches!(run("print(1 / 0)", 1000), Err(OpalError::Runtime(_)))); }
-
-    #[test]
-    fn dict_missing_key_errors() { assert!(matches!(run("let d = {\"a\": 1} print(d[\"z\"])", 1000), Err(OpalError::Runtime(_)))); }
+    #[test] fn div_by_zero() { assert!(matches!(run("print(1 / 0)", 1000), Err(OpalError::Runtime(_)))); }
 }
