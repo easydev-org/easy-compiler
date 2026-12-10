@@ -1528,6 +1528,30 @@ mod integration_tests {
     }
 
     #[test]
+    fn geode_modes_jit_and_aot() {
+        use easy_compiler::geode::{default_geode, Mode};
+        // Mode::Jit: whole-jittable program runs native, output captured.
+        let mut g = default_geode(1_000_000);
+        g.set_mode(Mode::Jit);
+        let id = g.submit("golike", "n", "print(6 * 7)").unwrap();
+        assert!(g.jobs.last().unwrap().native);
+        g.run().unwrap();
+        assert_eq!(g.output(id), vec!["42".to_string()], "JIT native ran via Geode");
+        // Mode::Aot: basalt emits a real ELF that executes and returns 42.
+        let mut g = default_geode(1000);
+        g.set_mode(Mode::Aot);
+        let _ = g.submit("basalt", "b", "func main() -> i64 {\nreturn 40 + 2\n}").unwrap();
+        let elf = g.last_elf().expect("AOT ELF").to_vec();
+        assert_eq!(&elf[0..4], b"\x7fELF");
+        let path = format!("/tmp/easyc_geode_aot_{}.elf", elf.len());
+        std::fs::write(&path, &elf).unwrap();
+        std::process::Command::new("chmod").arg("+x").arg(&path).status().unwrap();
+        let code = std::process::Command::new(&path).status().unwrap().code().unwrap_or(-1);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(code, 42, "Geode AOT-emitted ELF runs and returns 40+2");
+    }
+
+    #[test]
     fn opal_runs_on_shared_ir() {
         // Opal lowers to the shared ir::Instr: a loop JITs to native; a recursive fn runs
         // on the shared ir::Interp. Both produce correct results via the shared engines.

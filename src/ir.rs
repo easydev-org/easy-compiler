@@ -114,6 +114,14 @@ impl Interp {
     pub fn new(max_steps: u64) -> Self { Interp { rt: Nodule::new(), execs: Vec::new(), progs: Vec::new(), steps: 0, max_steps } }
 
     pub fn count(&self) -> usize { self.execs.len() }
+    /// The Nodule domain id backing exec/domain `i`.
+    pub fn domain_of(&self, i: usize) -> usize { self.execs[i].dom }
+    /// Clone the program running in exec `i` (for JIT/AOT codegen by a host like Geode).
+    pub fn program_of(&self, i: usize) -> Program { self.progs[self.execs[i].prog as usize].clone() }
+    /// Mark exec `i` finished (e.g. it already ran via native code), so `run` skips it.
+    pub fn mark_done(&mut self, i: usize) { self.execs[i].state = DState::Done; }
+    /// Is exec `i` already finished?
+    pub fn is_done(&self, i: usize) -> bool { matches!(self.execs[i].state, DState::Done) }
     pub fn domain_name(&self, i: usize) -> String { self.rt.domains[self.execs[i].dom].name.clone() }
     pub fn output(&self, i: usize) -> Vec<String> { self.rt.output(self.execs[i].dom) }
     pub fn all_output(&self) -> Vec<String> { self.rt.all_output() }

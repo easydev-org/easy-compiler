@@ -58,6 +58,10 @@ pub struct Job {
     pub native: bool,
     /// bytes of native code produced when compiled (0 if interpreted-only)
     pub native_bytes: usize,
+    /// the Nodule domain this job runs in (== the exec id in `vm`)
+    pub dom: usize,
+    /// released ELF image (Mode::Aot + basalt only; empty otherwise)
+    pub elf: alloc::vec::Vec<u8>,
 }
 
 impl Geode {
@@ -79,18 +83,30 @@ impl Geode {
     /// domain id (or an error if the language is unknown / source fails to compile).
     /// Uses the JIT tier when the program is jittable (reports it in `jobs`).
     pub fn submit(&mut self, lang: &str, name: &str, source: &str) -> Result<usize, String> {
-        let fe = *self.frontends.get(lang).ok_or_else(|| format!("unknown language `{}`", lang))?;
         let policy = *self.policies.get(lang).unwrap_or(&GcPolicy::MarkSweep);
+        // Mode::Aot + basalt: emit a real release ELF now (the freestanding artifact),
+        // independent of any registered interpreter frontend.
+        if self.mode == Mode::Aot && lang == "basalt" {
+            let fl = crate::basalt::to_flint(source)?;
+            let elf = crate::compile_source_for(&fl, easy_elf::Target::Linux)?;
+            // Still spawn a domain so the job has an id (and for unified bookkeeping).
+            let trivial = crate::ir::Program { funcs: alloc::vec![crate::ir::Func { name: "main".into(), nparams: 0, nlocals: 0, code: alloc::vec![crate::ir::Instr::Halt] }] };
+            let dom = self.vm.spawn_program(name, policy, trivial);
+            self.vm.mark_done(dom);
+            self.jobs.push(Job { language: lang.to_string(), name: name.to_string(), native: true, native_bytes: elf.len(), dom, elf });
+            return Ok(dom);
+        }
+        let fe = *self.frontends.get(lang).ok_or_else(|| format!("unknown language `{}`", lang))?;
         let prog = fe(source)?;
-        // whole-program JIT when the reachable funcs are jittable
         let native = crate::jit::is_jittable_program(&prog);
-        let native_bytes = if native {
-            crate::jit::compile_program(&prog).map(|b| b.len()).unwrap_or(0)
-        } else { 0 };
-        let id = self.vm.spawn_program(name, policy, prog);
-        self.jobs.push(Job { language: lang.to_string(), name: name.to_string(), native, native_bytes });
-        Ok(id)
+        let native_bytes = if native { crate::jit::compile_program(&prog).map(|b| b.len()).unwrap_or(0) } else { 0 };
+        let dom = self.vm.spawn_program(name, policy, prog);
+        self.jobs.push(Job { language: lang.to_string(), name: name.to_string(), native, native_bytes, dom, elf: alloc::vec::Vec::new() });
+        Ok(dom)
     }
+
+    /// The ELF emitted by the most recent AOT job (basalt only), if any.
+    pub fn last_elf(&self) -> Option<&[u8]> { self.jobs.last().map(|j| j.elf.as_slice()).filter(|e| !e.is_empty()) }
 
     /// Submit and run to completion in one call (single-tenant convenience).
     pub fn run_source(&mut self, lang: &str, name: &str, source: &str) -> Result<Vec<String>, String> {
@@ -106,7 +122,7 @@ impl Geode {
         let dom = self.vm.rt.spawn(name, GcPolicy::RefcountCycle);
         crate::opal::run_source_in_nodule(source, 50_000_000, &mut self.vm.rt, dom)
             .map_err(|e| format!("opal: {:?}", e))?;
-        self.jobs.push(Job { language: "opal".to_string(), name: name.to_string(), native: false, native_bytes: 0 });
+        self.jobs.push(Job { language: "opal".to_string(), name: name.to_string(), native: false, native_bytes: 0, dom, elf: alloc::vec::Vec::new() });
         Ok(dom)
     }
 
@@ -117,8 +133,35 @@ impl Geode {
     /// Live heap-object count on a domain (shared managed heap introspection).
     pub fn live_objects(&self, dom: usize) -> usize { self.vm.rt.live_count(dom) }
 
-    /// Run all pending domains.
-    pub fn run(&mut self) -> Result<(), String> { self.vm.run().map_err(|e| format!("{:?}", e)) }
+    /// Run all pending domains. In `Mode::Jit`, whole-jittable jobs execute as NATIVE
+    /// code (Linux) against this Geode's shared Nodule; others use the shared interpreter.
+    /// `Mode::Aot` jobs that produced an ELF are "built" (no in-process run needed) but
+    /// any non-AOT jobs still run on the interpreter for their captured output.
+    pub fn run(&mut self) -> Result<(), String> {
+        if self.mode == Mode::Jit {
+            // Snapshot the exec ids to try natively (whole-program JIT).
+            // Only jobs that are real Interp execs AND jittable (Opal jobs live directly
+            // on rt and have no exec; AOT jobs already built an ELF).
+            let ids: alloc::vec::Vec<usize> = self.jobs.iter()
+                .filter(|j| j.elf.is_empty() && j.native && !j.language.eq_ignore_ascii_case("opal"))
+                .map(|j| j.dom).collect();
+            for exec_id in ids {
+                let prog = self.vm.program_of(exec_id);
+                if !crate::jit::is_jittable_program(&prog) { continue; }
+                // Cross-domain messaging (Send/Recv) is cooperative & multi-domain; keep it
+                // on the shared interpreter for correct ordering/wake semantics.
+                if prog.funcs.iter().any(|f| f.code.iter().any(|i| matches!(i, crate::ir::Instr::Send(_) | crate::ir::Instr::Recv))) { continue; }
+                if let Ok(bytes) = crate::jit::compile_program(&prog) {
+                    let dom = self.vm.domain_of(exec_id);
+                    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                    unsafe { run_native_bytes(&bytes, &mut self.vm.rt, dom); }
+                    let _ = dom;
+                    self.vm.mark_done(exec_id);
+                }
+            }
+        }
+        self.vm.run().map_err(|e| format!("{:?}", e))
+    }
 
     /// Submit a pre-compiled multi-function Program to run as a domain (used for
     /// programs with user functions / recursion, beyond the single-func Frontend ABI).
@@ -127,9 +170,26 @@ impl Geode {
         let native = prog.funcs.iter().all(|f| crate::jit::is_jittable_services(&f.code));
         let bytes = if native { prog.funcs.first().and_then(|f| crate::jit::compile_services(&f.code).ok()).map(|b| b.len()).unwrap_or(0) } else { 0 };
         let id = self.vm.spawn_program(name, policy, prog);
-        self.jobs.push(Job { language: lang.to_string(), name: name.to_string(), native, native_bytes: bytes });
+        self.jobs.push(Job { language: lang.to_string(), name: name.to_string(), native, native_bytes: bytes, dom: id, elf: alloc::vec::Vec::new() });
         id
     }
+}
+
+/// Execute JIT-compiled native code (entry signature `extern "C" fn(ctx, svc, dom, a0,a1,a2)`)
+/// against `nod`'s services. Linux x86_64 only (mmap PROT_RWX + syscall).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+unsafe fn run_native_bytes(bytes: &[u8], nod: &mut crate::nodule::Nodule, dom: usize) {
+    use crate::nodule::Services;
+    let svc = Services::new(nod as *mut crate::nodule::Nodule);
+    let len = bytes.len();
+    let ret: isize;
+    core::arch::asm!("syscall", in("rax") 9usize, in("rdi") 0usize, in("rsi") len,
+        in("rdx") 7usize, in("r10") 0x22usize, in("r8") (-1i64), in("r9") 0usize, lateout("rax") ret);
+    let p = ret as usize;
+    if p == 0 { return; }
+    core::ptr::copy_nonoverlapping(bytes.as_ptr(), p as *mut u8, len);
+    let f: extern "C" fn(usize, usize, usize, i64, i64, i64) -> i64 = core::mem::transmute(p);
+    f(svc.ctx, &svc as *const Services as usize, dom, 0, 0, 0);
 }
 
 /// The default registry: the three frontends we ship, each with a distinct default GC
@@ -237,4 +297,46 @@ mod tests {
         assert_eq!(g.vm.policy(1), Some(GcPolicy::RefcountCycle));
         assert_eq!(g.vm.policy(2), Some(GcPolicy::Generational));
     }
+
+    #[test]
+    fn mode_jit_runs_native() {
+        // Mode::Jit: a whole-jittable program runs as native code (Linux), producing the
+        // same output as the interpreter would.
+        let mut g = default_geode(1_000_000);
+        g.set_mode(Mode::Jit);
+        let id = g.submit("golike", "n", "print(6 * 7)").unwrap();
+        assert!(g.jobs.last().unwrap().native, "print(6*7) is whole-jittable");
+        assert!(g.jobs.last().unwrap().native_bytes > 0);
+        g.run().unwrap();
+        assert_eq!(g.output(id), vec!["42".to_string()], "JIT native code ran, output captured");
+    }
+
+    #[test]
+    fn mode_aot_emits_basalt_elf() {
+        // Mode::Aot: basalt source emits a real ELF (not just a byte count); the ELF is a
+        // proper Linux executable image.
+        let mut g = default_geode(1000);
+        g.set_mode(Mode::Aot);
+        let id = g.submit("basalt", "b", "func main() -> i64 {\nreturn 40 + 2\n}").unwrap();
+        let elf = g.last_elf().expect("AOT produced an ELF").to_vec();
+        assert!(elf.len() > 100, "ELF has real size {}", elf.len());
+        assert_eq!(&elf[0..4], b"\x7fELF", "ELF magic");
+        // job recorded with the ELF length
+        assert_eq!(g.jobs.last().unwrap().native_bytes, elf.len());
+        let _ = id;
+        g.run().unwrap(); // no-op run; AOT job already 'built'
+        // (Execution of the emitted ELF is verified end-to-end from the std bin tests.)
+    }
+
+    #[test]
+    fn mode_aot_routes_opal_to_jit() {
+        // Opal doesn't support AOT; in Mode::Aot it still runs via JIT/interp on the
+        // shared runtime (no ELF), i.e. it is routed to the Jit tier.
+        let mut g = default_geode(5_000_000);
+        g.set_mode(Mode::Aot);
+        let d = g.submit_opal("py", "let xs = [1,2,3]\nprint(len(xs))").unwrap();
+        assert!(g.last_elf().is_none(), "Opal produces no ELF");
+        assert_eq!(g.output(d), vec!["3".to_string()]);
+    }
+
 }
