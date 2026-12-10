@@ -262,3 +262,18 @@ Also: cranelift's (vendored, no_std) timing profiler uses a global `RefCell` tha
 **not safe under concurrent compiles**, so parallel test threads could race. We now
 serialize compiler/JIT runs behind a global spin lock (`backend::CompileGuard`,
 `jit::JitGuard`) — deterministic, and harmless for a single-threaded AOT build.
+
+## Frontends gain control flow; AOT runs loops natively
+
+The mini frontends now support `if/else`, `while`, comparisons (`== != < > <= >=`),
+and bare assignment (`x = expr`), not just straight-line `let`/`print`. Because the
+JIT already lowers `Jz/Jmp`/comparisons and the new `Stash`/`Load`, a real program
+with a loop compiles to native code and runs against Nodule:
+
+`let s = 0  let i = 1  while i <= 5 { s = s + i  i = i + 1 }  print(s)` →
+IR → native → Nodule services → prints **15**
+(`main.rs::aot_runs_control_flow`).
+
+(Note: the frontend emits `Pop` after each `Stash` so the operand stack stays
+balanced — required for the JIT's stack-height dataflow to converge across loop
+back-edges.)

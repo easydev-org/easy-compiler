@@ -186,7 +186,12 @@ mod mini {
             if c.is_ascii_digit() { let s=i; while i<b.len()&&b[i].is_ascii_digit(){i+=1;} o.push(Tk::Int(core::str::from_utf8(&b[s..i]).unwrap().parse().unwrap())); continue; }
             if c == b'"' { i+=1; let s=i; while i<b.len()&&b[i]!=b'"'{i+=1;} o.push(Tk::Str(core::str::from_utf8(&b[s..i]).unwrap().to_string())); i+=1; continue; }
             if c.is_ascii_alphabetic() || c == b'_' { let s=i; while i<b.len()&&(b[i].is_ascii_alphanumeric()||b[i]==b'_'){i+=1;} o.push(Tk::Id(core::str::from_utf8(&b[s..i]).unwrap().to_string())); continue; }
+            if c == b'=' && i+1 < b.len() && b[i+1]==b'=' { o.push(Tk::Op("==".into())); i+=2; continue; }
+            if c == b'!' && i+1 < b.len() && b[i+1]==b'=' { o.push(Tk::Op("!=".into())); i+=2; continue; }
+            if c == b'<' && i+1 < b.len() && b[i+1]==b'=' { o.push(Tk::Op("<=".into())); i+=2; continue; }
+            if c == b'>' && i+1 < b.len() && b[i+1]==b'=' { o.push(Tk::Op(">=".into())); i+=2; continue; }
             match c {
+                b'<' => { o.push(Tk::Op("<".into())); i+=1; } b'>' => { o.push(Tk::Op(">".into())); i+=1; }
                 b'+' => { o.push(Tk::Op("+".into())); i+=1; } b'-' => { o.push(Tk::Op("-".into())); i+=1; }
                 b'*' => { o.push(Tk::Op("*".into())); i+=1; } b'/' => { o.push(Tk::Op("/".into())); i+=1; }
                 b'%' => { o.push(Tk::Op("%".into())); i+=1; } b'(' => { o.push(Tk::Op("(".into())); i+=1; }
@@ -201,59 +206,147 @@ mod mini {
 
     pub struct Dialect { pub print_kw: &'static str }
 
+    struct Cx<'a> { toks: &'a [Tk], code: Vec<Instr>, nlocals: u16, slots: Vec<(String, u16)>, print_kw: &'static str }
+
     pub fn compile(src: &str, d: &Dialect) -> Result<(u16, Vec<Instr>), String> {
-        let toks = lex(src); let mut p = 0usize; let mut code: Vec<Instr> = Vec::new(); let mut nlocals = 0u16;
-        let mut slots: Vec<(String, u16)> = Vec::new();
-        let peek = |p: usize| toks.get(p);
-        while p < toks.len() {
-            match peek(p) {
-                Some(Tk::Id(w)) if w == d.print_kw || w == "print" => {
-                    p += 1; if matches!(peek(p), Some(Tk::Op(o)) if o == "(") { p += 1; }
-                    p = expr(&toks, p, &mut code, &slots);
-                    if matches!(peek(p), Some(Tk::Op(o)) if o == ")") { p += 1; }
-                    code.push(Instr::Print);
-                }
-                Some(Tk::Id(w)) if w == "let" || w == "var" || w == "val" => {
-                    p += 1; let name = match peek(p) { Some(Tk::Id(n)) => { p += 1; n.clone() }, _ => return Err("name expected".into()) };
-                    if matches!(peek(p), Some(Tk::Op(o)) if o == "=") { p += 1; }
-                    p = expr(&toks, p, &mut code, &slots);
-                    let slot = nlocals; nlocals += 1; slots.push((name, slot)); code.push(Instr::Stash(slot));
-                }
-                Some(Tk::Id(w)) if w == "send" => {
-                    p += 1; p = expr(&toks, p, &mut code, &slots);
-                    if let Some(Tk::Id(k)) = peek(p) { if k == "to" { p += 1; } }
-                    let to = match peek(p) { Some(Tk::Int(n)) => { p += 1; *n as u32 }, _ => 0 };
-                    code.push(Instr::Send(to));
-                }
-                Some(Tk::Id(w)) if w == "recv" => {
-                    p += 1; let name = match peek(p) { Some(Tk::Id(n)) => { p += 1; n.clone() }, _ => return Err("recv name".into()) };
-                    code.push(Instr::Recv); let slot = nlocals; nlocals += 1; slots.push((name, slot)); code.push(Instr::Stash(slot));
-                }
-                _ => { p += 1; }
-            }
-        }
-        code.push(Instr::Halt);
-        Ok((nlocals, code))
+        let toks = lex(src);
+        let mut cx = Cx { toks: &toks, code: Vec::new(), nlocals: 0, slots: Vec::new(), print_kw: d.print_kw };
+        let mut p = 0usize;
+        while p < cx.toks.len() { p = stmt(&mut cx, p)?; }
+        cx.code.push(Instr::Halt);
+        Ok((cx.nlocals, cx.code))
     }
 
-    fn expr(toks: &[Tk], mut p: usize, code: &mut Vec<Instr>, slots: &[(String,u16)]) -> usize {
-        p = term(toks, p, code, slots);
-        while let Some(Tk::Op(o)) = toks.get(p) { let ins = match o.as_str() { "+" => Instr::Add, "-" => Instr::Sub, _ => break }; p += 1; p = term(toks, p, code, slots); code.push(ins); }
-        p
+    /// Compile statements until `}` or end. Returns new position.
+    fn block(cx: &mut Cx, mut p: usize) -> Result<usize, String> {
+        loop {
+            match cx.toks.get(p) {
+                None => return Ok(p),
+                Some(Tk::Op(o)) if o == "}" => return Ok(p + 1),
+                _ => p = stmt(cx, p)?,
+            }
+        }
     }
-    fn term(toks: &[Tk], mut p: usize, code: &mut Vec<Instr>, slots: &[(String,u16)]) -> usize {
-        p = factor(toks, p, code, slots);
-        while let Some(Tk::Op(o)) = toks.get(p) { let ins = match o.as_str() { "*" => Instr::Mul, "/" => Instr::Div, "%" => Instr::Mod, _ => break }; p += 1; p = factor(toks, p, code, slots); code.push(ins); }
-        p
+
+    fn stmt(cx: &mut Cx, p: usize) -> Result<usize, String> {
+        match cx.toks.get(p) {
+            Some(Tk::Id(w)) if w == "if" => {
+                let mut p = p + 1;
+                p = cmp_expr(cx, p)?;                    // condition on stack
+                let jz = cx.code.len(); cx.code.push(Instr::Jz(0));
+                p = expect(cx, p, "{")?;                 // '{'
+                p = block(cx, p)?;
+                let mut end_jmps: Vec<usize> = Vec::new();
+                if matches!(cx.toks.get(p), Some(Tk::Id(k)) if k == "else") {
+                    end_jmps.push(cx.code.len()); cx.code.push(Instr::Jmp(0));
+                    let here = cx.code.len() as u32;
+                    if let Instr::Jz(t) = &mut cx.code[jz] { *t = here; }
+                    p += 1;
+                    if matches!(cx.toks.get(p), Some(Tk::Id(k)) if k == "if") {
+                        p = stmt(cx, p)?;                // else if -> nested if handles its own end
+                    } else {
+                        p = expect(cx, p, "{")?; p = block(cx, p)?;
+                    }
+                } else {
+                    let here = cx.code.len() as u32;
+                    if let Instr::Jz(t) = &mut cx.code[jz] { *t = here; }
+                }
+                let end = cx.code.len() as u32;
+                for j in end_jmps { if let Instr::Jmp(t) = &mut cx.code[j] { *t = end; } }
+                Ok(p)
+            }
+            Some(Tk::Id(w)) if w == "while" => {
+                let head = cx.code.len() as u32;
+                let mut p = cmp_expr(cx, p + 1)?;
+                let jz = cx.code.len(); cx.code.push(Instr::Jz(0));
+                p = expect(cx, p, "{")?; p = block(cx, p)?;
+                cx.code.push(Instr::Jmp(head));
+                let end = cx.code.len() as u32;
+                if let Instr::Jz(t) = &mut cx.code[jz] { *t = end; }
+                Ok(p)
+            }
+            Some(Tk::Id(w)) if w == cx.print_kw || w == "print" => {
+                let mut p = p + 1;
+                if matches!(cx.toks.get(p), Some(Tk::Op(o)) if o == "(") { p += 1; }
+                p = cmp_expr(cx, p)?;
+                if matches!(cx.toks.get(p), Some(Tk::Op(o)) if o == ")") { p += 1; }
+                cx.code.push(Instr::Print); Ok(p)
+            }
+            Some(Tk::Id(w)) if w == "let" || w == "var" || w == "val" => {
+                let mut p = p + 1;
+                let name = match cx.toks.get(p) { Some(Tk::Id(n)) => { p += 1; n.clone() }, _ => return Err("name expected".into()) };
+                if matches!(cx.toks.get(p), Some(Tk::Op(o)) if o == "=") { p += 1; }
+                p = cmp_expr(cx, p)?;
+                let slot = cx.nlocals; cx.nlocals += 1; cx.slots.push((name, slot)); cx.code.push(Instr::Stash(slot)); cx.code.push(Instr::Pop); Ok(p)
+            }
+            Some(Tk::Id(w)) if w == "send" => {
+                let mut p = p + 1; p = cmp_expr(cx, p)?;
+                if let Some(Tk::Id(k)) = cx.toks.get(p) { if k == "to" { p += 1; } }
+                let to = match cx.toks.get(p) { Some(Tk::Int(n)) => { p += 1; *n as u32 }, _ => 0 };
+                cx.code.push(Instr::Send(to)); Ok(p)
+            }
+            Some(Tk::Id(w)) if w == "recv" => {
+                let mut p = p + 1;
+                let name = match cx.toks.get(p) { Some(Tk::Id(n)) => { p += 1; n.clone() }, _ => return Err("recv name".into()) };
+                cx.code.push(Instr::Recv); let slot = cx.nlocals; cx.nlocals += 1; cx.slots.push((name, slot)); cx.code.push(Instr::Stash(slot)); cx.code.push(Instr::Pop); Ok(p)
+            }
+            Some(Tk::Id(name)) => {
+                // assignment `name = expr` (to an existing local slot)
+                if matches!(cx.toks.get(p + 1), Some(Tk::Op(o)) if o == "=") {
+                    let name = name.clone();
+                    let mut q = p + 2;
+                    q = cmp_expr(cx, q)?;
+                    match cx.slots.iter().rev().find(|(x, _)| x == &name) {
+                        Some((_, slot)) => { cx.code.push(Instr::Stash(*slot)); cx.code.push(Instr::Pop); },
+                        None => { let slot = cx.nlocals; cx.nlocals += 1; cx.slots.push((name, slot)); cx.code.push(Instr::Stash(slot)); cx.code.push(Instr::Pop); }
+                    }
+                    Ok(q)
+                } else { Ok(p + 1) }
+            }
+            Some(Tk::Op(o)) if o == "{" => { let p = p + 1; block(cx, p) }  // bare block
+            Some(Tk::Op(o)) if o == "}" => Ok(p),   // shouldn't happen at top
+            _ => Ok(p + 1),
+        }
     }
-    fn factor(toks: &[Tk], p: usize, code: &mut Vec<Instr>, slots: &[(String,u16)]) -> usize {
-        match toks.get(p) {
-            Some(Tk::Int(v)) => { code.push(Instr::PushInt(*v)); p + 1 }
-            Some(Tk::Str(s)) => { code.push(Instr::PushStr(s.clone())); p + 1 }
-            Some(Tk::Op(o)) if o == "(" => { let p2 = expr(toks, p + 1, code, slots); if matches!(toks.get(p2), Some(Tk::Op(x)) if x==")") { p2 + 1 } else { p2 } }
-            Some(Tk::Op(o)) if o == "-" => { let p2 = factor(toks, p + 1, code, slots); code.push(Instr::Neg); p2 }
-            Some(Tk::Id(n)) => { match slots.iter().rev().find(|(x,_)| x==n) { Some((_,s)) => code.push(Instr::Load(*s)), None => code.push(Instr::PushInt(0)) } p + 1 }
-            _ => { code.push(Instr::PushInt(0)); p + 1 }
+
+    fn expect(cx: &mut Cx, p: usize, op: &str) -> Result<usize, String> {
+        match cx.toks.get(p) { Some(Tk::Op(o)) if o == op => Ok(p + 1), o => Err(alloc::format!("expected `{}`, got {:?}", op, o)) }
+    }
+
+    /// comparison level: expr (==|!=|<|>|<=|>=) expr
+    fn cmp_expr(cx: &mut Cx, p: usize) -> Result<usize, String> {
+        let mut p = expr(cx, p)?;
+        let ins = match cx.toks.get(p) {
+            Some(Tk::Op(o)) => match o.as_str() { "==" => Some(Instr::Eq), "!=" => Some(Instr::Ne), "<" => Some(Instr::Lt), ">" => Some(Instr::Gt), "<=" => Some(Instr::Le), ">=" => Some(Instr::Ge), _ => None },
+            _ => None,
+        };
+        if let Some(i) = ins { p += 1; p = expr(cx, p)?; cx.code.push(i); }
+        Ok(p)
+    }
+    fn expr(cx: &mut Cx, mut p: usize) -> Result<usize, String> {
+        p = term(cx, p)?;
+        loop {
+            let ins = match cx.toks.get(p) { Some(Tk::Op(o)) => match o.as_str() { "+" => Some(Instr::Add), "-" => Some(Instr::Sub), _ => None }, _ => None };
+            match ins { Some(i) => { p += 1; p = term(cx, p)?; cx.code.push(i); } None => break }
+        }
+        Ok(p)
+    }
+    fn term(cx: &mut Cx, mut p: usize) -> Result<usize, String> {
+        p = factor(cx, p)?;
+        loop {
+            let ins = match cx.toks.get(p) { Some(Tk::Op(o)) => match o.as_str() { "*" => Some(Instr::Mul), "/" => Some(Instr::Div), "%" => Some(Instr::Mod), _ => None }, _ => None };
+            match ins { Some(i) => { p += 1; p = factor(cx, p)?; cx.code.push(i); } None => break }
+        }
+        Ok(p)
+    }
+    fn factor(cx: &mut Cx, p: usize) -> Result<usize, String> {
+        match cx.toks.get(p) {
+            Some(Tk::Int(v)) => { cx.code.push(Instr::PushInt(*v)); Ok(p + 1) }
+            Some(Tk::Str(sv)) => { cx.code.push(Instr::PushStr(sv.clone())); Ok(p + 1) }
+            Some(Tk::Op(o)) if o == "(" => { let p2 = cmp_expr(cx, p + 1)?; Ok(expect(cx, p2, ")")?) }
+            Some(Tk::Op(o)) if o == "-" => { let p2 = factor(cx, p + 1)?; cx.code.push(Instr::Neg); Ok(p2) }
+            Some(Tk::Id(n)) => { let n2 = n.clone(); match cx.slots.iter().rev().find(|(x,_)| x==&n2) { Some((_,s)) => cx.code.push(Instr::Load(*s)), None => cx.code.push(Instr::PushInt(0)) } Ok(p + 1) }
+            _ => { cx.code.push(Instr::PushInt(0)); Ok(p + 1) }
         }
     }
 }
@@ -288,6 +381,23 @@ mod tests {
         it.run().unwrap();
         let all = it.all_output();
         assert!(all.contains(&"42".to_string()) && all.contains(&"7".to_string()) && all.contains(&"4".to_string()));
+    }
+
+    #[test]
+    fn if_else_and_while() {
+        // if/else
+        let (n, c) = compile_golike("let x = 3\nif x > 2 { print(100) } else { print(200) }").unwrap();
+        let mut it = Interp::new(100_000);
+        let id = it.spawn("g", GcPolicy::MarkSweep, n, c);
+        it.run().unwrap();
+        assert_eq!(it.output(id), vec!["100".to_string()]);
+        // while loop: sum 1..=5 = 15
+        let (n2, c2) = compile_golike("let s = 0\nlet i = 1\nwhile i <= 5 { s = s + i\ni = i + 1 }\nprint(s)").unwrap();
+        let dbg = c2.clone();
+        let mut it2 = Interp::new(1_000_000);
+        let id2 = it2.spawn("g", GcPolicy::MarkSweep, n2, c2);
+        it2.run().unwrap();
+        assert_eq!(it2.output(id2), vec!["15".to_string()], "prog: {:?}", dbg);
     }
 
     #[test]

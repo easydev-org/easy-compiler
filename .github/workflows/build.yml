@@ -646,6 +646,14 @@ jobs:
           cargo test --bin easyc aot_runs_real_frontend_program -- --exact
           echo "OK: real golike program -> IR -> native code -> Nodule services -> output"
 
+
+      - name: AOT runs a real control-flow program (if/while)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --lib ir:: | grep -E "test result"
+          cargo test --bin easyc aot_runs_control_flow -- --exact
+          echo "OK: frontend if/while -> IR -> native -> Nodule (sum 1..=5 = 15)"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
