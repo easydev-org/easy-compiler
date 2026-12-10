@@ -41,6 +41,8 @@ pub struct Func {
     pub name: String,
     /// (param name, type text) — type text like "i64", "ref Vec".
     pub params: Vec<(String, String)>,
+    /// declared return type text ("i64" default, "ref T", "Struct", "[T; N]").
+    pub ret_ty: String,
     pub body: Block,
     /// `export fn` — part of the library's typed-ABI surface (linkable by other
     /// easy languages with zero marshalling).
@@ -252,9 +254,9 @@ pub fn parse(src: &str) -> Result<Program, String> {
             if let Some(Tok::Comma) = p.peek() { p.i += 1; }
         }
         p.eat(&Tok::RParen)?;
-        if let Some(Tok::Arrow) = p.peek() { p.i += 1; let _rt = parse_type_text(&mut p)?; }
+        let ret_ty = if let Some(Tok::Arrow) = p.peek() { p.i += 1; parse_type_text(&mut p)? } else { "i64".into() };
         let body = parse_block(&mut p)?;
-        funcs.push(Func { name, params, body, is_export });
+        funcs.push(Func { name, params, ret_ty, body, is_export });
     }
     if funcs.is_empty() { return Err("flint: no functions".to_string()); }
     Ok(Program { funcs, structs, entry_off: 0 })

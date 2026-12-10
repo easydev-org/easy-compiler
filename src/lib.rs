@@ -36,6 +36,7 @@ pub mod callcheck;
 pub mod mock;
 pub mod frontend;
 pub mod borrow;
+pub mod typecheck;
 pub mod backend;
 
 use alloc::string::String;
@@ -50,7 +51,8 @@ pub fn compile_source(source: &str) -> Result<Vec<u8>, String> {
 /// address and entry convention differ — the backend/ELF machinery is shared.
 pub fn compile_source_for(source: &str, target: easy_elf::Target) -> Result<Vec<u8>, String> {
     let program = frontend::parse(source)?;
-    // static escape checks: reject refs to locals escaping the frame.
+    // static type check, then escape checks, before codegen.
+    typecheck::check(&program)?;
     borrow::check(&program)?;
     let (code, entry_off) = backend::compile_with_entry(&program, target)?;
     Ok(easy_elf::build_for(target, &code, entry_off))
