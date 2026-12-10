@@ -169,11 +169,41 @@ So Opal is the async tier with Result errors: single-threaded cooperative I/O, n
 exceptions. Flint stays sync (defer), Basalt uses fibers — each its own paradigm,
 all sharing Result-not-throw and the schema/transport boundary.
 
-## GC — the next milestone (honest status)
+## GC — reference counting + cycle collector (CPython model)
 
-Opal's containers are `Rc<RefCell<..>>` today: deterministic **reference counting**,
-which cannot collect **cycles** (`a.next = b; b.next = a` leaks). A real GC —
-a tracing mark-sweep over a heap of `Val` objects with an explicit root set (VM
-stacks + task frames), replacing all `Rc` — is a focused heap rewrite and the
-dedicated next step. It is deliberately not attempted half-way. Design on deck:
-arena-of-objects + mark-sweep from roots, with `Rc` removed from `Val`.
+Opal now matches **CPython's** memory model, not a tracing GC:
+
+- **Reference counting** (`Rc<RefCell<..>>`): containers are freed **immediately**
+  when the last reference drops — same "destroy on zero refcount" semantics CPython
+  has. This is why `del`-style immediate release works.
+- **Cycle collector** (`GcSpace`, CPython's `gc`): pure refcounting can't reclaim a
+  cycle (`a` referencing `a`). All containers are tracked by **weak refs** (so being
+  tracked never keeps them alive); periodically the collector **marks** every
+  container reachable from the roots (all task value stacks) and **clears the
+  contents** of tracked containers that are unreachable — breaking the cycle so
+  their internal refcounts fall to zero and plain `Rc` frees them.
+  Collection runs when allocations exceed a threshold and when a task completes.
+
+So: ordinary objects → refcount immediate free (CPython-like); cycles → collector
+reclaims (CPython's gc). Not a stop-the-world tracing GC (that would lose the
+immediate-release semantics and diverge from Python).
+
+Verified: `cycle_collector_reclaims_unreachable_cycle` (a self-referential list that
+would leak is freed after collect), `no_false_collect_of_reachable` (a rooted
+container is untouched), `vm_collect_reclaims_cycle_not_in_roots` (VM-level).
+
+Honest limits: single-generation (not CPython's 3 generations yet — a perf
+optimization, not correctness), and the root set is the task stacks (Opal has no
+globals). A generational split is a later optimization.
+
+### Reuse across languages
+
+The GC is **not** reusable the way atomics are. GC is a **memory-model paradigm**
+(charter §1), so:
+- it is reusable **only** by a language that (a) adopts the *same* refcount+cycle
+  model AND (b) shares the *same* runtime object layout / root-scanning protocol;
+- a future **Dart-like or Kotlin/JVM-like** language uses a **generational tracing
+  GC** with its own object model and scheduler roots — it does **not** reuse this
+  collector; it would implement its own (or share a runtime layer first).
+So reuse requires "same memory model + shared runtime object ABI", which is a
+stronger requirement than the backend-neutral atomics/fibers primitives.

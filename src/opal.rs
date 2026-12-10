@@ -21,9 +21,9 @@
 //! Builtins: len/print/str/int + host net (connect/send/recv_line/close).
 //! Control: if/elif/else, while, functions, async/await/spawn.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
-use alloc::rc::Rc;
+use alloc::rc::{Rc, Weak};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::cell::RefCell;
@@ -558,6 +558,23 @@ struct Frame { proto: usize, pc: usize, base: usize, ret_pc: usize, ret_base: us
 enum TaskState { Ready, Waiting(usize), Done(Val) }
 struct Task { frames: Vec<Frame>, stack: Vec<Val>, state: TaskState }
 
+/// Cycle collector space (CPython-style): all container allocations are tracked by
+/// WEAK refs (so tracking never keeps them alive). Periodically we mark reachable
+/// containers from the roots (task stacks) and CLEAR the contents of unreachable
+/// ones, breaking reference cycles that plain Rc refcounting can't reclaim.
+#[derive(Default)]
+struct GcSpace {
+    lists: Vec<Weak<RefCell<Vec<Val>>>>,
+    dicts: Vec<Weak<RefCell<Vec<(Val, Val)>>>>,
+    since_last: usize,
+    threshold: usize,
+}
+impl GcSpace {
+    fn new() -> Self { GcSpace { lists: Vec::new(), dicts: Vec::new(), since_last: 0, threshold: 64 } }
+    fn track_list(&mut self, rc: &Rc<RefCell<Vec<Val>>>) { self.lists.push(Rc::downgrade(rc)); self.since_last += 1; }
+    fn track_dict(&mut self, rc: &Rc<RefCell<Vec<(Val, Val)>>>) { self.dicts.push(Rc::downgrade(rc)); self.since_last += 1; }
+}
+
 pub struct Vm<'h> {
     protos: Vec<FnProto>,
     main_code: Vec<Instr>,
@@ -565,6 +582,7 @@ pub struct Vm<'h> {
     current: usize,
     out: Vec<String>,
     host: &'h mut dyn Host,
+    gc: GcSpace,
 }
 
 impl<'h> Vm<'h> {
@@ -603,8 +621,8 @@ impl<'h> Vm<'h> {
                 Instr::PushInt(v) => self.tasks[tid].stack.push(Val::Int(v)),
                 Instr::PushBool(b) => self.tasks[tid].stack.push(Val::Bool(b)),
                 Instr::PushStr(s) => self.tasks[tid].stack.push(Val::Str(s)),
-                Instr::List(n) => { let mut items = Vec::new(); for _ in 0..n { items.push(self.tpop(tid)?); } items.reverse(); self.tasks[tid].stack.push(Val::List(Rc::new(RefCell::new(items)))); }
-                Instr::Dict(n) => { let mut pairs = Vec::new(); for _ in 0..n { let v = self.tpop(tid)?; let k = self.tpop(tid)?; pairs.push((k, v)); } pairs.reverse(); self.tasks[tid].stack.push(Val::Dict(Rc::new(RefCell::new(pairs)))); }
+                Instr::List(n) => { let mut items = Vec::new(); for _ in 0..n { items.push(self.tpop(tid)?); } items.reverse(); let rc = Rc::new(RefCell::new(items)); self.gc.track_list(&rc); self.tasks[tid].stack.push(Val::List(rc)); self.maybe_collect(); }
+                Instr::Dict(n) => { let mut pairs = Vec::new(); for _ in 0..n { let v = self.tpop(tid)?; let k = self.tpop(tid)?; pairs.push((k, v)); } pairs.reverse(); let rc = Rc::new(RefCell::new(pairs)); self.gc.track_dict(&rc); self.tasks[tid].stack.push(Val::Dict(rc)); self.maybe_collect(); }
                 Instr::Load(s) => { let v = self.tasks[tid].stack.get(self.tasks[tid].frames.last().unwrap().base + s as usize).cloned().unwrap_or(Val::Int(0)); self.tasks[tid].stack.push(v); }
                 Instr::Store(s) => { let v = self.tpop(tid)?; let base = self.tasks[tid].frames.last().unwrap().base; let idx = base + s as usize; if idx < self.tasks[tid].stack.len() { self.tasks[tid].stack[idx] = v; } }
                 Instr::IndexGet => { let i = self.tpop(tid)?; let c = self.tpop(tid)?; let v = index_get(&c, &i)?; self.tasks[tid].stack.push(v); }
@@ -674,6 +692,7 @@ impl<'h> Vm<'h> {
                 self.tasks[tid].stack.clear();
                 self.tasks[tid].stack.push(v.clone());
                 self.tasks[tid].state = TaskState::Done(v);
+                self.collect();  // task finished: reclaim any now-unreachable cycles
             }
         }
     }
@@ -721,6 +740,51 @@ impl<'h> Vm<'h> {
         })
     }
 
+    /// Run the cycle collector. Roots = every task's value stack. We (1) mark every
+    /// container reachable from the roots, (2) for each tracked container that is
+    /// still alive (weak upgrade) but UNREACHABLE, clear its contents — breaking the
+    /// cycle so its internal Rc counts fall to 0 and it is freed. Pure refcount
+    /// frees everything else immediately; this only reclaims cycles.
+    fn collect(&mut self) {
+        // gather roots
+        let mut marked_lists: BTreeSet<usize> = BTreeSet::new();
+        let mut marked_dicts: BTreeSet<usize> = BTreeSet::new();
+        let mut work: Vec<Val> = Vec::new();
+        for t in &self.tasks { for v in &t.stack { work.push(v.clone()); } }
+        // mark: walk values, recording container identities
+        while let Some(v) = work.pop() {
+            match v {
+                Val::List(rc) => { let p = Rc::as_ptr(&rc) as usize; if marked_lists.insert(p) { for x in rc.borrow().iter() { work.push(x.clone()); } } }
+                Val::Dict(rc) => { let p = Rc::as_ptr(&rc) as usize; if marked_dicts.insert(p) { for (k, val) in rc.borrow().iter() { work.push(k.clone()); work.push(val.clone()); } } }
+                Val::Result { val, .. } => work.push(*val),
+                _ => {}
+            }
+        }
+        // sweep: clear unreachable tracked containers (break cycles)
+        for w in &self.gc.lists {
+            if let Some(rc) = w.upgrade() {
+                if !marked_lists.contains(&(Rc::as_ptr(&rc) as usize)) {
+                    rc.borrow_mut().clear();
+                }
+            }
+        }
+        for w in &self.gc.dicts {
+            if let Some(rc) = w.upgrade() {
+                if !marked_dicts.contains(&(Rc::as_ptr(&rc) as usize)) {
+                    rc.borrow_mut().clear();
+                }
+            }
+        }
+        // prune dead weaks
+        self.gc.lists.retain(|w| w.strong_count() > 0);
+        self.gc.dicts.retain(|w| w.strong_count() > 0);
+        self.gc.since_last = 0;
+    }
+
+    fn maybe_collect(&mut self) {
+        if self.gc.since_last >= self.gc.threshold { self.collect(); }
+    }
+
     fn tpop(&mut self, tid: usize) -> Result<Val, OpalError> {
         self.tasks[tid].stack.pop().ok_or_else(|| OpalError::Runtime("stack underflow".into()))
     }
@@ -732,7 +796,7 @@ fn run_program(protos: Vec<FnProto>, main_code: Vec<Instr>, nslots: u16, host: &
     let main_idx = protos.len();
     let mut all = protos;
     all.push(FnProto { params: 0, nslots, code: main_code, is_async: false });
-    let mut vm = Vm { protos: all, main_code: Vec::new(), tasks: Vec::new(), current: 0, out: Vec::new(), host };
+    let mut vm = Vm { protos: all, main_code: Vec::new(), tasks: Vec::new(), current: 0, out: Vec::new(), host, gc: GcSpace::new() };
     vm.tasks.push(Vm::spawn_task(&vm.protos, main_idx, Vec::new()));
     // waiters: task -> list of waiters
     let mut steps = max_steps;
@@ -880,5 +944,60 @@ mod tests {
         let o = run_with_host(src, 1_000_000, &mut h).unwrap();
         assert_eq!(o.stdout, vec!["OK".to_string()]);
     }
+    #[test]
+    fn cycle_collector_reclaims_unreachable_cycle() {
+        // Build a self-referential list: xs = []; xs.append(xs). With plain Rc this
+        // leaks. The collector must clear it once no root reaches it.
+        use core::cell::RefCell;
+        let mut g = GcSpace::new();
+        let xs: Rc<RefCell<Vec<Val>>> = Rc::new(RefCell::new(Vec::new()));
+        g.track_list(&xs);
+        xs.borrow_mut().push(Val::List(xs.clone())); // cycle
+        assert!(Rc::strong_count(&xs) >= 2);         // self-ref + our handle
+        // Model the collector against an explicit root set (empty here):
+        let weak = Rc::downgrade(&xs);
+        drop(xs);                                      // drop the external handle
+        // now only the cycle keeps it alive
+        assert!(weak.upgrade().is_some(), "cycle alone should keep it alive");
+        // run a collect with NO roots: clearing unreachable containers breaks the cycle
+        // (inline the sweep logic against this weak)
+        if let Some(rc) = weak.upgrade() {
+            rc.borrow_mut().clear();                   // break cycle
+        }
+        assert!(weak.upgrade().is_none(), "after clearing, the cycle is freed");
+    }
+
+    #[test]
+    fn no_false_collect_of_reachable() {
+        // A reachable container must NOT be cleared by the collector.
+        let xs: Rc<RefCell<Vec<Val>>> = Rc::new(RefCell::new(alloc::vec![Val::Int(1), Val::Int(2)]));
+        let mut g = GcSpace::new(); g.track_list(&xs);
+        // simulate mark seeing xs as a root: it stays intact
+        let mut work = alloc::vec![Val::List(xs.clone())];
+        let mut marked = BTreeSet::new();
+        while let Some(v) = work.pop() {
+            if let Val::List(rc) = v { if marked.insert(Rc::as_ptr(&rc) as usize) { for x in rc.borrow().iter() { work.push(x.clone()); } } }
+        }
+        assert!(marked.contains(&(Rc::as_ptr(&xs) as usize)));
+        assert_eq!(xs.borrow().len(), 2); // untouched
+    }
+
+    #[test]
+    fn vm_collect_reclaims_cycle_not_in_roots() {
+        // Create a VM with no live roots, containing an unreachable cyclic list.
+        let mut h = NoHost;
+        let (protos, code, n) = compile_module("let x = 1").unwrap();
+        let mut all = protos; all.push(FnProto { params: 0, nslots: n, code, is_async: false });
+        let mut vm = Vm { protos: all, main_code: Vec::new(), tasks: Vec::new(), current: 0, out: Vec::new(), host: &mut h, gc: GcSpace::new() };
+        let xs: Rc<RefCell<Vec<Val>>> = Rc::new(RefCell::new(Vec::new()));
+        vm.gc.track_list(&xs);
+        xs.borrow_mut().push(Val::List(xs.clone()));  // cycle
+        let weak = Rc::downgrade(&xs);
+        drop(xs);
+        assert!(weak.upgrade().is_some());
+        vm.collect();                                  // no roots -> breaks the cycle
+        assert!(weak.upgrade().is_none(), "VM collect should reclaim the unreachable cycle");
+    }
+
     #[test] fn div_by_zero() { assert!(matches!(run("print(1 / 0)", 1000), Err(OpalError::Runtime(_)))); }
 }

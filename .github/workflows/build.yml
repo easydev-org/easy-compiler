@@ -584,6 +584,14 @@ jobs:
           test $MS -lt 700
           echo "OK: Opal non-blocking I/O overlaps tasks (Result errors, no exceptions)"
 
+
+      - name: Opal GC (refcount + cycle collector)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --lib opal::tests::cycle_collector_reclaims_unreachable_cycle -- --exact
+          cargo test --lib opal::tests::vm_collect_reclaims_cycle_not_in_roots -- --exact
+          echo "OK: CPython-style refcount + cycle collector reclaims unreachable cycles"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
