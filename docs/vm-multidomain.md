@@ -681,3 +681,10 @@ jittable. `ensure_main` wraps bare script bodies (source with no `func`) into
 `func main { ... }` so script-style submissions (`print(1+2)`) get the stdlib entry
 too. Verified: `--geode-all` → golike 42, kotlinlike 21, dartlike 5, opal 13, all on
 one runtime; `--geode-demo` (cross-language send/recv) unchanged.
+
+## C-style `for` in the IR frontends
+
+golike/kotlinlike/dartlike now accept `for init; cond; post { body }` (init may use `:=`
+or `=`), desugared in the shared IR frontend to `init; head: cond; Jz(end); body; post;
+Jmp(head)`. The lexer gains `:=`. Verified: `for j := 1; j <= 5; j = j + 1 { s += j }`
+sums to 15, native via the int63 JIT; kotlinlike for-loop too.

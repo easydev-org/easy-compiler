@@ -1393,6 +1393,28 @@ mod integration_tests {
     }
 
     #[test]
+    fn aot_c_style_for() {
+        // C-style `for init; cond; post { body }` in the IR frontends (golike/kotlinlike/
+        // dartlike), desugared to init + while(cond){ body; post }.
+        let src = "func main() { let s = 0\nfor j := 1; j <= 5; j = j + 1 { s = s + j }\nprint(s) }";
+        let prog = easy_compiler::ir::compile_golike_with_std(src).unwrap();
+        assert!(easy_compiler::jit::is_jittable_program(&prog));
+        let bytes = easy_compiler::jit::compile_program(&prog).unwrap();
+        let mut nod = easy_compiler::nodule::Nodule::new();
+        let d = nod.spawn("g", easy_compiler::managed::GcPolicy::MarkSweep);
+        let svc = easy_compiler::nodule::Services::new(&mut nod as *mut easy_compiler::nodule::Nodule);
+        unsafe {
+            let len = bytes.len(); let ret: isize;
+            core::arch::asm!("syscall", in("rax") 9usize, in("rdi") 0usize, in("rsi") len, in("rdx") 7usize, in("r10") 0x22usize, in("r8") (-1i64), in("r9") 0usize, lateout("rax") ret);
+            let p = ret as usize; assert!(p != 0);
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), p as *mut u8, len);
+            let f: extern "C" fn(usize, usize, usize, i64, i64, i64) -> i64 = core::mem::transmute(p);
+            f(svc.ctx, &svc as *const easy_compiler::nodule::Services as usize, d, 0, 0, 0);
+        }
+        assert_eq!(nod.output(d), vec!["15".to_string()], "C-style for sums 1..=5");
+    }
+
+    #[test]
     fn aot_runs_control_flow() {
         // A real golike program WITH a while loop -> AOT native -> Nodule: sum 1..=5 = 15
         use easy_compiler::ir::compile_golike;

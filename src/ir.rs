@@ -322,7 +322,7 @@ mod mini {
                 b'*' => { o.push(Tk::Op("*".into())); i+=1; } b'/' => { o.push(Tk::Op("/".into())); i+=1; }
                 b'%' => { o.push(Tk::Op("%".into())); i+=1; } b'(' => { o.push(Tk::Op("(".into())); i+=1; }
                 b')' => { o.push(Tk::Op(")".into())); i+=1; } b'[' => { o.push(Tk::Op("[".into())); i+=1; }
-                b']' => { o.push(Tk::Op("]".into())); i+=1; } b':' => { o.push(Tk::Op(":".into())); i+=1; }
+                b']' => { o.push(Tk::Op("]".into())); i+=1; } b':' if i+1 < b.len() && b[i+1]==b'=' => { o.push(Tk::Op(":=".into())); i+=2; } b':' => { o.push(Tk::Op(":".into())); i+=1; }
                 b'.' => { o.push(Tk::Op(".".into())); i+=1; }
                 b'{' => { o.push(Tk::Op("{".into())); i+=1; }
                 b'}' => { o.push(Tk::Op("}".into())); i+=1; } b';' => { o.push(Tk::Op(";".into())); i+=1; }
@@ -444,6 +444,50 @@ mod mini {
                 let end = cx.code.len() as u32;
                 for j in end_jmps { if let Instr::Jmp(t) = &mut cx.code[j] { *t = end; } }
                 Ok(p)
+            }
+            Some(Tk::Id(w)) if w == "for" => {
+                // C-style: `for init; cond; post { body }`  (init may use `:=`)
+                let mut p = p + 1;
+                // init: `name := expr` or `name = expr` or `let name = expr`
+                let init_is_decl = matches!(cx.toks.get(p), Some(Tk::Id(k)) if k == "let" || k == "var" || k == "val");
+                let mp = if init_is_decl { p + 1 } else { p };
+                let iname = match cx.toks.get(mp) { Some(Tk::Id(n)) => n.clone(), _ => return Err("for init name expected".into()) };
+                let op = match cx.toks.get(mp + 1) { Some(Tk::Op(o)) if o == ":=" || o == "=" => o.clone(), _ => return Err("for init needs := or =".into()) };
+                p = mp + 2;
+                p = cmp_expr(cx, p)?;                 // init value on stack
+                let islot = match cx.slots.iter().rev().find(|(x, _)| x == &iname) {
+                    Some((_, sl)) => *sl,
+                    None => { let sl = cx.nlocals; cx.nlocals += 1; cx.slots.push((iname.clone(), sl)); sl }
+                };
+                cx.code.push(Instr::Stash(islot)); cx.code.push(Instr::Pop);
+                let _ = op;
+                p = expect(cx, p, ";")?;
+                let head = cx.code.len() as u32;
+                p = cmp_expr(cx, p)?;                  // cond
+                let jz = cx.code.len(); cx.code.push(Instr::Jz(0));
+                p = expect(cx, p, ";")?;
+                // post: `name = expr` — find body '{' boundary; parse post now into a buffer
+                let post_start = p;
+                // scan to the body '{' (post tokens are between here and '{')
+                let mut q = p;
+                while !matches!(cx.toks.get(q), Some(Tk::Op(o)) if o == "{") { if q >= cx.toks.len() { return Err("for body expected".into()); } q += 1; }
+                // body
+                let mut bp = q;
+                bp = expect(cx, bp, "{")?; bp = block(cx, bp)?;
+                // post statement compiled after body (reparse from post_start limited to q)
+                let _ = post_start;
+                // inline post parse: reuse stmt on the original toks by temporarily... simplest:
+                // post is `ident = expr` (the common case). Parse it directly:
+                let pn = match cx.toks.get(p) { Some(Tk::Id(n)) => n.clone(), _ => return Err("for post expected".into()) };
+                let mut pp = p + 1;
+                pp = expect(cx, pp, "=")?;
+                pp = cmp_expr(cx, pp)?;
+                let pslot = match cx.slots.iter().rev().find(|(x, _)| x == &pn) { Some((_, sl)) => *sl, None => islot };
+                cx.code.push(Instr::Stash(pslot)); cx.code.push(Instr::Pop);
+                cx.code.push(Instr::Jmp(head));
+                let end = cx.code.len() as u32;
+                if let Instr::Jz(t) = &mut cx.code[jz] { *t = end; }
+                Ok(bp)
             }
             Some(Tk::Id(w)) if w == "while" => {
                 let head = cx.code.len() as u32;
