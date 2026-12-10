@@ -428,3 +428,12 @@ update, sparse writes).
 and `zip(a, b)` -> `[[a_i, b_i], ...]` (truncated to the shorter). All lower to builtin
 Instr::Call/Call2; enumerate/zip build heap lists so they compose with `for k, v`.
 Example `examples/builtins.op`; test `numeric_and_seq_builtins`.
+
+## Basalt constants and enums
+
+`const NAME = EXPR` and `enum Name { A, B, C = k, D }` are lowered to Flint constant
+functions (`fn NAME() -> i64 { return EXPR; }`); references — bare `NAME`/`A`, or
+`Name.CASE` — become zero-arg calls, so they work in expressions, `switch`, and
+comparisons. Enum cases auto-increment from 0 unless an explicit `= k` is given (which
+continues the sequence). `switch` works on the resulting integer values. Example
+`examples/basalt_const_enum.bas`; test `basalt_const_enum_switch`.

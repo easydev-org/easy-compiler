@@ -686,8 +686,120 @@ fn normalize_semis(toks: Vec<Tk>) -> Vec<Tk> {
 }
 
 /// Full Basalt -> Flint lowering including the runtime prelude.
+/// Expand Basalt `const NAME = EXPR` and `enum Name { A, B, C }` into Flint constant
+/// functions `fn NAME() -> i64 { return EXPR; }` (and, for enums, `fn A() -> i64 { return k; }`
+/// plus a `Name.CASE` -> `CASE()` rewrite). References to a constant/enum name in
+/// expressions are rewritten to a zero-arg call.
+///
+/// Enum case values: a 0-based auto-increment, or `A = 5` explicit (continues from there).
+/// `Name.CASE` and bare `CASE` both resolve to the constant fn.
+fn expand_const_enum(toks: &[Tk]) -> Result<Vec<Tk>, String> {
+    use alloc::collections::BTreeMap;
+    use alloc::vec::Vec;
+    // name -> the value-expression tokens (rendered later as a `fn name() -> i64 { return .. }`)
+    let mut consts: BTreeMap<String, Vec<Tk>> = BTreeMap::new();
+    // enum type name -> list of (case, value)
+    let mut out_defs: Vec<(String, Vec<Tk>)> = Vec::new(); // (fn name, body tokens)
+    let mut i = 0usize;
+    // First pass: collect `const` and `enum`, produce their fn defs, skip their tokens.
+    let mut body: Vec<Tk> = Vec::new();
+    while i < toks.len() {
+        // const NAME = EXPR   (EXPR ends at ';' or before a top-level 'func'/newline-as-';')
+        if is_word(&toks[i], "const") {
+            let name = match toks.get(i + 1) { Some(Tk::Word(n)) => n.clone(), _ => return Err("const: expected name".into()) };
+            // skip optional type: `const N int = ...` not supported; expect '='
+            let mut j = i + 2;
+            if matches!(toks.get(j), Some(Tk::Op(o)) if o == "=") { j += 1; } else { return Err("const: expected '='".into()); }
+            let mut expr: Vec<Tk> = Vec::new();
+            while j < toks.len() && !matches!(toks.get(j), Some(Tk::Op(o)) if o == ";") { expr.push(toks[j].clone()); j += 1; }
+            if matches!(toks.get(j), Some(Tk::Op(o)) if o == ";") { j += 1; }
+            consts.insert(name.clone(), expr.clone());
+            out_defs.push((name, expr));
+            i = j;
+            continue;
+        }
+        // enum Name { A, B = 3, C }
+        if is_word(&toks[i], "enum") {
+            let _type = match toks.get(i + 1) { Some(Tk::Word(n)) => n.clone(), _ => return Err("enum: expected name".into()) };
+            let mut j = i + 2;
+            if !matches!(toks.get(j), Some(Tk::Op(o)) if o == "{") { return Err("enum: expected '{'".into()); }
+            j += 1;
+            let mut next_val: i64 = 0;
+            while j < toks.len() && !matches!(toks.get(j), Some(Tk::Op(o)) if o == "}") {
+                let case = match toks.get(j) { Some(Tk::Word(c)) => c.clone(), _ => return Err("enum: expected case name".into()) };
+                j += 1;
+                let val = if matches!(toks.get(j), Some(Tk::Op(o)) if o == "=") {
+                    j += 1;
+                    let v = match toks.get(j) { Some(Tk::Int(n)) => *n, _ => return Err("enum: case value must be an integer".into()) };
+                    j += 1; v
+                } else { next_val };
+                next_val = val + 1;
+                consts.insert(case.clone(), alloc::vec![Tk::Int(val)]);
+                out_defs.push((case, alloc::vec![Tk::Int(val)]));
+                if matches!(toks.get(j), Some(Tk::Op(o)) if o == ",") { j += 1; }
+            }
+            j += 1; // '}'
+            if matches!(toks.get(j), Some(Tk::Op(o)) if o == ";") { j += 1; }
+            i = j;
+            continue;
+        }
+        body.push(toks[i].clone());
+        i += 1;
+    }
+    // Second pass: rewrite references. `Type.CASE` -> `CASE()` ; bare `NAME` (a known const)
+    // -> `NAME()` (unless already followed by '(' or preceded by 'fn'/'let'/'func').
+    let mut rewritten: Vec<Tk> = Vec::new();
+    let mut k = 0usize;
+    while k < body.len() {
+        // Type.CASE pattern
+        if let (Tk::Word(a), Some(Tk::Op(dot)), Some(Tk::Word(c))) = (&body[k], body.get(k + 1), body.get(k + 2)) {
+            if dot == "." && consts.contains_key(c) {
+                rewritten.push(Tk::Word(c.clone()));
+                rewritten.push(Tk::Op("(".into()));
+                rewritten.push(Tk::Op(")".into()));
+                k += 3;
+                continue;
+            }
+            let _ = a;
+        }
+        if let Tk::Word(w) = &body[k] {
+            // Rewrite known constant names to calls, unless it's a declaration target
+            // (preceded by fn/func/let/var) or already a call NAME(.
+            let prev_decl = matches!(rewritten.last(), Some(Tk::Word(p)) if p == "fn" || p == "func" || p == "let" || p == "var");
+            let already_call = matches!(body.get(k + 1), Some(Tk::Op(o)) if o == "(");
+            if consts.contains_key(w) && !prev_decl && !already_call {
+                // don't rewrite when defining: `fn NAME(` handled by prev_decl? 'fn' then NAME.
+                rewritten.push(Tk::Word(w.clone()));
+                rewritten.push(Tk::Op("(".into()));
+                rewritten.push(Tk::Op(")".into()));
+                k += 1;
+                continue;
+            }
+        }
+        rewritten.push(body[k].clone());
+        k += 1;
+    }
+    // Prepend the constant fn definitions: `fn NAME() -> i64 { return EXPR ; }`
+    let mut result: Vec<Tk> = Vec::new();
+    for (name, expr) in out_defs {
+        result.push(Tk::Word("fn".into()));
+        result.push(Tk::Word(name));
+        result.push(Tk::Op("(".into())); result.push(Tk::Op(")".into()));
+        result.push(Tk::Op("->".into()));
+        result.push(Tk::Word("i64".into()));
+        result.push(Tk::Op("{".into()));
+        result.push(Tk::Word("return".into()));
+        result.extend(expr);
+        result.push(Tk::Op(";".into()));
+        result.push(Tk::Op("}".into()));
+    }
+    result.extend(rewritten);
+    Ok(result)
+}
+
 pub fn to_flint(src: &str) -> Result<String, String> {
     let toks = tokenize(src)?;
+    let toks = expand_const_enum(&toks)?;
     let lowered = normalize_semis(clean_semis(lower(&toks)?));
     let mut out = String::new();
     out.push_str(RUNTIME_PRELUDE);

@@ -717,6 +717,17 @@ mod integration_tests {
     }
 
     #[test]
+    fn basalt_const_enum_switch() {
+        // const + enum + switch on an enum value (Type.CASE, auto and explicit values).
+        let src = "const LIMIT = 100\nenum Color { RED, GREEN, BLUE = 10, YELLOW }\nfunc main() -> i64 {\nlet c = Color.GREEN\nlet ok = 0\nswitch c { case 0 { ok = 100 } case 1 { ok = 200 } default { ok = 300 } }\nif LIMIT == 100 { ok = ok + 1 }\nif Color.BLUE == 10 { ok = ok + 2 }\nif Color.YELLOW == 11 { ok = ok + 4 }\nreturn ok }";
+        // 207 mod 256 = 207 (fits in 0..255)
+        assert_eq!(run_basalt(src), 207, "GREEN->200, +1+2+4");
+        // bare case names + const expression
+        let src2 = "enum Dir { NORTH, SOUTH, EAST, WEST }\nconst SIZE = 3 * 4\nfunc main() -> i64 {\nlet d = Dir.EAST\nlet ok = 0\nif d == 2 { ok = ok + 1 }\nif NORTH == 0 { ok = ok + 2 }\nif WEST == 3 { ok = ok + 4 }\nif SIZE == 12 { ok = ok + 8 }\nreturn ok }";
+        assert_eq!(run_basalt(src2), 15);
+    }
+
+    #[test]
     fn basalt_arrays() {
         // Fixed-size array: fill via loop, read back, sum.
         let src = "func main() -> i64 {\nlet a: [i64; 5]\nlet i = 0\nwhile i < 5 { a[i] = i * i; i = i + 1 }\nlet s = 0\ni = 0\nwhile i < 5 { s = s + a[i]; i = i + 1 }\nreturn s }";
