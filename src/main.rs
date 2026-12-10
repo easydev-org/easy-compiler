@@ -13,6 +13,30 @@ fn main() {
         eprintln!("usage: easyc <input.easy> [-o out.elf | --check-schema <schema>]");
         std::process::exit(2);
     }
+    // --gen-stubs <schema> <interface>: print the generated stub surface.
+    if argv[0] == "--gen-stubs" {
+        let (sp, iname) = match (argv.get(1), argv.get(2)) {
+            (Some(a), Some(b)) => (a, b),
+            _ => { eprintln!("usage: easyc --gen-stubs <schema> <interface>"); std::process::exit(2); }
+        };
+        let schema_src = std::fs::read_to_string(sp).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1) });
+        let env = easy_compiler::schema::parse(&schema_src).unwrap_or_else(|e| { eprintln!("schema: {}", e); std::process::exit(1) });
+        match easy_compiler::stub::Interface::new(&env, iname) {
+            Ok(i) => {
+                println!("// generated client+server stubs for interface `{}` ({} methods)", iname, i.methods.len());
+                for (id, m) in i.methods.iter().enumerate() {
+                    let params: Vec<String> = m.params.iter().map(|(n,t)| format!("{}: {:?}", n, t)).collect();
+                    let ret = m.ret.as_ref().map(|t| format!("{:?}", t)).unwrap_or_else(|| "()".into());
+                    println!("//   {id}: {}({}) -> {}", m.name, params.join(", "), ret);
+                }
+                println!("// client: iface.client_encode(method_id, args) -> bytes; send over transport");
+                println!("// server: serve_one(&iface, &mut handler, req) -> reply bytes");
+            }
+            Err(e) => { eprintln!("stub error: {:?}", e); std::process::exit(1); }
+        }
+        return;
+    }
+
     let input = &argv[0];
     let mut output: Option<String> = None;
     let mut schema_path: Option<String> = None;

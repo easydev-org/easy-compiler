@@ -35,6 +35,17 @@ pub enum Type {
 pub enum TypeDef {
     Struct { fields: Vec<(String, Type)> },
     Enum { variants: Vec<String> },
+    /// A cross-language interface: callable methods with typed params + return.
+    /// The stub generator turns this into client/server marshalling stubs.
+    Interface { methods: Vec<Method> },
+}
+
+/// One method in an interface.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Method {
+    pub name: String,
+    pub params: Vec<(String, Type)>,
+    pub ret: Option<Type>,
 }
 
 /// The set of types available to a unit of compilation (one or more schemas).
@@ -102,6 +113,12 @@ impl TypeEnv {
                     }
                 }
                 TypeDef::Enum { .. } => {}
+                TypeDef::Interface { methods } => {
+                    for m in methods {
+                        for (_, t) in &m.params { self.check_type(t)?; }
+                        if let Some(t) = &m.ret { self.check_type(t)?; }
+                    }
+                }
             }
         }
         Ok(())

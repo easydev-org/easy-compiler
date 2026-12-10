@@ -1,0 +1,7 @@
+// Interface defined ONCE; stubs are generated from this at compile time.
+interface KvStore {
+  get(key: str) -> str?;
+  put(key: str, val: str) -> bool;
+  remove(key: str) -> bool;
+  clear() -> bool;
+}

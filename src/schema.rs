@@ -23,7 +23,7 @@ use alloc::vec::Vec;
 #[derive(Clone, PartialEq, Debug)]
 enum Tok {
     Struct, Enum, Ident(String), Colon, Comma, LBrace, RBrace, LBracket, RBracket, Question,
-    I64, U64, Bool, Str,
+    I64, U64, Bool, Str, Interface, Arrow, Semi, LParen, RParen,
 }
 
 fn lex(src: &str) -> Result<Vec<Tok>, String> {
@@ -41,6 +41,10 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
             b'[' => { out.push(Tok::LBracket); i += 1; }
             b']' => { out.push(Tok::RBracket); i += 1; }
             b'?' => { out.push(Tok::Question); i += 1; }
+            b';' => { out.push(Tok::Semi); i += 1; }
+            b'(' => { out.push(Tok::LParen); i += 1; }
+            b')' => { out.push(Tok::RParen); i += 1; }
+            b'-' if i + 1 < b.len() && b[i + 1] == b'>' => { out.push(Tok::Arrow); i += 2; }
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
                 let s = i;
                 while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
@@ -48,6 +52,7 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                 match w {
                     "struct" => out.push(Tok::Struct),
                     "enum" => out.push(Tok::Enum),
+                    "interface" => out.push(Tok::Interface),
                     "i64" => out.push(Tok::I64),
                     "u64" => out.push(Tok::U64),
                     "bool" => out.push(Tok::Bool),
@@ -138,7 +143,35 @@ pub fn parse_into(src: &str, env: &mut TypeEnv) -> Result<(), String> {
                 env.define(&name, TypeDef::Enum { variants })
                     .map_err(|e| alloc::format!("schema: {:?}", e))?;
             }
-            other => return Err(alloc::format!("schema: expected struct/enum, got {:?}", other)),
+            Some(Tok::Interface) => {
+                p.i += 1;
+                let name = p.ident()?;
+                p.eat(&Tok::LBrace)?;
+                let mut methods = Vec::new();
+                while p.peek() != Some(&Tok::RBrace) {
+                    let mname = p.ident()?;
+                    p.eat(&Tok::LParen)?;
+                    let mut params = Vec::new();
+                    while p.peek() != Some(&Tok::RParen) {
+                        let pn = p.ident()?;
+                        p.eat(&Tok::Colon)?;
+                        let pt = parse_type(&mut p)?;
+                        params.push((pn, pt));
+                        if let Some(Tok::Comma) = p.peek() { p.i += 1; }
+                    }
+                    p.eat(&Tok::RParen)?;
+                    let ret = if let Some(Tok::Arrow) = p.peek() {
+                        p.i += 1;
+                        Some(parse_type(&mut p)?)
+                    } else { None };
+                    if let Some(Tok::Semi) = p.peek() { p.i += 1; }
+                    methods.push(crate::types::Method { name: mname, params, ret });
+                }
+                p.eat(&Tok::RBrace)?;
+                env.define(&name, TypeDef::Interface { methods })
+                    .map_err(|e| alloc::format!("schema: {:?}", e))?;
+            }
+            other => return Err(alloc::format!("schema: expected struct/enum/interface, got {:?}", other)),
         }
     }
     Ok(())

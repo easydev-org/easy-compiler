@@ -64,6 +64,14 @@ jobs:
             echo "ERROR: undefined type was accepted"; exit 1
           fi
           echo "OK: interop type-check works (accepts schema types, rejects unknown)"
+
+      - name: Stub generation demo (schema interface -> stubs)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          ./target/debug/easyc --gen-stubs examples/kv.schema KvStore | tee /tmp/stubs.txt
+          grep -q "generated client+server stubs" /tmp/stubs.txt
+          grep -q "0: get" /tmp/stubs.txt
+          echo "OK: stubs generated from schema interface"
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

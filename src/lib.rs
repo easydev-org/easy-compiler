@@ -25,6 +25,7 @@ pub mod types;
 pub mod schema;
 pub mod interop;
 pub mod marshal;
+pub mod stub;
 pub mod frontend;
 pub mod backend;
 
