@@ -1126,6 +1126,14 @@ jobs:
           out=$(./target/debug/easyc --onyx /tmp/o.onyx | tr '\n' ' ')
           test "$out" = "bye=2 hello=1 " && echo "OK: selective receive; supervision restarts"
 
+      - name: Tourmaline n-dim arrays + broadcast + multiple dispatch
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --bin easyc tourmaline_arrays_broadcast_multidispatch -- --exact
+          printf 'function main()\nlet a = zeros(3)\na[1] = 10\na[2] = 20\na[3] = 30\nprintln(a .+ 1)\nend\n' > /tmp/t.tou
+          ./target/debug/easyc --tourmaline /tmp/t.tou | grep -qx "\[11 21 31\]"
+          echo "OK: Tourmaline arrays broadcast; multiple dispatch selects by arg types"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

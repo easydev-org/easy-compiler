@@ -604,6 +604,15 @@ fn main() {
             Err(e) => { eprintln!("onyx error: {}", e); std::process::exit(1); }
         }
     }
+    // --tourmaline <file.tou>: run Tourmaline (n-dim arrays + broadcast + multiple dispatch).
+    if argv[0] == "--tourmaline" {
+        let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --tourmaline <file.tou>"); std::process::exit(2); } };
+        let src = std::fs::read_to_string(file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
+        match easy_compiler::tourmaline::run(&src) {
+            Ok(lines) => { for l in lines { println!("{}", l); } std::process::exit(0); }
+            Err(e) => { eprintln!("tourmaline error: {}", e); std::process::exit(1); }
+        }
+    }
     // --opal-bc <file.op>: print the Opal bytecode (disassembly).
     if argv[0] == "--opal-bc" {
         let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --opal-bc <file.op>"); std::process::exit(2); } };
@@ -2171,6 +2180,25 @@ mod integration_tests {
         let pb = easy_compiler::module::ModuleIr::parse(&b).unwrap();
         assert_eq!(pa.structs, pb.structs);
         assert_eq!(pa.funcs, pb.funcs);
+    }
+
+    #[test]
+    fn tourmaline_arrays_broadcast_multidispatch() {
+        // Tourmaline has REAL n-dimensional arrays, broadcasting, and multiple dispatch.
+        use easy_compiler::tourmaline;
+        // n-dim array + element broadcast: [10,20,30] .+ 1 = [11 21 31]
+        let a = "function main()\nlet a = zeros(3)\na[1] = 10\na[2] = 20\na[3] = 30\nlet b = a .+ 1\nprintln(b)\nend";
+        assert_eq!(tourmaline::run(a).unwrap(), vec!["[11 21 31]".to_string()], "array broadcasting");
+        // 2-D matrix + scalar broadcast
+        let m = "function main()\nlet m = zeros(2, 2)\nm[1,1] = 1\nm[2,2] = 4\nlet n = m .+ 9\nprintln(n)\nend";
+        assert_eq!(tourmaline::run(m).unwrap(), vec!["[[10 9], [9 13]]".to_string()], "matrix broadcast");
+        // multiple dispatch: area(Int)=x*x; area(Array)=sum
+        let md = "function area(x::Int)\nreturn x * x\nend\nfunction area(a::Array)\nreturn sum(a)\nend\nfunction main()\nprintln(area(5))\nend";
+        assert_eq!(tourmaline::run(md).unwrap(), vec!["25".to_string()], "dispatch on Int method");
+        // no matching method rejected
+        assert!(tourmaline::run("function area(x::Int)\nreturn x\nend\nfunction main()\nprintln(area(true))\nend").is_err(), "no matching method rejected");
+        // out-of-bounds index rejected
+        assert!(tourmaline::run("function main()\nlet a = zeros(2)\nprintln(a[5])\nend").is_err(), "index out of bounds rejected");
     }
 
     #[test]
