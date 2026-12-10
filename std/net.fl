@@ -1,0 +1,115 @@
+// std.net — TCP sockets + length-prefixed framing, in pure Flint over syscalls.
+//
+// This is the family's shared network substrate: a "send/recv a frame" transport
+// that ANY family language can drive (Basalt fibers, Flint sync loops, future
+// async). The protocol/codec/framing (src/stub.rs, marshal, json, net_idl) sits ON
+// TOP of this unchanged — only the byte-pump is here, and it's written once.
+//
+// Linux x86-64 syscalls: socket=41 bind=49 listen=50 accept=43 connect=42
+// send=44 recv=45 close=3 setsockopt=54.
+//
+// sockaddr_in (IPv4, 16 bytes) shown as two i64 words for 127.0.0.1:PORT:
+//   w0 = AF_INET(2) | (port_be_hi<<16) | (port_be_lo<<24) | 127<<32 | 1<<56
+//   w1 = 0
+// Use net_sockaddr_loopback(port) to build it.
+//
+// Framing: each message = u32 little-endian length + payload bytes.
+
+fn SYS_SOCKET() -> i64 { return 41; }
+fn SYS_BIND() -> i64 { return 49; }
+fn SYS_LISTEN() -> i64 { return 50; }
+fn SYS_ACCEPT() -> i64 { return 43; }
+fn SYS_CONNECT() -> i64 { return 42; }
+fn SYS_SEND() -> i64 { return 44; }
+fn SYS_RECV() -> i64 { return 45; }
+fn SYS_CLOSE() -> i64 { return 3; }
+
+fn net_sockaddr(port: i64) -> i64 {
+  // returns w0; pair with w1=0. port big-endian: hi byte then lo byte.
+  let phi = port / 256;
+  let plo = port % 256;
+  return 2 + (phi * 65536) + (plo * 16777216) + (127 * 4294967296) + (1 * 72057594037927936);
+}
+
+// socket(AF_INET=2, SOCK_STREAM=1, 0) -> fd
+fn net_socket() -> i64 { return syscall(SYS_SOCKET(), 2, 1, 0, 0, 0, 0); }
+
+// enable SO_REUSEADDR (level 1, optname 2 = 1) so restarts bind cleanly.
+fn net_reuse(fd: i64) -> i64 {
+  // setsockopt(fd, SOL_SOCKET=1, SO_REUSEADDR=2, &one, 4)
+  let one: [i64; 1];
+  one[0] = 1;
+  return syscall(54, fd, 1, 2, &one, 4, 0);
+}
+
+// server: bind+listen on 127.0.0.1:port, return listening fd (or <0).
+fn net_listen(port: i64) -> i64 {
+  let fd = net_socket();
+  if fd < 0 { return fd; }
+  net_reuse(fd);
+  // sockaddr on stack: a 2-word array
+  let sa: [i64; 2];
+  sa[0] = net_sockaddr(port);
+  sa[1] = 0;
+  let r = syscall(SYS_BIND(), fd, &sa, 16, 0, 0, 0);
+  if r < 0 { return -100; }
+  let l = syscall(SYS_LISTEN(), fd, 16, 0, 0, 0, 0);
+  if l < 0 { return -101; }
+  return fd;
+}
+
+// accept one connection -> fd (blocking).
+fn net_accept(lfd: i64) -> i64 { return syscall(SYS_ACCEPT(), lfd, 0, 0, 0, 0, 0); }
+
+// client: connect to 127.0.0.1:port -> fd (or <0).
+fn net_connect(port: i64) -> i64 {
+  let fd = net_socket();
+  if fd < 0 { return fd; }
+  let sa: [i64; 2];
+  sa[0] = net_sockaddr(port);
+  sa[1] = 0;
+  let r = syscall(SYS_CONNECT(), fd, &sa, 16, 0, 0, 0);
+  if r < 0 { return -200; }
+  return fd;
+}
+
+fn net_close(fd: i64) -> i64 { return syscall(SYS_CLOSE(), fd, 0, 0, 0, 0, 0); }
+
+// --- framing: send/recv a length-prefixed message ---
+// send_frame(fd, buf, len): writes u32 LE len then len bytes. returns 0 ok.
+fn net_send_frame(fd: i64, buf: i64, len: i64) -> i64 {
+  let hdr: [i64; 1];
+  // u32 LE length in first 4 bytes of the 8-byte word.
+  hdr[0] = len;
+  let h = syscall(SYS_SEND(), fd, &hdr, 4, 0, 0, 0);
+  if h < 0 { return -1; }
+  let s = syscall(SYS_SEND(), fd, buf, len, 0, 0, 0);
+  if s < 0 { return -2; }
+  return 0;
+}
+
+// read exactly `n` bytes from fd into buf; returns bytes read (or <0).
+fn net_recv_n(fd: i64, buf: i64, n: i64) -> i64 {
+  let got = 0;
+  while got < n {
+    let r = syscall(SYS_RECV(), fd, buf + got, n - got, 0, 0, 0);
+    if r <= 0 { return -1; }  // closed or error
+    got = got + r;
+  }
+  return got;
+}
+
+// recv_frame(fd, buf, cap): reads u32 LE length then that many bytes into buf.
+// returns length (or <0). Caller ensures cap >= length.
+fn net_recv_frame(fd: i64, buf: i64, cap: i64) -> i64 {
+  let hdr: [i64; 1];
+  hdr[0] = 0;
+  let h = net_recv_n(fd, &hdr, 4);
+  if h < 0 { return -1; }
+  let len = hdr[0] % 4294967296;  // low 32 bits
+  if len > cap { return -2; }
+  if len == 0 { return 0; }
+  let r = net_recv_n(fd, buf, len);
+  if r < 0 { return -1; }
+  return len;
+}

@@ -1,0 +1,35 @@
+// Fork a server, connect a client, exchange a framed message over 127.0.0.1:18765.
+fn main() -> i64 {
+  let port = 18765;
+  let lfd = net.net_listen(port);
+  if lfd < 0 { return 1; }
+  let pid = syscall(57, 0, 0, 0, 0, 0, 0);   // fork
+  if pid == 0 {
+    // CHILD = server: accept, recv frame, echo it back +1, close.
+    let cfd = net.net_accept(lfd);
+    if cfd < 0 { syscall(60, 9, 0, 0, 0, 0, 0); }
+    let buf: [i64; 64];
+    let n = net.net_recv_frame(cfd, &buf, 512);
+    if n <= 0 { syscall(60, 10, 0, 0, 0, 0, 0); }
+    // increment first byte
+    let b: ref [i64; 64] = &buf;
+    b[0] = b[0] + 1;
+    net.net_send_frame(cfd, &buf, n);
+    net.net_close(cfd);
+    syscall(60, 0, 0, 0, 0, 0, 0);
+    return 0;
+  }
+  // PARENT = client
+  let cfd = net.net_connect(port);
+  if cfd < 0 { return 2; }
+  let data: [i64; 64];
+  data[0] = 41;
+  net.net_send_frame(cfd, &data, 8);   // send 8 bytes, first = 41
+  let rbuf: [i64; 64];
+  let rn = net.net_recv_frame(cfd, &rbuf, 512);
+  net.net_close(cfd);
+  syscall(61, pid, 0, 0, 0, 0, 0);      // wait child
+  let rr: ref [i64; 64] = &rbuf;
+  if rn <= 0 { return 3; }
+  return rr[0];   // expect 42 (echoed+1)
+}

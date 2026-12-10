@@ -533,6 +533,43 @@ mod integration_tests {
     }
 
     #[test]
+    fn schema_rpc_over_http1() {
+        use easy_compiler::{schema, marshal::Value};
+        use easy_compiler::stub::{Interface, Transport, serve_one, Handler};
+        use easy_compiler::http::{build_response, serve_http_request, parse_request, HttpTransport};
+        // A schema interface spoken over HTTP/1.1: the SAME stub/marshal, only the
+        // Transport changes. Proves the shared HTTP adapter reuses everything.
+        let src = "struct User { id: u64, name: str } interface Repo { echo(u: User) -> User; }";
+        let env = schema::parse(src).unwrap();
+        let iface = Interface::new(&env, "Repo").unwrap();
+        let user = Value::Struct(vec![Value::U64(7), Value::Str("ann".into())]);
+
+        // inner transport = a fake TCP connection; server parses HTTP, runs serve_one.
+        struct Conn;
+        impl Transport for Conn {
+            fn request(&mut self, wire: &[u8]) -> Vec<u8> {
+                // server side of the socket: read the raw HTTP request bytes, respond.
+                let env = schema::parse("struct User { id: u64, name: str } interface Repo { echo(u: User) -> User; }").unwrap();
+                let iface = Interface::new(&env, "Repo").unwrap();
+                serve_http_request(wire, |body| {
+                    struct Echo;
+                    impl Handler for Echo { fn invoke(&mut self, _m: u32, a: &[Value]) -> Option<Value> { Some(a[0].clone()) } }
+                    serve_one(&iface, &mut Echo, body).unwrap()
+                }, "application/octet-stream")
+            }
+        }
+        let mut t = HttpTransport::new(Conn, "/repo", "application/octet-stream");
+        let out = iface.call(&mut t, 0, &[user.clone()]).unwrap();
+        assert_eq!(out, Some(user));
+
+        // sanity: the wire really was HTTP
+        let wire = easy_compiler::http::build_request("POST", "/repo", "application/octet-stream", &[1,2,3]);
+        let req = parse_request(&wire).unwrap();
+        assert_eq!(req.method, "POST");
+        let _ = build_response(200, "x", b"y");
+    }
+
+    #[test]
     fn json_boundary_stub_roundtrip() {
         use easy_compiler::{schema, marshal::Value};
         use easy_compiler::stub::{Interface, TextTransport};

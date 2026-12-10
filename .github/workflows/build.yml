@@ -500,6 +500,18 @@ jobs:
           echo "basalt go() fibers exit=$g (expect 33)"; test "$g" = "33"
           echo "OK: go f() spawns fibers; rt_run drives them round-robin over mmap stacks"
 
+
+      - name: Networking — TCP framing (Flint) + HTTP/1.1 adapter
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --bin easyc
+          ./target/debug/easyc examples/tcp_echo.fl --import std/net.fl -o /tmp/te.elf --target linux
+          chmod +x /tmp/te.elf
+          set +e; timeout 10 /tmp/te.elf; r=$?; set -e
+          echo "tcp framed echo exit=$r (expect 42)"; test "$r" = "42"
+          cargo test --bin easyc schema_rpc_over_http1 -- --exact
+          echo "OK: real TCP (std/net.fl) + schema RPC over HTTP/1.1 (shared adapter)"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

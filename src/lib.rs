@@ -33,6 +33,7 @@ pub mod schema;
 pub mod interop;
 pub mod marshal;
 pub mod json;
+pub mod http;
 pub mod opal;
 pub mod basalt;
 pub mod stub;
