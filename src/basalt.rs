@@ -334,6 +334,21 @@ fn bs_str_eq(a: i64, b: i64) -> i64 {
   while i < na { if bs_str_get_byte(a, i) != bs_str_get_byte(b, i) { return 0; } i = i + 1; }
   return 1;
 }
+// lexicographic byte compare: -1 if a<b, 0 if equal, 1 if a>b
+fn bs_str_cmp(a: i64, b: i64) -> i64 {
+  let na = bs_str_byte_len(a); let nb = bs_str_byte_len(b);
+  let n = na; if nb < n { n = nb; }
+  let i = 0;
+  while i < n {
+    let ca = bs_str_get_byte(a, i); let cb = bs_str_get_byte(b, i);
+    if ca < cb { return 0 - 1; }
+    if ca > cb { return 1; }
+    i = i + 1;
+  }
+  if na < nb { return 0 - 1; }
+  if na > nb { return 1; }
+  return 0;
+}
 
 // ---------- tag-dispatched surface (works for both Vec and String) ----------
 fn bs_len(o: i64) -> i64 {
@@ -490,6 +505,7 @@ fn lower(toks: &[Tk]) -> Result<Vec<Tk>, String> {
                         "push" => ("bs_push", true),      // tag-dispatched (vec|str)
                         "len"  => ("bs_len", true),        // tag-dispatched
                         "eq"   => ("bs_eq", true),         // tag-dispatched
+                        "cmp"  => ("bs_str_cmp", true),    // string lexicographic compare
                         "append" => ("bs_append", true),   // string append
                         "get"  => ("bs_vec_get", true),
                         "set"  => ("bs_vec_set", true),

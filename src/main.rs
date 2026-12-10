@@ -717,6 +717,19 @@ mod integration_tests {
     }
 
     #[test]
+    fn basalt_strings() {
+        // Basalt native string (managed): build, concat, compare, len.
+        let src = "func main() -> i64 {\nbs_heap_init()\nlet a = str(16)\nbs_root_push(a)\na.push(72)\na.push(105)\nlet b = str(16)\nbs_root_push(b)\nb.push(33)\na.append(b)\nlet ok = 0\nif a.len() == 3 { ok = ok + 1 }\nif a.bytes() == 3 { ok = ok + 2 }\nlet c = str(16)\nbs_root_push(c)\nc.push(72)\nc.push(105)\nc.push(33)\nif a.eq(c) == 1 { ok = ok + 4 }\nreturn ok }";
+        assert_eq!(run_basalt(src), 7, "len, byte-len, and content equality");
+        // string inequality + char count
+        let src2 = "func main() -> i64 {\nbs_heap_init()\nlet a = str(8)\nbs_root_push(a)\na.push(65)\nlet b = str(8)\nbs_root_push(b)\nb.push(66)\nlet ok = 0\nif a.eq(b) == 0 { ok = ok + 1 }\nif a.len() == 1 { ok = ok + 2 }\nif a.bytes() == 1 { ok = ok + 4 }\nreturn ok }";
+        assert_eq!(run_basalt(src2), 7, "inequality, len=1, bytes=1");
+        // lexicographic compare: -1/0/1
+        let src3 = "func main() -> i64 {\nbs_heap_init()\nlet a = str(8)\nbs_root_push(a)\na.push(65)\nlet b = str(8)\nbs_root_push(b)\nb.push(66)\nlet ok = 0\nif a.cmp(b) == 0 - 1 { ok = ok + 1 }\nif b.cmp(a) == 1 { ok = ok + 2 }\nif a.cmp(a) == 0 { ok = ok + 4 }\nreturn ok }";
+        assert_eq!(run_basalt(src3), 7, "cmp: A<B, B>A, A==A");
+    }
+
+    #[test]
     fn basalt_const_enum_switch() {
         // const + enum + switch on an enum value (Type.CASE, auto and explicit values).
         let src = "const LIMIT = 100\nenum Color { RED, GREEN, BLUE = 10, YELLOW }\nfunc main() -> i64 {\nlet c = Color.GREEN\nlet ok = 0\nswitch c { case 0 { ok = 100 } case 1 { ok = 200 } default { ok = 300 } }\nif LIMIT == 100 { ok = ok + 1 }\nif Color.BLUE == 10 { ok = ok + 2 }\nif Color.YELLOW == 11 { ok = ok + 4 }\nreturn ok }";

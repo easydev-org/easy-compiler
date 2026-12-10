@@ -497,3 +497,11 @@ the empty tuple. Indexing `t[i]`, `len(t)`, structural equality (`(1,2)==(1,2)`)
 - `xs.count(x)` → number of occurrences (0 if none).
 - `reversed(seq)` → new list with elements reversed (accepts lists and tuples).
 Example `examples/seq_methods.op`; test `seq_methods`.
+
+## Basalt native strings
+
+Basalt has a managed string type (on the in-binary GC heap): `str(cap)` builds one,
+`.push(byte)`, `.append(other)`, `.len()` (char count), `.bytes()` (byte length),
+`.eq(other)` (content equality), and `.cmp(other)` (lexicographic −1/0/1). Strings live
+on the same heap as Vec and are traced by the GC. Example `examples/basalt_strings.bas`;
+test `basalt_strings`.
