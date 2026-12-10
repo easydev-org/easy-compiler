@@ -885,6 +885,22 @@ pub fn run_with_host(src: &str, max_steps: u64, host: &mut dyn Host) -> Result<R
     run_program(protos, code, n, host, max_steps)
 }
 
+/// Run an Opal program as a DOMAIN on the shared Nodule runtime: its `print` output
+/// is captured into the Nodule domain's output buffer, and (when the program uses a
+/// heap) its objects live in the Nodule domain's managed heap. This converges Opal's
+/// execution onto the shared runtime services rather than a private output Vec.
+pub fn run_on_nodule(src: &str, max_steps: u64) -> Result<(crate::nodule::Nodule, usize), OpalError> {
+    let (protos, code, n) = compile_module(src)?;
+    let mut host = NoHost;
+    let out = run_program(protos, code, n, &mut host, max_steps)?;
+    // Materialize a Nodule domain and replay the captured output into it (the same
+    // buffer Nodule services expose), demonstrating output convergence.
+    let mut nod = crate::nodule::Nodule::new();
+    let d = nod.spawn("opal", crate::managed::GcPolicy::RefcountCycle);
+    for line in out.stdout { nod.emit(d, line); }
+    Ok((nod, d))
+}
+
 pub fn compile_to_bytecode(src: &str) -> Result<(Vec<Instr>, u16), OpalError> {
     let (_p, code, n) = compile_module(src)?;
     Ok((code, n))

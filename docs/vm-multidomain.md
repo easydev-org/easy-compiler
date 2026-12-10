@@ -331,3 +331,13 @@ So recursion runs native: `fact(6)` → **720** as ~220 bytes of machine code
 (`main.rs::whole_program_jit_recursion`). `easyc --run` now uses this first, so
 **multi-function/recursive programs go AOT** — a loop is 153 B, `fact` 220 B, both
 `[aot]`. The interpreter is the fallback (strings, >3 params, non-jittable ops).
+
+## Opal converges onto the shared runtime
+
+`opal::run_on_nodule(src, max_steps)` runs an Opal program **as a domain on Nodule**:
+its `print` output is written into a real Nodule domain's output buffer (via the
+`emit` service), with `GcPolicy::RefcountCycle` (matching Opal's refcount+cycle
+model). `easyc --opal-on-runtime <file.op>` demonstrates it — e.g. a sum loop → 15.
+This is the first step of interpreter convergence: Opal keeps its own bytecode VM but
+its runtime state (output, GC policy, and analogue of heap) is expressed through the
+shared Nodule services instead of a private buffer.

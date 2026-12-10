@@ -375,6 +375,17 @@ fn main() {
         return;
     }
 
+    // --opal-on-runtime <file.op>: run an Opal program as a domain on the shared
+    // Nodule runtime (output into a Nodule domain buffer, RefcountCycle policy).
+    if argv[0] == "--opal-on-runtime" {
+        let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --opal-on-runtime <file.op>"); std::process::exit(2); } };
+        let src = std::fs::read_to_string(file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
+        match easy_compiler::opal::run_on_nodule(&src, 50_000_000) {
+            Ok((nod, d)) => { for line in nod.output(d) { println!("{}", line); } std::process::exit(0); }
+            Err(e) => { eprintln!("opal error: {:?}", e); std::process::exit(1); }
+        }
+    }
+
     // --opal <file.op>: run an Opal (Python-like, bytecode-interpreted) script.
     if argv[0] == "--opal" {
         let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --opal <file.op>"); std::process::exit(2); } };
