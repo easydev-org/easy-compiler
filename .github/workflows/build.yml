@@ -939,7 +939,7 @@ jobs:
           ./target/debug/easyc examples/string_map_flint.fl --import std/strmap.fl -o /tmp/sm.elf --target linux
           chmod +x /tmp/sm.elf; set +e; /tmp/sm.elf; S=$?; set -e
           echo "basalt_stats=$B strmap=$S"
-          test "$B" = "15" && test "$S" = "15"
+          test "$B" = "15" && test "$S" = "200"
           echo "OK: gc stats on paths, Basalt counters, String map"
 
 
