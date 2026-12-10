@@ -383,6 +383,18 @@ jobs:
           fi
           echo "OK: IDL has no ref; generic templates live in IDL and monomorphize per-language"
 
+
+      - name: Generic functions (call-site inference) + marshalled str/optional boundary
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --bin easyc
+          ./target/debug/easyc examples/generic_fn.fl -o /tmp/gfn.elf --target linux
+          chmod +x /tmp/gfn.elf
+          set +e; /tmp/gfn.elf; r=$?; set -e
+          echo "generic fn result=$r (expect 52)"; test "$r" = "52"
+          cargo test --bin easyc schema_str_struct_roundtrips_marshalled_boundary -- --exact
+          echo "OK: generic functions monomorphize per call site; str/optional structs round-trip the marshalled boundary"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

@@ -46,6 +46,8 @@ pub struct Func {
     pub params: Vec<(String, String)>,
     /// declared return type text ("i64" default, "ref T", "Struct", "[T; N]").
     pub ret_ty: String,
+    /// generic type parameters (`fn f<T>(x: T)` -> ["T"]). Empty = non-generic.
+    pub type_params: Vec<String>,
     pub body: Block,
     /// `export fn` — part of the library's typed-ABI surface (linkable by other
     /// easy languages with zero marshalling).
@@ -280,6 +282,15 @@ pub fn parse(src: &str) -> Result<Program, String> {
         let is_export = if let Some(Tok::Export) = p.peek() { p.i += 1; true } else { false };
         p.eat(&Tok::Fn)?;
         let name = p.ident()?;
+        let mut type_params: Vec<String> = Vec::new();
+        if let Some(Tok::Lt) = p.peek() {
+            p.i += 1;
+            while p.peek() != Some(&Tok::Gt) {
+                type_params.push(p.ident()?);
+                if let Some(Tok::Comma) = p.peek() { p.i += 1; }
+            }
+            p.eat(&Tok::Gt)?;
+        }
         p.eat(&Tok::LParen)?;
         let mut params = Vec::new();
         while p.peek() != Some(&Tok::RParen) {
@@ -291,7 +302,7 @@ pub fn parse(src: &str) -> Result<Program, String> {
         p.eat(&Tok::RParen)?;
         let ret_ty = if let Some(Tok::Arrow) = p.peek() { p.i += 1; parse_type_text(&mut p)? } else { "i64".into() };
         let body = parse_block(&mut p)?;
-        funcs.push(Func { name, params, ret_ty, body, is_export });
+        funcs.push(Func { name, params, ret_ty, type_params, body, is_export });
     }
     if funcs.is_empty() { return Err("flint: no functions".to_string()); }
     Ok(Program { funcs, structs, entry_off: 0 })

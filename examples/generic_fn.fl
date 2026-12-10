@@ -1,0 +1,10 @@
+// Generic FUNCTIONS — instantiated per call site by type inference (a separate
+// monomorphic function per concrete type argument; no erasure, no boxing).
+fn twice<T>(x: T) -> T { return x + x; }
+fn pick<T>(a: T, b: T) -> T { if a > b { return a; } return b; }
+fn apply_pick<T>(a: T, b: T) -> T { return pick(a, b); }   // generic calls generic
+fn main() -> i64 {
+  let a = twice(21);        // twice__i64 => 42
+  let b = apply_pick(10, 8); // pick__i64 => 10
+  return a + b;             // 52
+}

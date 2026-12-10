@@ -198,7 +198,7 @@ fn rewrite_text(text: &str, gen: &BTreeMap<String, StructDecl>) -> (String, Vec<
 
 /// Run monomorphization over the program in place. Generic struct templates are
 /// removed from the emitted set; concrete instances are appended.
-pub fn monomorphize(program: &mut Program) -> Result<(), String> {
+fn monomorphize_structs(program: &mut Program) -> Result<(), String> {
     // Generic templates only (those with type params). Non-generic structs pass through.
     let mut gen: BTreeMap<String, StructDecl> = BTreeMap::new();
     let mut plain: Vec<StructDecl> = Vec::new();
@@ -299,7 +299,7 @@ fn rewrite_block(
     }
     // also rewrite let-with-annotation inside nested exprs? annotations only on stmts; done.
     let _ = Expr::Int(0);
-    let _: &Func = &Func { name: String::new(), params: Vec::new(), ret_ty: String::new(), body: crate::frontend::Block { stmts: Vec::new() }, is_export: false };
+    let _: &Func = &Func { name: String::new(), params: Vec::new(), ret_ty: String::new(), type_params: Vec::new(), body: crate::frontend::Block { stmts: Vec::new() }, is_export: false };
 }
 
 #[cfg(test)]
@@ -344,4 +344,211 @@ mod tests {
             s => panic!("unexpected {:?}", s),
         }
     }
+}
+
+/// Infer a generic function's type arguments from concrete call argument types.
+/// Matches declared parameter type texts (which may reference the fn's type params)
+/// against the argument's GTy; unifies `T` with the concrete type.
+fn infer_type_args(
+    fn_params: &[(String, String)],
+    call_arg_tys: &[GTy],
+    type_params: &[String],
+) -> Result<BTreeMap<String, GTy>, String> {
+    let mut map: BTreeMap<String, GTy> = BTreeMap::new();
+    for ((_, ptext), aty) in fn_params.iter().zip(call_arg_tys.iter()) {
+        let pty = GTy::parse(ptext)?;
+        unify(&pty, aty, type_params, &mut map)?;
+    }
+    Ok(map)
+}
+
+fn unify(pat: &GTy, got: &GTy, tps: &[String], map: &mut BTreeMap<String, GTy>) -> Result<(), String> {
+    match pat {
+        GTy::Prim(n) if tps.iter().any(|t| t == n) => {
+            match map.get(n) {
+                Some(prev) if prev != got => Err(format!("generic `{}` bound to both {} and {}", n, prev.print(), got.print())),
+                _ => { map.insert(n.clone(), got.clone()); Ok(()) }
+            }
+        }
+        GTy::Prim(_) => Ok(()), // concrete expected; assume caller type-checks it
+        GTy::Ref(a) => match got {
+            GTy::Ref(b) => unify(a, b, tps, map),
+            _ => Ok(()), // tolerate auto-ref at call sites; best effort
+        },
+        GTy::Arr(a, _) => match got {
+            GTy::Arr(b, _) => unify(a, b, tps, map),
+            _ => Ok(()),
+        },
+        GTy::App(h, args) => match got {
+            GTy::App(gh, gargs) if gh == h && gargs.len() == args.len() => {
+                for (a, b) in args.iter().zip(gargs.iter()) { unify(a, b, tps, map)?; }
+                Ok(())
+            }
+            _ => Ok(()),
+        },
+    }
+}
+
+/// Collect, in one expression, the (concrete) type of any call argument we need for
+/// inference. We approximate argument types from: integer/bool literals, variable
+/// annotations (recorded in `env`), and field/index results (best-effort).
+fn infer_arg_ty(e: &Expr, env: &BTreeMap<String, String>) -> Option<GTy> {
+    match e {
+        Expr::Int(_) => Some(GTy::Prim("i64".into())),
+        Expr::Bool(_) => Some(GTy::Prim("bool".into())),
+        Expr::Var(n) => env.get(n).and_then(|t| GTy::parse(t).ok()),
+        Expr::AddrOf(inner) => infer_arg_ty(inner, env).map(|t| GTy::Ref(alloc::boxed::Box::new(t))),
+        Expr::Unary { e, .. } => infer_arg_ty(e, env),
+        Expr::Binary { lhs, .. } => infer_arg_ty(lhs, env),
+        _ => None,
+    }
+}
+
+/// Monomorphize generic FUNCTIONS: for each `fn f<T>(...)` template, scan all call
+/// sites, infer type args, emit a concrete `<f>__<T>` function, and rewrite the
+/// call to the mangled name. Runs to a fixed point (instances may call templates).
+fn monomorphize_functions(program: &mut Program) -> Result<(), String> {
+    // Templates: name -> index; strip them from the emitted set.
+    let mut templates: BTreeMap<String, Func> = BTreeMap::new();
+    let mut funcs: Vec<Func> = Vec::new();
+    for f in program.funcs.drain(..) {
+        if f.type_params.is_empty() { funcs.push(f); } else { templates.insert(f.name.clone(), f); }
+    }
+    if templates.is_empty() { program.funcs = funcs; return Ok(()); }
+
+    // Worklist of concrete instances to emit; dedup by mangled name.
+    struct Inst { name: String, work: Func, map: BTreeMap<String, GTy> }
+    let mut queue: Vec<Inst> = Vec::new();
+    let mut emitted: BTreeSet<String> = BTreeSet::new();
+
+    // Rewrite one block: infer + rewrite generic-fn calls against `local_annot`.
+    fn scan_block(
+        b: &mut crate::frontend::Block,
+        local_annot: &mut BTreeMap<String, String>,
+        templates: &BTreeMap<String, Func>,
+        queue: &mut Vec<Inst>,
+        emitted: &mut BTreeSet<String>,
+    ) -> Result<(), String> {
+        for s in &mut b.stmts {
+            match s {
+                Stmt::Let { name, ty, init } => {
+                    if let Some(t) = ty { local_annot.insert(name.clone(), t.clone()); }
+                    scan_expr(init, local_annot, templates, queue, emitted)?;
+                }
+                Stmt::LetDecl { name, ty, .. } => {
+                    local_annot.insert(name.clone(), ty.clone());
+                }
+                Stmt::Assign { value, .. } => scan_expr(value, local_annot, templates, queue, emitted)?,
+                Stmt::Return(Some(e)) | Stmt::Expr(e) => scan_expr(e, local_annot, templates, queue, emitted)?,
+                Stmt::FieldAssign { base, value, .. } => { scan_expr(base, local_annot, templates, queue, emitted)?; scan_expr(value, local_annot, templates, queue, emitted)?; }
+                Stmt::IndexAssign { base, idx, value } => { scan_expr(base, local_annot, templates, queue, emitted)?; scan_expr(idx, local_annot, templates, queue, emitted)?; scan_expr(value, local_annot, templates, queue, emitted)?; }
+                Stmt::If { cond, then, els } => {
+                    scan_expr(cond, local_annot, templates, queue, emitted)?;
+                    scan_block(then, local_annot, templates, queue, emitted)?;
+                    if let Some(e) = els { scan_block(e, local_annot, templates, queue, emitted)?; }
+                }
+                Stmt::While { cond, body } => { scan_expr(cond, local_annot, templates, queue, emitted)?; scan_block(body, local_annot, templates, queue, emitted)?; }
+                Stmt::For { body, .. } => scan_block(body, local_annot, templates, queue, emitted)?,
+                Stmt::Switch { subject, arms } => {
+                    scan_expr(subject, local_annot, templates, queue, emitted)?;
+                    for a in arms { scan_block(&mut a.body, local_annot, templates, queue, emitted)?; }
+                }
+                Stmt::Defer(inner) => {
+                    let mut one = crate::frontend::Block { stmts: alloc::vec![(**inner).clone()] };
+                    scan_block(&mut one, local_annot, templates, queue, emitted)?;
+                    if let Some(s0) = one.stmts.pop() { **inner = s0; }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+    fn scan_expr(
+        e: &mut Expr,
+        local_annot: &BTreeMap<String, String>,
+        templates: &BTreeMap<String, Func>,
+        queue: &mut Vec<Inst>,
+        emitted: &mut BTreeSet<String>,
+    ) -> Result<(), String> {
+        match e {
+            Expr::Call { name, args } => {
+                for a in args.iter_mut() { scan_expr(a, local_annot, templates, queue, emitted)?; }
+                if let Some(tmpl) = templates.get(name) {
+                    let arg_tys: Vec<GTy> = args.iter().filter_map(|a| infer_arg_ty(a, local_annot)).collect();
+                    // require an inference for every type param
+                    let map = infer_type_args(&tmpl.params, &arg_tys, &tmpl.type_params)?;
+                    let ordered: Vec<GTy> = tmpl.type_params.iter()
+                        .map(|p| map.get(p).cloned().ok_or_else(|| format!("generics: cannot infer type arg `{}` for call to `{}`", p, name)))
+                        .collect::<Result<_, _>>()?;
+                    let mangled = format!("{}__{}", name, ordered.iter().map(|t| sanitize(&t.print())).collect::<Vec<_>>().join("__"));
+                    if emitted.insert(mangled.clone()) {
+                        let inst = instantiate_fn(tmpl, &mangled, &map)?;
+                        queue.push(Inst { name: mangled.clone(), work: inst, map });
+                    }
+                    *name = mangled;
+                }
+                Ok(())
+            }
+            Expr::PathCall { args, .. } => { for a in args.iter_mut() { scan_expr(a, local_annot, templates, queue, emitted)?; } Ok(()) }
+            Expr::Binary { lhs, rhs, .. } => { scan_expr(lhs, local_annot, templates, queue, emitted)?; scan_expr(rhs, local_annot, templates, queue, emitted) }
+            Expr::Unary { e, .. } | Expr::AddrOf(e) => scan_expr(e, local_annot, templates, queue, emitted),
+            Expr::Field { base, .. } => scan_expr(base, local_annot, templates, queue, emitted),
+            Expr::Index { base, idx } => { scan_expr(base, local_annot, templates, queue, emitted)?; scan_expr(idx, local_annot, templates, queue, emitted) }
+            _ => Ok(()),
+        }
+    }
+
+    // Seed: scan existing non-generic functions (and later, emitted instances).
+    for f in &mut funcs {
+        let mut annot: BTreeMap<String, String> = f.params.iter().cloned().collect();
+        scan_block(&mut f.body, &mut annot, &templates, &mut queue, &mut emitted)?;
+    }
+    while let Some(inst) = queue.pop() {
+        let mut instance = inst.work;
+        let mut annot: BTreeMap<String, String> = instance.params.iter().cloned().collect();
+        scan_block(&mut instance.body, &mut annot, &templates, &mut queue, &mut emitted)?;
+        funcs.push(instance);
+        let _ = inst.map;
+    }
+    program.funcs = funcs;
+    Ok(())
+}
+
+/// Substitute type params in a function template to produce a concrete instance.
+fn instantiate_fn(tmpl: &Func, name: &str, map: &BTreeMap<String, GTy>) -> Result<Func, String> {
+    let empty_gen = BTreeMap::new();
+    let subst_text = |t: &str| -> String {
+        match GTy::parse(t) {
+            Ok(g) => g.subst(map, &empty_gen).print(),
+            Err(_) => t.to_string(),
+        }
+    };
+    let params = tmpl.params.iter().map(|(n, t)| (n.clone(), subst_text(t))).collect();
+    let ret_ty = subst_text(&tmpl.ret_ty);
+    let mut body = tmpl.body.clone();
+    subst_block_types(&mut body, &subst_text);
+    Ok(Func { name: name.to_string(), params, ret_ty, type_params: Vec::new(), body, is_export: false })
+}
+
+fn subst_block_types(b: &mut crate::frontend::Block, f: &impl Fn(&str) -> String) {
+    for s in &mut b.stmts {
+        match s {
+            Stmt::Let { ty: Some(t), .. } | Stmt::LetDecl { ty: t, .. } => { *t = f(t); }
+            Stmt::If { then, els, .. } => { subst_block_types(then, f); if let Some(e) = els { subst_block_types(e, f); } }
+            Stmt::While { body, .. } | Stmt::For { body, .. } => subst_block_types(body, f),
+            Stmt::Switch { arms, .. } => { for a in arms { subst_block_types(&mut a.body, f); } }
+            Stmt::Defer(inner) => { let mut one = crate::frontend::Block { stmts: alloc::vec![(**inner).clone()] }; subst_block_types(&mut one, f); if let Some(s0) = one.stmts.pop() { **inner = s0; } }
+            _ => {}
+        }
+    }
+}
+
+/// Full generics pass: structs first (so fn param types can name concrete structs),
+/// then functions.
+pub fn monomorphize(program: &mut Program) -> Result<(), String> {
+    monomorphize_structs(program)?;
+    monomorphize_functions(program)?;
+    // second struct pass: fn instantiation may have introduced new struct types.
+    monomorphize_structs(program)?;
+    Ok(())
 }

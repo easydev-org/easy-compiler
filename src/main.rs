@@ -317,6 +317,56 @@ mod integration_tests {
     }
 
     #[test]
+    fn schema_str_struct_roundtrips_marshalled_boundary() {
+        use easy_compiler::{schema, marshal::{encode, decode, Value}, stub::{Interface, Transport, serve_one, Handler}};
+        // A schema struct that Flint cannot lay out as a plain value (str + optional)
+        // crosses the language boundary by MARSHALLING, not by direct linking.
+        let env = schema::parse(
+            "struct User { id: u64, name: str, email: str? }              interface Repo { store(u: User) -> bool; }"
+        ).unwrap();
+        let iface = Interface::new(&env, "Repo").unwrap();
+
+        // value at the boundary
+        let user = Value::Struct(vec![
+            Value::U64(7),
+            Value::Str("ann".into()),
+            Value::Some(Box::new(Value::Str("ann@x".into()))),
+        ]);
+
+        // client encodes a call, server decodes it (round-trips through bytes)
+        let req = iface.client_encode(0, &[user.clone()]).unwrap();
+        let (method, args) = iface.server_decode(&req).unwrap();
+        assert_eq!(method, 0);
+        assert_eq!(args[0], user);
+
+        // server replies; client decodes
+        let reply = iface.server_encode_reply(0, Some(&Value::Bool(true))).unwrap();
+        assert_eq!(iface.client_decode_reply(0, &reply).unwrap(), Some(Value::Bool(true)));
+
+        // and a full transport-driven call + serve
+        struct T { last: Vec<u8> }
+        impl Transport for T { fn request(&mut self, req: &[u8]) -> Vec<u8> { self.last = req.to_vec(); iface_server(&self.last) } }
+        fn iface_server(req: &[u8]) -> Vec<u8> {
+            struct H;
+            impl Handler for H { fn invoke(&mut self, _m: u32, _a: &[Value]) -> Option<Value> { Some(Value::Bool(true)) } }
+            let env = schema::parse("struct User { id: u64, name: str, email: str? } interface Repo { store(u: User) -> bool; }").unwrap();
+            let iface = Interface::new(&env, "Repo").unwrap();
+            serve_one(&iface, &mut H, req).unwrap()
+        }
+        let mut t = T { last: Vec::new() };
+        let out = iface.call(&mut t, 0, &[user]).unwrap();
+        assert_eq!(out, Some(Value::Bool(true)));
+
+        // direct marshal sanity: encode/decode a User with None email too
+        let ty = easy_compiler::types::Type::Named("User".into());
+        let mut buf = Vec::new();
+        let u2 = Value::Struct(vec![Value::U64(9), Value::Str("bob".into()), Value::None]);
+        encode(&env, &ty, &u2, &mut buf).unwrap();
+        let mut pos = 0;
+        assert_eq!(decode(&env, &ty, &buf, &mut pos).unwrap(), u2);
+    }
+
+    #[test]
     fn three_surfaces_agree_on_width_layout() {
         use easy_compiler::{schema, ddl, proto, abi};
         let fields = "a: u8, b: u16, c: i32, d: u64, e: bool";

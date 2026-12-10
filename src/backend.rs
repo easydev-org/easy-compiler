@@ -114,7 +114,7 @@ pub fn compile_with_modules(program: &Program, modules: Option<&crate::module::M
                          it must be reached through the marshalled boundary, not linked in-image",
                         m.name, mf.name)),
                 };
-                mod_funcs.push(Func { name: key.clone(), params, ret_ty, body, is_export: true });
+                mod_funcs.push(Func { name: key.clone(), params, ret_ty, type_params: mf.params.iter().map(|_| String::new()).collect(), body, is_export: true });
             }
         }
     }

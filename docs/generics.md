@@ -62,3 +62,37 @@ runtime yet. So, per the family charter §7:
 
 This mirrors Zig's own conclusion: the transform is easy; the *memory model and
 scheduling* are the hard part, so it is designed deliberately rather than rushed.
+
+## Generic functions — call-site instantiation
+
+`fn f<T>(x: T) -> T` is a template; each call site with a concrete argument type
+produces a monomorphic instance (`twice(21)` -> `twice__i64`). Type arguments are
+**inferred** from argument expressions (literals, variables with annotations,
+address-of/binary results). Works across generic-calling-generic
+(`fn apply<T>(a:T,b:T){ return pick(a,b); }`). Implemented in `mono::monomorphize_
+functions` as an AST pass that: strips templates, scans all calls, unifies parameter
+types against argument types to solve `T`, mangles, emits the concrete function, and
+rewrites the call. Runs to a fixed point (instances may call other templates) and is
+followed by a struct-mono pass (instances may name new generic structs).
+
+Scope/limits: inference needs at least one inferable argument per type parameter;
+**explicit** call-site type args (`pick<i64>(...)`) are not parsed yet (rely on
+inference). Generic functions are not `export`ed as templates — an exported fn must
+be monomorphic (boundary closure).
+
+## Schema structs that Flint can't hold as values — the marshalled boundary
+
+A schema struct with `str` / `[T]` / `T?` / `Result` fields is a legitimate
+**contract** type but is not representable in Flint's value model. `inject_schema`
+therefore treats it as **boundary-only**: it is *not* injected as a Flint value
+struct (you cannot `let u: User` in Flint), but it stays in the schema `TypeEnv` and
+crosses language boundaries by **marshalling** (`src/marshal.rs` + `src/stub.rs`),
+exactly as `docs/modules.md`/`multi-runtime.md` describe.
+
+Proven end-to-end (`main.rs::schema_str_struct_roundtrips_marshalled_boundary`): a
+`struct User { id: u64, name: str, email: str? }` value is client-encoded,
+server-decoded, replied, and decoded again over a `Transport` — including the
+`Option` (`None`/`Some`) path. So:
+- Flint-representable schema structs → injected as values, linked directly;
+- non-representable (str/list/optional/Result) schema structs → boundary-only,
+  marshalled. Same IDL, two transports (charter §3/§7).

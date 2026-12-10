@@ -50,11 +50,15 @@ fn struct_decl_from_schema(name: &str, params: &[String], fields: &[(String, Typ
 }
 
 /// Inject every schema struct into the program. Returns an error if the program
-/// locally redefines a schema type (the single-source-of-truth violation we want to
-/// surface) or uses a field type Flint cannot lay out.
-pub fn inject_schema(program: &mut Program, env: &TypeEnv) -> Result<usize, String> {
+/// locally redefines a schema type (single-source-of-truth violation).
+///
+/// Structs whose fields Flint cannot lay out as a plain value (`str`, `[T]`, `T?`,
+/// `Result`) are **boundary-only**: they are NOT injected as Flint value structs
+/// (so you cannot `let x: That` in Flint), but they remain in the schema `TypeEnv`
+/// for interface signatures, marshalling and stubs. `boundary_only` lists them.
+pub fn inject_schema(program: &mut Program, env: &TypeEnv) -> Result<Vec<String>, String> {
     let local: BTreeSet<String> = program.structs.iter().map(|s| s.name.clone()).collect();
-    let mut injected = 0;
+    let mut boundary_only: Vec<String> = Vec::new();
     for name in env.names() {
         if let Some(TypeDef::Struct { params, fields }) = env.get(name) {
             if local.contains(name) {
@@ -63,11 +67,13 @@ pub fn inject_schema(program: &mut Program, env: &TypeEnv) -> Result<usize, Stri
                     name, name
                 ));
             }
-            program.structs.push(struct_decl_from_schema(name, params, fields)?);
-            injected += 1;
+            match struct_decl_from_schema(name, params, fields) {
+                Ok(decl) => program.structs.push(decl),
+                Err(_) => boundary_only.push(name.clone()), // not a Flint value; boundary-only
+            }
         }
     }
-    Ok(injected)
+    Ok(boundary_only)
 }
 
 /// Base named type of a type text (unwrap `ref `, `[T; N]`), for boundary checks.
@@ -164,6 +170,15 @@ mod tests {
         // and it monomorphizes
         crate::mono::monomorphize(&mut prog).unwrap();
         assert!(prog.structs.iter().any(|s| s.name == "Box__i64"));
+    }
+
+    #[test]
+    fn str_field_struct_is_boundary_only_not_injected() {
+        let mut prog = parse("fn main() -> i64 { return 0; }").unwrap();
+        let env = schema_env("struct User { id: u64, name: str, email: str? }");
+        let boundary_only = inject_schema(&mut prog, &env).unwrap();
+        assert_eq!(boundary_only, alloc::vec!["User".to_string()]);
+        assert!(!prog.structs.iter().any(|s| s.name == "User"));
     }
 
     #[test]
