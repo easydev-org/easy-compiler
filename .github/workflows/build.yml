@@ -1158,6 +1158,14 @@ jobs:
           if ./target/debug/easyc --spinel /tmp/spm.spn 2>/dev/null; then echo "FAIL: missing given not rejected"; exit 1; fi
           echo "OK: Spinel resolves in-scope givens by type; missing given rejected"
 
+      - name: Obsidian HM inference + modules/functors
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --bin easyc obsidian_hm_inference_modules -- --exact
+          printf 'let f x = x + 1\nlet bad = f true\nlet main u = print_int 0\n' > /tmp/ob.obs
+          if ./target/debug/easyc --obsidian /tmp/ob.obs 2>/dev/null; then echo "FAIL: ill-typed not rejected"; exit 1; fi
+          echo "OK: Obsidian infers HM principal types; rejects ill-typed; modules/functors"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

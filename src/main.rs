@@ -640,6 +640,15 @@ fn main() {
             Err(e) => { eprintln!("spinel error: {}", e); std::process::exit(1); }
         }
     }
+    // --obsidian <file.obs>: run Obsidian (Hindley-Milner inference + modules/functors).
+    if argv[0] == "--obsidian" {
+        let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --obsidian <file.obs>"); std::process::exit(2); } };
+        let src = std::fs::read_to_string(file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
+        match easy_compiler::obsidian::run(&src) {
+            Ok(lines) => { for l in lines { println!("{}", l); } std::process::exit(0); }
+            Err(e) => { eprintln!("obsidian error: {}", e); std::process::exit(1); }
+        }
+    }
     // --opal-bc <file.op>: print the Opal bytecode (disassembly).
     if argv[0] == "--opal-bc" {
         let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --opal-bc <file.op>"); std::process::exit(2); } };
@@ -2207,6 +2216,27 @@ mod integration_tests {
         let pb = easy_compiler::module::ModuleIr::parse(&b).unwrap();
         assert_eq!(pa.structs, pb.structs);
         assert_eq!(pa.funcs, pb.funcs);
+    }
+
+    #[test]
+    fn obsidian_hm_inference_modules() {
+        // Obsidian has REAL Hindley-Milner inference (unification, let-polymorphism, occurs
+        // check) and module/functor semantics (field access through instantiation).
+        use easy_compiler::obsidian;
+        // principal types
+        assert_eq!(obsidian::infer_type_of("let id x = x", "id").unwrap(), "('a -> 'a)", "id is polymorphic");
+        assert_eq!(obsidian::infer_type_of("let k x = fun y -> x", "k").unwrap(), "('a -> ('b -> 'a))", "K combinator typed");
+        assert_eq!(obsidian::infer_type_of("let f x = x + 1", "f").unwrap(), "(int -> int)", "f monomorphic int");
+        // let-polymorphism: id used at int AND bool
+        assert!(obsidian::check("let id x = x\nlet a = id 5\nlet b = id true").is_ok(), "let-polymorphism");
+        // ill-typed program rejected: f true where f : int -> int
+        assert!(obsidian::check("let f x = x + 1\nlet bad = f true").is_err(), "applying f to bool rejected");
+        // occurs check / self-application rejected
+        assert!(obsidian::check("let f x = x x").is_err(), "infinite type rejected");
+        // module field access: M.base + 2 = 42
+        assert_eq!(obsidian::run("module M = struct let base = 40 end\nlet main u = print_int (M.base + 2)").unwrap(), vec!["42".to_string()], "module field access");
+        // functor application: N = F(M); N.inc = M.base = 40
+        assert_eq!(obsidian::run("module M = struct let base = 40 end\nfunctor F(X) = struct let inc = X.base end\nmodule N = F(M)\nlet main u = print_int N.inc").unwrap(), vec!["40".to_string()], "functor instantiation");
     }
 
     #[test]
