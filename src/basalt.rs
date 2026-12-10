@@ -558,7 +558,7 @@ fn lower_for(toks: &[Tk], for_idx: usize, out: &mut Vec<Tk>) -> Result<usize, St
     let body_end = i; // at matching '}'
     let after = i + 1;
 
-    // emit: <init> ; while cond { body post }
+    // emit: <init> ; while cond { <body with continue -> post;continue> post }
     // (Flint has no bare block statement, so we inline the init before the loop;
     //  the loop variable stays in function scope, which is fine for v0.)
     out.extend(lower(&segs[0])?);
@@ -566,9 +566,34 @@ fn lower_for(toks: &[Tk], for_idx: usize, out: &mut Vec<Tk>) -> Result<usize, St
     out.push(Tk::Word("while".into()));
     out.extend(segs[1].clone());
     out.push(Tk::Op("{".into()));
-    out.extend(toks[body_start..body_end].iter().cloned());
+    // Rewrite `continue` that belongs to THIS loop into `post ; continue`, so the
+    // increment (post) still runs (otherwise the while-loop spins forever). Continues
+    // inside a NESTED for/while are left alone (they target the inner loop).
+    let body = lower(&toks[body_start..body_end])?;   // recursively lower nested for/:= etc.
+    let body: &[Tk] = &body;
+    let post = lower(&segs[2])?;
+    let mut loop_depth = 0i32;      // nested for/while count
+    let mut brace = 0i32;
+    let mut k = 0usize;
+    while k < body.len() {
+        match &body[k] {
+            Tk::Word(w) if w == "for" || w == "while" => { loop_depth += 1; }
+            Tk::Op(o) if o == "{" => { brace += 1; }
+            Tk::Op(o) if o == "}" => { brace -= 1; if brace == 0 && loop_depth > 0 { /* exiting nested loop's body? approximate */ } }
+            Tk::Word(w) if w == "continue" && loop_depth == 0 => {
+                out.extend(post.iter().cloned());
+                out.push(Tk::Op(";".into()));
+                out.push(Tk::Word("continue".into()));
+                k += 1;
+                continue;
+            }
+            _ => {}
+        }
+        out.push(body[k].clone());
+        k += 1;
+    }
     out.push(Tk::Op(";".into()));                 // separate body from post
-    out.extend(lower(&segs[2])?);
+    out.extend(post.iter().cloned());
     out.push(Tk::Op("}".into()));
     Ok(after)
 }

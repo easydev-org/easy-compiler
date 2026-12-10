@@ -717,6 +717,16 @@ mod integration_tests {
     }
 
     #[test]
+    fn basalt_for_break_continue_nested() {
+        // Basalt `for` desugars to while{body;post}; `continue` must still run `post`
+        // (else infinite loop), and nested `for` must be lowered recursively.
+        let bc = "func main() -> i64 { let i = 0\nlet s = 0\nfor i := 0; i < 10; i = i + 1 {\nif i == 2 { continue }\nif i == 5 { break }\ns = s + i }\nreturn s }";
+        assert_eq!(run_basalt(bc), 8, "continue runs post; break exits (0+1+3+4=8)");
+        let nested = "func main() -> i64 { let t = 0\nfor i := 0; i < 3; i = i + 1 {\nfor j := 0; j < 2; j = j + 1 { t = t + 1 } }\nreturn t }";
+        assert_eq!(run_basalt(nested), 6, "nested for: 3*2 iterations");
+    }
+
+    #[test]
     fn basalt_managed_vec_and_gc() {
         // Basalt is embedded-managed: vec() allocates on the GC heap compiled into the
         // binary; a rooted Vec survives a collection, an unrooted one is reclaimed.

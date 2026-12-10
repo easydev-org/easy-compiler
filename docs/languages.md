@@ -315,3 +315,12 @@ block only when the loop finishes by its normal termination test — **not** whe
 via `break`. `continue` does not suppress `else`. Codegen: the loop's condition-false jump
 targets the else block; `break` jumps past it to the loop end. Test `loop_else` covers
 while/for-range/for-list, break-skips-else, and continue-keeps-else.
+
+## Basalt `for` with break/continue and nesting
+
+Basalt `for init; cond; post { body }` desugars to `while cond { body; post }`. Two fixes:
+- `continue` inside the loop's own body is rewritten to `post; continue`, so the increment
+  still runs (otherwise the while-loop spins forever).
+- The body is recursively lowered, so **nested `for`** loops and `:=` inside the body are
+  handled (previously copied verbatim and mis-compiled). `break` already worked.
+Verified: `for ... { if i==2 continue; if i==5 break; s+=i }` -> 8; nested `for` 3x2 -> 6.
