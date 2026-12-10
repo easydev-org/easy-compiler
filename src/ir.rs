@@ -241,8 +241,11 @@ impl Interp {
                 Instr::Jz(t) => { let c = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; if !c.truthy() { self.execs[id].frames.last_mut().unwrap().pc = t as usize; } }
                 Instr::Send(to) => {
                     let v = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?;
+                    let from_dom = self.execs[id].dom;
                     let dom = self.execs[to as usize].dom;
-                    self.rt.send(dom, v);
+                    // Cross-domain: heap objects are deep-copied into the receiver's
+                    // heap (heaps are isolated); scalars pass by value.
+                    self.rt.send_value(from_dom, dom, v);
                     if matches!(self.execs[to as usize].state, DState::Blocked) { self.execs[to as usize].state = DState::Ready; }
                 }
                 Instr::Recv => {

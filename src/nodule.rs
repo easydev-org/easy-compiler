@@ -95,6 +95,34 @@ impl Nodule {
     /// Try to take a message from domain `id`'s mailbox (None = empty).
     pub fn recv(&mut self, id: usize) -> Option<V> { self.domains.get_mut(id).and_then(|d| d.mailbox.pop()) }
 
+    /// Deep-copy a heap object from domain `from` into domain `to`, returning the new
+    /// handle. Children (traced references) are copied recursively so the copy is a
+    /// self-contained graph in the destination heap. Cross-domain messaging uses this:
+    /// heaps are isolated, so an object cannot be shared by handle across domains —
+    /// it must be materialized in the receiver's heap.
+    pub fn copy_obj(&mut self, from: usize, to: usize, h: Handle) -> Option<Handle> {
+        let (tag, data, children) = {
+            let o = self.domains.get(from)?.heap.get(h)?;
+            (o.header.type_tag, o.data.clone(), o.children.clone())
+        };
+        let mut newkids: Vec<Handle> = Vec::with_capacity(children.len());
+        for c in children {
+            if let Some(nc) = self.copy_obj(from, to, c) { newkids.push(nc); }
+        }
+        let nh = self.domains.get_mut(to)?.heap.alloc(tag, newkids);
+        if let Some(o) = self.domains.get_mut(to)?.heap.get_mut(nh) { o.data = data; }
+        Some(nh)
+    }
+
+    /// Send a value to domain `to`, deep-copying heap objects from `from` so the
+    /// receiver owns an independent copy on its own heap (scalars pass by value).
+    pub fn send_value(&mut self, from: usize, to: usize, v: V) {
+        match v {
+            V::Obj(h) => { if let Some(nh) = self.copy_obj(from, to, h) { self.send(to, V::Obj(nh)); } }
+            other => self.send(to, other),
+        }
+    }
+
     /// Append a line to a domain's captured output.
     pub fn emit(&mut self, id: usize, s: String) { if let Some(d) = self.domains.get_mut(id) { d.out.push(s); } }
 
@@ -284,6 +312,30 @@ mod tests {
         assert_eq!(n.live_count(a), 0);
         n.alloc(b, 9, alloc::vec![]);
         assert_eq!(n.live_count(b), 1, "domain B untouched");
+    }
+
+    #[test]
+    fn cross_domain_object_deep_copy() {
+        // Heaps are isolated: sending a heap object to another domain must materialize
+        // an independent copy on the receiver's heap (not share a raw handle).
+        let mut n = Nodule::new();
+        let a = n.spawn("a", GcPolicy::MarkSweep);
+        let b = n.spawn("b", GcPolicy::MarkSweep);
+        let h = n.str_new(a, b"hello").unwrap();
+        // send as a value: copy a -> b
+        n.send_value(a, b, V::Obj(h));
+        let got = match n.recv(b) { Some(V::Obj(x)) => x, _ => panic!("expected obj") };
+        assert!(n.obj_alive(b, got), "copy lives on b's heap");
+        assert_eq!(n.str_get(b, got), b"hello".to_vec());
+        assert_eq!(n.str_len(b, got), 5);
+        // a's original still valid and independent
+        assert_eq!(n.str_len(a, h), 5);
+        assert_eq!(n.live_count(a), 1);
+        assert_eq!(n.live_count(b), 1);
+        // mutating b's copy must not affect a's
+        n.str_push(b, got, b"!");
+        assert_eq!(n.str_len(b, got), 6);
+        assert_eq!(n.str_len(a, h), 5, "heaps are isolated after copy");
     }
 
     #[test]

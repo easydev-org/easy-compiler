@@ -856,6 +856,21 @@ jobs:
           test "$B" = "15" && test "$F" = "31"
           echo "OK: Basalt managed Vec (GC in-binary) and Flint value Vec (no-GC) both work"
 
+
+      - name: Basalt managed String + auto-GC + cross-domain object messaging
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --bin easyc basalt_managed_string_and_autogc -- --exact
+          cargo test --bin easyc cross_domain_object_message -- --exact
+          cargo test --lib nodule::tests::cross_domain_object_deep_copy -- --exact
+          cargo build --bin easyc
+          ./target/debug/easyc --basalt examples/basalt_managed_str.bas -o /tmp/bs.elf --target linux
+          chmod +x /tmp/bs.elf
+          set +e; /tmp/bs.elf; R=$?; set -e
+          echo "basalt string bitmask=$R (want 7)"
+          test "$R" = "7"
+          echo "OK: managed String, auto-GC roots, and cross-domain deep-copy messaging"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

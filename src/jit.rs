@@ -23,21 +23,11 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 
 use crate::ir::Instr;
 
-/// Serialize cranelift compiles: the vendored timing uses a global RefCell that is
-/// not thread-safe under concurrent compiles (tests run in parallel). A no_std spin
-/// lock makes compilation deterministic.
-static JIT_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-struct JitGuard;
-impl JitGuard {
-    fn acquire() -> JitGuard {
-        use core::sync::atomic::Ordering;
-        while JIT_LOCK.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-            core::hint::spin_loop();
-        }
-        JitGuard
-    }
-}
-impl Drop for JitGuard { fn drop(&mut self) { JIT_LOCK.store(false, core::sync::atomic::Ordering::Release); } }
+/// All cranelift compiles — backend (AOT) and JIT — share ONE global lock because
+/// the vendored cranelift timing uses a process-global RefCell. Hold the backend's
+/// guard inside JitGuard so both paths exclude each other (parallel tests race otherwise).
+struct JitGuard(crate::backend::CompileGuard);
+impl JitGuard { fn acquire() -> JitGuard { JitGuard(crate::backend::CompileGuard::acquire()) } }
 
 fn make_isa() -> Result<Arc<dyn TargetIsa>, String> {
     let mut b = settings::builder();

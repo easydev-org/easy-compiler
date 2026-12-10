@@ -536,3 +536,33 @@ golike (`6*7=42`), kotlinlike (`(1+2)*(3+4)=21`), dartlike (`2+3=5`), and Opal
 own `GcPolicy` (MarkSweep / RefcountCycle / Generational). So the family's claim "one
 runtime, many languages, one collector per heap" is exercised end to end: AOT-compiled
 frontends and the bytecode VM are peers on the same runtime.
+
+## Basalt managed String, auto-GC, and cross-domain object messaging
+
+Three follow-ons on the shared runtime:
+
+1. **Basalt managed String** (`str(cap)` + `.push(byte)`/`.append(other)`/`.len()`/
+   `.bytes()`): a `STR_TAG` heap object holding UTF-8 bytes packed 8-per-i64-cell, with
+   growth. `.len()` is tag-dispatched (char count for strings, element count for vecs);
+   `.push` likewise routes to `bs_str_push_byte` or `bs_vec_push`. Bytes/growth/append
+   verified end-to-end in `basalt_managed_str.bas`.
+
+2. **Automatic GC** in the Basalt runtime: `bs_alloc` calls `bs_collect_stack()` when
+   the allocation budget (`bs_set_threshold`) is exhausted, collecting against an
+   explicit root stack the program maintains with `bs_root_push`/`bs_root_pop`. Rooted
+   Vec/Strings survive; unrooted temporaries are swept. (The bump cursor is *not* reset
+   on sweep — live objects still occupy that space; reclamation needs a free-list, a
+   later step — but the heap stays consistent.) Verified: 50 throwaway strings later,
+   a rooted vec+string are intact.
+
+3. **Cross-domain object messaging**: heaps are isolated per domain, so an object can't
+   be shared by raw handle. `Nodule::send_value(from, to, v)` **deep-copies** the object
+   graph into the receiver's heap (`copy_obj` recurses children); `Instr::Send` uses it.
+   A domain can now send a string/vec to another domain and the receiver gets an
+   independent copy on its own heap (verified `cross_domain_object_message`,
+   `cross_domain_object_deep_copy`).
+
+Also fixed a real concurrency bug: the AOT backend and the JIT each had their *own*
+global compile lock, but both drive cranelift's process-global timing RefCell. Unified
+them onto one lock (`backend::CompileGuard`), so parallel test compilation is now
+race-free (was intermittently failing 7 tests under `cargo test`).

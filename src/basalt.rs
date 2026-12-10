@@ -92,95 +92,66 @@ fn rt_run() -> i64 {
 
 /// Basalt managed runtime (heap + mark-sweep GC + Vec<String>), written in Flint
 /// and linked into the binary — Basalt is embedded-managed (NOT no-GC like Flint).
+/// Basalt managed runtime (heap + mark-sweep GC + Vec<String>), written in Flint
+/// and linked into the binary — Basalt is embedded-managed (NOT no-GC like Flint).
+/// Auto-GC: bs_alloc triggers bs_collect_stack() when the budget is exhausted;
+/// the program registers live handles with bs_root_push/bs_root_pop.
 pub const MANAGED_RT: &str = r#"
 // Basalt managed runtime — the Nodule model compiled INTO the binary.
 //
 // Basalt is embedded-managed (not no-GC like Flint): every object is a node on a
-// per-program managed heap with a header (mark bit + type tag + next pointer). The
-// heap and the mark-sweep collector below are written in Flint and linked into the
-// SAME static image as the program — "the runtime is compiled into the binary".
+// managed heap with a header (mark bit + type tag + next pointer). The heap and the
+// mark-sweep collector below are written in Flint and linked into the SAME static
+// image as the program — "the runtime is compiled into the binary".
 //
-// Global control block at a fixed mmap'd address (like rt_init/ctx system):
-//   BCTL + 0  : head of the allocated-object list (i64 address, 0 = empty)
-//   BCTL + 8  : objects allocated since last collection
-//   BCTL + 16 : collection threshold
-//   BCTL + 24 : live object count
-//   BCTL + 32 : total objects allocated
-//   BCTL + 40 : bump base (current region)
-//   BCTL + 48 : bump cursor
-//   BCTL + 56 : bump end
-// Object layout (words): [0]=next, [1]=header(mark|tag), [2]=size(words), [3..]=payload
-// The object list is the GC's "all objects" set; roots are supplied by the collector
-// caller (the generated frame pointers are the language's concern; here the heap
-// keeps a root stack in the control block too).
+// Fixed control block (page at BCTL):
+//   c[0]=head  c[1]=since  c[2]=threshold(obj)  c[3]=live  c[4]=total
+//   c[5]=bump base  c[6]=bump cursor  c[7]=bump end  c[8]=root count
+//   c[16..]=root stack (explicit roots the program registers)
+// Objects: word[0]=next, word[1]=header(mark|tag<<4), word[2]=size(words), word[3..]=payload
 
-fn BCTL() -> i64 { return 805306368; }      // fixed control-block page
-fn OBJ_LO() -> i64 { return 1073741824; }    // fixed object region base (1 GiB)
-fn OBJ_HI() -> i64 { return 1090519040; }    // +16 MiB
+fn BCTL() -> i64 { return 805306368; }
+fn OBJ_LO() -> i64 { return 1073741824; }
+fn OBJ_HI() -> i64 { return 1090519040; }
 
 fn bs_heap_init() -> i64 {
-  // control block page
   syscall(9, 805306368, 4096, 3, 50, -1, 0);
-  // object region: 16 MiB bump arena at a FIXED address (so the GC tracer can
-  // bound-check candidate pointers). MAP_PRIVATE|ANON|FIXED = 3|34|16 = 0x33.
   let base = syscall(9, OBJ_LO(), 16777216, 3, 50, -1, 0);
   let c: ref [i64; 512] = BCTL();
-  c[0] = 0;      // head
-  c[1] = 0;      // since
-  c[2] = 4096;   // threshold (bytes; ~ threshold/16 objects)
-  c[3] = 0;      // live count
-  c[4] = 0;      // total alloc
-  c[5] = base;   // bump base
-  c[6] = base;   // bump cursor
-  c[7] = OBJ_HI();         // bump end
+  c[0] = 0; c[1] = 0; c[2] = 4096; c[3] = 0; c[4] = 0;
+  c[5] = base; c[6] = base; c[7] = OBJ_HI(); c[8] = 0;
   return 0;
 }
+fn bs_set_threshold(n: i64) { let c: ref [i64; 512] = BCTL(); c[2] = n; }
 
-// Allocate an object of `payload_words` payload words with type `tag`.
-// Returns the object address (a handle) or 0 on OOM.
+// ---- explicit root stack (program registers live handles here) ----
+fn bs_root_push(v: i64) { let c: ref [i64; 512] = BCTL(); let n = c[8]; c[16 + n] = v; c[8] = n + 1; }
+fn bs_root_pop() { let c: ref [i64; 512] = BCTL(); if c[8] > 0 { c[8] = c[8] - 1; } }
+
 fn bs_alloc(tag: i64, payload_words: i64) -> i64 {
+  // automatic collection: when the allocation budget is exhausted, collect using the
+  // registered root stack (the new object doesn't exist yet, so this is safe).
+  if bs_should_collect() == 1 { bs_collect_stack(); }
   let c: ref [i64; 512] = BCTL();
-  let words = payload_words + 3;             // next|header|size + payload
+  let words = payload_words + 3;
   let bytes = words * 8;
   let addr = c[6];
-  if addr + bytes > c[7] { return 0; }        // region exhausted (grow/mmap later)
+  if addr + bytes > c[7] { return 0; }
   c[6] = addr + bytes;
-  // header word: mark bit (bit0=0), type tag in high bits
   let h: ref [i64; 4] = addr;
-  h[0] = c[0];          // next = old head
-  h[1] = tag * 16;      // header: (tag<<4) | flags (mark in bit0)
-  h[2] = words;         // size in words
-  c[0] = addr;          // head = this object
-  c[3] = c[3] + 1;      // live++
-  c[4] = c[4] + 1;      // total++
-  c[1] = c[1] + 1;      // since++
+  h[0] = c[0]; h[1] = tag * 16; h[2] = words;
+  c[0] = addr; c[3] = c[3] + 1; c[4] = c[4] + 1; c[1] = c[1] + 1;
   return addr;
 }
 
-// ---- object accessors (payload starts at word 3) ----
 fn bs_get(obj: i64, i: i64) -> i64 { let h: ref [i64; 4] = obj + 24; return h[i]; }
 fn bs_set(obj: i64, i: i64, v: i64) { let h: ref [i64; 4] = obj + 24; h[i] = v; }
 fn bs_tag(obj: i64) -> i64 { let h: ref [i64; 4] = obj + 8; return h[0] / 16; }
 
-// ---- mark-sweep collector ----
-// mark bit lives in bit0 of the header word at obj+8.
-fn bs_mark(obj: i64) {
-  let h: ref [i64; 4] = obj + 8;
-  h[0] = h[0] + 1;           // set bit0
-}
-fn bs_is_marked(obj: i64) -> i64 {
-  let h: ref [i64; 4] = obj + 8;
-  if h[0] % 2 == 1 { return 1; }
-  return 0;
-}
-fn bs_clear_mark(obj: i64) {
-  let h: ref [i64; 4] = obj + 8;
-  if h[0] % 2 == 1 { h[0] = h[0] - 1; }
-}
+fn bs_mark(obj: i64) { let h: ref [i64; 4] = obj + 8; h[0] = h[0] + 1; }
+fn bs_is_marked(obj: i64) -> i64 { let h: ref [i64; 4] = obj + 8; if h[0] % 2 == 1 { return 1; } return 0; }
+fn bs_clear_mark(obj: i64) { let h: ref [i64; 4] = obj + 8; if h[0] % 2 == 1 { h[0] = h[0] - 1; } }
 
-// Mark from a single root, tracing pointers in the payload that look like heap
-// objects (tag != 0 and address within the object region). Words with value 0 are
-// not pointers. This is the conservative-but-correct trace for i64-tagged payloads.
 fn bs_trace(obj: i64) {
   if obj == 0 { return; }
   if bs_is_marked(obj) == 1 { return; }
@@ -190,30 +161,22 @@ fn bs_trace(obj: i64) {
   let i = 3;
   while i < words {
     let p = bs_get(obj, i - 3);
-    if p >= OBJ_LO() {
-      if p < OBJ_HI() { if p % 8 == 0 { bs_trace(p); } }
-    }
+    if p >= OBJ_LO() { if p < OBJ_HI() { if p % 8 == 0 { bs_trace(p); } } }
     i = i + 1;
   }
 }
 
-// Mark from an explicit root array (roots[0..n]).
 fn bs_collect_roots(roots: i64, n: i64) {
   let r: ref [i64; 4] = roots;
   let i = 0;
   while i < n { bs_trace(r[i]); i = i + 1; }
-  // sweep: walk the list, unmarked -> unlink + reclaim (bump arena: just unlink)
   let c: ref [i64; 512] = BCTL();
-  let prev = 0;
-  let cur = c[0];
-  let live = 0;
-  let newhead = -1;          // -1 = "not set yet"
+  let prev = 0; let cur = c[0]; let live = 0; let newhead = -1;
   while cur != 0 {
     let nx: ref [i64; 4] = cur;
     let next = nx[0];
     if bs_is_marked(cur) == 1 {
-      bs_clear_mark(cur);
-      live = live + 1;
+      bs_clear_mark(cur); live = live + 1;
       if newhead == -1 { newhead = cur; }
       if prev != 0 { let pw: ref [i64; 4] = prev; pw[0] = cur; }
       prev = cur;
@@ -222,20 +185,18 @@ fn bs_collect_roots(roots: i64, n: i64) {
   }
   if prev != 0 { let pw: ref [i64; 4] = prev; pw[0] = 0; }
   if newhead == -1 { c[0] = 0; } else { c[0] = newhead; }
-  c[3] = live;
-  c[1] = 0;
-  c[6] = c[5];               // reset bump cursor: reclaimed space is reusable
+  c[3] = live; c[1] = 0;
+  // NOTE: do NOT reset the bump cursor here — live (marked) objects still occupy
+  // that space; resetting would overwrite them. Reclamation of bump space needs a
+  // real free-list/compaction (future); unlinking keeps the heap consistent.
 }
+fn bs_collect_stack() { let c: ref [i64; 512] = BCTL(); bs_collect_roots(BCTL() + 128, c[8]); }
+fn bs_gc() { bs_collect_stack(); }
 
-fn bs_should_collect() -> i64 {
-  let c: ref [i64; 512] = BCTL();
-  if c[1] * 24 >= c[2] { return 1; }
-  return 0;
-}
+fn bs_should_collect() -> i64 { let c: ref [i64; 512] = BCTL(); if c[1] >= c[2] { return 1; } return 0; }
 fn bs_live() -> i64 { let c: ref [i64; 512] = BCTL(); return c[3]; }
 
-// ---- managed Vec<i64> (tag 1) ----
-// payload: [0]=len [1]=cap [2]=data_ptr  (data is a separate raw mmap buffer)
+// ---------- managed Vec<i64> (tag 1) : payload [len][cap][data_ptr] ----------
 fn BS_VEC() -> i64 { return 1; }
 fn BS_STR() -> i64 { return 2; }
 
@@ -244,9 +205,7 @@ fn bs_vec_new(cap: i64) -> i64 {
   if obj == 0 { return 0; }
   let pages = ((cap * 8 + 4095) / 4096) * 4096;
   let data = syscall(9, 0, pages, 3, 34, -1, 0);
-  bs_set(obj, 0, 0);       // len
-  bs_set(obj, 1, cap);     // cap
-  bs_set(obj, 2, data);    // data ptr
+  bs_set(obj, 0, 0); bs_set(obj, 1, cap); bs_set(obj, 2, data);
   return obj;
 }
 fn bs_vec_len(v: i64) -> i64 { return bs_get(v, 0); }
@@ -263,8 +222,7 @@ fn bs_vec_push(v: i64, x: i64) {
     let i = 0; while i < len { dst[i] = src[i]; i = i + 1; }
     let oldpages = ((cap * 8 + 4095) / 4096) * 4096;
     syscall(11, bs_get(v, 2), oldpages, 0, 0, 0, 0);
-    bs_set(v, 1, ncap);
-    bs_set(v, 2, nd);
+    bs_set(v, 1, ncap); bs_set(v, 2, nd);
   }
   bs_set(v, 0, len + 1);
   bs_vec_set(v, len, x);
@@ -275,24 +233,82 @@ fn bs_vec_sum(v: i64) -> i64 {
   return s;
 }
 
-// ---- managed String (tag 2): payload [0]=len [1]=cap [2]=data_ptr (bytes) ----
+// ---------- managed String (tag 2) : payload [len_bytes][cap][data_ptr] ----------
+// Bytes are packed 8-per-i64-cell. len_bytes is the UTF-8 byte length.
 fn bs_str_new(cap: i64) -> i64 {
   let obj = bs_alloc(BS_STR(), 3);
   if obj == 0 { return 0; }
-  let pages = ((cap + 4095) / 4096) * 4096;
+  let c2 = cap; if c2 < 8 { c2 = 8; }
+  let pages = ((c2 + 4095) / 4096) * 4096;
   let data = syscall(9, 0, pages, 3, 34, -1, 0);
-  bs_set(obj, 0, 0); bs_set(obj, 1, cap); bs_set(obj, 2, data);
+  bs_set(obj, 0, 0); bs_set(obj, 1, c2); bs_set(obj, 2, data);
   return obj;
 }
-fn bs_str_len(s: i64) -> i64 { return bs_get(s, 0); }
-fn bs_str_push_byte(s: i64, b: i64) {
-  let len = bs_get(s, 0);
+fn bs_pow256(n: i64) -> i64 { let r = 1; let i = 0; while i < n { r = r * 256; i = i + 1; } return r; }
+fn bs_str_byte_len(s: i64) -> i64 { return bs_get(s, 0); }
+fn bs_str_get_byte(s: i64, i: i64) -> i64 {
+  let cell = i / 8; let off = i - cell * 8;
   let d: ref [i64; 4] = bs_get(s, 2);
-  // store a byte into a byte-addressable buffer via i64 cell math: use 8 bytes/cell
-  let cell = bs_get(s, 2) + len;
-  let p: ref [i64; 4] = cell;
-  p[0] = b;
+  let pow = bs_pow256(off);
+  let w = d[cell];
+  return (w / pow) % 256;
+}
+fn bs_str_grow_if_needed(s: i64) {
+  let len = bs_get(s, 0); let cap = bs_get(s, 1);
+  if len < cap { return; }
+  let ncap = cap * 2;
+  let pages = ((ncap + 4095) / 4096) * 4096;
+  let nd = syscall(9, 0, pages, 3, 34, -1, 0);
+  let src: ref [i64; 4] = bs_get(s, 2);
+  let dst: ref [i64; 4] = nd;
+  let cells = (len + 7) / 8; let i = 0; while i < cells { dst[i] = src[i]; i = i + 1; }
+  let oldpages = ((cap + 4095) / 4096) * 4096;
+  syscall(11, bs_get(s, 2), oldpages, 0, 0, 0, 0);
+  bs_set(s, 1, ncap); bs_set(s, 2, nd);
+}
+fn bs_str_push_byte(s: i64, b: i64) {
+  bs_str_grow_if_needed(s);
+  let len = bs_get(s, 0);
+  let cell = len / 8; let off = len - cell * 8;
+  let d: ref [i64; 4] = bs_get(s, 2);
+  let pow = bs_pow256(off);
+  let w = d[cell];
+  let cur = (w / pow) % 256;
+  let nw = w - cur * pow + b * pow;
+  d[cell] = nw;
   bs_set(s, 0, len + 1);
+}
+fn bs_str_char_count(s: i64) -> i64 {
+  let n = bs_str_byte_len(s); let i = 0; let cnt = 0;
+  while i < n {
+    let b = bs_str_get_byte(s, i);
+    if b < 128 { cnt = cnt + 1; } else { if b >= 192 { cnt = cnt + 1; } }
+    i = i + 1;
+  }
+  return cnt;
+}
+fn bs_str_append(a: i64, b: i64) {
+  let n = bs_str_byte_len(b); let i = 0;
+  while i < n { bs_str_push_byte(a, bs_str_get_byte(b, i)); i = i + 1; }
+}
+fn bs_str_eq(a: i64, b: i64) -> i64 {
+  let na = bs_str_byte_len(a); let nb = bs_str_byte_len(b);
+  if na != nb { return 0; }
+  let i = 0;
+  while i < na { if bs_str_get_byte(a, i) != bs_str_get_byte(b, i) { return 0; } i = i + 1; }
+  return 1;
+}
+
+// ---------- tag-dispatched surface (works for both Vec and String) ----------
+fn bs_len(o: i64) -> i64 {
+  if bs_tag(o) == BS_STR() { return bs_str_char_count(o); }
+  return bs_vec_len(o);
+}
+fn bs_append(a: i64, b: i64) { if bs_tag(a) == BS_STR() { bs_str_append(a, b); } }
+fn bs_eq(a: i64, b: i64) -> i64 { if bs_tag(a) == BS_STR() { return bs_str_eq(a, b); } return 0; }
+fn bs_push(o: i64, x: i64) {
+  if bs_tag(o) == BS_STR() { bs_str_push_byte(o, x); return; }
+  bs_vec_push(o, x);
 }
 "#;
 
@@ -410,11 +426,18 @@ fn lower(toks: &[Tk]) -> Result<Vec<Tk>, String> {
             }
             // fall through if not the expected shape
         }
-        // `vec(cap)` -> `bs_vec_new(cap)` (a managed Vec<i64> on the BiB heap)
+        // `vec(cap)` -> `bs_vec_new(cap)` ; `str(cap)` -> `bs_str_new(cap)`
         if is_word(&toks[i], "vec") {
             if matches!(toks.get(i + 1), Some(Tk::Op(o)) if o == "(") {
                 out.push(Tk::Word("bs_vec_new".into()));
-                i += 1; // keep the '('
+                i += 1;
+                continue;
+            }
+        }
+        if is_word(&toks[i], "str") {
+            if matches!(toks.get(i + 1), Some(Tk::Op(o)) if o == "(") {
+                out.push(Tk::Word("bs_str_new".into()));
+                i += 1;
                 continue;
             }
         }
@@ -425,12 +448,17 @@ fn lower(toks: &[Tk]) -> Result<Vec<Tk>, String> {
                 let method = match toks.get(i + 2) { Some(Tk::Word(w)) => w.clone(), _ => String::new() };
                 if matches!(toks.get(i + 3), Some(Tk::Op(o)) if o == "(") {
                     let recv = m.clone();                    // receiver variable
+                    // Methods dispatch on the receiver's tag where names overlap
+                    // (Vec and String both have len/push/eq), else direct.
                     let (rt_name, has_recv_arg) = match method.as_str() {
-                        "push" => ("bs_vec_push", true),
-                        "len"  => ("bs_vec_len", true),
+                        "push" => ("bs_push", true),      // tag-dispatched (vec|str)
+                        "len"  => ("bs_len", true),        // tag-dispatched
+                        "eq"   => ("bs_eq", true),         // tag-dispatched
+                        "append" => ("bs_append", true),   // string append
                         "get"  => ("bs_vec_get", true),
                         "set"  => ("bs_vec_set", true),
                         "sum"  => ("bs_vec_sum", true),
+                        "bytes" => ("bs_str_byte_len", true),
                         _ => ("", false),
                     };
                     if has_recv_arg {

@@ -70,8 +70,8 @@ pub fn compile_with_entry(program: &Program, target: easy_elf::Target) -> Result
 /// Global compile lock: the vendored cranelift timing uses a global RefCell that is
 /// not safe under concurrent compiles (parallel tests). Serialize compiler runs.
 static COMPILE_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-struct CompileGuard;
-impl CompileGuard { fn acquire() -> Self { use core::sync::atomic::Ordering;
+pub(crate) struct CompileGuard;
+impl CompileGuard { pub(crate) fn acquire() -> Self { use core::sync::atomic::Ordering;
     while COMPILE_LOCK.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() { core::hint::spin_loop(); } CompileGuard } }
 impl Drop for CompileGuard { fn drop(&mut self) { COMPILE_LOCK.store(false, core::sync::atomic::Ordering::Release); } }
 

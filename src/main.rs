@@ -645,11 +645,40 @@ mod integration_tests {
     }
 
     #[test]
+    fn basalt_managed_string_and_autogc() {
+        // Basalt managed String: str() + .push(bytes)/.append/.len/.bytes, with auto-GC
+        // (bs_alloc collects against the root stack when the budget is hit).
+        let src = "func main() -> i64 {\n          bs_heap_init()\n          let s = str(8)\n bs_root_push(s)\n          s.push(72)\n s.push(105)\n          let t = str(8)\n bs_root_push(t)\n t.push(33)\n\
+          s.append(t)\n          let ok = 0\n          if s.bytes() == 3 { ok = ok + 1 }\n          if s.len() == 3 { ok = ok + 2 }\n          if t.len() == 1 { ok = ok + 4 }\n          bs_set_threshold(3)\n          let i = 0\n          while i < 40 { let junk = str(8)\n i = i + 1 }\n          if s.bytes() == 3 { ok = ok + 8 }\n          return ok\n        }";
+        assert_eq!(run_basalt(src), 15, "String ops + survives auto-GC (bits 0-3)");
+    }
+
+    #[test]
     fn flint_value_vec() {
         // Flint-tier value Vec (no-GC, mmap + manual free): sort/sum/contains.
         let m = include_str!("../std/vec.fl");
         let main = "fn main() -> i64 { import vec; let v: Vec; vec.vec_init(v, 2);           vec.vec_push(v, 5); vec.vec_push(v, 3); vec.vec_push(v, 9); vec.vec_push(v, 1);           vec.vec_sort(v); let ok = 0;           if vec.vec_get(v, 0) == 1 { ok = ok + 1; }           if vec.vec_get(v, 3) == 9 { ok = ok + 2; }           if vec.vec_sum(v) == 18 { ok = ok + 4; }           vec.vec_destroy(v); return ok; }";
         assert_eq!(run_linux(main, &[("vec", m)]), 7);
+    }
+
+    #[test]
+    fn cross_domain_object_message() {
+        // Domain A creates a heap string and sends it to domain B; B receives an
+        // independent copy on its own heap and prints its length. Heaps are isolated,
+        // so this exercises deep-copy messaging across domains.
+        use easy_compiler::ir::{Instr, Program, Func, Interp};
+        use easy_compiler::managed::GcPolicy;
+        // A: push heap string "hello", send to domain 1, halt
+        let a = Program { funcs: vec![Func { name: "main".into(), nparams: 0, nlocals: 0,
+            code: vec![Instr::StrLit("hello".into()), Instr::Send(1), Instr::Halt] }] };
+        // B: recv, then StrCharCount, print
+        let b = Program { funcs: vec![Func { name: "main".into(), nparams: 0, nlocals: 1,
+            code: vec![Instr::Recv, Instr::Stash(0), Instr::Pop, Instr::Load(0), Instr::StrCharCount, Instr::Print, Instr::Halt] }] };
+        let mut it = Interp::new(1_000_000);
+        it.spawn_program("a", GcPolicy::MarkSweep, a);
+        let bid = it.spawn_program("b", GcPolicy::MarkSweep, b);
+        it.run().unwrap();
+        assert_eq!(it.output(bid), vec!["5".to_string()], "B prints length of the copied string");
     }
 
     #[test]
