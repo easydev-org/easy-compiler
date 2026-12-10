@@ -18,6 +18,8 @@ use core::convert::TryInto;
 
 /// Type tag for heap-backed dynamic arrays (i64 vectors).
 pub const VEC_TAG: u32 = 0x56;
+/// Type tag for heap-backed UTF-8 strings.
+pub const STR_TAG: u32 = 0x53;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -117,6 +119,10 @@ impl Nodule {
         }
     }
 
+    pub fn obj_tag(&self, id: usize, h: Handle) -> Option<u32> {
+        self.domains.get(id).and_then(|d| d.heap.get(h)).map(|o| o.header.type_tag)
+    }
+
     pub fn obj_alive(&self, id: usize, h: Handle) -> bool {
         self.domains.get(id).map(|d| d.heap.is_alive(h)).unwrap_or(false)
     }
@@ -184,6 +190,75 @@ impl Nodule {
         h.0 as i64
     }
 
+    // ---- heap-backed UTF-8 string services ----
+    // Payload layout (`Obj.data`): [len:u64][bytes...]. Strings live on the domain
+    // heap (STR_TAG), so the shared GC owns/frees them exactly like vecs/objects.
+    // All string services use the wide shape `extern "C" fn(ctx, dom, a, b, c) -> i64`.
+
+    fn str_bytes<'a>(o: &'a crate::managed::Obj) -> &'a [u8] {
+        if o.data.len() < 8 { return &[]; }
+        let n = u64::from_le_bytes(o.data[0..8].try_into().unwrap()) as usize;
+        let end = (8 + n).min(o.data.len());
+        &o.data[8..end]
+    }
+
+    pub fn str_new(&mut self, id: usize, bytes: &[u8]) -> Option<Handle> {
+        let d = self.domains.get_mut(id)?;
+        let h = d.heap.alloc(STR_TAG, Vec::new());
+        let o = d.heap.get_mut(h)?;
+        let mut data = Vec::with_capacity(8 + bytes.len());
+        data.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        data.extend_from_slice(bytes);
+        o.data = data;
+        Some(h)
+    }
+
+    pub fn str_len(&self, id: usize, h: Handle) -> i64 {
+        self.domains.get(id).and_then(|d| d.heap.get(h)).map(|o| Self::str_bytes(o).len() as i64).unwrap_or(0)
+    }
+
+    /// Byte length vs character (UTF-8 code point) count.
+    pub fn str_char_count(&self, id: usize, h: Handle) -> i64 {
+        self.domains.get(id).and_then(|d| d.heap.get(h)).map(|o| {
+            let b = Self::str_bytes(o); let mut n = 0usize; for &c in b { if (c & 0xC0) != 0x80 { n += 1; } } n as i64
+        }).unwrap_or(0)
+    }
+
+    /// Append bytes (renaissance-safe: rebuild payload).
+    pub fn str_push(&mut self, id: usize, h: Handle, bytes: &[u8]) -> i64 {
+        let d = match self.domains.get_mut(id) { Some(d) => d, None => return -1 };
+        let o = match d.heap.get_mut(h) { Some(o) => o, None => return -1 };
+        let old = o.data.clone();
+        let mut nb: Vec<u8> = if old.len() >= 8 { old[8..].to_vec() } else { Vec::new() };
+        nb.extend_from_slice(bytes);
+        let mut data = Vec::with_capacity(8 + nb.len());
+        data.extend_from_slice(&(nb.len() as u64).to_le_bytes());
+        data.extend_from_slice(&nb);
+        o.data = data;
+        h.0 as i64
+    }
+
+    pub fn str_concat(&mut self, id: usize, a: Handle, b: Handle) -> Option<Handle> {
+        let av = self.domains.get(id).and_then(|d| d.heap.get(a)).map(|o| Self::str_bytes(o).to_vec()).unwrap_or_default();
+        let bv = self.domains.get(id).and_then(|d| d.heap.get(b)).map(|o| Self::str_bytes(o).to_vec()).unwrap_or_default();
+        let mut all = av; all.extend_from_slice(&bv);
+        self.str_new(id, &all)
+    }
+
+    /// Lexicographic byte-order compare: -1, 0, 1.
+    pub fn str_cmp(&self, id: usize, a: Handle, b: Handle) -> i64 {
+        let g = |h| self.domains.get(id).and_then(|d| d.heap.get(h)).map(|o| Self::str_bytes(o).to_vec()).unwrap_or_default();
+        let (x, y) = (g(a), g(b));
+        match x.cmp(&y) { core::cmp::Ordering::Less => -1, core::cmp::Ordering::Equal => 0, core::cmp::Ordering::Greater => 1 }
+    }
+
+    pub fn str_eq(&self, id: usize, a: Handle, b: Handle) -> bool { self.str_cmp(id, a, b) == 0 }
+
+    /// Copy out the bytes (for printing / crossing the boundary).
+    pub fn str_get(&self, id: usize, h: Handle) -> Vec<u8> {
+        self.domains.get(id).and_then(|d| d.heap.get(h)).map(|o| Self::str_bytes(o).to_vec()).unwrap_or_default()
+    }
+
     pub fn output(&self, id: usize) -> Vec<String> { self.domains.get(id).map(|d| d.out.clone()).unwrap_or_default() }
     pub fn all_output(&self) -> Vec<String> { let mut o = Vec::new(); for d in &self.domains { o.extend(d.out.iter().cloned()); } o }
 }
@@ -209,6 +284,28 @@ mod tests {
         assert_eq!(n.live_count(a), 0);
         n.alloc(b, 9, alloc::vec![]);
         assert_eq!(n.live_count(b), 1, "domain B untouched");
+    }
+
+    #[test]
+    fn heap_strings_ops_and_gc() {
+        let mut n = Nodule::new();
+        let d = n.spawn("a", GcPolicy::MarkSweep);
+        let h = n.str_new(d, "hello".as_bytes()).unwrap();
+        assert_eq!(n.str_len(d, h), 5);
+        assert_eq!(n.str_char_count(d, h), 5);
+        let h2 = n.str_new(d, " world".as_bytes()).unwrap();
+        let hc = n.str_concat(d, h, h2).unwrap();
+        assert_eq!(n.str_get(d, hc), b"hello world".to_vec());
+        assert!(n.str_eq(d, hc, hc));
+        assert_eq!(n.str_cmp(d, h, h2), 1); // "hello" > " world" (space < h)
+        assert_eq!(n.obj_tag(d, h), Some(STR_TAG));
+        // rooted concat survives; unrooted swept
+        n.collect(d, &[hc]);
+        assert_eq!(n.str_len(d, hc), 11);
+        // UTF-8 char vs byte count
+        let u = n.str_new(d, "héllo".as_bytes()).unwrap();
+        assert_eq!(n.str_len(d, u), 6);         // bytes
+        assert_eq!(n.str_char_count(d, u), 5);  // code points
     }
 
     #[test]
@@ -275,6 +372,13 @@ pub struct Services {
     pub vec_len: usize,
     pub vec_get: usize,
     pub vec_set: usize,
+    // heap-string services (all `extern "C" fn(ctx, dom, a, b, c) -> i64`)
+    pub str_len: usize,
+    pub str_char_count: usize,
+    pub str_concat: usize,
+    pub str_cmp: usize,
+    pub str_eq: usize,
+    pub emit_str: usize,
 }
 
 extern "C" fn svc_alloc(ctx: usize, dom: i64, tag: i64) -> i64 {
@@ -315,6 +419,30 @@ extern "C" fn svc_vec_set(ctx: usize, dom: i64, h: i64, idx: i64, val: i64) -> i
     let n = unsafe { &mut *(ctx as *mut Nodule) };
     n.vec_set(dom as usize, Handle(h as usize), idx, val)
 }
+extern "C" fn svc_str_len(ctx: usize, dom: i64, h: i64, _b: i64, _c: i64) -> i64 {
+    let n = unsafe { &*(ctx as *const Nodule) }; n.str_len(dom as usize, Handle(h as usize))
+}
+extern "C" fn svc_str_char_count(ctx: usize, dom: i64, h: i64, _b: i64, _c: i64) -> i64 {
+    let n = unsafe { &*(ctx as *const Nodule) }; n.str_char_count(dom as usize, Handle(h as usize))
+}
+extern "C" fn svc_str_concat(ctx: usize, dom: i64, a: i64, b: i64, _c: i64) -> i64 {
+    let n = unsafe { &mut *(ctx as *mut Nodule) };
+    n.str_concat(dom as usize, Handle(a as usize), Handle(b as usize)).map(|h| h.0 as i64).unwrap_or(-1)
+}
+extern "C" fn svc_str_cmp(ctx: usize, dom: i64, a: i64, b: i64, _c: i64) -> i64 {
+    let n = unsafe { &*(ctx as *const Nodule) }; n.str_cmp(dom as usize, Handle(a as usize), Handle(b as usize))
+}
+extern "C" fn svc_str_eq(ctx: usize, dom: i64, a: i64, b: i64, _c: i64) -> i64 {
+    let n = unsafe { &*(ctx as *const Nodule) }; n.str_eq(dom as usize, Handle(a as usize), Handle(b as usize)) as i64
+}
+/// Emit a heap string to the domain's output buffer (print of a string handle).
+extern "C" fn svc_emit_str(ctx: usize, dom: i64, h: i64) -> i64 {
+    let n = unsafe { &mut *(ctx as *mut Nodule) };
+    let bytes = n.str_get(dom as usize, Handle(h as usize));
+    let s = String::from_utf8_lossy(&bytes).into_owned();
+    n.emit(dom as usize, s);
+    0
+}
 extern "C" fn svc_send(ctx: usize, to: i64, val: i64) -> i64 {
     let n = unsafe { &mut *(ctx as *mut Nodule) };
     n.send(to as usize, V::Int(val));
@@ -337,10 +465,16 @@ impl Services {
             vec_len: svc_vec_len as usize,
             vec_get: svc_vec_get as usize,
             vec_set: svc_vec_set as usize,
+            str_len: svc_str_len as usize,
+            str_char_count: svc_str_char_count as usize,
+            str_concat: svc_str_concat as usize,
+            str_cmp: svc_str_cmp as usize,
+            str_eq: svc_str_eq as usize,
+            emit_str: svc_emit_str as usize,
         }
     }
     /// Byte size for the JIT to know where the table ends (sanity).
-    pub const SIZE: usize = 88;
+    pub const SIZE: usize = 136;
 }
 
 #[cfg(test)]

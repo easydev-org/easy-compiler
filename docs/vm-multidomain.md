@@ -464,3 +464,30 @@ uses.
 
 Result: Opal, the vec/array runtime, and the AOT languages all sit on ONE managed-heap
 implementation with one collector, exactly as the family charter requires.
+
+## Heap-backed strings (UTF-8) on the shared runtime
+
+The vector work generalizes to strings: a string is a heap object (`STR_TAG`) whose
+`Obj.data` is `[len:u64][utf8 bytes]`, so the **same domain heap + GC** owns and frees
+it. Services (`extern "C" fn(ctx, dom, a, b, c) -> i64`):
+`str_len / str_char_count / str_concat / str_cmp / str_eq / str_new / emit_str`.
+
+- **IR + surface**: `StrLit` builds a fresh heap string from a literal; `StrLen`,
+  `StrCharCount`, `StrConcat`, `StrCmp`, `StrEq` are explicit ops. The language surface
+  is `a + b` (concat), `s.len()` (char count for strings, element count for vecs —
+  dispatched on the object tag), `s.chars()`, `==`/`<` comparisons.
+- **Interpreter**: `Add`/`Eq`/`Lt`… detect two `STR_TAG` operands and delegate to
+  byte-order compare / concat; `Print` renders string handles (checked by tag, not by
+  guessing from bytes).
+- **UTF-8 aware**: `len()` counts code points, `str_len()` counts bytes (both tested:
+  `"héllo"` = 6 bytes, 5 chars).
+- **Stdlib**: `greet(name)` = `"Hello, " + name + "!"`, `repeat_str(s, n)`,
+  `str_len_of(s)` written in-language on top of the string ops.
+
+Byte/char distinction and code-point-aware length are the pieces higher layers
+(formatting, JSON escaping, net line framing) need, and they now sit on the same
+managed heap as vecs and Opal containers.
+
+Note: string values are currently executed by the interpreter (over the shared heap);
+the current whole-program JIT uses untagged i64 values, so string programs fall back
+to the interpreter rather than miscompile. A tagged-value JIT is the follow-up.

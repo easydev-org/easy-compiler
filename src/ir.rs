@@ -35,6 +35,22 @@ pub enum Instr {
     VecGet,
     /// stack [.., handle, idx, value] -> store element (no push)
     VecSet,
+    /// pop bytes ptr? No — heap string from a string literal already on stack is a
+    /// separate path; these operate on heap-string handles.
+    /// pop a Box<str> source operand: we encode via StrLit(handle) at compile time.
+    /// stack [.., bytes-literal-idx] handled by StrPushLit; here: heap string ops.
+    /// stack [.., handle] -> push byte length
+    StrLen,
+    /// stack [.., handle] -> push character (UTF-8 code point) count
+    StrCharCount,
+    /// stack [.., a, b] -> push new concatenated heap string handle
+    StrConcat,
+    /// stack [.., a, b] -> push lexicographic compare (-1/0/1)
+    StrCmp,
+    /// stack [.., a, b] -> push bool equality
+    StrEq,
+    /// push a fresh heap string built from an inline literal (pops nothing)
+    StrLit(String),
     HeapCount,
     Collect,
     Add, Sub, Mul, Div, Mod,
@@ -172,23 +188,51 @@ impl Interp {
                 Instr::StoreIdx(slot) => { let v = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let i = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?.as_int()? as usize; let base = self.execs[id].frames.last().unwrap().base; let idx = base + slot as usize + i; if idx < self.execs[id].stack.len() { self.execs[id].stack[idx] = v; } }
                 Instr::VecNew => { let cap = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?.as_int()?; let dom = self.execs[id].dom; let h = self.rt.vec_new(dom, cap.max(0) as usize).ok_or_else(|| ExecError::Domain("vec_new".into()))?; self.execs[id].stack.push(V::Obj(h)); }
                 Instr::VecPush => { let v = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let hv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; match hv { V::Obj(h) => { let val = v.as_int()?; self.rt.vec_push(dom, h, val); self.execs[id].stack.push(V::Obj(h)); }, _ => self.execs[id].stack.push(hv) } }
-                Instr::VecLen => { let hv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; match hv { V::Obj(h) => { let n = self.rt.vec_len(dom, h); self.execs[id].stack.push(V::Int(n)); }, _ => self.execs[id].stack.push(V::Int(0)) } }
+                Instr::VecLen => { let hv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; match hv { V::Obj(h) => { let n = if self.rt.obj_tag(dom, h) == Some(crate::nodule::STR_TAG) { self.rt.str_char_count(dom, h) } else { self.rt.vec_len(dom, h) }; self.execs[id].stack.push(V::Int(n)); }, _ => self.execs[id].stack.push(V::Int(0)) } }
                 Instr::VecGet => { let iv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let hv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; let i = iv.as_int()?; match hv { V::Obj(h) => { let v = self.rt.vec_get(dom, h, i); self.execs[id].stack.push(V::Int(v)); }, _ => self.execs[id].stack.push(V::Int(0)) } }
                 Instr::VecSet => { let vv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let iv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let hv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; let v = vv.as_int()?; let i = iv.as_int()?; if let V::Obj(h) = hv { self.rt.vec_set(dom, h, i, v); } }
+                Instr::StrLen => { let hv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; let n = match hv { V::Obj(h) => self.rt.str_len(dom, h), V::Str(s) => s.len() as i64, _ => 0 }; self.execs[id].stack.push(V::Int(n)); }
+                Instr::StrCharCount => { let hv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; let n = match hv { V::Obj(h) => self.rt.str_char_count(dom, h), V::Str(s) => s.chars().count() as i64, _ => 0 }; self.execs[id].stack.push(V::Int(n)); }
+                Instr::StrConcat => { let bv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let av = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; match (av, bv) { (V::Obj(a), V::Obj(b)) => { let h = self.rt.str_concat(dom, a, b).ok_or_else(|| ExecError::Domain("str_concat".into()))?; self.execs[id].stack.push(V::Obj(h)); }, (x, y) => self.execs[id].stack.push(V::Str(alloc::format!("{}{}", x.display(), y.display()))) } }
+                Instr::StrCmp => { let bv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let av = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; let r = match (av, bv) { (V::Obj(a), V::Obj(b)) => self.rt.str_cmp(dom, a, b), _ => 0 }; self.execs[id].stack.push(V::Int(r)); }
+                Instr::StrEq => { let bv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let av = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; let r = match (av, bv) { (V::Obj(a), V::Obj(b)) => self.rt.str_eq(dom, a, b), _ => false }; self.execs[id].stack.push(V::Bool(r)); }
+                Instr::StrLit(sv) => { let dom = self.execs[id].dom; let h = self.rt.str_new(dom, sv.as_bytes()).ok_or_else(|| ExecError::Domain("str_new".into()))?; self.execs[id].stack.push(V::Obj(h)); }
                 Instr::HeapCount => { let c = self.rt.live_count(self.execs[id].dom) as i64; self.execs[id].stack.push(V::Int(c)); }
                 Instr::Collect => {
                     let roots: Vec<crate::managed::Handle> = self.execs[id].stack.iter().filter_map(|v| if let V::Obj(h) = v { Some(*h) } else { None }).collect();
                     let dom = self.execs[id].dom; self.rt.collect(dom, &roots);
                 }
                 Instr::Add | Instr::Sub | Instr::Mul | Instr::Div | Instr::Mod => {
-                    let b = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?.as_int()?;
-                    let a = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?.as_int()?;
+                    let bv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?;
+                    let av = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?;
+                    // string concatenation: both operands heap strings
+                    if let (Instr::Add, V::Obj(ah), V::Obj(bh)) = (&ins, &av, &bv) {
+                        let dom = self.execs[id].dom;
+                        if self.rt.obj_tag(dom, *ah) == Some(crate::nodule::STR_TAG) && self.rt.obj_tag(dom, *bh) == Some(crate::nodule::STR_TAG) {
+                            let h = self.rt.str_concat(dom, *ah, *bh).ok_or_else(|| ExecError::Domain("str_concat".into()))?;
+                            self.execs[id].stack.push(V::Obj(h));
+                            continue;
+                        }
+                    }
+                    let b = bv.as_int()?;
+                    let a = av.as_int()?;
                     let r = match ins { Instr::Add => a.wrapping_add(b), Instr::Sub => a.wrapping_sub(b), Instr::Mul => a.wrapping_mul(b), Instr::Div => { if b==0 { return Err(ExecError::Type("div0".into())); } a/b }, _ => { if b==0 { return Err(ExecError::Type("mod0".into())); } a%b } };
                     self.execs[id].stack.push(V::Int(r));
                 }
                 Instr::Eq | Instr::Ne | Instr::Lt | Instr::Gt | Instr::Le | Instr::Ge => {
-                    let b = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?.as_int()?;
-                    let a = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?.as_int()?;
+                    let bv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?;
+                    let av = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?;
+                    if let (V::Obj(ah), V::Obj(bh)) = (&av, &bv) {
+                        let dom = self.execs[id].dom;
+                        if self.rt.obj_tag(dom, *ah) == Some(crate::nodule::STR_TAG) && self.rt.obj_tag(dom, *bh) == Some(crate::nodule::STR_TAG) {
+                            let ord = self.rt.str_cmp(dom, *ah, *bh);
+                            let r = match ins { Instr::Eq => ord == 0, Instr::Ne => ord != 0, Instr::Lt => ord < 0, Instr::Gt => ord > 0, Instr::Le => ord <= 0, _ => ord >= 0 };
+                            self.execs[id].stack.push(V::Bool(r));
+                            continue;
+                        }
+                    }
+                    let b = bv.as_int()?;
+                    let a = av.as_int()?;
                     let r = match ins { Instr::Eq => a==b, Instr::Ne => a!=b, Instr::Lt => a<b, Instr::Gt => a>b, Instr::Le => a<=b, _ => a>=b };
                     self.execs[id].stack.push(V::Bool(r));
                 }
@@ -216,7 +260,7 @@ impl Interp {
                     self.execs[id].frames.push(Frame { func: fi, pc: 0, base });
                 }
                 Instr::Return => { let v = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; self.do_return(id, v); }
-                Instr::Print => { let v = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; self.rt.emit(dom, v.display()); }
+                Instr::Print => { let v = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; let s = match &v { V::Obj(h) if self.rt.obj_tag(dom, *h) == Some(crate::nodule::STR_TAG) => { let bytes = self.rt.str_get(dom, *h); alloc::string::String::from_utf8_lossy(&bytes).into_owned() }, _ => v.display() }; self.rt.emit(dom, s); }
                 Instr::Halt => { self.execs[id].state = DState::Done; return Ok(()); }
             }
             if slice >= 64 { return Ok(()); }
@@ -526,7 +570,7 @@ mod mini {
     fn factor(cx: &mut Cx, p: usize) -> Result<usize, String> {
         match cx.toks.get(p) {
             Some(Tk::Int(v)) => { cx.code.push(Instr::PushInt(*v)); Ok(p + 1) }
-            Some(Tk::Str(sv)) => { cx.code.push(Instr::PushStr(sv.clone())); Ok(p + 1) }
+            Some(Tk::Str(sv)) => { cx.code.push(Instr::StrLit(sv.clone())); Ok(p + 1) }
             Some(Tk::Op(o)) if o == "(" => { let p2 = cmp_expr(cx, p + 1)?; Ok(expect(cx, p2, ")")?) }
             Some(Tk::Op(o)) if o == "-" => { let p2 = factor(cx, p + 1)?; cx.code.push(Instr::Neg); Ok(p2) }
             Some(Tk::Id(n)) => {
@@ -561,6 +605,7 @@ mod mini {
                         match cx.slots.iter().rev().find(|(x,_)| x == &n2) { Some((_,s)) => cx.code.push(Instr::Load(*s)), None => cx.code.push(Instr::PushInt(0)) }
                         match m.as_str() {
                             "len" => { q = expect(cx, q, ")")?; cx.code.push(Instr::VecLen); }
+                            "chars" => { q = expect(cx, q, ")")?; cx.code.push(Instr::StrCharCount); }
                             "get" => { q = cmp_expr(cx, q)?; q = expect(cx, q, ")")?; cx.code.push(Instr::VecGet); }
                             "push" => { q = cmp_expr(cx, q)?; q = expect(cx, q, ")")?; cx.code.push(Instr::VecPush); }
                             "set" => { q = cmp_expr(cx, q)?; q = expect(cx, q, ",")?; q = cmp_expr(cx, q)?; q = expect(cx, q, ")")?; cx.code.push(Instr::VecSet); cx.code.push(Instr::PushInt(0)); }
@@ -665,6 +710,13 @@ func vec_sort_check() { let v = vec_new(0)
     i = i + 1 }
   // sorted 1,3,5,8,9 -> first*100+last = 109
   return v.get(0) * 100 + v.get(v.len() - 1) }
+func greet(name) { return "Hello, " + name + "!" }
+func str_len_of(s) { return s.len() }
+func repeat_str(s, n) { let acc = ""
+  let i = 0
+  while i < n { acc = acc + s
+    i = i + 1 }
+  return acc }
 "#;
 
 pub fn compile_golike_with_std(src: &str) -> Result<Program, String> {
@@ -772,12 +824,37 @@ mod tests {
     fn stdlib_array_algorithms() {
         // sum_squares(5) = 0+1+4+9+16 = 30 ; sort_demo() = 1*100+9 = 109
         let prog = compile_golike_with_std(
-            "func main() { print(sum_squares(5))\nprint(sort_demo())\nprint(vec_sum(10))\nprint(vec_sort_check()) }").unwrap();
+            "func main() { print(sum_squares(5))\nprint(sort_demo())\nprint(vec_sum(10))\nprint(vec_sort_check())\nprint(greet(\"World\"))\nprint(str_len_of(\"abcde\"))\nprint(repeat_str(\"ab\", 3)) }").unwrap();
         let mut it = Interp::new(5_000_000);
         let id = it.spawn_program("g", GcPolicy::MarkSweep, prog);
         it.run().unwrap();
-        // sum_squares(5)=30, sort_demo=109, vec_sum(10)=45, vec_sort_check=109
-        assert_eq!(it.output(id), vec!["30".to_string(), "109".to_string(), "45".to_string(), "109".to_string()]);
+        // sum_squares(5)=30, sort_demo=109, vec_sum(10)=45, vec_sort_check=109,
+        // greet="Hello, World!", strlen=5, repeat="ababab"
+        assert_eq!(it.output(id), vec!["30".to_string(), "109".to_string(), "45".to_string(), "109".to_string(),
+            "Hello, World!".to_string(), "5".to_string(), "ababab".to_string()]);
+    }
+
+    #[test]
+    fn heap_strings_concat_len_cmp() {
+        // Strings are heap objects on the shared runtime: concat, char-length,
+        // equality and ordering, all via the language surface.
+        let src = "func main() { let a = \"hel\"\nlet b = \"lo\"\nlet c = a + b\nprint(c)\nprint(c.len())\nprint(c.chars())\nif c == \"hello\" { print(1) }\nif \"abc\" < \"abd\" { print(2) } }";
+        let prog = compile_golike_program(src).unwrap();
+        let mut it = Interp::new(1_000_000);
+        let id = it.spawn_program("g", GcPolicy::MarkSweep, prog);
+        it.run().unwrap();
+        assert_eq!(it.output(id), vec!["hello".to_string(), "5".to_string(), "5".to_string(), "1".to_string(), "2".to_string()]);
+    }
+
+    #[test]
+    fn strings_are_gc_objects() {
+        // A string literal creates a real heap object with STR_TAG.
+        let prog = compile_golike_program("func main() { let s = \"hi\"\nprint(s) }").unwrap();
+        let mut it = Interp::new(100_000);
+        let id = it.spawn_program("g", GcPolicy::MarkSweep, prog);
+        it.run().unwrap();
+        assert_eq!(it.output(id), vec!["hi".to_string()]);
+        assert_eq!(it.rt.domains[it.execs[id].dom].heap.live_count(), 1, "one string object on the heap");
     }
 
     #[test]

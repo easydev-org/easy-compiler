@@ -782,6 +782,29 @@ jobs:
           grep -qx '\[10, 2, 3\]' /tmp/opal.out && grep -qx 5 /tmp/opal.out && grep -qx 120 /tmp/opal.out
           echo "OK: Opal lists/dicts live on the shared managed heap"
 
+
+      - name: Heap-backed UTF-8 strings (concat/len/compare), in-language stdlib
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --lib ir::tests::heap_strings_concat_len_cmp -- --exact
+          cargo test --lib ir::tests::strings_are_gc_objects -- --exact
+          cargo test --lib nodule::tests::heap_strings_ops_and_gc -- --exact
+          cargo build --bin easyc
+          cat > /tmp/str.golike <<'EOF2'
+          func main() {
+            let a = "hel"
+            let b = "lo"
+            let c = a + b
+            print(c)
+            print(c.len())
+            if c == "hello" { print(1) }
+            if "abc" < "abd" { print(2) }
+          }
+          EOF2
+          ./target/debug/easyc --run golike /tmp/str.golike > /tmp/str.out 2>/dev/null
+          grep -qx hello /tmp/str.out && grep -qx 5 /tmp/str.out && grep -qx 1 /tmp/str.out && grep -qx 2 /tmp/str.out
+          echo "OK: UTF-8 heap strings concat/len/compare on the shared heap"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
