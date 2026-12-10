@@ -135,6 +135,31 @@ fn main() {
         return;
     }
 
+    // --check-version <deprecations-file> <at-version> [present-item,...]:
+    // enforce the family version/deprecation policy (docs/family-charter.md §4).
+    if argv[0] == "--check-version" {
+        let (file, at) = match (argv.get(1), argv.get(2)) {
+            (Some(a), Some(b)) => (a.clone(), b.clone()),
+            _ => { eprintln!("usage: easyc --check-version <deprecations> <major.minor> [present,items]"); std::process::exit(2); }
+        };
+        let src = std::fs::read_to_string(&file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
+        let deps = match easy_compiler::version::parse_all(&src) {
+            Ok(d) => d, Err(e) => { eprintln!("parse: {}", e); std::process::exit(1); }
+        };
+        let at = match easy_compiler::version::Version::parse(&at) {
+            Ok(v) => v, Err(e) => { eprintln!("version: {}", e); std::process::exit(1); }
+        };
+        let present: Vec<String> = argv.get(3).map(|s| s.split(',').filter(|x| !x.is_empty()).map(|x| x.to_string()).collect()).unwrap_or_default();
+        let problems = easy_compiler::version::check(&deps, at, &present);
+        if problems.is_empty() {
+            println!("OK: {} deprecation(s) valid at {}.{} (window/window-length/removal)", deps.len(), at.major, at.minor);
+        } else {
+            for p in &problems { eprintln!("version error: {:?}", p); }
+            std::process::exit(1);
+        }
+        return;
+    }
+
     // --module-abi <file.fl> [name] [lang]: emit the LANGUAGE-NEUTRAL module IR
     // text (interface) that other easy-family languages import.
     if argv[0] == "--module-abi" {

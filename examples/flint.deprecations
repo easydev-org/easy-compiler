@@ -1,0 +1,6 @@
+# Flint deprecation ledger — machine-readable policy (docs/family-charter.md §4).
+# minor may only add / mark deprecated; a major removes items already deprecated
+# in a prior major, and only with migration. Window may span one major, no more.
+@deprecated old_sum since 9.3 removed_in 10 replace sum migrate auto
+@deprecated Vec.push_front since 9.5 removed_in 10 replace Vec.push
+@deprecated legacy_io since 9.0 removed_in 10 replace none

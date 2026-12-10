@@ -300,6 +300,24 @@ jobs:
           ./target/debug/easyc --surface-layout proto /tmp/w.proto Packed | grep -q "size=24"
           echo "OK: schema/ddl/proto all lay out u8,u16,i32,u64,bool identically (size=24)"
 
+
+      - name: Version/deprecation policy (enforceable, family charter §4)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --bin easyc
+          # within window: OK
+          ./target/debug/easyc --check-version examples/flint.deprecations 9.6
+          # past removed_in but item still present: must fail
+          if ./target/debug/easyc --check-version examples/flint.deprecations 10.0 old_sum; then
+            echo "ERROR: removed-but-present was accepted"; exit 1
+          fi
+          # window longer than one major: must fail
+          printf '@deprecated x since 9.1 removed_in 11 replace y\n' > /tmp/bad.dep
+          if ./target/debug/easyc --check-version /tmp/bad.dep 11.0; then
+            echo "ERROR: over-long deprecation window accepted"; exit 1
+          fi
+          echo "OK: deprecation windows/majors enforced"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
