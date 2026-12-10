@@ -448,3 +448,12 @@ continues the sequence). `switch` works on the resulting integer values. Example
   the caller can still branch on `is_ok`/`is_err` first). Together with is_ok/is_err/
   unwrap/unwrap_err this rounds out structured error handling.
 Example `examples/containers_misc.op`; test `type_copy_join_expect`.
+
+## Opal dict mutation + any/all
+
+- `d.pop(key)` removes and returns (errors if absent); `d.pop(key, default)` returns
+  default when absent. (0-arg `list.pop()` still pops the last element.)
+- `d.update(other)` overwrites existing keys and adds new ones from `other`.
+- `d.setdefault(key, default)` returns the existing value, else inserts `default`.
+- `any(list)` / `all(list)` test element truthiness (empty list: `any`=False, `all`=True).
+Example `examples/dict_mutation.op`; test `dict_mutation_and_anyall`.
