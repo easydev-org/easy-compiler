@@ -339,3 +339,10 @@ dict indexing, and hole-free f-strings (`examples/fstrings.op`, test `fstrings`)
 `if c1 { } else if c2 { } else { }` now lowers correctly. The statement-semicolon
 normalizer no longer inserts a `;` between `else` and `if` (which previously produced
 `else;if` and failed to parse), so chained else-if branches work. Test `basalt_else_if`.
+
+## Opal string methods
+
+`str` gains: `.upper()`, `.lower()`, `.strip()`, `.find(sub)` (char index or -1),
+`.startswith(p)`, `.endswith(p)`, `.split(sep)` (returns a list; empty sep splits into
+chars), `.replace(old, new)`. Added `Instr::Call3` for the 3-value `replace`
+(receiver+2 args). Test `string_methods`.

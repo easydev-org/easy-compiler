@@ -218,13 +218,14 @@ pub enum Instr {
     Yield,
     Call(OpalBuiltin),
     Call2(OpalBuiltin),
+    Call3(OpalBuiltin),
     Pop,
     Print,
     Halt,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OpalBuiltin { Len, Str, Int, NetConnect, NetSend, NetRecvLine, NetClose, NetTryRecv, IsOk, IsErr, Unwrap, UnwrapErr, SendTo, RecvFrom, ListAppend, ListPop, DictKeys, DictValues, Contains }
+pub enum OpalBuiltin { Len, Str, Int, NetConnect, NetSend, NetRecvLine, NetClose, NetTryRecv, IsOk, IsErr, Unwrap, UnwrapErr, SendTo, RecvFrom, ListAppend, ListPop, DictKeys, DictValues, Contains, Upper, Lower, Strip, Find, StartsWith, EndsWith, Split, Replace }
 
 /// Host services an embedding provides (the interpreted language's "stdlib host").
 pub trait Host {
@@ -747,6 +748,14 @@ fn unary(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
                     p.eat(&Tok::RParen)?; c.emit(Instr::IndexGet);
                 }
             }
+            "upper"   => { p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::Upper)); }
+            "lower"   => { p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::Lower)); }
+            "strip"   => { p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::Strip)); }
+            "find"    => { expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call2(OpalBuiltin::Find)); }
+            "startswith" => { expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call2(OpalBuiltin::StartsWith)); }
+            "endswith" => { expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call2(OpalBuiltin::EndsWith)); }
+            "split"   => { expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call2(OpalBuiltin::Split)); }
+            "replace" => { expr(p, c)?; p.eat(&Tok::Comma)?; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call3(OpalBuiltin::Replace)); }
             other => return Err(OpalError::Parse(format!("unknown method '.{}'", other))),
         }
     }
@@ -995,6 +1004,20 @@ impl<'h, 'n> Vm<'h, 'n> {
                     OpalBuiltin::SendTo => { let to = match a2 { Val::Int(v) => v as usize, _ => 0 }; let mv = self.val_to_nodule(&a1); self.nod.send_value(self.dom, to, mv); Val::Int(0) }
                     OpalBuiltin::ListAppend => { if let Val::List(hd) = a1 { let mut l = opal_list(&self.nod.domains[self.dom].heap, hd); l.push(a2); opal_list_set(&mut self.nod, self.dom, hd, &l); } Val::Int(0) }
                     OpalBuiltin::Contains => { let heap_hd = match &a1 { Val::List(hd) => Some(*hd), _ => None }; match heap_hd { Some(hd) => { let l = opal_list(&self.nod.domains[self.dom].heap, hd); let h = &self.nod.domains[self.dom].heap; Val::Bool(l.iter().any(|x| x.eq(&a2, h))) }, None => Val::Bool(false) } }
+                    OpalBuiltin::Find => { let heap = &self.nod.domains[self.dom].heap; let sv = match &a1 { Val::Str(h) => heap_str(heap, *h), _ => String::new() }; let nd = match &a2 { Val::Str(h) => heap_str(heap, *h), _ => String::new() }; Val::Int(sv.find(&nd).map(|b| sv[..b].chars().count() as i64).unwrap_or(-1)) }
+                    OpalBuiltin::StartsWith => { let heap = &self.nod.domains[self.dom].heap; let sv = match &a1 { Val::Str(h) => heap_str(heap, *h), _ => String::new() }; let p = match &a2 { Val::Str(h) => heap_str(heap, *h), _ => String::new() }; Val::Bool(sv.starts_with(&p)) }
+                    OpalBuiltin::EndsWith => { let heap = &self.nod.domains[self.dom].heap; let sv = match &a1 { Val::Str(h) => heap_str(heap, *h), _ => String::new() }; let p = match &a2 { Val::Str(h) => heap_str(heap, *h), _ => String::new() }; Val::Bool(sv.ends_with(&p)) }
+                    OpalBuiltin::Split => { let heap = &self.nod.domains[self.dom].heap; let sv = match &a1 { Val::Str(h) => heap_str(heap, *h), _ => String::new() }; let sep = match &a2 { Val::Str(h) => heap_str(heap, *h), _ => String::from(" ") }; let parts: Vec<Val> = if sep.is_empty() { sv.chars().map(|c| { let mut b=[0u8;4]; let s=c.encode_utf8(&mut b).to_string(); self.mk_str_owned(s) }).collect() } else { sv.split(sep.as_str()).map(|x| self.mk_str_owned(x.to_string())).collect() }; self.mk_list(parts) }
+                    _ => unreachable!() }; self.tasks[tid].stack.push(r); }
+                Instr::Call3(b) => { let a3 = self.tpop(tid)?; let a2 = self.tpop(tid)?; let a1 = self.tpop(tid)?; let r = match b {
+                    OpalBuiltin::Replace => {
+                        let heap = &self.nod.domains[self.dom].heap;
+                        let sv = match &a1 { Val::Str(h) => heap_str(heap, *h), _ => String::new() };
+                        let old = match &a2 { Val::Str(h) => heap_str(heap, *h), _ => String::new() };
+                        let new = match &a3 { Val::Str(h) => heap_str(heap, *h), _ => String::new() };
+                        let out = if old.is_empty() { sv } else { sv.replace(&old, &new) };
+                        self.mk_str_owned(out)
+                    }
                     _ => unreachable!() }; self.tasks[tid].stack.push(r); }
                 Instr::Call(b) => { let a = self.tpop(tid)?; let r = self.builtin(b, a)?; self.tasks[tid].stack.push(r); }
                 Instr::Pop => { let _ = self.tpop(tid)?; }
@@ -1039,6 +1062,9 @@ impl<'h, 'n> Vm<'h, 'n> {
                 _ => return Err(OpalError::Runtime(format!("len() of {}", a.type_name()))),
             },
             OpalBuiltin::Str => { let d = a.display(&self.nod.domains[self.dom].heap); self.mk_str_owned(d) }
+            OpalBuiltin::Upper => { let sv = heap_str(&self.nod.domains[self.dom].heap, match &a { Val::Str(h) => *h, _ => return Ok(Val::Int(0)) }); self.mk_str_owned(sv.to_uppercase()) }
+            OpalBuiltin::Lower => { let sv = heap_str(&self.nod.domains[self.dom].heap, match &a { Val::Str(h) => *h, _ => return Ok(Val::Int(0)) }); self.mk_str_owned(sv.to_lowercase()) }
+            OpalBuiltin::Strip => { let sv = heap_str(&self.nod.domains[self.dom].heap, match &a { Val::Str(h) => *h, _ => return Ok(Val::Int(0)) }); self.mk_str_owned(sv.trim().to_string()) }
             OpalBuiltin::Int => match &a {
                 Val::Int(v) => Val::Int(*v), Val::Bool(b) => Val::Int(*b as i64),
                 Val::Str(hd) => { let sv = heap_str(&self.nod.domains[self.dom].heap, *hd); Val::Int(sv.trim().parse().map_err(|_| OpalError::Runtime("int() of non-numeric".into()))?) }
@@ -1093,7 +1119,8 @@ impl<'h, 'n> Vm<'h, 'n> {
                     self.mk_list(vals)
                 } else { self.mk_list(Vec::new()) }
             }
-            OpalBuiltin::Contains | OpalBuiltin::ListAppend | OpalBuiltin::DictKeys | OpalBuiltin::DictValues | OpalBuiltin::ListPop => unreachable!(),
+            OpalBuiltin::Contains | OpalBuiltin::ListAppend | OpalBuiltin::DictKeys | OpalBuiltin::DictValues | OpalBuiltin::ListPop
+            | OpalBuiltin::Find | OpalBuiltin::StartsWith | OpalBuiltin::EndsWith | OpalBuiltin::Split | OpalBuiltin::Replace => unreachable!(),
         })
     }
 
@@ -1536,6 +1563,18 @@ mod tests {
         assert_eq!(out("print(7 and 9)"), vec!["9"]);
         assert_eq!(out("print(5 or 99)"), vec!["5"]);
         assert_eq!(out("print(0 and 99)"), vec!["0"]);
+    }
+
+    #[test] fn string_methods() {
+        assert_eq!(out("print(\"Hello\".upper())"), vec!["HELLO"]);
+        assert_eq!(out("print(\"Hello\".lower())"), vec!["hello"]);
+        assert_eq!(out("print(\"  x  \".strip())"), vec!["x"]);
+        assert_eq!(out("print(\"Hello World\".find(\"World\"))"), vec!["6"]);
+        assert_eq!(out("print(\"abc\".find(\"z\"))"), vec!["-1"]);
+        assert_eq!(out("print(\"hello\".startswith(\"he\"))"), vec!["True"]);
+        assert_eq!(out("print(\"hello\".endswith(\"lo\"))"), vec!["True"]);
+        assert_eq!(out("let p = \"a b c\".split(\" \")\nprint(len(p))\nprint(p[2])"), vec!["3","c"]);
+        assert_eq!(out("print(\"a-b-c\".replace(\"-\", \"+\"))"), vec!["a+b+c"]);
     }
 
     #[test] fn fstrings() {
