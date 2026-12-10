@@ -616,14 +616,51 @@ mod mini {
     /// comparison level: expr (==|!=|<|>|<=|>=) expr
     // boolean level: or < and < cmp < expr. Produces a truthy value on the stack.
     fn bool_expr(cx: &mut Cx, p: usize) -> Result<usize, String> { p_or(cx, p) }
-    fn p_or(cx: &mut Cx, p: usize) -> Result<usize, String> {
-        let mut p = p_and(cx, p)?;
-        while matches!(cx.toks.get(p), Some(Tk::Id(w)) if w == "or") { p = p_and(cx, p + 1)?; cx.code.push(Instr::Or); }
+    // Short-circuit `or`: a or b -> if a truthy result true (skip b) else result b.
+    // Result is a Bool (Go/Kotlin/Dart semantics). Uses only Jz/Jmp/PushBool.
+    fn p_or(cx: &mut Cx, mut p: usize) -> Result<usize, String> {
+        // collect and-chains separated by `or`
+        let mut starts: Vec<usize> = Vec::new();   // pc where each operand begins
+        let mut jz_sites: Vec<usize> = Vec::new();
+        let mut true_jmps: Vec<usize> = Vec::new();
+        loop {
+            starts.push(cx.code.len());
+            p = p_and(cx, p)?;                     // operand on stack
+            if matches!(cx.toks.get(p), Some(Tk::Id(w)) if w == "or") {
+                // if truthy -> PushBool(true); Jmp end ; else fall to next operand
+                let jz = cx.code.len(); cx.code.push(Instr::Jz(0));
+                jz_sites.push(jz);
+                cx.code.push(Instr::PushBool(true));
+                let j = cx.code.len(); cx.code.push(Instr::Jmp(0)); true_jmps.push(j);
+                let here = cx.code.len() as u32; if let Instr::Jz(t) = &mut cx.code[jz] { *t = here; }
+                p = p + 1;                          // consume `or`
+            } else { break; }
+        }
+        let end = cx.code.len() as u32;
+        for j in true_jmps { if let Instr::Jmp(t) = &mut cx.code[j] { *t = end; } }
         Ok(p)
     }
-    fn p_and(cx: &mut Cx, p: usize) -> Result<usize, String> {
-        let mut p = p_not(cx, p)?;
-        while matches!(cx.toks.get(p), Some(Tk::Id(w)) if w == "and") { p = p_not(cx, p + 1)?; cx.code.push(Instr::And); }
+    // Short-circuit `and`: a and b -> if a falsey result false (skip b) else result b.
+    fn p_and(cx: &mut Cx, mut p: usize) -> Result<usize, String> {
+        let mut jz_sites: Vec<usize> = Vec::new();
+        loop {
+            p = p_not(cx, p)?;                     // operand on stack
+            if matches!(cx.toks.get(p), Some(Tk::Id(w)) if w == "and") {
+                let jz = cx.code.len(); cx.code.push(Instr::Jz(0)); jz_sites.push(jz);
+                p = p + 1;                          // consume `and`
+            } else { break; }
+        }
+        if !jz_sites.is_empty() {
+            let done_jmps: Vec<usize> = (0..0).collect(); let _ = done_jmps;
+            // result is the last operand (a Bool); if any earlier operand falsey -> false.
+            let end_before_false = cx.code.len();
+            let done = cx.code.len(); cx.code.push(Instr::Jmp(0)); let done_pc = done;
+            let false_lbl = cx.code.len() as u32; cx.code.push(Instr::PushBool(false));
+            let end = cx.code.len() as u32;
+            for j in jz_sites { if let Instr::Jz(t) = &mut cx.code[j] { *t = false_lbl; } }
+            if let Instr::Jmp(t) = &mut cx.code[done_pc] { *t = end; }
+            let _ = end_before_false;
+        }
         Ok(p)
     }
     fn p_not(cx: &mut Cx, p: usize) -> Result<usize, String> {

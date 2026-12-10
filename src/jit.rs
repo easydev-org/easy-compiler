@@ -41,7 +41,7 @@ fn make_isa() -> Result<Arc<dyn TargetIsa>, String> {
 /// Can this program be JIT-compiled by the numeric subset? (no heap/IO/send/recv)
 pub fn is_jittable(program: &[Instr]) -> bool {
     program.iter().all(|i| matches!(i,
-        Instr::PushInt(_) | Instr::Add | Instr::Sub | Instr::Mul | Instr::Div | Instr::Mod
+        Instr::PushInt(_) | Instr::PushBool(_) | Instr::Add | Instr::Sub | Instr::Mul | Instr::Div | Instr::Mod
         | Instr::Eq | Instr::Ne | Instr::Lt | Instr::Gt | Instr::Le | Instr::Ge
         | Instr::Neg | Instr::Jmp(_) | Instr::Jz(_) | Instr::Halt))
 }
@@ -50,7 +50,7 @@ pub fn is_jittable(program: &[Instr]) -> bool {
 /// service ops Alloc/Collect/HeapCount/Send/Print; no Stash/Load/Str/Recv.)
 pub fn is_jittable_services(program: &[Instr]) -> bool {
     program.iter().all(|i| matches!(i,
-        Instr::PushInt(_) | Instr::Add | Instr::Sub | Instr::Mul | Instr::Div | Instr::Mod
+        Instr::PushInt(_) | Instr::PushBool(_) | Instr::Add | Instr::Sub | Instr::Mul | Instr::Div | Instr::Mod
         | Instr::Eq | Instr::Ne | Instr::Lt | Instr::Gt | Instr::Le | Instr::Ge | Instr::Neg
         | Instr::Jmp(_) | Instr::Jz(_) | Instr::Halt
         | Instr::Alloc(_, _) | Instr::Collect | Instr::HeapCount | Instr::Send(_) | Instr::Print
@@ -443,7 +443,7 @@ fn stack_heights_services(program: &[Instr]) -> Result<Vec<i32>, String> {
         for i in 0..n {
             if h[i] < 0 { continue; }
             let (out_h, succs): (i32, Vec<usize>) = match &program[i] {
-                Instr::PushInt(_) | Instr::Alloc(_, _) | Instr::HeapCount => (h[i] + 1, alloc::vec![i + 1]),
+                Instr::PushInt(_) | Instr::PushBool(_) | Instr::Alloc(_, _) | Instr::HeapCount => (h[i] + 1, alloc::vec![i + 1]),
                 Instr::Neg => (h[i], alloc::vec![i + 1]),
                 Instr::Add | Instr::Sub | Instr::Mul | Instr::Div | Instr::Mod
                 | Instr::Eq | Instr::Ne | Instr::Lt | Instr::Gt | Instr::Le | Instr::Ge
@@ -501,7 +501,7 @@ struct CompiledFn2 { bytes: Vec<u8>, /// (field_off, target_func_idx)
 /// ≤3 params per function, no strings.)
 fn jit_ok(i: &Instr) -> bool {
     matches!(i,
-        Instr::PushInt(_) | Instr::Add | Instr::Sub | Instr::Mul | Instr::Div | Instr::Mod
+        Instr::PushInt(_) | Instr::PushBool(_) | Instr::Add | Instr::Sub | Instr::Mul | Instr::Div | Instr::Mod
         | Instr::Eq | Instr::Ne | Instr::Lt | Instr::Gt | Instr::Le | Instr::Ge | Instr::Neg
         | Instr::And | Instr::Or | Instr::Not
         | Instr::Jmp(_) | Instr::Jz(_) | Instr::Halt | Instr::Return | Instr::Call(_, _)
@@ -695,6 +695,7 @@ fn compile_one_fn(isa: &dyn TargetIsa, f: &crate::ir::Func, all: &[crate::ir::Fu
         let mut st: Vec<ir::Value> = block_params[i].clone();
         match &program[i] {
             Instr::PushInt(v) => { let raw = fb.ins().iconst(types::I64, *v); let x = tag_int(&mut fb, raw); st.push(x); fb.ins().jump(blocks[i + 1], &st); }
+            Instr::PushBool(b) => { let raw = fb.ins().iconst(types::I64, if *b { 1 } else { 0 }); let x = tag_ref(&mut fb, TAG_BOOL, raw); st.push(x); fb.ins().jump(blocks[i + 1], &st); }
             Instr::StrLit(sv) => {
                 // materialize bytes on stack, then svc_str_from_lit(ctx,dom,ptr,len)
                 let nbytes = sv.len();

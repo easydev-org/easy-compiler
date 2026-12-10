@@ -1413,6 +1413,16 @@ mod integration_tests {
     }
 
     #[test]
+    fn aot_short_circuit_ir() {
+        // IR and/or short-circuit (Go/Kotlin/Dart semantics): right side not evaluated.
+        let out = run_golike_native("func side() { print(\"EVAL\") return 1 }\nfunc main() { if 1 > 2 and side() == 1 { print(\"no\") }\nif 1 < 2 or side() == 1 { print(\"ok\") } }");
+        assert_eq!(out, vec!["ok".to_string()], "short-circuit skips side() both times");
+        // boolean values
+        let out2 = run_golike_native("func main() { print(1 < 2 and 2 < 3)\nprint(1 > 2 and 2 < 3)\nprint(1 > 2 or 2 < 3)\nprint(1 > 2 or 2 > 3) }");
+        assert_eq!(out2, vec!["true".to_string(), "false".to_string(), "true".to_string(), "false".to_string()]);
+    }
+
+    #[test]
     fn aot_boolean_ops() {
         // and/or/not in the IR frontend, native.
         let out = run_golike_native("func main() { print(not (1 == 2))\nprint(not (1 == 1))\nif 1 < 2 and 3 < 4 { print(88) }\nif 1 == 2 or 5 == 5 { print(99) } }");

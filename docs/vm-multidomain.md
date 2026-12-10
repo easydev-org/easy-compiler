@@ -699,3 +699,12 @@ The golike/kotlinlike/dartlike frontends gain:
   lists (continue -> loop head for while, -> post for for). Verified native: `break`
   exits at i=3, `continue` skips j=2 (sum 0+1+3+4=8).
 Plus C-style `for init; cond; post { }` (previous increment). All run `[aot]`.
+
+## IR frontends: short-circuit and/or (Go/Kotlin/Dart semantics)
+
+`and`/`or` in golike/kotlinlike/dartlike now short-circuit (previously eager bools). `a
+or b` evaluates `a`; if truthy the result is `true` (b skipped), else evaluates `b`. `a
+and b` evaluates `a`; if falsey the result is `false` (b skipped), else `b`. Lowered with
+Jz/Jmp/PushBool (results are Bools, matching those languages). The whole-program JIT now
+handles `PushBool` (tagged as a bool ref), so these stay native. Verified: side effects on
+the right are skipped, and truth tables are correct.
