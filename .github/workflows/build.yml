@@ -1110,6 +1110,14 @@ jobs:
           out=$(./target/debug/easyc --amber /tmp/a.amb | tr '\n' ' ')
           test "$out" = "1 3 2 young=0 old=0 " && echo "OK: microtasks run after sync code; GC promotes survivors"
 
+      - name: Fluorite algebraic effects (handler + resume + unhandled rejection)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --bin easyc fluorite_algebraic_effects -- --exact
+          printf 'effect Ask { question : Int -> Int }\nfun main() {\nlet a: Int = perform question(41)\nprint(a)\n}\n' > /tmp/fu.flu
+          if ./target/debug/easyc --fluorite /tmp/fu.flu 2>/dev/null; then echo "FAIL: unhandled effect not rejected"; exit 1; fi
+          echo "OK: Fluorite handle/resume works; unhandled effects rejected"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

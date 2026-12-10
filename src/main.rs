@@ -586,6 +586,15 @@ fn main() {
             Err(e) => { eprintln!("amber error: {}", e); std::process::exit(1); }
         }
     }
+    // --fluorite <file.flu>: run Fluorite (algebraic effects + handlers + resume).
+    if argv[0] == "--fluorite" {
+        let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --fluorite <file.flu>"); std::process::exit(2); } };
+        let src = std::fs::read_to_string(file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
+        match easy_compiler::fluorite::run(&src) {
+            Ok(lines) => { for l in lines { println!("{}", l); } std::process::exit(0); }
+            Err(e) => { eprintln!("fluorite error: {}", e); std::process::exit(1); }
+        }
+    }
     // --opal-bc <file.op>: print the Opal bytecode (disassembly).
     if argv[0] == "--opal-bc" {
         let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --opal-bc <file.op>"); std::process::exit(2); } };
@@ -2153,6 +2162,22 @@ mod integration_tests {
         let pb = easy_compiler::module::ModuleIr::parse(&b).unwrap();
         assert_eq!(pa.structs, pb.structs);
         assert_eq!(pa.funcs, pb.funcs);
+    }
+
+    #[test]
+    fn fluorite_algebraic_effects() {
+        // Fluorite has a REAL algebraic-effect runtime: a `perform` suspends to the innermost
+        // handler, and the handler's `resume k v` continues the suspended computation with v.
+        use easy_compiler::fluorite;
+        // handler resumes with x+1 -> 41 perform -> 42
+        let resume = "effect Ask { question : Int -> Int }\nfun main() {\nhandle Ask { question(x, k) => { resume k (x + 1) } } in {\nlet a: Int = perform question(41)\nprint(a)\n}\n}";
+        assert_eq!(fluorite::run(resume).unwrap(), vec!["42".to_string()], "resume continues the computation");
+        // unhandled effect is rejected at runtime
+        let unhandled = "effect Ask { question : Int -> Int }\nfun main() {\nlet a: Int = perform question(41)\nprint(a)\n}";
+        assert!(fluorite::run(unhandled).is_err(), "unhandled effect rejected");
+        // handler that does NOT resume: the suspended continuation never runs
+        let noresume = "effect Ask { question : Int -> Int }\nfun main() {\nhandle Ask { question(x, k) => { print(x) } } in {\nlet a: Int = perform question(7)\nprint(999)\n}\nprint(0)\n}";
+        assert_eq!(fluorite::run(noresume).unwrap(), vec!["7".to_string(), "0".to_string()], "no resume discards continuation");
     }
 
     #[test]
