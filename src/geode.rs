@@ -208,6 +208,23 @@ pub fn default_geode(max_steps: u64) -> Geode {
     g.register("golike", compile_golike_with_std, GcPolicy::MarkSweep);
     g.register("kotlinlike", compile_kotlinlike_with_std, GcPolicy::RefcountCycle);
     g.register("dartlike", compile_dartlike_with_std, GcPolicy::Generational);
+    // The 15-language family (first batch: flint/basalt/opal; second batch: 12 new).
+    // Each has its own surface (src/dialects.rs) that lowers to the shared IR, and its
+    // own default GC policy per the design table.
+    use crate::dialects::make_frontend;
+    g.register("flint", make_frontend("flint"), GcPolicy::MarkSweep);
+    g.register("jade", make_frontend("jade"), GcPolicy::MarkSweep);
+    g.register("quartz", make_frontend("quartz"), GcPolicy::RefcountCycle);
+    g.register("amber", make_frontend("amber"), GcPolicy::Generational);
+    g.register("graphite", make_frontend("graphite"), GcPolicy::MarkSweep);
+    g.register("mica", make_frontend("mica"), GcPolicy::MarkSweep);
+    g.register("spinel", make_frontend("spinel"), GcPolicy::MarkSweep);
+    g.register("obsidian", make_frontend("obsidian"), GcPolicy::MarkSweep);
+    g.register("onyx", make_frontend("onyx"), GcPolicy::MarkSweep);
+    g.register("slate", make_frontend("slate"), GcPolicy::MarkSweep);
+    g.register("fluorite", make_frontend("fluorite"), GcPolicy::MarkSweep);
+    g.register("tourmaline", make_frontend("tourmaline"), GcPolicy::MarkSweep);
+    g.register("diamond", make_frontend("diamond"), GcPolicy::MarkSweep);
     g
 }
 
@@ -219,7 +236,10 @@ mod tests {
     #[test]
     fn hosts_multiple_languages() {
         let mut g = default_geode(1_000_000);
-        assert_eq!(g.languages(), vec!["basalt".to_string(), "dartlike".to_string(), "golike".to_string(), "kotlinlike".to_string()]);
+        let langs = g.languages();
+        for l in ["basalt", "golike", "kotlinlike", "dartlike", "flint", "jade", "quartz", "amber", "graphite", "mica", "spinel", "obsidian", "onyx", "slate", "fluorite", "tourmaline", "diamond"] {
+            assert!(langs.iter().any(|x| x == l), "missing language `{}`", l);
+        }
         // the go-like tier is Basalt.
         let b0 = g.run_source("basalt", "bs", "print(6 * 7)").unwrap();
         assert_eq!(b0, vec!["42".to_string()]);

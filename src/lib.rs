@@ -55,6 +55,7 @@ pub mod geode;
 pub mod jit;
 pub mod conformance;
 pub mod typecheck;
+pub mod dialects;
 pub mod backend;
 
 use alloc::string::String;

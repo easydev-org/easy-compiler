@@ -367,6 +367,11 @@ fn main() {
             "golike" => easy_compiler::ir::compile_golike_with_std(&src),
             "kotlinlike" => easy_compiler::ir::compile_kotlinlike_with_std(&src),
             "dartlike" => easy_compiler::ir::compile_dartlike_with_std(&src),
+            "opal" => easy_compiler::opal::to_ir_program(&src),
+            // the 13 family languages (flint + 12 new) all go through the shared dialect engine
+            "flint" | "jade" | "quartz" | "amber" | "graphite" | "mica" | "spinel"
+            | "obsidian" | "onyx" | "slate" | "fluorite" | "tourmaline" | "diamond"
+                => easy_compiler::dialects::compile(lang.as_str(), &src),
             other => { eprintln!("unknown language: {}", other); std::process::exit(2); }
         };
         let prog = match prog { Ok(p) => p, Err(e) => { eprintln!("compile error: {}", e); std::process::exit(1); } };
@@ -2103,5 +2108,41 @@ mod integration_tests {
         let pb = easy_compiler::module::ModuleIr::parse(&b).unwrap();
         assert_eq!(pa.structs, pb.structs);
         assert_eq!(pa.funcs, pb.funcs);
+    }
+
+    #[test]
+    fn all_fifteen_languages_run() {
+        // The full family: first batch (flint/basalt/opal) + the 12 new languages. Each is
+        // a real frontend with its own surface that lowers to the shared IR and runs on
+        // Geode's shared runtime, producing 42 (or the language's own equivalent).
+        use easy_compiler::geode::default_geode;
+        let cases: &[(&str, &str, &str)] = &[
+            ("flint", "fn main() { let x = 6 * 7\nprint(x) }", "42"),
+            ("basalt", "func main() { print(6*7) }", "42"),
+            ("jade", "fun main() { val x = 6 * 7\nprintln(x) }", "42"),
+            ("quartz", "func main() { let x = 6 * 7\nprint(x) }", "42"),
+            ("amber", "void main() { var x = 6 * 7\nprint(x) }", "42"),
+            ("graphite", "fn main() { let x = 6 * 7\nprintln!(x) }", "42"),
+            ("mica", "function main() { let x = 6 * 7\nconsole.log(x) }", "42"),
+            ("spinel", "def main() { val x = 6 * 7\nprintln(x) }", "42"),
+            ("obsidian", "let () = print_int (6 * 7)", "42"),
+            ("onyx", "def main do\n  x = 6 * 7\n  IO.puts x\nend", "42"),
+            ("slate", "(defn main [] (println (* 6 7)))", "42"),
+            ("fluorite", "fun main() { val x = 6 * 7\nprintln(x) }", "42"),
+            ("tourmaline", "function main()\n  x = 6 * 7\n  println(x)\nend", "42"),
+            ("diamond", "main = do putStrLn (6 * 7)", "42"),
+        ];
+        for (lang, src, want) in cases {
+            let mut g = default_geode(1_000_000);
+            let id = g.submit(lang, "m", src).unwrap_or_else(|e| panic!("{} failed to compile: {}", lang, e));
+            g.run().unwrap_or_else(|e| panic!("{} failed to run: {:?}", lang, e));
+            assert_eq!(g.vm.output(id), vec![want.to_string()], "language `{}` produced wrong output", lang);
+        }
+        // opal (separate frontend) — prove it also runs on the shared IR.
+        let prog = easy_compiler::opal::to_ir_program("print(6*7)").unwrap();
+        let mut it = easy_compiler::ir::Interp::new(100_000);
+        let id = it.spawn_program("opal", easy_compiler::managed::GcPolicy::RefcountCycle, prog);
+        it.run().unwrap();
+        assert_eq!(it.output(id), vec!["42".to_string()]);
     }
 }
