@@ -100,6 +100,17 @@ impl Geode {
 
     /// Run all pending domains.
     pub fn run(&mut self) -> Result<(), String> { self.vm.run().map_err(|e| format!("{:?}", e)) }
+
+    /// Submit a pre-compiled multi-function Program to run as a domain (used for
+    /// programs with user functions / recursion, beyond the single-func Frontend ABI).
+    pub fn submit_program(&mut self, lang: &str, name: &str, prog: crate::ir::Program) -> usize {
+        let policy = *self.policies.get(lang).unwrap_or(&GcPolicy::MarkSweep);
+        let native = prog.funcs.iter().all(|f| crate::jit::is_jittable_services(&f.code));
+        let bytes = if native { prog.funcs.first().and_then(|f| crate::jit::compile_services(&f.code).ok()).map(|b| b.len()).unwrap_or(0) } else { 0 };
+        let id = self.vm.spawn_program(name, policy, prog);
+        self.jobs.push(Job { language: lang.to_string(), name: name.to_string(), native, native_bytes: bytes });
+        id
+    }
 }
 
 /// The default registry: the three frontends we ship, each with a distinct default GC
@@ -127,6 +138,15 @@ mod tests {
         assert_eq!(b, vec!["99".to_string()]);
         let c = g.run_source("dartlike", "dart", "write(2 + 3)").unwrap();
         assert_eq!(c, vec!["5".to_string()]);
+    }
+
+    #[test]
+    fn hosts_multifunc_program() {
+        let mut g = default_geode(1_000_000);
+        let prog = crate::ir::compile_golike_program("func sq(x) { return x * x }\nfunc main() { print(sq(7) + sq(3)) }").unwrap();
+        let id = g.submit_program("golike", "p", prog);
+        g.run().unwrap();
+        assert_eq!(g.vm.output(id), vec!["58".to_string()]);
     }
 
     #[test]

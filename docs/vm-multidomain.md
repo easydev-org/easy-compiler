@@ -277,3 +277,21 @@ IR → native → Nodule services → prints **15**
 (Note: the frontend emits `Pop` after each `Stash` so the operand stack stays
 balanced — required for the JIT's stack-height dataflow to converge across loop
 back-edges.)
+
+## User functions + recursion (IR, interpreter, frontends)
+
+The IR gained `Call(func_idx, argc)` / `Return`, and a `Program { funcs: Vec<Func> }`
+where `Func` carries `nparams/nlocals/code`. The interpreter is now **frame-based**:
+each call pushes a frame `{func, pc, base}`; frame locals live on the value stack at
+`base+slot`; `Return` truncates to `base` and pushes the result.
+
+The mini frontends parse `func name(params) { body }` and **call expressions**
+(`name(args)` → `Call`), plus `return`. Entry is the `main` function (index 0).
+
+Verified: `func fact(n) { if n <= 1 { return 1 } return n * fact(n-1) }
+func main() { print(fact(5)) }` → **120** (recursion works, `ir::tests::functions_and_recursion`);
+Geode hosts a multi-func program `sq(7)+sq(3)` → **58** (`geode::hosts_multifunc_program`).
+
+(The JIT still covers the numeric/service subset; whole multi-func programs run on
+the interpreter, with the JIT available for jittable inner code. A function-call JIT
+is a further step.)

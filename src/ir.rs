@@ -30,8 +30,28 @@ pub enum Instr {
     Jz(u32),
     Send(u32),
     Recv,
+    /// call function `idx` with `argc` args (args on stack; result pushed on return)
+    Call(u16, u8),
+    /// return from a function with the top-of-stack as value
+    Return,
     Print,
     Halt,
+}
+
+/// A compiled program: a set of functions (index 0 = entry/main) + a name->index map.
+#[derive(Clone, Debug, Default)]
+pub struct Program {
+    pub funcs: Vec<Func>,
+}
+#[derive(Clone, Debug)]
+pub struct Func {
+    pub name: String,
+    pub nparams: u8,
+    pub nlocals: u16,
+    pub code: Vec<Instr>,
+}
+impl Program {
+    pub fn find(&self, name: &str) -> Option<u16> { self.funcs.iter().position(|f| f.name == name).map(|i| i as u16) }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -41,13 +61,12 @@ pub enum ExecError { Type(String), Underflow, Domain(String) }
 enum DState { Ready, Blocked, Done }
 
 /// A domain's *execution* state (program + stack + pc), on top of Nodule's resources.
+struct Frame { func: u16, pc: usize, base: usize }
 struct Exec {
-    program: Vec<Instr>,
-    pc: usize,
+    prog: u32,                 // index into Interp.progs
+    frames: Vec<Frame>,
     stack: Vec<V>,
-    locals: Vec<V>,
     state: DState,
-    /// domain id in the underlying Nodule
     dom: usize,
 }
 
@@ -55,12 +74,13 @@ struct Exec {
 pub struct Interp {
     pub rt: Nodule,
     execs: Vec<Exec>,
+    progs: Vec<Program>,
     steps: u64,
     max_steps: u64,
 }
 
 impl Interp {
-    pub fn new(max_steps: u64) -> Self { Interp { rt: Nodule::new(), execs: Vec::new(), steps: 0, max_steps } }
+    pub fn new(max_steps: u64) -> Self { Interp { rt: Nodule::new(), execs: Vec::new(), progs: Vec::new(), steps: 0, max_steps } }
 
     pub fn count(&self) -> usize { self.execs.len() }
     pub fn domain_name(&self, i: usize) -> String { self.rt.domains[self.execs[i].dom].name.clone() }
@@ -69,10 +89,23 @@ impl Interp {
     pub fn policy(&self, i: usize) -> Option<GcPolicy> { self.rt.policy(self.execs[i].dom) }
     pub fn stack_last(&self, i: usize) -> Option<&V> { self.execs[i].stack.last() }
 
-    /// Spawn a new executed domain backed by a fresh Nodule domain.
-    pub fn spawn(&mut self, name: &str, policy: GcPolicy, nlocals: u16, program: Vec<Instr>) -> usize {
+    /// Spawn a single-function program (legacy convenience -> a Program with one func).
+    pub fn spawn(&mut self, name: &str, policy: GcPolicy, nlocals: u16, code: Vec<Instr>) -> usize {
+        let prog = Program { funcs: alloc::vec![Func { name: "main".into(), nparams: 0, nlocals, code }] };
+        self.spawn_program(name, policy, prog)
+    }
+
+    /// Spawn a multi-function program; entry is func 0.
+    pub fn spawn_program(&mut self, name: &str, policy: GcPolicy, prog: Program) -> usize {
         let dom = self.rt.spawn(name, policy);
-        self.execs.push(Exec { program, pc: 0, stack: Vec::new(), locals: alloc::vec![V::Int(0); nlocals as usize], state: DState::Ready, dom });
+        let pi = self.progs.len() as u32;
+        let base = self.rt.domains[dom].out.len(); // unused
+        let _ = base;
+        let nlocals = prog.funcs[0].nlocals as usize;
+        self.progs.push(prog);
+        let mut stack = Vec::with_capacity(nlocals);
+        for _ in 0..nlocals { stack.push(V::Int(0)); }
+        self.execs.push(Exec { prog: pi, frames: alloc::vec![Frame { func: 0, pc: 0, base: 0 }], stack, state: DState::Ready, dom });
         self.execs.len() - 1
     }
 
@@ -97,68 +130,93 @@ impl Interp {
             if self.steps >= self.max_steps { return Ok(()); }
             self.steps += 1;
             slice += 1;
-            let e = &mut self.execs[id];
-            if matches!(e.state, DState::Done) { return Ok(()); }
-            if e.state == DState::Blocked { return Ok(()); }
-            let ins = match e.program.get(e.pc).cloned() { Some(x) => x, None => { e.state = DState::Done; return Ok(()); } };
-            e.pc += 1;
+            if matches!(self.execs[id].state, DState::Done) { return Ok(()); }
+            if self.execs[id].state == DState::Blocked { return Ok(()); }
+            let pi = self.execs[id].prog as usize;
+            let (func_idx, pc) = match self.execs[id].frames.last() { Some(f) => (f.func, f.pc), None => { self.execs[id].state = DState::Done; return Ok(()); } };
+            let ins = match self.progs[pi].funcs[func_idx as usize].code.get(pc).cloned() {
+                Some(x) => x,
+                None => { // fell off end -> return 0
+                    self.do_return(id, V::Int(0)); continue; }
+            };
+            self.execs[id].frames.last_mut().unwrap().pc = pc + 1;
             match ins {
-                Instr::PushInt(v) => e.stack.push(V::Int(v)),
-                Instr::PushBool(b) => e.stack.push(V::Bool(b)),
-                Instr::PushStr(s) => e.stack.push(V::Str(s)),
+                Instr::PushInt(v) => self.execs[id].stack.push(V::Int(v)),
+                Instr::PushBool(b) => self.execs[id].stack.push(V::Bool(b)),
+                Instr::PushStr(s) => self.execs[id].stack.push(V::Str(s)),
                 Instr::Alloc(tag, n) => {
                     let mut kids = Vec::new();
-                    for _ in 0..n { if let Some(V::Obj(h)) = e.stack.pop() { kids.push(h); } }
-                    let dom = e.dom;
+                    for _ in 0..n { if let Some(V::Obj(h)) = self.execs[id].stack.pop() { kids.push(h); } }
+                    let dom = self.execs[id].dom;
                     let h = self.rt.alloc(dom, tag, kids).ok_or_else(|| ExecError::Domain("alloc".into()))?;
                     self.execs[id].stack.push(V::Obj(h));
                 }
-                Instr::Pop => { let _ = e.stack.pop(); }
-                Instr::Stash(slot) => { let v = e.stack.last().cloned().ok_or(ExecError::Underflow)?; if (slot as usize) < e.locals.len() { e.locals[slot as usize] = v; } }
-                Instr::Load(slot) => { let v = e.locals.get(slot as usize).cloned().unwrap_or(V::Int(0)); e.stack.push(v); }
-                Instr::HeapCount => { let c = self.rt.live_count(e.dom) as i64; self.execs[id].stack.push(V::Int(c)); }
+                Instr::Pop => { let _ = self.execs[id].stack.pop(); }
+                Instr::Stash(slot) => { let v = self.execs[id].stack.last().cloned().ok_or(ExecError::Underflow)?; let base = self.execs[id].frames.last().unwrap().base; let idx = base + slot as usize; if idx < self.execs[id].stack.len() { self.execs[id].stack[idx] = v; } }
+                Instr::Load(slot) => { let base = self.execs[id].frames.last().unwrap().base; let v = self.execs[id].stack.get(base + slot as usize).cloned().unwrap_or(V::Int(0)); self.execs[id].stack.push(v); }
+                Instr::HeapCount => { let c = self.rt.live_count(self.execs[id].dom) as i64; self.execs[id].stack.push(V::Int(c)); }
                 Instr::Collect => {
-                    let roots: Vec<crate::managed::Handle> = e.stack.iter().filter_map(|v| if let V::Obj(h) = v { Some(*h) } else { None }).collect();
-                    let dom = e.dom; self.rt.collect(dom, &roots);
+                    let roots: Vec<crate::managed::Handle> = self.execs[id].stack.iter().filter_map(|v| if let V::Obj(h) = v { Some(*h) } else { None }).collect();
+                    let dom = self.execs[id].dom; self.rt.collect(dom, &roots);
                 }
                 Instr::Add | Instr::Sub | Instr::Mul | Instr::Div | Instr::Mod => {
-                    let b = e.stack.pop().ok_or(ExecError::Underflow)?.as_int()?;
-                    let a = e.stack.pop().ok_or(ExecError::Underflow)?.as_int()?;
-                    let r = match ins {
-                        Instr::Add => a.wrapping_add(b), Instr::Sub => a.wrapping_sub(b), Instr::Mul => a.wrapping_mul(b),
-                        Instr::Div => { if b == 0 { return Err(ExecError::Type("div0".into())); } a / b }
-                        _ => { if b == 0 { return Err(ExecError::Type("mod0".into())); } a % b }
-                    };
-                    e.stack.push(V::Int(r));
+                    let b = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?.as_int()?;
+                    let a = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?.as_int()?;
+                    let r = match ins { Instr::Add => a.wrapping_add(b), Instr::Sub => a.wrapping_sub(b), Instr::Mul => a.wrapping_mul(b), Instr::Div => { if b==0 { return Err(ExecError::Type("div0".into())); } a/b }, _ => { if b==0 { return Err(ExecError::Type("mod0".into())); } a%b } };
+                    self.execs[id].stack.push(V::Int(r));
                 }
                 Instr::Eq | Instr::Ne | Instr::Lt | Instr::Gt | Instr::Le | Instr::Ge => {
-                    let b = e.stack.pop().ok_or(ExecError::Underflow)?.as_int()?;
-                    let a = e.stack.pop().ok_or(ExecError::Underflow)?.as_int()?;
-                    let r = match ins { Instr::Eq => a == b, Instr::Ne => a != b, Instr::Lt => a < b, Instr::Gt => a > b, Instr::Le => a <= b, _ => a >= b };
-                    e.stack.push(V::Bool(r));
+                    let b = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?.as_int()?;
+                    let a = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?.as_int()?;
+                    let r = match ins { Instr::Eq => a==b, Instr::Ne => a!=b, Instr::Lt => a<b, Instr::Gt => a>b, Instr::Le => a<=b, _ => a>=b };
+                    self.execs[id].stack.push(V::Bool(r));
                 }
-                Instr::Neg => { let a = e.stack.pop().ok_or(ExecError::Underflow)?.as_int()?; e.stack.push(V::Int(-a)); }
-                Instr::Jmp(t) => e.pc = t as usize,
-                Instr::Jz(t) => { let c = e.stack.pop().ok_or(ExecError::Underflow)?; if !c.truthy() { e.pc = t as usize; } }
+                Instr::Neg => { let a = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?.as_int()?; self.execs[id].stack.push(V::Int(-a)); }
+                Instr::Jmp(t) => self.execs[id].frames.last_mut().unwrap().pc = t as usize,
+                Instr::Jz(t) => { let c = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; if !c.truthy() { self.execs[id].frames.last_mut().unwrap().pc = t as usize; } }
                 Instr::Send(to) => {
-                    let v = e.stack.pop().ok_or(ExecError::Underflow)?;
+                    let v = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?;
                     let dom = self.execs[to as usize].dom;
                     self.rt.send(dom, v);
                     if matches!(self.execs[to as usize].state, DState::Blocked) { self.execs[to as usize].state = DState::Ready; }
                 }
                 Instr::Recv => {
-                    let dom = e.dom;
+                    let dom = self.execs[id].dom;
                     if let Some(v) = self.rt.recv(dom) { self.execs[id].stack.push(v); }
-                    else { self.execs[id].pc -= 1; self.execs[id].state = DState::Blocked; return Ok(()); }
+                    else { self.execs[id].frames.last_mut().unwrap().pc -= 1; self.execs[id].state = DState::Blocked; return Ok(()); }
                 }
-                Instr::Print => { let v = e.stack.pop().ok_or(ExecError::Underflow)?; let dom = e.dom; self.rt.emit(dom, v.display()); }
-                Instr::Halt => { e.state = DState::Done; return Ok(()); }
+                Instr::Call(fi, argc) => {
+                    // args are on the stack; new frame locals occupy [base..base+nlocals)
+                    let f = &self.progs[pi].funcs[fi as usize];
+                    let base = self.execs[id].stack.len() - argc as usize;
+                    // extend stack to hold all locals (args already occupy first argc slots)
+                    let want = base + f.nlocals as usize;
+                    while self.execs[id].stack.len() < want { self.execs[id].stack.push(V::Int(0)); }
+                    self.execs[id].frames.push(Frame { func: fi, pc: 0, base });
+                }
+                Instr::Return => { let v = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; self.do_return(id, v); }
+                Instr::Print => { let v = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; self.rt.emit(dom, v.display()); }
+                Instr::Halt => { self.execs[id].state = DState::Done; return Ok(()); }
             }
             if slice >= 64 { return Ok(()); }
         }
     }
-}
 
+    fn do_return(&mut self, id: usize, v: V) {
+        let fr = self.execs[id].frames.pop();
+        match fr {
+            Some(f) if self.execs[id].frames.len() >= 1 && !self.execs[id].frames.is_empty() => {
+                self.execs[id].stack.truncate(f.base);
+                self.execs[id].stack.push(v);
+            }
+            _ => { // returned from entry
+                self.execs[id].stack.clear();
+                self.execs[id].stack.push(v);
+                self.execs[id].state = DState::Done;
+            }
+        }
+    }
+}
 impl V {
     fn truthy(&self) -> bool {
         match self { V::Int(i) => *i != 0, V::Bool(b) => *b, V::Str(s) => !s.is_empty(), V::Obj(_) => true }
@@ -170,7 +228,7 @@ impl V {
 
 // ---- frontends (Geode/toolchain side) ----
 mod mini {
-    use super::Instr;
+    use super::{Instr, Program, Func};
     use alloc::string::{String, ToString};
     use alloc::vec::Vec;
 
@@ -206,11 +264,72 @@ mod mini {
 
     pub struct Dialect { pub print_kw: &'static str }
 
-    struct Cx<'a> { toks: &'a [Tk], code: Vec<Instr>, nlocals: u16, slots: Vec<(String, u16)>, print_kw: &'static str }
+    struct Cx<'a> { toks: &'a [Tk], code: Vec<Instr>, nlocals: u16, slots: Vec<(String, u16)>, print_kw: &'static str, fns: Vec<(String, u8)> }
+
+    /// Compile a MULTI-FUNCTION program. Entry is the function named `main` (or the
+    /// first if none). Functions are parsed first (for the name->index table), then
+    /// bodies compiled; entry is placed at index 0.
+    pub fn compile_program(src: &str, d: &Dialect) -> Result<Program, String> {
+        let toks = lex(src);
+        // Pass 1: collect `func name(params) { body }` signatures + body token ranges.
+        struct Def { name: String, params: Vec<String>, body_start: usize, body_end: usize, print_kw: &'static str }
+        let mut defs: Vec<Def> = Vec::new();
+        let mut p = 0usize;
+        while p < toks.len() {
+            if let Some(Tk::Id(w)) = toks.get(p) {
+                if w == "func" || w == "fn" {
+                    let name = match toks.get(p + 1) { Some(Tk::Id(n)) => n.clone(), _ => return Err("func name expected".into()) };
+                    let mut q = p + 2;
+                    let mut params = Vec::new();
+                    // optional (params)
+                    if matches!(toks.get(q), Some(Tk::Op(o)) if o == "(") {
+                        q += 1;
+                        while !matches!(toks.get(q), Some(Tk::Op(o)) if o == ")") {
+                            if let Some(Tk::Id(pn)) = toks.get(q) { params.push(pn.clone()); }
+                            q += 1;
+                        }
+                        q += 1; // ')'
+                    }
+                    // body { ... }
+                    while !matches!(toks.get(q), Some(Tk::Op(o)) if o == "{") { if q>=toks.len() { return Err("func body expected".into()); } q += 1; }
+                    q += 1;
+                    let body_start = q;
+                    let mut depth = 1;
+                    while q < toks.len() {
+                        match toks.get(q) { Some(Tk::Op(o)) if o == "{" => depth += 1, Some(Tk::Op(o)) if o == "}" => { depth -= 1; if depth == 0 { break; } }, _ => {} }
+                        q += 1;
+                    }
+                    defs.push(Def { name, params, body_start, body_end: q, print_kw: d.print_kw });
+                    p = q + 1;
+                    continue;
+                }
+            }
+            p += 1;
+        }
+        if defs.is_empty() { return Err("no functions".into()); }
+        // entry index: main if present, else 0. Reorder so entry is func 0.
+        let main_pos = defs.iter().position(|d| d.name == "main").unwrap_or(0);
+        defs.swap(0, main_pos);
+        let fns: Vec<(String, u8)> = defs.iter().enumerate().map(|(i, d)| (d.name.clone(), i as u8)).collect();
+        // Pass 2: compile each function body.
+        let mut funcs: Vec<Func> = Vec::new();
+        for d in &defs {
+            let body_toks = &toks[d.body_start..d.body_end];
+            let mut cx = Cx { toks: body_toks, code: Vec::new(), nlocals: 0, slots: Vec::new(), print_kw: d.print_kw, fns: fns.clone() };
+            // params become the first locals
+            for pn in &d.params { let s = cx.nlocals; cx.nlocals += 1; cx.slots.push((pn.clone(), s)); }
+            let mut q = 0usize;
+            while q < cx.toks.len() { q = stmt(&mut cx, q)?; }
+            cx.code.push(Instr::Halt);
+            funcs.push(Func { name: d.name.clone(), nparams: d.params.len() as u8, nlocals: cx.nlocals, code: cx.code });
+        }
+        Ok(Program { funcs })
+    }
+
 
     pub fn compile(src: &str, d: &Dialect) -> Result<(u16, Vec<Instr>), String> {
         let toks = lex(src);
-        let mut cx = Cx { toks: &toks, code: Vec::new(), nlocals: 0, slots: Vec::new(), print_kw: d.print_kw };
+        let mut cx = Cx { toks: &toks, code: Vec::new(), nlocals: 0, slots: Vec::new(), print_kw: d.print_kw, fns: Vec::new() };
         let mut p = 0usize;
         while p < cx.toks.len() { p = stmt(&mut cx, p)?; }
         cx.code.push(Instr::Halt);
@@ -279,6 +398,12 @@ mod mini {
                 p = cmp_expr(cx, p)?;
                 let slot = cx.nlocals; cx.nlocals += 1; cx.slots.push((name, slot)); cx.code.push(Instr::Stash(slot)); cx.code.push(Instr::Pop); Ok(p)
             }
+            Some(Tk::Id(w)) if w == "return" => {
+                let p = p + 1;
+                let p = if matches!(cx.toks.get(p), Some(Tk::Op(o)) if o == "}") { cx.code.push(Instr::PushInt(0)); p } else { cmp_expr(cx, p)? };
+                cx.code.push(Instr::Return);
+                Ok(p)
+            }
             Some(Tk::Id(w)) if w == "send" => {
                 let mut p = p + 1; p = cmp_expr(cx, p)?;
                 if let Some(Tk::Id(k)) = cx.toks.get(p) { if k == "to" { p += 1; } }
@@ -345,13 +470,30 @@ mod mini {
             Some(Tk::Str(sv)) => { cx.code.push(Instr::PushStr(sv.clone())); Ok(p + 1) }
             Some(Tk::Op(o)) if o == "(" => { let p2 = cmp_expr(cx, p + 1)?; Ok(expect(cx, p2, ")")?) }
             Some(Tk::Op(o)) if o == "-" => { let p2 = factor(cx, p + 1)?; cx.code.push(Instr::Neg); Ok(p2) }
-            Some(Tk::Id(n)) => { let n2 = n.clone(); match cx.slots.iter().rev().find(|(x,_)| x==&n2) { Some((_,s)) => cx.code.push(Instr::Load(*s)), None => cx.code.push(Instr::PushInt(0)) } Ok(p + 1) }
+            Some(Tk::Id(n)) => {
+                let n2 = n.clone();
+                // function call `name(args...)`?
+                if matches!(cx.toks.get(p + 1), Some(Tk::Op(o)) if o == "(") && cx.fns.iter().any(|(nm,_)| nm==&n2) {
+                    let fi = cx.fns.iter().find(|(nm,_)| nm==&n2).unwrap().1;
+                    let mut q = p + 2; let mut argc = 0u8;
+                    while !matches!(cx.toks.get(q), Some(Tk::Op(o)) if o == ")") {
+                        q = cmp_expr(cx, q)?; argc += 1;
+                        if matches!(cx.toks.get(q), Some(Tk::Op(o)) if o == ",") { q += 1; }
+                    }
+                    q += 1; // ')'
+                    cx.code.push(Instr::Call(fi as u16, argc));
+                    return Ok(q);
+                }
+                match cx.slots.iter().rev().find(|(x,_)| x == &n2) { Some((_,s)) => cx.code.push(Instr::Load(*s)), None => cx.code.push(Instr::PushInt(0)) }
+                Ok(p + 1)
+            }
             _ => { cx.code.push(Instr::PushInt(0)); Ok(p + 1) }
         }
     }
 }
 
 pub fn compile_golike(src: &str) -> Result<(u16, Vec<Instr>), String> { mini::compile(src, &mini::Dialect { print_kw: "print" }) }
+pub fn compile_golike_program(src: &str) -> Result<Program, String> { mini::compile_program(src, &mini::Dialect { print_kw: "print" }) }
 pub fn compile_kotlinlike(src: &str) -> Result<(u16, Vec<Instr>), String> { mini::compile(src, &mini::Dialect { print_kw: "println" }) }
 pub fn compile_dartlike(src: &str) -> Result<(u16, Vec<Instr>), String> { mini::compile(src, &mini::Dialect { print_kw: "write" }) }
 
@@ -398,6 +540,17 @@ mod tests {
         let id2 = it2.spawn("g", GcPolicy::MarkSweep, n2, c2);
         it2.run().unwrap();
         assert_eq!(it2.output(id2), vec!["15".to_string()], "prog: {:?}", dbg);
+    }
+
+    #[test]
+    fn functions_and_recursion() {
+        // fact(n) = n<=1 ? 1 : n*fact(n-1); fact(5)=120
+        let prog = compile_golike_program(
+            "func fact(n) { if n <= 1 { return 1 }\nreturn n * fact(n - 1) }\nfunc main() { print(fact(5)) }").unwrap();
+        let mut it = Interp::new(1_000_000);
+        let id = it.spawn_program("g", GcPolicy::MarkSweep, prog);
+        it.run().unwrap();
+        assert_eq!(it.output(id), vec!["120".to_string()]);
     }
 
     #[test]
