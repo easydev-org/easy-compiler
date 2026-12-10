@@ -198,6 +198,12 @@ pub enum Instr {
     Neg, Not, And, Or,
     Jmp(u32),
     Jz(u32),
+    /// Short-circuit helper: peek TOS. If falsey, jump (keeping TOS as the result);
+    /// if truthy, pop TOS and fall through. Used for `a and b` (result is an operand).
+    JzKeep(u32),
+    /// Short-circuit helper: peek TOS. If truthy, jump (keeping TOS as the result);
+    /// if falsey, pop TOS and fall through. Used for `a or b`.
+    JnzKeep(u32),
     /// call user function `idx` with `argc` args (args are on the stack).
     CallUser(u16, u8),
     /// return the top of stack to the caller.
@@ -632,13 +638,33 @@ fn expr(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
     p_or(p, c)
 }
 fn p_or(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
+    // short-circuit: a or b -> eval a; if truthy, result is a (skip b); else result is b.
     p_and(p, c)?;
-    while let Some(Tok::Or) = p.peek() { p.i += 1; p_and(p, c)?; c.emit(Instr::Or); }
+    let mut jmps: Vec<usize> = Vec::new();
+    while let Some(Tok::Or) = p.peek() {
+        p.i += 1;
+        jmps.push(c.emit(Instr::JnzKeep(0))); // a truthy -> keep a, jump to end
+        p_and(p, c)?;                          // else evaluate b (a was popped)
+    }
+    if !jmps.is_empty() {
+        let end = c.code.len() as u32;
+        for j in jmps { if let Instr::JnzKeep(t) = &mut c.code[j] { *t = end; } }
+    }
     Ok(())
 }
 fn p_and(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
+    // short-circuit: a and b -> eval a; if falsey, result is a (skip b); else result is b.
     cmp(p, c)?;
-    while let Some(Tok::And) = p.peek() { p.i += 1; cmp(p, c)?; c.emit(Instr::And); }
+    let mut jmps: Vec<usize> = Vec::new();
+    while let Some(Tok::And) = p.peek() {
+        p.i += 1;
+        jmps.push(c.emit(Instr::JzKeep(0)));   // a falsey -> keep a, jump to end
+        cmp(p, c)?;                            // else evaluate b (a was popped)
+    }
+    if !jmps.is_empty() {
+        let end = c.code.len() as u32;
+        for j in jmps { if let Instr::JzKeep(t) = &mut c.code[j] { *t = end; } }
+    }
     Ok(())
 }
 fn cmp(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
@@ -829,6 +855,8 @@ impl<'h, 'n> Vm<'h, 'n> {
                 Instr::Or => { let b = self.tpop(tid)?; let a = self.tpop(tid)?; let heap = &self.nod.domains[self.dom].heap; self.tasks[tid].stack.push(Val::Bool(a.truthy(heap) || b.truthy(heap))); }
                 Instr::Jmp(t) => { self.tasks[tid].frames.last_mut().unwrap().pc = t as usize; }
                 Instr::Jz(t) => { let c = self.tpop(tid)?; let heap = &self.nod.domains[self.dom].heap; if !c.truthy(heap) { self.tasks[tid].frames.last_mut().unwrap().pc = t as usize; } }
+                Instr::JzKeep(t) => { let c = self.tasks[tid].stack.last().cloned().unwrap_or(Val::Int(0)); let heap = &self.nod.domains[self.dom].heap; if !c.truthy(heap) { self.tasks[tid].frames.last_mut().unwrap().pc = t as usize; } else { let _ = self.tasks[tid].stack.pop(); } }
+                Instr::JnzKeep(t) => { let c = self.tasks[tid].stack.last().cloned().unwrap_or(Val::Int(0)); let heap = &self.nod.domains[self.dom].heap; if c.truthy(heap) { self.tasks[tid].frames.last_mut().unwrap().pc = t as usize; } else { let _ = self.tasks[tid].stack.pop(); } }
                 Instr::CallUser(idx, argc) => {
                     // pop argc args
                     let mut args = Vec::new(); for _ in 0..argc { args.push(self.tpop(tid)?); } args.reverse();
@@ -1388,6 +1416,23 @@ mod tests {
         assert_eq!(out("print(5 == 0 or 5 == 5)"), vec!["True"]);
         assert_eq!(out("print(not (5 == 5))"), vec!["False"]);
         assert_eq!(out("if 1 < 2 and 2 < 3 { print(7) }"), vec!["7"]);
+    }
+
+    #[test] fn short_circuit_and_or() {
+        // Python semantics: `and`/`or` return an operand and do NOT evaluate the right
+        // side when short-circuited.
+        // false and X -> X not evaluated (no print from side()).
+        assert_eq!(out("fn side() { print(\"EVAL\") print(1) return 1 }\nif false and side() { }\nprint(\"done\")"), vec!["done"]);
+        // true or X -> X not evaluated.
+        assert_eq!(out("fn side() { print(\"EVAL\") print(1) return 1 }\nif true or side() { print(\"ok\") }"), vec!["ok"]);
+        // right side IS evaluated when needed (true and X / false or X).
+        assert_eq!(out("fn side() { print(\"EVAL\") return 1 }\nprint(true and side())"), vec!["EVAL","1"]);
+        assert_eq!(out("fn side() { print(\"EVAL\") return 7 }\nprint(false or side())"), vec!["EVAL","7"]);
+        // operand-valued results (not forced bools).
+        assert_eq!(out("print(0 or 42)"), vec!["42"]);
+        assert_eq!(out("print(7 and 9)"), vec!["9"]);
+        assert_eq!(out("print(5 or 99)"), vec!["5"]);
+        assert_eq!(out("print(0 and 99)"), vec!["0"]);
     }
 
     #[test] fn string_repeat_and_dict_iter() {

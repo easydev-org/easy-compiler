@@ -296,6 +296,8 @@ in while, range-for, and list-for.
 ## Opal boolean operators
 
 `and`, `or`, `not` are supported. Precedence: `or` < `and` < comparison < arithmetic;
-`not` is a prefix unary operator. `and`/`or` emit And/Or instructions that test
-truthiness of both operands (eager, not short-circuit in v0). Verified in conditions and
-as boolean expression values.
+`not` is a prefix unary operator. `and`/`or` **short-circuit** and return an operand (Python semantics): `a or b` evaluates
+`a`; if truthy the result is `a` (b not evaluated), else the result is `b`. `a and b`
+evaluates `a`; if falsey the result is `a` (b not evaluated), else `b`. Implemented with
+`JzKeep`/`JnzKeep` (peek-and-jump, keeping the operand) so `0 or 42 == 42`, `7 and 9 == 9`,
+and the right side is skipped when short-circuited.
