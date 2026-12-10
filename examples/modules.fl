@@ -1,0 +1,9 @@
+// Cross-module call: `geometry.manhattan(p)` links the geometry module's native
+// body into this image (direct typed call, zero marshalling). Build with:
+//   easyc examples/modules.fl --import examples/mods/geometry.fl --target linux
+fn main() -> i64 {
+  import geometry;
+  let p: Point;
+  p.x = 3; p.y = -4;            // manhattan distance = |3| + |-4| = 7
+  return geometry.manhattan(p);
+}

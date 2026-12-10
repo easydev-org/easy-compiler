@@ -18,6 +18,7 @@ use alloc::vec::Vec;
 
 use crate::flint_ty::{StructDef, Ty, TyCtx};
 use crate::frontend::{Block, Expr, Func, Program, Stmt, SwitchPat};
+use crate::module::ModuleSet;
 
 fn parse_ty(t: &str) -> Result<Ty, String> {
     let t = t.trim();
@@ -65,6 +66,8 @@ struct Checker<'a> {
     ret: &'a Ty,
     /// local variable types
     vars: BTreeMap<String, Ty>,
+    /// imported modules (for `module.func` resolution); None = single file.
+    mods: Option<&'a ModuleSet>,
 }
 
 /// Widen a struct-typed value expression to the "addressable" form used by field
@@ -153,6 +156,24 @@ impl<'a> Checker<'a> {
             Expr::AddrOf(inner) => {
                 let t = self.lvalue_type(inner)?;
                 Ok(Ty::Ref(alloc::boxed::Box::new(t)))
+            }
+            Expr::PathCall { module, func, args } => {
+                // cross-module call: resolve against imported module signatures.
+                let (params, ret) = self
+                    .mods
+                    .and_then(|m| m.resolve(module, func))
+                    .map(|f| (f.params.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>(), f.ret.clone()))
+                    .ok_or_else(|| self.err(format!("call to undefined `{}.{}` (module not imported?)", module, func)))?;
+                if args.len() != params.len() {
+                    return Err(self.err(format!("`{}.{}` expects {} args, got {}", module, func, params.len(), args.len())));
+                }
+                for (i, (a, want)) in args.iter().zip(params.iter()).enumerate() {
+                    let got = self.expr(a, false)?;
+                    if !assignable(want, &got) {
+                        return Err(self.err(format!("arg {} of `{}.{}`: expected `{}`, got `{}`", i, module, func, ty_name(want), ty_name(&got))));
+                    }
+                }
+                Ok(ret)
             }
             Expr::Call { name, args } => {
                 if name == "syscall" {
@@ -353,6 +374,7 @@ impl<'a> Checker<'a> {
                 self.expr(e, true)?;
             }
             Stmt::Defer(inner) => self.stmt(inner)?,
+            Stmt::Import { .. } => {} // modules are merged before checking
         }
         Ok(())
     }
@@ -387,6 +409,12 @@ fn op_str(op: &crate::frontend::BinOp) -> &'static str {
 
 /// Type-check a whole program. Also validates that every referenced struct exists.
 pub fn check(program: &Program) -> Result<(), String> {
+    check_with_modules(program, None)
+}
+
+/// Type-check with imported modules visible (so `module.func(...)` resolves, and
+/// module structs are in the layout context).
+pub fn check_with_modules(program: &Program, mods: Option<&ModuleSet>) -> Result<(), String> {
     // Build a shared type context from struct declarations.
     let mut ctx = TyCtx::new();
     for sd in &program.structs {
@@ -396,6 +424,7 @@ pub fn check(program: &Program) -> Result<(), String> {
         }
         ctx.declare(StructDef { name: sd.name.clone(), fields });
     }
+    if let Some(ms) = mods { ms.import_all(&mut ctx)?; }
 
     // Signature table.
     let mut sigs: BTreeMap<String, (Vec<Ty>, Ty)> = BTreeMap::new();
@@ -416,7 +445,7 @@ pub fn check(program: &Program) -> Result<(), String> {
         for ((pn, _), pt) in f.params.iter().zip(params.iter()) {
             vars.insert(pn.clone(), pt.clone());
         }
-        let mut c = Checker { tyctx: &ctx, sigs: &sigs, func: &f.name, ret: &ret, vars };
+        let mut c = Checker { tyctx: &ctx, sigs: &sigs, func: &f.name, ret: &ret, vars, mods };
         c.block(&f.body)?;
         // every non-i64 value-returning function must end in a return (best-effort:
         // allow i64 fall-through since the backend supplies an implicit `return 0`).

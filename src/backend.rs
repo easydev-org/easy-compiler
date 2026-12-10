@@ -53,6 +53,16 @@ fn build_tyctx(program: &Program) -> Result<TyCtx, String> {
     Ok(c)
 }
 
+fn ty_to_text(t: &Ty) -> String {
+    match t {
+        Ty::I64 => "i64".into(),
+        Ty::Bool => "bool".into(),
+        Ty::Struct(n) => n.clone(),
+        Ty::Ref(i) => alloc::format!("ref {}", ty_to_text(i)),
+        Ty::Array(e, n) => alloc::format!("[{}; {}]", ty_to_text(e), n),
+    }
+}
+
 fn parse_ty(t: &str) -> Result<Ty, String> {
     let t = t.trim();
     if let Some(rest) = t.strip_prefix("ref ") {
@@ -76,26 +86,80 @@ fn parse_ty(t: &str) -> Result<Ty, String> {
 }
 
 pub fn compile_with_entry(program: &Program, target: easy_elf::Target) -> Result<(Vec<u8>, u64), String> {
+    compile_with_modules(program, None, target)
+}
+
+/// Compile a program together with imported modules. Each imported `module.func`
+/// is emitted as a real function in the SAME image (direct typed call, zero
+/// marshalling) — the family module system. Modules must be runtime-compatible
+/// (same family ABI); that is the caller's contract (see docs/modules.md).
+pub fn compile_with_modules(program: &Program, modules: Option<&crate::module::ModuleSet>, target: easy_elf::Target) -> Result<(Vec<u8>, u64), String> {
     let isa = make_isa()?;
     let tyctx = build_tyctx(program)?;
-    let mut index: BTreeMap<String, usize> = BTreeMap::new();
-    for (i, f) in program.funcs.iter().enumerate() { index.insert(f.name.clone(), i); }
+
+    // Global, stable symbol order: all local funcs, then (deduped) imported module
+    // funcs keyed by "module.func". ext_idx is the SAME for every function, which
+    // is what makes cross-function fixups resolvable in one pass.
+    let mut name_to_idx: BTreeMap<String, usize> = BTreeMap::new();
+    let mut ext_index: BTreeMap<String, u32> = BTreeMap::new();
     let mut arity: BTreeMap<String, usize> = BTreeMap::new();
     let mut sigs: BTreeMap<String, (Vec<Ty>, Ty)> = BTreeMap::new();
+    let mut idx = 0usize;
+    let mut assign = |name: String, nparams: usize, sig: (Vec<Ty>, Ty),
+                      name_to_idx: &mut BTreeMap<String, usize>,
+                      ext_index: &mut BTreeMap<String, u32>,
+                      arity: &mut BTreeMap<String, usize>,
+                      sigs: &mut BTreeMap<String, (Vec<Ty>, Ty)>, idx: &mut usize| {
+        name_to_idx.insert(name.clone(), *idx);
+        ext_index.insert(name.clone(), *idx as u32);
+        arity.insert(name.clone(), nparams);
+        sigs.insert(name, sig);
+        *idx += 1;
+    };
     for f in &program.funcs {
-        arity.insert(f.name.clone(), f.params.len());
         let mut ps = Vec::new();
         for (_, t) in &f.params { ps.push(parse_ty(t)?); }
-        sigs.insert(f.name.clone(), (ps, Ty::I64));
+        assign(f.name.clone(), f.params.len(), (ps, Ty::I64), &mut name_to_idx, &mut ext_index, &mut arity, &mut sigs, &mut idx);
     }
-    // Synthetic callee: syscall(n, a, b, c) -> i64. Its body is an appended stub.
-    let syscall_idx = program.funcs.len();
-    index.insert("syscall".to_string(), syscall_idx);
+    // Imported module functions: compile the module source and emit the funcs.
+    let mut mod_funcs: Vec<Func> = Vec::new();
+    if let Some(ms) = modules {
+        for m in ms.modules.values() {
+            for mf in &m.funcs {
+                let key = alloc::format!("{}.{}", m.name, mf.name);
+                if name_to_idx.contains_key(&key) { continue; }
+                let ps: Vec<Ty> = mf.params.iter().map(|(_, t)| t.clone()).collect();
+                assign(key.clone(), mf.params.len(), (ps, mf.ret.clone()), &mut name_to_idx, &mut ext_index, &mut arity, &mut sigs, &mut idx);
+                // build a Func to compile the module body (params/ret as text)
+                let params = mf.params.iter().map(|(n, t)| (n.clone(), ty_to_text(t))).collect();
+                let ret_ty = ty_to_text(&mf.ret);
+                let body = match &mf.body {
+                    Some(b) => b.clone(),
+                    None => return Err(alloc::format!(
+                        "module `{}`: function `{}` has no native body (foreign/deployed module) — \
+                         it must be reached through the marshalled boundary, not linked in-image",
+                        m.name, mf.name)),
+                };
+                mod_funcs.push(Func { name: key.clone(), params, ret_ty, body, is_export: true });
+            }
+        }
+    }
+    // Synthetic callee: syscall. Appended stub; give it an index after everything.
+    let syscall_idx = idx;
+    name_to_idx.insert("syscall".to_string(), syscall_idx);
+    ext_index.insert("syscall".to_string(), syscall_idx as u32);
     arity.insert("syscall".to_string(), 7);
     sigs.insert("syscall".to_string(), (alloc::vec![Ty::I64, Ty::I64, Ty::I64, Ty::I64, Ty::I64, Ty::I64, Ty::I64], Ty::I64));
+    let index = name_to_idx;
 
-    let mut compiled = Vec::with_capacity(program.funcs.len());
-    for f in &program.funcs { compiled.push(compile_one(&*isa, f, &index, &arity, &sigs, &tyctx)?); }
+    // (re)build tyctx with module structs so layouts match.
+    let mut tyctx = tyctx;
+    if let Some(ms) = modules { ms.import_all(&mut tyctx)?; }
+
+    let mut compiled = Vec::with_capacity(program.funcs.len() + mod_funcs.len());
+    for f in &program.funcs { compiled.push(compile_one(&*isa, f, &index, &arity, &sigs, &tyctx, &ext_index)?); }
+    for f in &mod_funcs { compiled.push(compile_one(&*isa, f, &index, &arity, &sigs, &tyctx, &ext_index)?); }
+
 
     let mut starts = Vec::with_capacity(compiled.len() + 1);
     let mut off = 0usize;
@@ -153,6 +217,7 @@ fn compile_one(
     arity: &BTreeMap<String, usize>,
     sigs: &BTreeMap<String, (Vec<Ty>, Ty)>,
     tyctx: &TyCtx,
+    ext_index: &BTreeMap<String, u32>,
 ) -> Result<CompiledFn, String> {
     let mut sig = Signature::new(isa.default_call_conv());
     for _ in &f.params { sig.params.push(AbiParam::new(types::I64)); }
@@ -166,7 +231,8 @@ fn compile_one(
         for _ in 0..nparams { csig.params.push(AbiParam::new(types::I64)); }
         csig.returns.push(AbiParam::new(types::I64));
         let sig_ref = func.import_signature(csig);
-        let nref = func.declare_imported_user_function(ir::UserExternalName { namespace: 0, index: *idx as u32 });
+        let ext = *ext_index.get(name).unwrap_or(&(*idx as u32));
+        let nref = func.declare_imported_user_function(ir::UserExternalName { namespace: 0, index: ext });
         let fr = func.import_function(ir::ExtFuncData {
             name: ir::ExternalName::user(nref), signature: sig_ref, colocated: true,
         });
@@ -217,6 +283,9 @@ fn compile_one(
     fb.seal_all_blocks();
     fb.finalize();
 
+    // Map each UserExternalNameRef (declaration order) to its external index, which
+    // we set == the target function index. (The reloc carries the *ref*, whose
+    // order is import order, NOT the external index — must translate explicitly.)
     let mut user_idx: BTreeMap<u32, usize> = BTreeMap::new();
     {
         let table = func.params.user_named_funcs();
@@ -534,6 +603,7 @@ impl<'a> BuildState<'a> {
                 fb.switch_to_block(exit);
                 fb.seal_block(head); fb.seal_block(body_b); fb.seal_block(step_b); fb.seal_block(exit);
             }
+            Stmt::Import { .. } => {} // handled by compile_with_modules
             Stmt::Expr(e) => { self.expr(fb, e)?; }
             Stmt::Defer(inner) => {
                 if let Some(top) = self.defers.last_mut() { top.push((**inner).clone()); }
@@ -706,7 +776,19 @@ impl<'a> BuildState<'a> {
                 let (addr, ty) = self.lvalue_addr(fb, inner)?;
                 Ok((addr, Ty::Ref(alloc::boxed::Box::new(ty))))
             }
+            Expr::PathCall { module, func, args } => {
+                let key = alloc::format!("{}.{}", module, func);
+                self.call_named(fb, &key, args)
+            }
             Expr::Call { name, args } => {
+                self.call_named(fb, name, args)
+            }
+        }
+    }
+
+    /// Emit a call to a local or imported-module function by its resolved key.
+    fn call_named(&mut self, fb: &mut FunctionBuilder, name: &str, args: &[Expr]) -> Result<(Value, Ty), String> {
+        {
                 let fr = *self.funcrefs.get(name).ok_or_else(|| alloc::format!("undef fn {}", name))?;
                 let params = self.sigs.get(name).cloned().map(|(p, _)| p).unwrap_or_default();
                 let mut vals = Vec::with_capacity(args.len());
@@ -723,7 +805,6 @@ impl<'a> BuildState<'a> {
                 let call = fb.ins().call(fr, &vals);
                 let rty = self.sigs.get(name).map(|(_, r)| r.clone()).unwrap_or(Ty::I64);
                 match fb.inst_results(call).get(0) { Some(v) => Ok((*v, rty)), None => Ok((fb.ins().iconst(types::I64, 0), rty)) }
-            }
         }
     }
 }

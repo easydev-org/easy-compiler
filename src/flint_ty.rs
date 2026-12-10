@@ -170,3 +170,24 @@ mod tests {
         assert!(matches!(c.field_offset("Pair", "zzz"), Err(TyError::UnknownField(_, _))));
     }
 }
+
+/// Parse a Flint type from its textual form (shared by backend/frontend/module IR).
+pub fn parse_ty_text(t: &str) -> Result<Ty, String> {
+    let t = t.trim();
+    if let Some(rest) = t.strip_prefix("ref ") {
+        return Ok(Ty::Ref(alloc::boxed::Box::new(parse_ty_text(rest)?)));
+    }
+    if t.starts_with('[') && t.ends_with(']') {
+        let inner = &t[1..t.len() - 1];
+        if let Some(pos) = inner.rfind(';') {
+            let elem = parse_ty_text(inner[..pos].trim())?;
+            let n: usize = inner[pos + 1..].trim().parse().map_err(|_| "flint: bad array size".to_string())?;
+            return Ok(Ty::Array(alloc::boxed::Box::new(elem), n));
+        }
+    }
+    Ok(match t {
+        "i64" => Ty::I64,
+        "bool" => Ty::Bool,
+        other => Ty::Struct(other.to_string()),
+    })
+}

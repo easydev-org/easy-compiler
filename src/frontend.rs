@@ -49,12 +49,12 @@ pub struct Func {
     pub is_export: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Block {
     pub stmts: Vec<Stmt>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Stmt {
     Let { name: String, ty: Option<String>, init: Expr },
     /// `let name: Type;` — declared local (struct slots zero-initialized; scalars 0).
@@ -77,23 +77,25 @@ pub enum Stmt {
     Switch { subject: Expr, arms: Vec<SwitchArm> },
     /// `for i in a..b { .. }` (exclusive) / `for i in a..=b { .. }` (inclusive).
     For { var: String, start: Expr, end: Expr, inclusive: bool, body: Block },
+    /// `import name;` — bring another module (same language) into scope.
+    Import { name: String },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SwitchArm {
     /// `None` = default arm.
     pub pat: Option<SwitchPat>,
     pub body: Block,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum SwitchPat {
     One(Expr),
     /// `a..b` / `a..=b`
     Range { lo: Expr, hi: Expr, inclusive: bool },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
     Int(i64),
     Bool(bool),
@@ -107,6 +109,9 @@ pub enum Expr {
     AddrOf(alloc::boxed::Box<Expr>),
     /// `base[i]` — indexing (base is an array local or ref-to-array).
     Index { base: alloc::boxed::Box<Expr>, idx: alloc::boxed::Box<Expr> },
+    /// `module.func(args)` — a call into an imported module (module is a language-
+    /// neutral IR module; this is the surface form shared by the whole family).
+    PathCall { module: String, func: String, args: Vec<Expr> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,7 +121,7 @@ pub enum BinOp { Add, Sub, Mul, Div, Rem, Eq, Ne, Lt, Gt, Le, Ge }
 #[derive(Clone, PartialEq, Debug)]
 enum Tok {
     Fn, Let, If, Else, While, Return, True, False, Struct, Ref, Export, Defer,
-    Switch, Case, Default, For, Break, Continue,
+    Switch, Case, Default, For, Break, Continue, As, Import,
     Ident(String), Int(i64),
     LParen, RParen, LBrace, RBrace, LBracket, RBracket, Semi, Comma, Colon, Arrow,
     Plus, Minus, Star, Slash, Percent, Assign, Dot, Amp,
@@ -173,6 +178,7 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                     "while" => Tok::While, "return" => Tok::Return,
                     "switch" => Tok::Switch, "case" => Tok::Case, "default" => Tok::Default,
                     "for" => Tok::For, "break" => Tok::Break, "continue" => Tok::Continue,
+                    "as" => Tok::As, "import" => Tok::Import,
                     "true" => Tok::True, "false" => Tok::False,
                     "struct" => Tok::Struct, "ref" => Tok::Ref,
                     _ => Tok::Ident(w.to_string()),
@@ -226,6 +232,12 @@ pub fn parse(src: &str) -> Result<Program, String> {
     let mut funcs = Vec::new();
     let mut structs = Vec::new();
     while p.peek().is_some() {
+        if let Some(Tok::Import) = p.peek() {
+            p.i += 1;
+            let _name = p.ident()?;
+            p.eat(&Tok::Semi)?;
+            continue;
+        }
         if let Some(Tok::Struct) = p.peek() {
             p.i += 1;
             let name = p.ident()?;
@@ -326,6 +338,13 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, String> {
             let cond = parse_expr(p)?;
             let body = parse_block(p)?;
             Ok(Stmt::While { cond, body })
+        }
+        Some(Tok::As) => unreachable!("'as' is not a statement"),
+        Some(Tok::Import) => {
+            p.i += 1;
+            let name = p.ident()?;
+            p.eat(&Tok::Semi)?;
+            Ok(Stmt::Import { name })
         }
         Some(Tok::Break) => { p.i += 1; p.eat(&Tok::Semi)?; Ok(Stmt::Break) }
         Some(Tok::Continue) => { p.i += 1; p.eat(&Tok::Semi)?; Ok(Stmt::Continue) }
@@ -499,6 +518,22 @@ fn parse_primary_atom(p: &mut P) -> Result<Expr, String> {
         Some(Tok::False) => Ok(Expr::Bool(false)),
         Some(Tok::LParen) => { let e = parse_expr(p)?; p.eat(&Tok::RParen)?; Ok(e) }
         Some(Tok::Ident(name)) => {
+            // `module.func(args)` — a cross-module call (family IR). Distinguish
+            // from field access `base.field` by the `(` after the second ident.
+            if let (Some(Tok::Dot), Some(Tok::Ident(_))) = (p.peek(), p.t.get(p.i + 1)) {
+                if let Some(Tok::LParen) = p.t.get(p.i + 2) {
+                    p.i += 1; // '.'
+                    let func = p.ident()?;
+                    p.eat(&Tok::LParen)?;
+                    let mut args = Vec::new();
+                    while p.peek() != Some(&Tok::RParen) {
+                        args.push(parse_expr(p)?);
+                        if let Some(Tok::Comma) = p.peek() { p.i += 1; }
+                    }
+                    p.eat(&Tok::RParen)?;
+                    return Ok(Expr::PathCall { module: name, func, args });
+                }
+            }
             if let Some(Tok::LParen) = p.peek() {
                 p.i += 1;
                 let mut args = Vec::new();

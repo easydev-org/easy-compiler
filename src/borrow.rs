@@ -78,8 +78,8 @@ impl<'a> Checker<'a> {
                     None
                 }
             }
-            // field/element loads and call results: provenance unknown → not a
-            // definite local, so never flagged.
+            // field/element loads, call results (incl. cross-module) and other
+            // expressions: provenance unknown → not a definite local, never flagged.
             _ => None,
         }
     }
@@ -177,6 +177,7 @@ impl<'a> Checker<'a> {
                 }
             }
             Stmt::For { body, .. } => self.check_block(body, env)?,
+            Stmt::Import { .. } => {}
         }
         Ok(())
     }

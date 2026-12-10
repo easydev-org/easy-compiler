@@ -256,6 +256,27 @@ jobs:
           echo "switch+for demo exit=$r (expect 36)"; test "$r" = "36"
           echo "OK: switch (eq + ranges + default), for .. / ..=, break/continue, defers on continue"
 
+
+      - name: Family module system (cross-module link + neutral IR)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --bin easyc
+          ./target/debug/easyc examples/modules.fl --import examples/mods/geometry.fl -o /tmp/mod.elf --target linux
+          chmod +x /tmp/mod.elf
+          set +e; /tmp/mod.elf; r=$?; set -e
+          echo "cross-module geometry.manhattan exit=$r (expect 7)"; test "$r" = "7"
+          ./target/debug/easyc --module-abi examples/mods/geometry.fl geometry | head -1 | grep -q "module geometry"
+          echo "OK: module IR emitted; imported module linked in-image (direct typed call)"
+
+      - name: Type checker (rejects ill-typed programs)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --bin easyc
+          printf 'struct P { a: i64 }\nfn main() -> i64 { let p: P; return p * 2; }\n' > /tmp/badty.fl
+          set +e; ./target/debug/easyc /tmp/badty.fl -o /tmp/bt.elf --target linux; rc=$?; set -e
+          echo "ill-typed exit=$rc (expect nonzero)"; test "$rc" != "0"
+          echo "OK: arithmetic on a struct is rejected at compile time"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

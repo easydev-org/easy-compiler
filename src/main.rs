@@ -135,8 +135,23 @@ fn main() {
         return;
     }
 
+    // --module-abi <file.fl> [name] [lang]: emit the LANGUAGE-NEUTRAL module IR
+    // text (interface) that other easy-family languages import.
+    if argv[0] == "--module-abi" {
+        let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --module-abi <file.fl> [name] [lang]"); std::process::exit(2); } };
+        let name = argv.get(2).cloned().unwrap_or_else(|| "module".to_string());
+        let lang = argv.get(3).cloned().unwrap_or_else(|| "flint".to_string());
+        let src = std::fs::read_to_string(file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
+        match easy_compiler::module_ir_text(&name, &src, &lang) {
+            Ok(t) => print!("{}", t),
+            Err(e) => { eprintln!("module error: {}", e); std::process::exit(1); }
+        }
+        return;
+    }
+
     let input = &argv[0];
     let mut output: Option<String> = None;
+    let mut imports: Vec<String> = Vec::new();
     let mut schema_path: Option<String> = None;
     let mut target = easy_elf::Target::Easyos;
     let mut i = 1;
@@ -144,6 +159,10 @@ fn main() {
         match argv[i].as_str() {
             "-o" => { output = argv.get(i + 1).cloned(); i += 2; }
             "--check-schema" => { schema_path = argv.get(i + 1).cloned(); i += 2; }
+            "--import" => {
+                let p = argv.get(i + 1).cloned().unwrap_or_default();
+                imports.push(p); i += 2;
+            }
             "--target" => {
                 target = match argv.get(i + 1).map(|s| s.as_str()) {
                     Some("linux") => easy_elf::Target::Linux,
@@ -189,7 +208,23 @@ fn main() {
         let stem = input.strip_suffix(".fl").unwrap_or(input);
         format!("{}.elf", stem)
     });
-    match easy_compiler::compile_source_for(&src, target) {
+    let result = if imports.is_empty() {
+        easy_compiler::compile_source_for(&src, target)
+    } else {
+        let mut sources = Vec::new();
+        for path in &imports {
+            match std::fs::read_to_string(path) {
+                Ok(s2) => {
+                    let name = std::path::Path::new(path)
+                        .file_stem().and_then(|s| s.to_str()).unwrap_or("module").to_string();
+                    sources.push((name, s2));
+                }
+                Err(e) => { eprintln!("import read error ({}): {}", path, e); std::process::exit(1); }
+            }
+        }
+        easy_compiler::compile_source_with_modules(&src, &sources, target)
+    };
+    match result {
         Ok(elf) => {
             if let Err(e) = std::fs::write(&output, &elf) {
                 eprintln!("write error: {}", e);
@@ -198,5 +233,48 @@ fn main() {
             println!("compiled {} -> {} ({} bytes)", input, output, elf.len());
         }
         Err(e) => { eprintln!("compile error: {}", e); std::process::exit(1); }
+    }
+}
+
+#[cfg(test)]
+mod integration_tests {
+    use easy_compiler::{compile_source_with_modules, module_ir_text};
+    use easy_elf::Target;
+
+    fn run_linux(main_src: &str, mods: &[(&str, &str)]) -> i32 {
+        let sources: Vec<(String, String)> = mods.iter().map(|(n, s)| ((*n).to_string(), (*s).to_string())).collect();
+        let elf = compile_source_with_modules(main_src, &sources, Target::Linux).expect("compile ok");
+        let path = format!("/tmp/easyc_it_{}.elf", elf.len());
+        std::fs::write(&path, &elf).unwrap();
+        std::process::Command::new("chmod").arg("+x").arg(&path).status().unwrap();
+        let st = std::process::Command::new(&path).status().unwrap();
+        let _ = std::fs::remove_file(&path);
+        st.code().unwrap_or(-1)
+    }
+
+    #[test]
+    fn cross_module_call_links_and_runs() {
+        let m = "struct Pair { a: i64, b: i64 } fn sum(p: ref Pair) -> i64 { return p.a + p.b; } fn triple(x: i64) -> i64 { return x * 3; }";
+        let main = "fn main() -> i64 { import vec; let p: Pair; p.a = 10; p.b = 20; return vec.sum(p) + vec.triple(4); }";
+        assert_eq!(run_linux(main, &[("vec", m)]), 42);
+    }
+
+    #[test]
+    fn missing_module_fails_to_typecheck() {
+        let main = "fn main() -> i64 { return vec.triple(4); }";
+        let err = compile_source_with_modules(main, &[], Target::Linux).unwrap_err();
+        assert!(err.contains("undefined `vec.triple`"), "got: {}", err);
+    }
+
+    #[test]
+    fn module_ir_is_neutral_across_languages() {
+        let src = "struct Point { x: i64, y: i64 } fn manhattan(p: ref Point) -> i64 { return p.x + p.y; }";
+        let a = module_ir_text("geo", src, "flint").unwrap();
+        let b = module_ir_text("geo", src, "kotlin-like").unwrap();
+        assert!(a.contains("lang flint") && b.contains("lang kotlin-like"));
+        let pa = easy_compiler::module::ModuleIr::parse(&a).unwrap();
+        let pb = easy_compiler::module::ModuleIr::parse(&b).unwrap();
+        assert_eq!(pa.structs, pb.structs);
+        assert_eq!(pa.funcs, pb.funcs);
     }
 }

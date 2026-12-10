@@ -1,0 +1,8 @@
+// A module written in Flint. Its public surface (structs + fns) is lowered to the
+// language-neutral module IR, so any easy-family language can import it.
+struct Point { x: i64, y: i64 }
+fn manhattan(p: ref Point) -> i64 {
+  let ax = p.x; if ax < 0 { ax = 0 - ax; }
+  let ay = p.y; if ay < 0 { ay = 0 - ay; }
+  return ax + ay;
+}

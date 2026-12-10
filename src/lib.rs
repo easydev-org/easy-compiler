@@ -24,6 +24,7 @@ extern crate alloc;
 pub mod types;
 pub mod abi;
 pub mod flint_ty;
+pub mod module;
 pub mod library;
 pub mod ddl;
 pub mod proto;
@@ -57,3 +58,31 @@ pub fn compile_source_for(source: &str, target: easy_elf::Target) -> Result<Vec<
     let (code, entry_off) = backend::compile_with_entry(&program, target)?;
     Ok(easy_elf::build_for(target, &code, entry_off))
 }
+
+/// Compile with imported modules visible: `module.func(...)` calls link to the
+/// module's native body in the SAME image (family module system). `sources` are
+/// `(module_name, source)` for each imported module.
+pub fn compile_source_with_modules(
+    source: &str,
+    sources: &[(String, String)],
+    target: easy_elf::Target,
+) -> Result<Vec<u8>, String> {
+    let program = frontend::parse(source)?;
+    let mut set = module::ModuleSet::default();
+    for (name, src) in sources {
+        let prog = frontend::parse(src)?;
+        set.insert(module::ModuleIr::from_program(name, "flint", &prog));
+    }
+    typecheck::check_with_modules(&program, Some(&set))?;
+    borrow::check(&program)?;
+    let (code, entry_off) = backend::compile_with_modules(&program, Some(&set), target)?;
+    Ok(easy_elf::build_for(target, &code, entry_off))
+}
+
+/// Emit a module's neutral IR text (interface + metadata) for other family
+/// languages to import. This is the cross-language surface.
+pub fn module_ir_text(name: &str, source: &str, lang: &str) -> Result<String, String> {
+    let prog = frontend::parse(source)?;
+    Ok(module::ModuleIr::from_program(name, lang, &prog).render())
+}
+
