@@ -1,0 +1,9 @@
+// std/basalt_result.fl — Basalt Result facade over std/result.fl (one-word Result<i64>).
+//   easyc --basalt app.bas --import std/result.fl --import std/basalt_result.fl
+fn bres_ok(v: i64) -> i64 { import result; return result.result_ok(v); }
+fn bres_err(code: i64) -> i64 { import result; return result.result_err(code); }
+fn bres_is_ok(r: i64) -> i64 { import result; return result.result_is_ok(r); }
+fn bres_is_err(r: i64) -> i64 { import result; return result.result_is_err(r); }
+fn bres_unwrap(r: i64) -> i64 { import result; return result.result_ok_val(r); }
+fn bres_unwrap_err(r: i64) -> i64 { import result; return result.result_err_val(r); }
+fn bres_unwrap_or(r: i64, fallback: i64) -> i64 { import result; return result.result_unwrap_or(r, fallback); }

@@ -562,3 +562,15 @@ Alongside is_ok/is_err/unwrap/unwrap_err/expect:
   other variant passes through unchanged.
 - `and_then(r, x)` — if `r` is Ok, continue with Ok(x); if Err, propagate the Err.
 Example `examples/result_helpers.op`; test `result_helpers`.
+
+## Basalt stdlib facades: string map + Result
+
+Thin Basalt wrappers over the shared Flint cores ("write once in Flint, thin-wrap"):
+- `std/basalt_strmap.fl` — string-keyed HashMap (`bsmap_new/put/get/len/free`) over
+  `std/strmap.fl`; keys are Basalt managed strings (facade reads the object's
+  `[len][data_ptr]` payload directly).
+- `std/basalt_result.fl` — `Result<i64>` facade (`bres_ok/err/is_ok/is_err/unwrap/
+  unwrap_err/unwrap_or`) over `std/result.fl` (one-word Result encoding).
+Usage: `easyc --basalt app.bas --import std/strmap.fl --import std/basalt_strmap.fl`
+(resp. result). Examples `examples/basalt_strmap.bas`, `examples/basalt_result.bas`;
+tests `basalt_strmap_and_result_facades`, `basalt_result_facade`.

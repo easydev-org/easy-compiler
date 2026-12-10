@@ -845,6 +845,41 @@ mod integration_tests {
     }
 
     #[test]
+    fn basalt_strmap_and_result_facades() {
+        // string-keyed map: put/get/len over managed-string keys
+        let flint = easy_compiler::basalt::to_flint(
+            "func main() -> i64 {\nbs_heap_init()\nlet m: SMap\nbasalt_strmap.bsmap_new(m)\nlet k1 = \"go\"\nbs_root_push(k1)\nlet k2 = \"rust\"\nbs_root_push(k2)\nbasalt_strmap.bsmap_put(m, k1, 10)\nbasalt_strmap.bsmap_put(m, k2, 20)\nlet ok = 0\nif basalt_strmap.bsmap_get(m, k1) == 10 { ok = ok + 1 }\nif basalt_strmap.bsmap_get(m, k2) == 20 { ok = ok + 2 }\nif basalt_strmap.bsmap_len(m) == 2 { ok = ok + 4 }\nbasalt_strmap.bsmap_free(m)\nreturn ok }").unwrap();
+        let strmap = include_str!("../std/strmap.fl");
+        let facade = include_str!("../std/basalt_strmap.fl");
+        let elf = easy_compiler::compile_source_with_modules(&flint,
+            &[("strmap".to_string(), strmap.to_string()), ("basalt_strmap".to_string(), facade.to_string())],
+            Target::Linux).expect("compile strmap");
+        let path = format!("/tmp/easyc_bsm_{}.elf", elf.len());
+        std::fs::write(&path, &elf).unwrap();
+        std::process::Command::new("chmod").arg("+x").arg(&path).status().unwrap();
+        let code = std::process::Command::new(&path).status().unwrap().code().unwrap_or(-1);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(code, 7, "string map put/get/len");
+    }
+
+    #[test]
+    fn basalt_result_facade() {
+        let flint = easy_compiler::basalt::to_flint(
+            "func main() -> i64 {\nlet ok = 0\nlet r = basalt_result.bres_ok(42)\nif basalt_result.bres_is_ok(r) == 1 { ok = ok + 1 }\nif basalt_result.bres_unwrap(r) == 42 { ok = ok + 2 }\nlet e = basalt_result.bres_err(5)\nif basalt_result.bres_is_err(e) == 1 { ok = ok + 4 }\nif basalt_result.bres_unwrap_or(e, 99) == 99 { ok = ok + 8 }\nif basalt_result.bres_unwrap_err(e) == 5 { ok = ok + 16 }\nreturn ok }").unwrap();
+        let result = include_str!("../std/result.fl");
+        let facade = include_str!("../std/basalt_result.fl");
+        let elf = easy_compiler::compile_source_with_modules(&flint,
+            &[("result".to_string(), result.to_string()), ("basalt_result".to_string(), facade.to_string())],
+            Target::Linux).expect("compile result");
+        let path = format!("/tmp/easyc_bres_{}.elf", elf.len());
+        std::fs::write(&path, &elf).unwrap();
+        std::process::Command::new("chmod").arg("+x").arg(&path).status().unwrap();
+        let code = std::process::Command::new(&path).status().unwrap().code().unwrap_or(-1);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(code, 31, "result ok/err/unwrap/unwrap_or/unwrap_err");
+    }
+
+    #[test]
     fn basalt_container_facade() {
         // Basalt uses the shared Flint map core via a thin go-style facade module.
         let flint = easy_compiler::basalt::to_flint(

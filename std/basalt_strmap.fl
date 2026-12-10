@@ -1,0 +1,19 @@
+// std/basalt_strmap.fl — Basalt string-keyed HashMap facade over std/strmap.fl.
+//   easyc --basalt app.bas --import std/strmap.fl --import std/basalt_strmap.fl
+// Keys are Basalt managed-string handles; the facade reads the string object's
+// [len][data_ptr] payload directly (self-contained, no runtime-helper dependency).
+fn bsmap_new(m: ref SMap) { import strmap; strmap.sm_new(m, 8); }
+fn bsmap_put(m: ref SMap, key: i64, v: i64) {
+  import strmap;
+  let lp: ref [i64; 8] = key + 24;   // payload[0] = byte length
+  let dp: ref [i64; 8] = key + 40;   // payload[2] = data ptr
+  strmap.sm_put(m, dp[0], lp[0], v);
+}
+fn bsmap_get(m: ref SMap, key: i64) -> i64 {
+  import strmap;
+  let lp: ref [i64; 8] = key + 24;
+  let dp: ref [i64; 8] = key + 40;
+  return strmap.sm_get(m, dp[0], lp[0]);
+}
+fn bsmap_len(m: ref SMap) -> i64 { import strmap; return strmap.sm_size(m); }
+fn bsmap_free(m: ref SMap) { import strmap; strmap.sm_destroy(m); }
