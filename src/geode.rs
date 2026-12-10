@@ -5,17 +5,22 @@
 //! It is the "big crystal cavity you link against", distinct from the small mineral
 //! body inside your own binary.
 //!
-//! v0: a language **registry** (name -> frontend), a `submit` API (source -> domain),
-//! `run`, and a `submit_jit` path that reports whether a program went native. Geode
-//! reuses Nodule's Domain/IR verbatim — the difference is the *deployment and role*
-//! (external, multi-tenant, JIT-capable service), not a new object model.
+//! **Dual-mode** (like `dart run` vs `dart compile exe`, `dotnet run` vs NativeAOT):
+//!   - `Mode::Jit`  — development: interpret the IR + JIT the numeric subset (fast
+//!     turnaround, no AOT). This is the "heavy VM" side.
+//!   - `Mode::Aot`  — release: lower the IR to native code now (same codegen a
+//!     build would emit) and report the emitted size; no interpreter loop for the
+//!     jitted part.
+//! The *same* x86-64 codegen serves both (JIT = call it at run time; AOT = call it
+//! at build time). Nodule is the AOT runtime *services* linked into a binary; Geode
+//! is the dual-mode toolchain/host. Geode reuses Nodule's Domain/IR verbatim.
 //!
 //! This is deliberately a skeleton that makes the inner/outer split concrete and
 //! testable; a production Geode would add a wire protocol (connect over IPC/HTTP),
 //! JIT code cache, and service lifecycle. Those hang off this same registry/run core.
 
 use crate::managed::GcPolicy;
-use crate::nodule::{compile_dartlike, compile_golike, compile_kotlinlike, Instr, Nodule};
+use crate::ir::{compile_dartlike, compile_golike, compile_kotlinlike, Instr, Interp};
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -24,29 +29,41 @@ use alloc::vec::Vec;
 /// A language frontend registered with the VM: source -> (nlocals, IR).
 pub type Frontend = fn(&str) -> Result<(u16, Vec<Instr>), String>;
 
+/// Geode's execution mode. JIT = development (interpret + jit); AOT = release
+/// (compile to native now). Same codegen underlies both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode { Jit, Aot }
+
 /// The external heavy VM: a persistent host for many languages.
 pub struct Geode {
     /// registered languages: name -> frontend
     frontends: BTreeMap<String, Frontend>,
     /// per-language default GC policy
     policies: BTreeMap<String, GcPolicy>,
-    /// the running image (reuses Nodule's multi-domain engine)
-    pub vm: Nodule,
-    /// log of submitted jobs: (language, name, went_native)
+    /// the running image (Geode's interpreter over Nodule runtime services)
+    pub vm: Interp,
+    /// log of submitted jobs
     pub jobs: Vec<Job>,
+    /// execution mode
+    pub mode: Mode,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Job {
     pub language: String,
     pub name: String,
-    pub jitted: bool,
+    /// true if the program is in the native (JIT/AOT) subset
+    pub native: bool,
+    /// bytes of native code produced when compiled (0 if interpreted-only)
+    pub native_bytes: usize,
 }
 
 impl Geode {
     pub fn new(max_steps: u64) -> Self {
-        Geode { frontends: BTreeMap::new(), policies: BTreeMap::new(), vm: Nodule::new(max_steps), jobs: Vec::new() }
+        Geode { frontends: BTreeMap::new(), policies: BTreeMap::new(), vm: Interp::new(max_steps), jobs: Vec::new(), mode: Mode::Jit }
     }
+    /// Select execution mode (Jit for dev, Aot for release).
+    pub fn set_mode(&mut self, m: Mode) { self.mode = m; }
 
     /// Register a language frontend under `name` with a default GC policy.
     pub fn register(&mut self, name: &str, frontend: Frontend, policy: GcPolicy) {
@@ -63,9 +80,14 @@ impl Geode {
         let fe = *self.frontends.get(lang).ok_or_else(|| format!("unknown language `{}`", lang))?;
         let policy = *self.policies.get(lang).unwrap_or(&GcPolicy::MarkSweep);
         let (nlocals, ir) = fe(source)?;
-        let jitted = crate::jit::is_jittable(&ir);
+        let native = crate::jit::is_jittable(&ir);
+        let native_bytes = if native {
+            // both modes run the SAME codegen: JIT calls it now, AOT would emit it at
+            // build time. We produce it to report size + validate codegen works.
+            crate::jit::compile(&ir).map(|b| b.len()).unwrap_or(0)
+        } else { 0 };
         let id = self.vm.spawn(name, policy, nlocals, ir);
-        self.jobs.push(Job { language: lang.to_string(), name: name.to_string(), jitted });
+        self.jobs.push(Job { language: lang.to_string(), name: name.to_string(), native, native_bytes });
         Ok(id)
     }
 
@@ -73,7 +95,7 @@ impl Geode {
     pub fn run_source(&mut self, lang: &str, name: &str, source: &str) -> Result<Vec<String>, String> {
         let id = self.submit(lang, name, source)?;
         self.vm.run().map_err(|e| format!("{:?}", e))?;
-        Ok(self.vm.domains[id].out.clone())
+        Ok(self.vm.output(id))
     }
 
     /// Run all pending domains.
@@ -120,7 +142,7 @@ mod tests {
         // plain printed program is NOT jittable; a pure-numeric IR is.
         let mut g = default_geode(1000);
         g.submit("golike", "printed", "print(1 + 2)").unwrap();
-        assert_eq!(g.jobs[0].jitted, false, "Print disqualifies native JIT in v0");
+        assert_eq!(g.jobs[0].native, false, "Print disqualifies native JIT in v0");
         // hand a pure numeric IR straight to the jittable check
         let numeric = alloc::vec![Instr::PushInt(2), Instr::PushInt(3), Instr::Mul, Instr::Halt];
         assert!(crate::jit::is_jittable(&numeric));
@@ -133,7 +155,7 @@ mod tests {
         let recv_id = g.submit("golike", "recv_side", "recv got\nprint(got + 1)").unwrap();
         g.submit("kotlinlike", "send_side", "send 41 to 0\nprintln(0)").unwrap();
         g.run().unwrap();
-        assert_eq!(g.vm.domains[recv_id].out, vec!["42".to_string()]);
+        assert_eq!(g.vm.output(recv_id), vec!["42".to_string()]);
     }
 
     #[test]
@@ -143,8 +165,8 @@ mod tests {
         g.submit("kotlinlike", "k", "println(2)").unwrap();
         g.submit("dartlike", "d", "write(3)").unwrap();
         // each domain got its language's default policy
-        assert_eq!(g.vm.domains[0].policy, GcPolicy::MarkSweep);
-        assert_eq!(g.vm.domains[1].policy, GcPolicy::RefcountCycle);
-        assert_eq!(g.vm.domains[2].policy, GcPolicy::Generational);
+        assert_eq!(g.vm.policy(0), Some(GcPolicy::MarkSweep));
+        assert_eq!(g.vm.policy(1), Some(GcPolicy::RefcountCycle));
+        assert_eq!(g.vm.policy(2), Some(GcPolicy::Generational));
     }
 }

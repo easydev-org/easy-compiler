@@ -21,7 +21,7 @@ use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::Context;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 
-use crate::nodule::Instr;
+use crate::ir::Instr;
 
 fn make_isa() -> Result<Arc<dyn TargetIsa>, String> {
     let mut b = settings::builder();

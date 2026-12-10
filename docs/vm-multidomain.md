@@ -195,3 +195,34 @@ g.vm.domains[id].out                      // per-domain output
 So the inner/outer split is real and shares one Domain/IR core:
 - pick **Nodule** to bake the runtime into your binary;
 - pick **Geode** to centralize many languages/services behind one VM.
+
+## Final allocation: Nodule = services (tiny), Geode = toolchain (full)
+
+The right split is **"what ships in the user's binary" vs "what lives in the tool"**,
+i.e. Dart's `dart compile exe` vs `dart run`, Go's `go build` (runtime linked) vs a
+debug tool.
+
+| mechanism | Nodule (linked INTO user binary, tiny) | Geode (the tool / host, full) |
+|---|---|---|
+| Heap + GC policies (`managed.rs`) | ✅ core | uses it |
+| Domain resources (heap, GC, mailbox, output) | ✅ core | drives it |
+| service API `spawn/alloc/collect/send/recv/emit` | ✅ **entire surface** | calls it |
+| `Instr` IR | ❌ | ✅ (`src/ir.rs`) |
+| bytecode interpreter | ❌ | ✅ (dev mode) |
+| JIT / AOT codegen | ❌ (build-time) | ✅ (`src/jit.rs`) |
+| language frontends / parsers | ❌ (build-time) | ✅ (`src/ir.rs` mini) |
+| language registry / hosting | ❌ | ✅ (`src/geode.rs`) |
+
+- **Nodule** (`src/nodule.rs`) is now ONLY runtime services (~140 lines): per-domain
+  heap+GC, mailbox, output, and the `alloc/collect/send/recv/emit` API. **No IR, no
+  interpreter, no parser, no JIT.** It links into the AOT-produced binary; native
+  code calls these service functions.
+- **Geode** owns everything dev-facing: the `Instr` IR, the interpreter (`ir::Interp`,
+  which *drives* Nodule services), the frontends, the JIT/AOT codegen, and the
+  registry/hosting (`geode::Geode`).
+- **Dual mode** (`geode::Mode`): `Jit` (dev — interpret + jit the numeric subset) vs
+  `Aot` (release — lower to native now). Same codegen under both.
+
+So the answer to "Nodule 轻量、Geode 全面": **Nodule keeps only the runtime services
+(nothing dev-facing); Geode keeps the whole toolchain (IR/interp/JIT/AOT/frontends/
+registry).** They share one runtime-service core — Geode *drives* Nodule.

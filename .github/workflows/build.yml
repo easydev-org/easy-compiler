@@ -600,12 +600,12 @@ jobs:
           echo "OK: object ABI + Trace + Gc; mark-sweep & refcount+cycle over one Heap"
 
 
-      - name: Nodule — one multi-domain runtime, three language frontends
+      - name: Interpreter — three language frontends on shared runtime services
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           cargo build --bin easyc
-          cargo test --lib nodule:: | grep -E "test result"
-          ./target/debug/easyc --nodule-demo | tee /tmp/vm.txt
+          cargo test --lib ir:: | grep -E "test result"
+          ./target/debug/easyc --interp-demo | tee /tmp/vm.txt
           grep -q "golike: 42" /tmp/vm.txt
           grep -q "kotlinlike: 121" /tmp/vm.txt
           grep -q "dartlike: 42" /tmp/vm.txt

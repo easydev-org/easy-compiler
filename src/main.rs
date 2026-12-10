@@ -306,31 +306,28 @@ fn main() {
         let kid = g.submit("kotlinlike", "kt", "send 41 to 0\nprintln(100 - 1)").unwrap(); // domain 1
         let did = g.submit("dartlike", "dart", "write(2 + 3)").unwrap(); // domain 2
         g.run().unwrap();
-        println!("golike (recv 41 +1): {:?}", g.vm.domains[gid].out);
-        println!("kotlinlike (100-1): {:?}", g.vm.domains[kid].out);
-        println!("dartlike (2+3): {:?}", g.vm.domains[did].out);
+        println!("golike (recv 41 +1): {:?}", g.vm.output(gid));
+        println!("kotlinlike (100-1): {:?}", g.vm.output(kid));
+        println!("dartlike (2+3): {:?}", g.vm.output(did));
         return;
     }
 
-    // --nodule-demo: run THREE language frontends (Go/Kotlin/Dart-like) on the ONE
-    // shared multi-domain runtime, with cross-domain message passing.
-    if argv[0] == "--nodule-demo" {
-        use easy_compiler::nodule::{Nodule, compile_golike, compile_kotlinlike, compile_dartlike};
+    // --interp-demo: three language frontends running on the interpreter over the
+    // shared runtime services (this is Geode's dev-mode execution engine; Nodule
+    // itself has no interpreter — only heaps/GC/mailbox).
+    if argv[0] == "--interp-demo" {
+        use easy_compiler::ir::{Interp, compile_golike, compile_kotlinlike, compile_dartlike};
         use easy_compiler::managed::GcPolicy;
-        let mut vm = Nodule::new(1_000_000);
-        // Go-like: recv a message, add 1, print (expects 42)
+        let mut it = Interp::new(1_000_000);
         let (n0, c0) = compile_golike("recv got\nprint(got + 1)").unwrap();
-        // Kotlin-like: send 41 to domain 0, print its own value
         let (n1, c1) = compile_kotlinlike("send 41 to 0\nprintln(100 + 21)").unwrap();
-        // Dart-like: prints 6*7
         let (n2, c2) = compile_dartlike("write(6 * 7)").unwrap();
-        vm.spawn("golike", GcPolicy::MarkSweep, n0, c0);
-        vm.spawn("kotlinlike", GcPolicy::RefcountCycle, n1, c1);
-        vm.spawn("dartlike", GcPolicy::Generational, n2, c2);
-        vm.run().unwrap();
-        for (i, d) in vm.domains.iter().enumerate() {
-            for line in &d.out { println!("{}: {}", d.name, line); }
-            let _ = i;
+        it.spawn("golike", GcPolicy::MarkSweep, n0, c0);
+        it.spawn("kotlinlike", GcPolicy::RefcountCycle, n1, c1);
+        it.spawn("dartlike", GcPolicy::Generational, n2, c2);
+        it.run().unwrap();
+        for i in 0..it.count() {
+            for line in it.output(i) { println!("{}: {}", it.domain_name(i), line); }
         }
         return;
     }
@@ -856,7 +853,7 @@ mod integration_tests {
 
     #[test]
     fn jit_matches_interpreter() {
-        use easy_compiler::nodule::{Instr, Nodule};
+        use easy_compiler::ir::{Instr, Interp};
         use easy_compiler::managed::GcPolicy;
         use easy_compiler::jit;
         // Execute JIT'd native code: mmap RWX, copy bytes, call fn() -> i64.
@@ -887,13 +884,11 @@ mod integration_tests {
         let bytes = jit::compile(&prog).unwrap();
         let native = run_native(&bytes);
         // interpreter
-        let mut vm = Nodule::new(1000);
+        let mut vm = Interp::new(1000);
         vm.spawn("j", GcPolicy::MarkSweep, 0, prog.clone());
         vm.run().unwrap();
-        let interp: i64 = vm.domains[0].stack.last().map(|_| { let _ = vm.domains[0].out.clone(); 0 }).unwrap_or(0);
-        let _ = interp;
         // Interpreter leaves value on stack; read it directly:
-        let interp_val = match vm.domains[0].stack.last() { Some(easy_compiler::nodule::V::Int(v)) => *v, _ => -999 };
+        let interp_val = match vm.stack_last(0) { Some(easy_compiler::nodule::V::Int(v)) => *v, _ => -999 };
         assert_eq!(native, 5, "JIT computed 1+2 then *3 then -4 = 5");
         assert_eq!(interp_val, 5, "interpreter agrees");
     }
@@ -901,7 +896,7 @@ mod integration_tests {
     #[test]
     fn jit_loop_matches() {
         // sum 1..=10 via a loop with jz/jmp = 55
-        use easy_compiler::nodule::{Instr, Nodule};
+        use easy_compiler::ir::{Instr, Interp};
         use easy_compiler::managed::GcPolicy;
         use easy_compiler::jit;
         fn run_native(bytes: &[u8]) -> i64 {
@@ -943,8 +938,8 @@ mod integration_tests {
         let prog3 = vec![Instr::PushInt(10), Instr::PushInt(10), Instr::Mul, Instr::PushInt(5), Instr::Sub, Instr::Halt]; // 95
         let bytes = jit::compile(&prog3).unwrap();
         let native = run_native(&bytes);
-        let mut vm = Nodule::new(1000); vm.spawn("j", GcPolicy::MarkSweep, 0, prog3.clone()); vm.run().unwrap();
-        let interp_val = match vm.domains[0].stack.last() { Some(easy_compiler::nodule::V::Int(v)) => *v, _ => -999 };
+        let mut vm = Interp::new(1000); vm.spawn("j", GcPolicy::MarkSweep, 0, prog3.clone()); vm.run().unwrap();
+        let interp_val = match vm.stack_last(0) { Some(easy_compiler::nodule::V::Int(v)) => *v, _ => -999 };
         assert_eq!(native, 95);
         assert_eq!(interp_val, 95);
     }
