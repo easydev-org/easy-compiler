@@ -888,6 +888,24 @@ jobs:
           grep -qx 45 /tmp/bj.out && grep -q "\[aot\]" /tmp/bj.err
           echo "OK: free-list reuse, Opal cross-domain copy, Basalt-on-shared-JIT"
 
+
+      - name: Opal heap strings + growable HashMap + Result channel
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --lib opal -- --skip net
+          cargo test --bin easyc flint_growable_hashmap -- --exact
+          cargo test --bin easyc flint_result_channel -- --exact
+          cargo build --bin easyc
+          ./target/debug/easyc --opal examples/wordfreq.op > /tmp/wf.out 2>/dev/null
+          grep -q "go count = 3" /tmp/wf.out
+          ./target/debug/easyc examples/growable_hashmap.fl --import std/hashmap.fl -o /tmp/gh.elf --target linux
+          ./target/debug/easyc examples/result_flint.fl --import std/result.fl -o /tmp/rf.elf --target linux
+          chmod +x /tmp/gh.elf /tmp/rf.elf
+          set +e; /tmp/gh.elf; G=$?; /tmp/rf.elf; R=$?; set -e
+          echo "growable_hashmap=$G result=$R"
+          test "$G" = "31" && test "$R" = "127"
+          echo "OK: Opal heap strings, growable map, Result channel"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

@@ -593,3 +593,27 @@ Three more steps toward tier maturity:
 
 So Basalt has two honest paths — the Flint AOT backend for its full surface (structs,
 managed Vec/String, GC) and the shared int63 JIT for its IR subset — both native.
+
+## Opal heap strings, growable HashMap, Result channel
+
+Three more reductions of duplication and gaps:
+
+1. **Opal strings are now heap objects** (`Val::Str(Handle)`, STR_TAG payload
+   `[len:u64][utf8]`), consistent with lists/dicts: created via `Nodule::str_new`,
+   read via `heap_str`, stored as handles inside container encodings (so GC traces them),
+   and carried across domains by the same deep-copy path. `display`/`repr`/`len`/`+`/
+   indexing all go through the heap; `.chars()` counts code points. This removes the last
+   value in Opal that bypassed the shared managed heap.
+
+2. **Growable open-addressing HashMap** in `std/hashmap.fl` (`GMap`): mmap-backed
+   key/val/used arrays that **rehash at 70% load**, doubling capacity — the
+   capacity-unbounded counterpart to the tiny fixed `HMap`. Same
+   open-addressing/linear-probing discipline; `examples/growable_hashmap.fl` inserts 100
+   keys and looks them up correctly.
+
+3. **Result as a first-class value** in the no-GC tier (`std/result.fl`): a `Result<i64>`
+   is encoded in one word `(payload<<1)|ok_bit`, so it flows through the normal return
+   path with **no exceptions** (`result_ok/err/is_ok/is_err/ok_val/err_val/unwrap_or/
+   map_ok`, plus `safe_div`/`safe_parse_nonneg` demos). This makes the family's
+   "Result-not-throw" rule usable in Flint/Basalt call signatures, not just Opal.
+   `examples/result_flint.fl` checks Ok/Err, negative payloads, and unwrap-or-default.

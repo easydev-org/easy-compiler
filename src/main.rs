@@ -709,6 +709,35 @@ mod integration_tests {
     }
 
     #[test]
+    fn flint_growable_hashmap() {
+        let m = include_str!("../std/hashmap.fl");
+        let main = "fn main() -> i64 { import hashmap; let m: GMap; hashmap.gmap_new(m, 4); \
+          let i = 0; while i < 100 { hashmap.gmap_put(m, i, i * 10); i = i + 1; } \
+          let ok = 0; \
+          if hashmap.gmap_size(m) == 100 { ok = ok + 1; } \
+          if hashmap.gmap_get(m, 42) == 420 { ok = ok + 2; } \
+          if hashmap.gmap_get(m, 1000) == 0 - 1 { ok = ok + 4; } \
+          hashmap.gmap_destroy(m); return ok; }";
+        assert_eq!(run_linux(main, &[("hashmap", m)]), 7);
+    }
+
+    #[test]
+    fn flint_result_channel() {
+        // Result as a first-class value: Ok/Err encoded in one word, checked not thrown.
+        let m = include_str!("../std/result.fl");
+        let main = "fn main() -> i64 { import result; \
+          let ok = 0; \
+          let r1 = result.safe_div(20, 4); if result.result_is_ok(r1) == 1 { ok = ok + 1; } \
+          if result.result_ok_val(r1) == 5 { ok = ok + 2; } \
+          let r2 = result.safe_div(1, 0); if result.result_is_err(r2) == 1 { ok = ok + 4; } \
+          if result.result_err_val(r2) == 1 { ok = ok + 8; } \
+          if result.result_unwrap_or(r2, 99) == 99 { ok = ok + 16; } \
+          let r3 = result.result_ok(0 - 42); if result.result_ok_val(r3) == 0 - 42 { ok = ok + 32; } \
+          return ok; }";
+        assert_eq!(run_linux(main, &[("result", m)]), 63);
+    }
+
+    #[test]
     fn flint_value_vec() {
         // Flint-tier value Vec (no-GC, mmap + manual free): sort/sum/contains.
         let m = include_str!("../std/vec.fl");

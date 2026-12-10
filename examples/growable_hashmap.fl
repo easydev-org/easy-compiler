@@ -1,0 +1,15 @@
+fn main() -> i64 {
+  import hashmap;
+  let m: GMap;
+  hashmap.gmap_new(m, 4);
+  let i = 0;
+  while i < 100 { hashmap.gmap_put(m, i, i * 10); i = i + 1; }
+  let ok = 0;
+  if hashmap.gmap_size(m) == 100 { ok = ok + 1; }
+  if hashmap.gmap_get(m, 42) == 420 { ok = ok + 2; }
+  if hashmap.gmap_get(m, 7) == 70 { ok = ok + 4; }
+  if hashmap.gmap_contains(m, 99) == 1 { ok = ok + 8; }
+  if hashmap.gmap_get(m, 1000) == -1 { ok = ok + 16; }
+  hashmap.gmap_destroy(m);
+  return ok;  // 31
+}

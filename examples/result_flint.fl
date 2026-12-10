@@ -1,0 +1,17 @@
+fn main() -> i64 {
+  import result;
+  let ok = 0;
+  let r1 = result.safe_div(20, 4);       // Ok(5)
+  if result.result_is_ok(r1) == 1 { ok = ok + 1; }
+  if result.result_ok_val(r1) == 5 { ok = ok + 2; }
+  let r2 = result.safe_div(1, 0);        // Err(1)
+  if result.result_is_err(r2) == 1 { ok = ok + 4; }
+  if result.result_err_val(r2) == 1 { ok = ok + 8; }
+  if result.result_unwrap_or(r2, 99) == 99 { ok = ok + 16; }
+  // negative payload round-trip
+  let r3 = result.result_ok(0 - 42);
+  if result.result_ok_val(r3) == 0 - 42 { ok = ok + 32; }
+  let r4 = result.safe_parse_nonneg(0 - 7);  // Err(2)
+  if result.result_err_val(r4) == 2 { ok = ok + 64; }
+  return ok;  // 127
+}

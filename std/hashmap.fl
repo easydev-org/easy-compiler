@@ -72,3 +72,72 @@ fn map_new(m: ref MapI64) { hmap_init(&m.core); }
 fn map_insert(m: ref MapI64, k: i64, v: i64) -> i64 { return hmap_put(&m.core, k, v); }
 fn map_lookup(m: ref MapI64, k: i64) -> i64 { return hmap_get(&m.core, k); }
 fn map_size(m: ref MapI64) -> i64 { return hmap_len(&m.core); }
+
+
+// ============================================================================
+// Growable open-addressing map (mmap-backed, rehashes at 70% load). This is the
+// capacity-unbounded variant; the fixed HMap above is the tiny dependency-free
+// core. Both share the same open-addressing + linear-probing discipline.
+// ============================================================================
+fn hmap_page() -> i64 { return 4096; }
+fn hmap_pages(n: i64) -> i64 { return ((n * 8 + hmap_page() - 1) / hmap_page()) * hmap_page(); }
+
+struct GMap { cap: i64, count: i64, keys: i64, vals: i64, used: i64 }
+fn gslot(k: i64, cap: i64) -> i64 { let r = k % cap; if r < 0 { return r + cap; } return r; }
+
+fn gmap_arrays(m: ref GMap) {
+  m.keys = syscall(9, 0, hmap_pages(m.cap), 3, 34, -1, 0);
+  m.vals = syscall(9, 0, hmap_pages(m.cap), 3, 34, -1, 0);
+  m.used = syscall(9, 0, hmap_pages(m.cap), 3, 34, -1, 0);
+  let u: ref [i64; 256] = m.used;
+  let i = 0; while i < m.cap { u[i] = 0; i = i + 1; }
+}
+fn gmap_new(m: ref GMap, cap: i64) { m.cap = cap; m.count = 0; gmap_arrays(m); }
+
+fn gmap_put_raw(m: ref GMap, k: i64, v: i64) {
+  let keys: ref [i64; 256] = m.keys;
+  let vals: ref [i64; 256] = m.vals;
+  let used: ref [i64; 256] = m.used;
+  let i = gslot(k, m.cap); let probes = 0;
+  while probes < m.cap {
+    if used[i] == 0 { keys[i] = k; vals[i] = v; used[i] = 1; m.count = m.count + 1; return; }
+    if keys[i] == k { vals[i] = v; return; }
+    i = i + 1; if i == m.cap { i = 0; }
+    probes = probes + 1;
+  }
+}
+fn gmap_put(m: ref GMap, k: i64, v: i64) {
+  if (m.count + 1) * 10 > m.cap * 7 {
+    let oldcap = m.cap; let oldkeys = m.keys; let oldvals = m.vals; let oldused = m.used;
+    m.cap = oldcap * 2; m.count = 0; gmap_arrays(m);
+    let ok2: ref [i64; 256] = oldkeys;
+    let ov: ref [i64; 256] = oldvals;
+    let ou: ref [i64; 256] = oldused;
+    let j = 0;
+    while j < oldcap { if ou[j] == 1 { gmap_put_raw(m, ok2[j], ov[j]); } j = j + 1; }
+    syscall(11, oldkeys, hmap_pages(oldcap), 0,0,0,0);
+    syscall(11, oldvals, hmap_pages(oldcap), 0,0,0,0);
+    syscall(11, oldused, hmap_pages(oldcap), 0,0,0,0);
+  }
+  gmap_put_raw(m, k, v);
+}
+fn gmap_get(m: ref GMap, k: i64) -> i64 {
+  let keys: ref [i64; 256] = m.keys;
+  let vals: ref [i64; 256] = m.vals;
+  let used: ref [i64; 256] = m.used;
+  let i = gslot(k, m.cap); let probes = 0;
+  while probes < m.cap {
+    if used[i] == 0 { return -1; }
+    if keys[i] == k { return vals[i]; }
+    i = i + 1; if i == m.cap { i = 0; }
+    probes = probes + 1;
+  }
+  return -1;
+}
+fn gmap_contains(m: ref GMap, k: i64) -> i64 { if gmap_get(m, k) == -1 { return 0; } return 1; }
+fn gmap_size(m: ref GMap) -> i64 { return m.count; }
+fn gmap_destroy(m: ref GMap) {
+  syscall(11, m.keys, hmap_pages(m.cap), 0,0,0,0);
+  syscall(11, m.vals, hmap_pages(m.cap), 0,0,0,0);
+  syscall(11, m.used, hmap_pages(m.cap), 0,0,0,0);
+}
