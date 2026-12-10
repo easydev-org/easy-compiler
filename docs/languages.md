@@ -207,3 +207,47 @@ The GC is **not** reusable the way atomics are. GC is a **memory-model paradigm*
   collector; it would implement its own (or share a runtime layer first).
 So reuse requires "same memory model + shared runtime object ABI", which is a
 stronger requirement than the backend-neutral atomics/fibers primitives.
+
+## Classification & runtime convergence (four orthogonal axes)
+
+A language is not "one of three kinds" — it is a point on **four orthogonal axes**.
+This avoids class drift (same language, different implementation) and tells us how
+many runtimes we actually need to build.
+
+### The four axes
+
+1. **Memory / GC** — manual(no GC) · reference-counting · tracing · none. *Decides
+   whether two languages can share one heap natively.*
+2. **Runtime placement** — no-runtime · statically-embedded · external VM.
+   *Decides deployment shape.*
+3. **Execution engine** — pure-interp · baseline-JIT · optimizing-JIT · AOT.
+   *Decides cold/warm perf; does NOT change semantics or interop.*
+   (Note: CPython is pure-interp, but PyPy is a tracing JIT; V8 tiers
+   interp+Sparkplug+TurboFan; JVM/CLR are *tiered* JIT; BEAM is closer to
+   baseline. "interp vs JIT" is a spectrum, not two buckets.)
+4. **Concurrency model** — single-thread · M:N · isolate/actor · async.
+
+### Runtime convergence — we build a FEW runtimes, not one per language
+
+| runtime | covers | notes |
+|---|---|---|
+| **R1** native AOT backend (no managed heap) | Flint + future rust/cpp/carbon-like | shared cranelift backend, no GC |
+| **R2** one general embedded managed runtime | Go-like, Swift-like(ARC), Dart-like | param'd GC + scheduler; **one process = one config** |
+| **R3** one multi-domain heavy VM | JVM-like + CLR-like + Kotlin/Scala-like **and** BEAM-like **and** Dart-like | see docs/vm-multidomain.md |
+| **R4** per-language light interpreters | Python/PHP/Ruby-like | **not merged** |
+| **D** pure-data / contract (no runtime) | schema / proto / DDL | parser + codec only |
+
+- **R2** = one embedded runtime **parameterized by GC policy + scheduler** (charter:
+  one active config per process; `src/managed.rs` proves pluggable GC). Language
+  differences live in the frontend + chosen policy, not in three binaries.
+- **R3** = ONE heavy VM, **domain-first**: a domain = heap + GC + scheduler + error
+  boundary. JVM/CLR/Kotlin/Scala = one big shared domain; BEAM = many small isolated
+  domains (per-domain GC + message passing + reduction preemption + supervision);
+  Dart-like = isolates. Dart already ships exactly this (isolate = independent heap).
+  **Do NOT build jvmlike and clrlike separately — they are siblings.** Build R3
+  domain-first, or BEAM cannot fit.
+- **R4**: pure interpreters are cheap and divergent; each language gets its own
+  (no forced unification). Opal today is an *embedded* VM (`easyc --opal`), a
+  pragmatic variant, not an external-VM deployment.
+- **BEAM does fit R3** — via the multi-domain architecture, NOT a shared-heap JVM.
+  See docs/vm-multidomain.md for the full argument.
