@@ -1019,6 +1019,12 @@ jobs:
           cargo test --lib managed::tests::one_tag_table_for_all_runtime_instances -- --exact
           echo "OK: hosted Nodule + freestanding Basalt MANAGED_RT share managed::tags (VEC=0x56, STR=0x53, ...)"
 
+      - name: Opal->IR lowering covers strings + len + logic (VM is rarer fallback)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --bin easyc opal_runs_on_shared_ir -- --exact
+          echo "OK: Opal string concat/len and not lower to the shared IR (StrLit/VecLen/Not)"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

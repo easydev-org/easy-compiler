@@ -2491,11 +2491,15 @@ fn lower_opal_code(code: &[Instr], _main_idx: u16) -> Result<alloc::vec::Vec<cra
         match ins {
             P::PushInt(v) => out.push(O::PushInt(*v)),
             P::PushBool(b) => out.push(O::PushBool(*b)),
+            P::PushStr(s) => out.push(O::StrLit(s.clone())),
             P::Add => out.push(O::Add), P::Sub => out.push(O::Sub), P::Mul => out.push(O::Mul),
             P::Div => out.push(O::Div), P::Rem => out.push(O::Mod),
             P::Eq => out.push(O::Eq), P::Ne => out.push(O::Ne), P::Lt => out.push(O::Lt),
             P::Gt => out.push(O::Gt), P::Le => out.push(O::Le), P::Ge => out.push(O::Ge),
             P::Neg => out.push(O::Neg),
+            P::Not => out.push(O::Not),
+            P::And => out.push(O::And),
+            P::Or => out.push(O::Or),
             P::Jmp(t) => out.push(O::Jmp(rem(*t))),
             P::Jz(t) => out.push(O::Jz(rem(*t))),
             P::Load(s) => out.push(O::Load(*s)),
@@ -2505,6 +2509,8 @@ fn lower_opal_code(code: &[Instr], _main_idx: u16) -> Result<alloc::vec::Vec<cra
             P::Print => out.push(O::Print),
             P::Halt => out.push(O::Halt),
             P::Pop => out.push(O::Pop),
+            // `len(x)` on a string: VecLen dispatches on STR_TAG (char count) vs vec.
+            P::Call(OpalBuiltin::Len) => out.push(O::VecLen),
             P::Call(OpalBuiltin::Str) | P::Call(OpalBuiltin::Int) => {}
             _ => return Err(alloc::format!("opal->ir: unsupported for JIT: {:?}", ins)),
         }

@@ -796,3 +796,15 @@ the other is Rust-hosted. What they now share is the **contract**, defined once:
 
 Test: `managed::tests::one_tag_table_for_all_runtime_instances` asserts `nodule`, `caps`,
 Opal and `MANAGED_RT` all resolve to `managed::tags`, and that every kind's tag is distinct.
+
+### Opal→IR lowering coverage (VM degrades to rare fallback)
+
+`opal::to_ir_program` lowers a growing Opal subset to the shared `ir::Instr` so the private
+Opal bytecode VM is used only for what is not yet expressible. Now covered on the shared IR:
+integers/bools/**strings** (`PushStr`→`StrLit`, `+`→`Add` with the string-concat path),
+`len` (→`VecLen`, which dispatches on `STR_TAG` for char count), comparisons, `not`
+(→`Not`), variables/`Store`, `while`/`if`/jumps, user calls + recursion, `print`, `halt`.
+Everything else (lists/dicts/classes/generators/slicing/Result/async, and short-circuit
+`and`/`or` which need `JzKeep`/`JnzKeep`) still falls back to the VM or the interpreter.
+Test: `main.rs::opal_runs_on_shared_ir` (loop JIT-native, `fact(5)=120` on Interp,
+string concat+len=5 on IR, `not` on IR).

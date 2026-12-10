@@ -1599,6 +1599,19 @@ mod integration_tests {
         let id = it.spawn_program("o", GcPolicy::RefcountCycle, fact);
         it.run().unwrap();
         assert_eq!(it.output(id), vec!["120".to_string()], "fact(5)=120 via shared ir::Interp");
+        // strings + len lower to the shared IR too (StrLit + VecLen): same engine, no VM.
+        let ssrc = to_ir_program("let a = \"hel\"\nlet b = \"lo\"\nprint(a + b)\nprint(len(a + b))").unwrap();
+        let mut it2 = Interp::new(1_000_000);
+        let sid = it2.spawn_program("o", GcPolicy::RefcountCycle, ssrc);
+        it2.run().unwrap();
+        assert_eq!(it2.output(sid), vec!["hello".to_string(), "5".to_string()],
+            "Opal string concat + len lower to shared IR (StrLit/VecLen)");
+        // logical `not` also lowers to the shared IR.
+        let lsrc = to_ir_program("let b = 0\nif not b { print(7) } else { print(8) }").unwrap();
+        let mut it3 = Interp::new(1_000_000);
+        let lid = it3.spawn_program("o", GcPolicy::RefcountCycle, lsrc);
+        it3.run().unwrap();
+        assert_eq!(it3.output(lid), vec!["7".to_string()], "Opal `not` lowers to shared IR");
     }
 
     #[test]
