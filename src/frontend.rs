@@ -54,7 +54,7 @@ pub struct Block {
 
 #[derive(Clone, Debug)]
 pub enum Stmt {
-    Let { name: String, init: Expr },
+    Let { name: String, ty: Option<String>, init: Expr },
     /// `let name: Type;` — declared local (struct slots zero-initialized; scalars 0).
     LetDecl { name: String, ty: String },
     Assign { name: String, value: Expr },
@@ -274,7 +274,7 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, String> {
             p.eat(&Tok::Assign)?;
             let init = parse_expr(p)?;
             p.eat(&Tok::Semi)?;
-            Ok(Stmt::Let { name, init })
+            Ok(Stmt::Let { name, ty: decl_ty, init })
         }
         Some(Tok::If) => {
             p.i += 1;
@@ -479,6 +479,15 @@ mod tests {
                 assert!(matches!(**rhs, Expr::Binary { op: BinOp::Mul, .. }));
             }
             s => panic!("bad: {:?}", s),
+        }
+    }
+
+    #[test]
+    fn parses_typed_let() {
+        let p = parse("fn f() -> i64 { let x: ref [i64; 8] = a; return 0; }").unwrap();
+        match &p.funcs[0].body.stmts[0] {
+            Stmt::Let { ty: Some(t), .. } => assert_eq!(t, "ref [i64; 8]"),
+            s => panic!("unexpected: {:?}", s),
         }
     }
 

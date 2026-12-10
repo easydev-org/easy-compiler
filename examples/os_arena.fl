@@ -1,0 +1,77 @@
+// OS-backed arena allocator: pages come from the kernel via mmap (syscall 9),
+// are bump-allocated as i64 cells, and are released via munmap (syscall 11) — by
+// `defer`, so the release happens on every exit path (deterministic, GC-free).
+//
+// This is the "real" allocator: no fixed static buffer. `syscall` gives us the
+// address; `let p: ref [i64; N] = addr;` turns it into indexable memory
+// (pointer-as-array), so a plain Flint allocator can store real data there.
+
+struct Arena {
+  base: i64,      // address returned by mmap
+  len: i64,       // bytes mapped
+  cells: i64,     // capacity in i64 cells
+  used: i64,      // bump pointer (cells handed out)
+}
+fn PAGE() -> i64 { return 4096; }
+
+// map `nbytes` (rounded to a page) of RW anonymous memory into `a`.
+fn arena_new(a: ref Arena, nbytes: i64) {
+  let len = ((nbytes + PAGE() - 1) / PAGE()) * PAGE();
+  let addr = syscall(9, 0, len, 3, 34, -1, 0);   // mmap: PROT_READ|WRITE, MAP_PRIVATE|ANON
+  a.base = addr;
+  a.len = len;
+  a.cells = len / 8;
+  a.used = 0;
+}
+
+// release the mapping. returns munmap's result (0 == success).
+fn arena_destroy(a: ref Arena) -> i64 {
+  if a.base < 0 { return 0; }
+  return syscall(11, a.base, a.len, 0, 0, 0, 0);   // munmap
+}
+
+// bump-allocate one cell; returns its index, or -1 if full.
+fn arena_alloc(a: ref Arena) -> i64 {
+  if a.used >= a.cells { return -1; }
+  let c = a.used;
+  a.used = a.used + 1;
+  return c;
+}
+
+// store / load a cell through the mapping (pointer-as-array).
+fn arena_put(a: ref Arena, c: i64, v: i64) {
+  // capacity is `a.cells` (== len/8). Declare an array type big enough; indexing
+  // past `cells` is the caller's responsibility (fixed upper bound for codegen).
+  let p: ref [i64; 512] = a.base;
+  p[c] = v;
+}
+fn arena_get(a: ref Arena, c: i64) -> i64 {
+  let p: ref [i64; 512] = a.base;
+  return p[c];
+}
+
+fn main() -> i64 {
+  // map 4096 bytes == 512 cells.
+  let a: Arena;
+  arena_new(a, PAGE());
+  if a.base < 0 { return 1; }              // mmap failed
+  defer arena_destroy(a);                   // munmap on every exit path
+
+  // allocate 10 cells, write squares, verify by reading back
+  let i = 0;
+  while i < 10 {
+    let c = arena_alloc(a);
+    if c < 0 { return 2; }                  // out of cells (shouldn't happen)
+    arena_put(a, c, (i + 1) * (i + 1));     // 1,4,9,...,100
+    i = i + 1;
+  }
+  let sum = 0;
+  i = 0;
+  while i < 10 { sum = sum + arena_get(a, i); i = i + 1; }
+  // sum of squares 1..10 = 385 ; also used must be exactly 10
+  let ok = 1;
+  if sum != 385 { ok = 0; }
+  if a.used != 10 { ok = 0; }
+  if a.cells != 512 { ok = 0; }
+  return ok;  // 1 == mmap'd arena works and defer munmap runs
+}

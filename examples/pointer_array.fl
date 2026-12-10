@@ -1,0 +1,15 @@
+fn main() -> i64 {
+  let n = 8;
+  let addr = syscall(9, 0, 4096, 3, 34, -1, 0);   // mmap RW anon -> address
+  if addr < 0 { return 100; }
+  let p: ref [i64; 8] = addr;    // raw address used as an array base
+  let i = 0;
+  while i < n { p[i] = (i + 1) * 100; i = i + 1; }
+  // read back and sum 100+200+...+800 = 3600 -> 3600 & 255 = 16
+  let sum = 0;
+  i = 0;
+  while i < n { sum = sum + p[i]; i = i + 1; }
+  let r = syscall(11, addr, 4096, 0, 0, 0, 0);    // munmap
+  if r != 0 { return 101; }
+  return sum % 256;   // 3600 & 255 = 16
+}

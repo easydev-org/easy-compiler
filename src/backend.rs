@@ -311,9 +311,24 @@ impl<'a> BuildState<'a> {
 
     fn stmt(&mut self, fb: &mut FunctionBuilder, s: &Stmt) -> Result<(), String> {
         match s {
-            Stmt::Let { name, init } => {
-                let (v, ty) = self.expr_ty(fb, init)?;
-                let var = self.new_var(fb, name, ty);
+            Stmt::Let { name, ty: decl, init } => {
+                let (v, inferred) = self.expr_ty(fb, init)?;
+                // `let name: T = expr;` — an explicit type overrides inference.
+                // This is how a raw address (i64 from syscall) becomes a
+                // usable `ref [T; N]` base: `let p: ref [i64; N] = addr;`
+                let ty = match decl { Some(t) => parse_ty(t)?, None => inferred };
+                let var = self.new_var(fb, name, ty.clone());
+                match &ty {
+                    // a declared ref-to-aggregate arrives as a pointer word: keep the
+                    // word, but treat it as a pointer-typed lvalue (PtrStruct / array).
+                    Ty::Ref(inner) => match &**inner {
+                        Ty::Struct(_) | Ty::Array(_, _) => {
+                            self.locals.insert(name.clone(), Local::PtrStruct(ty.clone()));
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
                 fb.def_var(var, v);
             }
             Stmt::LetDecl { name, ty } => {
@@ -467,7 +482,13 @@ impl<'a> BuildState<'a> {
                 let l = self.locals.get(name).cloned().ok_or_else(|| alloc::format!("undef var {}", name))?;
                 match l {
                     Local::Slot(ty, slot) => Ok((fb.ins().stack_addr(types::I64, slot, 0), ty)),
-                    Local::PtrStruct(ty) => { let var = *self.vars.get(name).unwrap(); Ok((fb.use_var(var), ty)) }
+                    Local::PtrStruct(ty) => {
+                        let var = *self.vars.get(name).unwrap();
+                        // a `ref [T; N]` local: the word is the array's base address, the
+                        // indexable type is the pointee array.
+                        let arr = match ty { Ty::Ref(inner) => *inner, other => other };
+                        Ok((fb.use_var(var), arr))
+                    }
                     Local::Scalar(Ty::Ref(inner)) => { let var = *self.vars.get(name).unwrap(); Ok((fb.use_var(var), *inner)) }
                     _ => Err("flint: not an indexable value".into()),
                 }

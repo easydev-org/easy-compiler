@@ -122,11 +122,16 @@ impl<'a> Checker<'a> {
 
     fn check_stmt(&self, s: &Stmt, env: &mut Env) -> Result<(), String> {
         match s {
-            Stmt::Let { name, init } => {
+            Stmt::Let { name, ty, init } => {
                 let o = self.origin_of(init, env);
                 env.locals.insert(name.clone());
                 if let Some(o) = o {
                     env.refs.insert(name.clone(), o);
+                } else if let Some(t) = ty {
+                    // explicitly typed ref binding, e.g. `let p: ref [i64; N] = addr;`
+                    if t.trim_start().starts_with("ref ") {
+                        env.refs.insert(name.clone(), Origin::Unknown);
+                    }
                 }
             }
             Stmt::LetDecl { name, ty } => {

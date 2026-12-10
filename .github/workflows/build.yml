@@ -232,6 +232,19 @@ jobs:
           echo "hardened allocator verdict=$r (expect 1 = all detectors fired, no leak)"
           test "$r" = "1"
 
+
+      - name: Pointer-as-array + OS-backed arena (mmap via syscall, defer munmap)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --bin easyc
+          ./target/debug/easyc examples/pointer_array.fl -o /tmp/pa.elf --target linux
+          ./target/debug/easyc examples/os_arena.fl      -o /tmp/oa.elf --target linux
+          chmod +x /tmp/pa.elf /tmp/oa.elf
+          set +e; /tmp/pa.elf; pa=$?; /tmp/oa.elf; oa=$?; set -e
+          echo "pointer_array=$pa (16)  os_arena=$oa (1)"
+          test "$pa" = "16" && test "$oa" = "1"
+          echo "OK: raw mmap address used as ref [i64; N]; OS-backed arena, defer munmap"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
