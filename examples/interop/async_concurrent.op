@@ -1,0 +1,21 @@
+# Two concurrent fetches: each connects, sends, then polls net_try_recv while yielding,
+# so the two run concurrently (total ~0.4s, not 0.8s) — real cooperative I/O.
+async fn fetch(tag) {
+  let c = net_connect(18770)
+  if is_err(c) { print(tag + " fail")  return 0 }
+  let fd = unwrap(c)
+  net_send(fd, tag)
+  let got = 0
+  while got == 0 {
+    let r = net_try_recv(fd)
+    if is_ok(r) { print(tag + "=" + unwrap(r))  got = 1 }
+    else { yield() }
+  }
+  net_close(fd)
+  return 0
+}
+let h1 = spawn(fetch("aa"))
+let h2 = spawn(fetch("bb"))
+await h1
+await h2
+print("done")

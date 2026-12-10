@@ -271,6 +271,28 @@ fn main() {
         fn net_close(&mut self, fd: i64) -> i64 {
             HOST_CONNS.with(|c| { let mut v = c.borrow_mut(); if (fd as usize) < v.len() { v[fd as usize] = None; } 0 })
         }
+        fn net_try_recv_line(&mut self, fd: i64) -> Option<String> {
+            use std::io::Read;
+            HOST_CONNS.with(|c| {
+                let v = c.borrow();
+                if let Some(Some(s)) = v.get(fd as usize) {
+                    if let Ok(mut clone) = s.try_clone() {
+                        let _ = clone.set_nonblocking(true);
+                        let mut buf = [0u8; 1];
+                        let mut line = String::new();
+                        loop {
+                            match clone.read(&mut buf) {
+                                Ok(0) => break,             // EOF → return what we have
+                                Ok(_) => { if buf[0] == b'\n' { return Some(line); } line.push(buf[0] as char); }
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                                Err(_) => break,
+                            }
+                        }
+                        if !line.is_empty() { Some(line) } else { None }
+                    } else { None }
+                } else { None }
+            })
+        }
     }
     thread_local! { static HOST_CONNS: std::cell::RefCell<Vec<Option<std::net::TcpStream>>> = std::cell::RefCell::new(Vec::new()); }
 

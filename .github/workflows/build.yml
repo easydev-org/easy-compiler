@@ -569,6 +569,21 @@ jobs:
           ./target/debug/easyc --opal /tmp/a.op | tr '\n' ' ' | grep -q "m X d"
           echo "OK: Opal async spawn/await cooperative scheduling"
 
+
+      - name: Opal concurrent I/O (non-blocking, cooperative) + Result errors
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --bin easyc
+          python3 examples/interop/slow_server.py & SP=$!
+          sleep 1
+          S=$(date +%s%N)
+          ./target/debug/easyc --opal examples/interop/async_concurrent.op | grep -q "done"
+          E=$(date +%s%N); MS=$(( (E-S)/1000000 ))
+          kill $SP 2>/dev/null || true
+          echo "two concurrent fetches: ${MS}ms"
+          test $MS -lt 700
+          echo "OK: Opal non-blocking I/O overlaps tasks (Result errors, no exceptions)"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

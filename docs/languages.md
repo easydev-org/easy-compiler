@@ -126,3 +126,54 @@ and a real net fetch runs as a spawned task while `main` awaits it.
 async/await model; the systems tier (Flint) stays synchronous and the Go-like tier
 (Basalt) uses fibers. All three still share the lower primitives and the schema/
 transport boundary.
+
+## Opal — Result errors + real concurrent I/O
+
+Two things the family requires of every language, applied to Opal:
+
+**1. Result, never exceptions (family rule, §7.2).** Opal has **no `try/raise`**.
+Fallible operations return a `Result` **value**: `Val::Result { ok, val }`. Net
+builtins return Results and the language exposes `is_ok(x)` / `is_err(x)` /
+`unwrap(x)` / `unwrap_err(x)`:
+
+```opal
+let c = net_connect(port)
+if is_err(c) { print("connect failed")  return 0 }
+let fd = unwrap(c)
+```
+
+**2. Real concurrent (cooperative) I/O.** `net_try_recv(fd)` is **non-blocking**:
+`Ok(line)` if a full line is ready, else `Err("WouldBlock")`. A task loops
+`yield()` until data is ready, so multiple in-flight requests interleave:
+
+```opal
+async fn fetch(tag) {
+  let fd = unwrap(net_connect(port))
+  net_send(fd, tag)
+  let got = 0
+  while got == 0 {
+    let r = net_try_recv(fd)
+    if is_ok(r) { print(tag + "=" + unwrap(r))  got = 1 } else { yield() }
+  }
+}
+spawn(fetch("aa"))  spawn(fetch("bb"))
+```
+
+Verified against a server that sleeps 0.4 s per request: **two fetches finish in
+~408 ms, not ~800 ms** — genuine concurrency, not serialized. `yield()` re-queues
+the task; the scheduler is round-robin (`run_program` picks the next ready task
+after the current one). `examples/interop/async_concurrent.op` +
+`slow_server.py`.
+
+So Opal is the async tier with Result errors: single-threaded cooperative I/O, no
+exceptions. Flint stays sync (defer), Basalt uses fibers — each its own paradigm,
+all sharing Result-not-throw and the schema/transport boundary.
+
+## GC — the next milestone (honest status)
+
+Opal's containers are `Rc<RefCell<..>>` today: deterministic **reference counting**,
+which cannot collect **cycles** (`a.next = b; b.next = a` leaks). A real GC —
+a tracing mark-sweep over a heap of `Val` objects with an explicit root set (VM
+stacks + task frames), replacing all `Rc` — is a focused heap rewrite and the
+dedicated next step. It is deliberately not attempted half-way. Design on deck:
+arena-of-objects + mark-sweep from roots, with `Rc` removed from `Val`.

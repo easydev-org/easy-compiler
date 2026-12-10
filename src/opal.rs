@@ -36,6 +36,8 @@ pub enum Val {
     Str(String),
     List(Rc<RefCell<Vec<Val>>>),
     Dict(Rc<RefCell<Vec<(Val, Val)>>>),
+    /// Result<T,E> — the family's ONE error channel (Opal has no exceptions).
+    Result { ok: bool, val: alloc::boxed::Box<Val> },
 }
 
 impl core::fmt::Debug for Val {
@@ -46,6 +48,7 @@ impl core::fmt::Debug for Val {
             Val::Str(s) => write!(f, "{:?}", s),
             Val::List(l) => write!(f, "{:?}", l.borrow()),
             Val::Dict(d) => write!(f, "{:?}", d.borrow()),
+            Val::Result { ok, val } => write!(f, "{}", if *ok { format!("Ok({:?})", val) } else { format!("Err({:?})", val) }),
         }
     }
 }
@@ -58,6 +61,7 @@ impl Val {
             Val::Str(s) => !s.is_empty(),
             Val::List(l) => !l.borrow().is_empty(),
             Val::Dict(d) => !d.borrow().is_empty(),
+            Val::Result { .. } => true,
         }
     }
     fn eq(&self, other: &Val) -> bool {
@@ -76,6 +80,7 @@ impl Val {
                 let (a, b) = (a.borrow(), b.borrow());
                 a.len() == b.len() && a.iter().all(|(k, v)| b.iter().any(|(k2, v2)| k.eq(k2) && v.eq(v2)))
             }
+            (Val::Result { ok: a, val: av }, Val::Result { ok: b, val: bv }) => a == b && av.eq(bv),
             _ => false,
         }
     }
@@ -86,11 +91,12 @@ impl Val {
             Val::Str(s) => s.clone(),
             Val::List(l) => { let it: Vec<String> = l.borrow().iter().map(|v| v.repr()).collect(); format!("[{}]", it.join(", ")) }
             Val::Dict(d) => { let it: Vec<String> = d.borrow().iter().map(|(k, v)| format!("{}: {}", k.repr(), v.repr())).collect(); format!("{{{}}}", it.join(", ")) }
+            Val::Result { ok, val } => if *ok { format!("Ok({})", val.repr()) } else { format!("Err({})", val.repr()) },
         }
     }
     fn repr(&self) -> String { match self { Val::Str(s) => format!("\"{}\"", s), o => o.display() } }
     fn type_name(&self) -> &'static str {
-        match self { Val::Int(_) => "int", Val::Bool(_) => "bool", Val::Str(_) => "str", Val::List(_) => "list", Val::Dict(_) => "dict" }
+        match self { Val::Int(_) => "int", Val::Bool(_) => "bool", Val::Str(_) => "str", Val::List(_) => "list", Val::Dict(_) => "dict", Val::Result { .. } => "result" }
     }
 }
 
@@ -119,6 +125,8 @@ pub enum Instr {
     Spawn(u8),
     /// await the handle on top of stack: suspend until that task completes, push result.
     Await,
+    /// cooperative yield: return to the scheduler (task stays Ready, re-queued).
+    Yield,
     Call(OpalBuiltin),
     Call2(OpalBuiltin),
     Pop,
@@ -127,7 +135,7 @@ pub enum Instr {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OpalBuiltin { Len, Str, Int, NetConnect, NetSend, NetRecvLine, NetClose }
+pub enum OpalBuiltin { Len, Str, Int, NetConnect, NetSend, NetRecvLine, NetClose, NetTryRecv, IsOk, IsErr, Unwrap, UnwrapErr }
 
 /// Host services an embedding provides (the interpreted language's "stdlib host").
 pub trait Host {
@@ -135,6 +143,8 @@ pub trait Host {
     fn net_send(&mut self, fd: i64, msg: &str) -> i64;
     fn net_recv_line(&mut self, fd: i64) -> String;
     fn net_close(&mut self, fd: i64) -> i64;
+    /// NON-BLOCKING: return Some(line) if a full line is ready, None if not yet.
+    fn net_try_recv_line(&mut self, fd: i64) -> Option<String>;
 }
 pub struct NoHost;
 impl Host for NoHost {
@@ -142,6 +152,7 @@ impl Host for NoHost {
     fn net_send(&mut self, _f: i64, _m: &str) -> i64 { -1 }
     fn net_recv_line(&mut self, _f: i64) -> String { String::new() }
     fn net_close(&mut self, _f: i64) -> i64 { -1 }
+    fn net_try_recv_line(&mut self, _f: i64) -> Option<String> { None }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -158,7 +169,7 @@ enum Tok {
     Str(String),
     Ident(String),
     Let, If, Else, Elif, While, Print, True, False, Len,
-    Fn, Async, Await, Spawn, Return,
+    Fn, Async, Await, Spawn, Return, Yield,
     Plus, Minus, Star, Slash, Percent,
     EqEq, Ne, Lt, Gt, Le, Ge, Assign,
     LParen, RParen, LBrace, RBrace,
@@ -212,7 +223,7 @@ fn lex(src: &str) -> Result<Vec<Tok>, OpalError> {
                     "let" => Tok::Let, "if" => Tok::If, "else" => Tok::Else, "elif" => Tok::Elif,
                     "while" => Tok::While, "print" => Tok::Print, "len" => Tok::Len,
                     "fn" | "def" => Tok::Fn, "async" => Tok::Async, "await" => Tok::Await,
-                    "spawn" => Tok::Spawn, "return" => Tok::Return,
+                    "spawn" => Tok::Spawn, "return" => Tok::Return, "yield" => Tok::Yield,
                     "true" | "True" => Tok::True, "false" | "False" => Tok::False,
                     _ => Tok::Ident(w.to_string()),
                 });
@@ -406,6 +417,9 @@ fn stmt(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
         Some(Tok::Await) => {
             p.i += 1; expr(p, c)?; c.emit(Instr::Await); c.emit(Instr::Pop); Ok(())
         }
+        Some(Tok::Yield) => {
+            p.i += 1; p.eat(&Tok::LParen)?; p.eat(&Tok::RParen)?; c.emit(Instr::Yield); Ok(())
+        }
         o => Err(OpalError::Parse(format!("unexpected statement start {:?}", o))),
     }
 }
@@ -469,6 +483,7 @@ fn atom(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
         Some(Tok::False) => { c.emit(Instr::PushBool(false)); Ok(()) }
         Some(Tok::LParen) => { expr(p, c)?; p.eat(&Tok::RParen)?; Ok(()) }
         Some(Tok::Await) => { expr(p, c)?; c.emit(Instr::Await); Ok(()) }
+        Some(Tok::Yield) => { p.eat(&Tok::LParen)?; p.eat(&Tok::RParen)?; c.emit(Instr::Yield); c.emit(Instr::PushInt(0)); Ok(()) }
         Some(Tok::Spawn) => {
             p.eat(&Tok::LParen)?;
             // spawn(fnname(args...)) — we require a call form
@@ -507,6 +522,11 @@ fn atom(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
                     "net_close" => { p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::NetClose)); return Ok(()); }
                     "net_recv_line" => { p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::NetRecvLine)); return Ok(()); }
                     "net_send" => { p.i += 1; expr(p, c)?; p.eat(&Tok::Comma)?; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call2(OpalBuiltin::NetSend)); return Ok(()); }
+                    "is_ok" => { p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::IsOk)); return Ok(()); }
+                    "is_err" => { p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::IsErr)); return Ok(()); }
+                    "unwrap" => { p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::Unwrap)); return Ok(()); }
+                    "unwrap_err" => { p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::UnwrapErr)); return Ok(()); }
+                    "net_try_recv" => { p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::NetTryRecv)); return Ok(()); }
                     _ => {
                         // user function call
                         if let Some(&idx) = c.fns.get(&name) {
@@ -614,6 +634,7 @@ impl<'h> Vm<'h> {
                     let handle = Val::Int((self.tasks.len() - 1) as i64);
                     self.tasks[tid].stack.push(handle);
                 }
+                Instr::Yield => { return Ok(()); }
                 Instr::Await => {
                     let h = match self.tpop(tid)? { Val::Int(v) => v as usize, _ => return Err(OpalError::Runtime("await: need a task handle".into())) };
                     // if target already done, push result
@@ -623,7 +644,7 @@ impl<'h> Vm<'h> {
                     // let the scheduler run others (including h)
                     return Ok(());
                 }
-                Instr::Call2(b) => { let a2 = self.tpop(tid)?; let a1 = self.tpop(tid)?; let r = match b { OpalBuiltin::NetSend => { let fd = match a1 { Val::Int(v) => v, _ => -1 }; Val::Int(self.host.net_send(fd, &a2.display())) }, _ => unreachable!() }; self.tasks[tid].stack.push(r); }
+                Instr::Call2(b) => { let a2 = self.tpop(tid)?; let a1 = self.tpop(tid)?; let r = match b { OpalBuiltin::NetSend => { let fd = match a1 { Val::Int(v) => v, _ => -1 }; let n = self.host.net_send(fd, &a2.display()); if n < 0 { Val::Result { ok: false, val: alloc::boxed::Box::new(Val::Str("send failed".into())) } } else { Val::Result { ok: true, val: alloc::boxed::Box::new(Val::Int(n)) } } }, _ => unreachable!() }; self.tasks[tid].stack.push(r); }
                 Instr::Call(b) => { let a = self.tpop(tid)?; let r = self.builtin(b, a)?; self.tasks[tid].stack.push(r); }
                 Instr::Pop => { let _ = self.tpop(tid)?; }
                 Instr::Print => { let v = self.tpop(tid)?; self.out.push(v.display()); }
@@ -671,10 +692,32 @@ impl<'h> Vm<'h> {
                 Val::Str(s) => Val::Int(s.trim().parse().map_err(|_| OpalError::Runtime("int() of non-numeric".into()))?),
                 _ => return Err(OpalError::Runtime(format!("int() of {}", a.type_name()))),
             },
-            OpalBuiltin::NetConnect => Val::Int(self.host.net_connect(match a { Val::Int(v) => v, _ => 0 })),
-            OpalBuiltin::NetClose => Val::Int(self.host.net_close(match a { Val::Int(v) => v, _ => -1 })),
-            OpalBuiltin::NetRecvLine => Val::Str(self.host.net_recv_line(match a { Val::Int(v) => v, _ => -1 })),
+            OpalBuiltin::NetConnect => {
+                let r = self.host.net_connect(match a { Val::Int(v) => v, _ => 0 });
+                if r < 0 { Val::Result { ok: false, val: alloc::boxed::Box::new(Val::Str(format!("connect failed: {}", r))) } }
+                else { Val::Result { ok: true, val: alloc::boxed::Box::new(Val::Int(r)) } }
+            }
+            OpalBuiltin::NetClose => { let _ = self.host.net_close(match a { Val::Int(v) => v, _ => -1 }); Val::Result { ok: true, val: alloc::boxed::Box::new(Val::Int(0)) } }
+            OpalBuiltin::NetRecvLine => {
+                let r = self.host.net_recv_line(match a { Val::Int(v) => v, _ => -1 });
+                Val::Result { ok: true, val: alloc::boxed::Box::new(Val::Str(r)) }
+            }
+            OpalBuiltin::NetTryRecv => {
+                let fd = match a { Val::Int(v) => v, _ => -1 };
+                match self.host.net_try_recv_line(fd) {
+                    Some(line) => Val::Result { ok: true, val: alloc::boxed::Box::new(Val::Str(line)) },
+                    None => Val::Result { ok: false, val: alloc::boxed::Box::new(Val::Str("WouldBlock".into())) },
+                }
+            }
             OpalBuiltin::NetSend => unreachable!(),
+            OpalBuiltin::IsOk => match a { Val::Result { ok, .. } => Val::Bool(ok), _ => Val::Bool(false) },
+            OpalBuiltin::Unwrap => match a {
+                Val::Result { ok: true, val } => *val,
+                Val::Result { ok: false, val } => return Err(OpalError::Runtime(format!("unwrap() on Err({})", val.display()))),
+                other => other,
+            },
+            OpalBuiltin::UnwrapErr => match a { Val::Result { ok: false, val } => *val, Val::Result { val, .. } => *val, other => other },
+            OpalBuiltin::IsErr => match a { Val::Result { ok, .. } => Val::Bool(!ok), _ => Val::Bool(true) },
         })
     }
 
@@ -714,9 +757,11 @@ fn run_program(protos: Vec<FnProto>, main_code: Vec<Instr>, nslots: u16, host: &
         if let TaskState::Done(v) = vm.tasks[0].state.clone() {
             return Ok(RunOutput { exit: match v { Val::Int(i) => i, Val::Bool(b) => b as i64, _ => 0 }, stdout: vm.out });
         }
-        // find a ready task to run one slice
+        // find a ready task to run one slice, round-robin starting after `current`
         let mut ran = false;
-        for i in 0..vm.tasks.len() {
+        let n = vm.tasks.len();
+        for off in 1..=n {
+            let i = (vm.current + off) % n;
             if matches!(vm.tasks[i].state, TaskState::Ready) {
                 vm.current = i;
                 vm.run_task(i, &mut steps)?;
@@ -827,10 +872,11 @@ mod tests {
         fn net_send(&mut self, f: i64, m: &str) -> i64 { self.log.push(alloc::format!("send {} {}", f, m)); m.len() as i64 }
         fn net_recv_line(&mut self, f: i64) -> String { self.log.push(alloc::format!("recv {}", f)); "OK".to_string() }
         fn net_close(&mut self, f: i64) -> i64 { self.log.push(alloc::format!("close {}", f)); 0 }
+        fn net_try_recv_line(&mut self, _f: i64) -> Option<String> { Some("OK".to_string()) }
     }
     #[test] fn net_builtins() {
         let mut h = MockHost { log: alloc::vec::Vec::new() };
-        let src = "let fd = net_connect(19100)\nlet n = net_send(fd, \"hi\")\nlet r = net_recv_line(fd)\nnet_close(fd)\nprint(r)";
+        let src = "let c = net_connect(19100)\nlet fd = unwrap(c)\nlet n = unwrap(net_send(fd, \"hi\"))\nlet r = unwrap(net_recv_line(fd))\nnet_close(fd)\nprint(r)";
         let o = run_with_host(src, 1_000_000, &mut h).unwrap();
         assert_eq!(o.stdout, vec!["OK".to_string()]);
     }
