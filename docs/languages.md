@@ -395,3 +395,11 @@ pulls values lazily via `Instr::GenNext` (used by both `for` and the `next(gen)`
 which drives it statefully and returns 0 once exhausted). `yield expr`, `yield(expr)`,
 and bare `yield` are all supported; the generator's frame resumes after each yield, so
 loop/conditional state is preserved. Example `examples/generators.op`; test `generators`.
+
+## Opal power and floor division
+
+`**` (power) and `//` (floor division) are supported. `**` is right-associative and binds
+tighter than `*`/`/` (so `2 * 3 ** 2 == 18`, `2 ** 3 ** 2 == 512`); negative exponents
+return 0 (we stay in i64). `//` rounds toward negative infinity, matching Python
+(`7//2==3`, `-7//2==-4`, `7//-2==-4`, `-7//-2==3`). Both lowered to `Instr::Pow`/
+`Instr::FloorDiv`. Example `examples/arith_ops.op`; test `power_and_floor_div`.

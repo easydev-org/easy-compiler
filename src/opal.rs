@@ -220,7 +220,7 @@ pub enum Instr {
     Slice,
     /// dict.get(key, default): pop key, default, dict; push value or default.
     DictGet,
-    Add, Sub, Mul, Div, Rem,
+    Add, Sub, Mul, Div, Rem, Pow, FloorDiv,
     Eq, Ne, Lt, Gt, Le, Ge,
     Neg, Not, And, Or,
     Jmp(u32),
@@ -291,7 +291,7 @@ enum Tok {
     Ident(String),
     Let, If, Else, Elif, While, For, In, Break, Continue, And, Or, Not, Print, True, False, Len,
     Fn, Async, Await, Spawn, Return, Yield,
-    Plus, Minus, Star, Slash, Percent,
+    Plus, Minus, Star, Slash, Percent, StarStar, SlashSlash,
     EqEq, Ne, Lt, Gt, Le, Ge, Assign,
     LParen, RParen, LBrace, RBrace,
     LBracket, RBracket,
@@ -308,6 +308,8 @@ fn lex(src: &str) -> Result<Vec<Tok>, OpalError> {
             b' ' | b'\t' | b'\r' | b'\n' => i += 1,
             b'#' => { while i < b.len() && b[i] != b'\n' { i += 1; } }
             b'+' => { out.push(Tok::Plus); i += 1; }
+            b'*' if i + 1 < b.len() && b[i + 1] == b'*' => { out.push(Tok::StarStar); i += 2; }
+            b'/' if i + 1 < b.len() && b[i + 1] == b'/' => { out.push(Tok::SlashSlash); i += 2; }
             b'*' => { out.push(Tok::Star); i += 1; }
             b'/' => { out.push(Tok::Slash); i += 1; }
             b'%' => { out.push(Tok::Percent); i += 1; }
@@ -822,8 +824,18 @@ fn add(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
     Ok(())
 }
 fn mul(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
+    power(p, c)?;
+    loop { let ins = match p.peek() { Some(Tok::Star) => Instr::Mul, Some(Tok::Slash) => Instr::Div, Some(Tok::SlashSlash) => Instr::FloorDiv, Some(Tok::Percent) => Instr::Rem, _ => break }; p.i += 1; power(p, c)?; c.emit(ins); }
+    Ok(())
+}
+// power: right-associative, binds tighter than unary minus on the right (Python: 2**-1).
+fn power(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
     unary(p, c)?;
-    loop { let ins = match p.peek() { Some(Tok::Star) => Instr::Mul, Some(Tok::Slash) => Instr::Div, Some(Tok::Percent) => Instr::Rem, _ => break }; p.i += 1; unary(p, c)?; c.emit(ins); }
+    if let Some(Tok::StarStar) = p.peek() {
+        p.i += 1;
+        power(p, c)?;          // right-associative recursion (rhs may be unary/power)
+        c.emit(Instr::Pow);
+    }
     Ok(())
 }
 fn unary(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
@@ -1307,7 +1319,7 @@ impl<'h, 'n> Vm<'h, 'n> {
                     self.tasks[tid].stack.push(r);
                 }
                 Instr::DictGet => { let dflt = self.tpop(tid)?; let k = self.tpop(tid)?; let c = self.tpop(tid)?; let heap = &self.nod.domains[self.dom].heap; let r = match &c { Val::Dict(hd) => opal_dict(heap, *hd).into_iter().find(|(kk, _)| kk.eq(&k, heap)).map(|(_, v)| v).unwrap_or(dflt), _ => dflt }; self.tasks[tid].stack.push(r); }
-                Instr::Add | Instr::Sub | Instr::Mul | Instr::Div | Instr::Rem | Instr::Eq | Instr::Ne | Instr::Lt | Instr::Gt | Instr::Le | Instr::Ge => { let b = self.tpop(tid)?; let a = self.tpop(tid)?; let v = arith(&mut self.nod, self.dom, &ins, a, b)?; self.tasks[tid].stack.push(v); }
+                Instr::Add | Instr::Sub | Instr::Mul | Instr::Div | Instr::Rem | Instr::Pow | Instr::FloorDiv | Instr::Eq | Instr::Ne | Instr::Lt | Instr::Gt | Instr::Le | Instr::Ge => { let b = self.tpop(tid)?; let a = self.tpop(tid)?; let v = arith(&mut self.nod, self.dom, &ins, a, b)?; self.tasks[tid].stack.push(v); }
                 Instr::Neg => { let a = self.tpop(tid)?; match a { Val::Int(v) => self.tasks[tid].stack.push(Val::Int(-v)), Val::Bool(b) => self.tasks[tid].stack.push(Val::Int(-(b as i64))), _ => return Err(OpalError::Runtime("unary - on non-number".into())) } }
                 Instr::Not => { let a = self.tpop(tid)?; let heap = &self.nod.domains[self.dom].heap; self.tasks[tid].stack.push(Val::Bool(!a.truthy(heap))); }
                 Instr::And => { let b = self.tpop(tid)?; let a = self.tpop(tid)?; let heap = &self.nod.domains[self.dom].heap; self.tasks[tid].stack.push(Val::Bool(a.truthy(heap) && b.truthy(heap))); }
@@ -1724,6 +1736,25 @@ fn index_set(nod: &mut Nodule, dom: usize, cont: &Val, idx: &Val, v: Val) -> Res
         _ => Err(OpalError::Runtime(format!("cannot index {} with {}", cont.type_name(), idx.type_name()))),
     }
 }
+/// Python floor division: rounds toward negative infinity. `-7 // 2 == -4`.
+fn floor_div(x: i64, y: i64) -> i64 {
+    let q = x / y;
+    let r = x % y;
+    if r != 0 && ((r < 0) != (y < 0)) { q - 1 } else { q }
+}
+/// Integer exponentiation (`**`). Negative exponents return 0 (we stay in i64; Python
+/// would produce a float). Wrapping multiply matches the other operators.
+fn ipow(mut base: i64, mut exp: i64) -> i64 {
+    if exp < 0 { return 0; }
+    let mut acc: i64 = 1;
+    while exp > 0 {
+        if exp & 1 == 1 { acc = acc.wrapping_mul(base); }
+        exp >>= 1;
+        if exp > 0 { base = base.wrapping_mul(base); }
+    }
+    acc
+}
+
 fn arith(nod: &mut Nodule, dom: usize, ins: &Instr, a: Val, b: Val) -> Result<Val, OpalError> {
     use Instr::*;
     let heap = &nod.domains[dom].heap;
@@ -1766,6 +1797,8 @@ fn arith(nod: &mut Nodule, dom: usize, ins: &Instr, a: Val, b: Val) -> Result<Va
         Add => Val::Int(x.wrapping_add(y)), Sub => Val::Int(x.wrapping_sub(y)), Mul => Val::Int(x.wrapping_mul(y)),
         Div => { if y == 0 { return Err(OpalError::Runtime("division by zero".into())); } Val::Int(x / y) }
         Rem => { if y == 0 { return Err(OpalError::Runtime("division by zero".into())); } Val::Int(x % y) }
+        FloorDiv => { if y == 0 { return Err(OpalError::Runtime("division by zero".into())); } Val::Int(floor_div(x, y)) }
+        Pow => Val::Int(ipow(x, y)),
         Lt => Val::Bool(x < y), Gt => Val::Bool(x > y), Le => Val::Bool(x <= y), Ge => Val::Bool(x >= y),
         _ => return Err(OpalError::Runtime("unsupported op".into())),
     })
@@ -1992,6 +2025,22 @@ mod tests {
         assert_eq!(out("print(7 and 9)"), vec!["9"]);
         assert_eq!(out("print(5 or 99)"), vec!["5"]);
         assert_eq!(out("print(0 and 99)"), vec!["0"]);
+    }
+
+    #[test] fn power_and_floor_div() {
+        // power (right-associative, binds tighter than * )
+        assert_eq!(out("print(2 ** 10)"), vec!["1024"]);
+        assert_eq!(out("print(2 ** 3 ** 2)"), vec!["512"]);   // 2**(3**2)
+        assert_eq!(out("print(2 * 3 ** 2)"), vec!["18"]);     // 2 * (3**2)
+        assert_eq!(out("print(2 ** 0)"), vec!["1"]);
+        // floor division rounds toward -inf (Python)
+        assert_eq!(out("print(7 // 2)"), vec!["3"]);
+        assert_eq!(out("print(-7 // 2)"), vec!["-4"]);
+        assert_eq!(out("print(7 // -2)"), vec!["-4"]);
+        assert_eq!(out("print(-7 // -2)"), vec!["3"]);
+        // mixed precedence
+        assert_eq!(out("print(2 + 3 * 4)"), vec!["14"]);
+        assert_eq!(out("print(10 // 3 + 10 % 3)"), vec!["4"]);   // 3 + 1
     }
 
     #[test] fn generators() {
