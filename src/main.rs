@@ -483,6 +483,43 @@ fn main() {
     if argv[0] == "--opal" {
         let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --opal <file.op>"); std::process::exit(2); } };
         let src = std::fs::read_to_string(file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
+        // AOT-FIRST: lower Opal to the SHARED ir::Instr and run via the shared JIT when
+        // the program is in the JIT-able subset; otherwise fall back to the Opal VM.
+        if let Ok(prog) = easy_compiler::opal::to_ir_program(&src) {
+            if easy_compiler::jit::is_jittable_program(&prog) {
+                if let Ok(bytes) = easy_compiler::jit::compile_program(&prog) {
+                    let mut nod = easy_compiler::nodule::Nodule::new();
+                    let d = nod.spawn("opal", easy_compiler::managed::GcPolicy::RefcountCycle);
+                    let svc = easy_compiler::nodule::Services::new(&mut nod as *mut easy_compiler::nodule::Nodule);
+                    unsafe {
+                        let len = bytes.len(); let ret: isize;
+                        core::arch::asm!("syscall", in("rax") 9usize, in("rdi") 0usize, in("rsi") len, in("rdx") 7usize, in("r10") 0x22usize, in("r8") (-1i64), in("r9") 0usize, lateout("rax") ret);
+                        let ptr = ret as usize;
+                        if ptr != 0 {
+                            core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, len);
+                            let f: extern "C" fn(usize, usize, usize, i64, i64, i64) -> i64 = core::mem::transmute(ptr);
+                            f(svc.ctx, &svc as *const easy_compiler::nodule::Services as usize, d, 0, 0, 0);
+                            eprintln!("[aot] {} bytes native (opal via shared JIT)", len);
+                            for line in nod.output(d) { println!("{}", line); }
+                            maybe_print_gc_stats(&nod);
+                            std::process::exit(0);
+                        }
+                    }
+                }
+            }
+        }
+        // Shared-IR fallback: run the lowered program on the shared ir::Interp (same
+        // engine as the compiled frontends), before falling back to the Opal bytecode VM.
+        if let Ok(prog) = easy_compiler::opal::to_ir_program(&src) {
+            let mut it = easy_compiler::ir::Interp::new(50_000_000);
+            let id = it.spawn_program("opal", easy_compiler::managed::GcPolicy::RefcountCycle, prog);
+            if it.run().is_ok() {
+                eprintln!("[ir]");
+                for line in it.output(id) { println!("{}", line); }
+                maybe_print_gc_stats(&it.rt);
+                std::process::exit(0);
+            }
+        }
         let mut host = TcpHost;
         match easy_compiler::opal::run_with_host_nodule(&src, 50_000_000, &mut host) {
             Ok((o, nod, _d)) => { for line in &o.stdout { println!("{}", line); } maybe_print_gc_stats(&nod); std::process::exit((o.exit & 0xff) as i32); }
@@ -1488,6 +1525,37 @@ mod integration_tests {
         assert_eq!(nod.output(d), vec!["hello".to_string(), "5".to_string(), "1".to_string(),
             "5000000000".to_string(), "Hello, X!".to_string()]);
         assert!(nod.live_count(d) >= 1, "string objects on the heap");
+    }
+
+    #[test]
+    fn opal_runs_on_shared_ir() {
+        // Opal lowers to the shared ir::Instr: a loop JITs to native; a recursive fn runs
+        // on the shared ir::Interp. Both produce correct results via the shared engines.
+        use easy_compiler::opal::to_ir_program;
+        use easy_compiler::ir::Interp;
+        use easy_compiler::managed::GcPolicy;
+        let loop_src = "let s = 0\nlet i = 0\nwhile i < 5 { s = s + i\ni = i + 1 }\nprint(s)";
+        let prog = to_ir_program(loop_src).unwrap();
+        assert!(easy_compiler::jit::is_jittable_program(&prog), "loop should be JIT-able");
+        let bytes = easy_compiler::jit::compile_program(&prog).unwrap();
+        let mut nod = easy_compiler::nodule::Nodule::new();
+        let d = nod.spawn("o", GcPolicy::RefcountCycle);
+        let svc = easy_compiler::nodule::Services::new(&mut nod as *mut easy_compiler::nodule::Nodule);
+        unsafe {
+            let len = bytes.len(); let ret: isize;
+            core::arch::asm!("syscall", in("rax") 9usize, in("rdi") 0usize, in("rsi") len, in("rdx") 7usize, in("r10") 0x22usize, in("r8") (-1i64), in("r9") 0usize, lateout("rax") ret);
+            let p = ret as usize; assert!(p != 0);
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), p as *mut u8, len);
+            let f: extern "C" fn(usize, usize, usize, i64, i64, i64) -> i64 = core::mem::transmute(p);
+            f(svc.ctx, &svc as *const easy_compiler::nodule::Services as usize, d, 0, 0, 0);
+        }
+        assert_eq!(nod.output(d), vec!["10".to_string()], "loop -> native via shared JIT");
+        // recursive fn runs on shared ir::Interp
+        let fact = to_ir_program("fn fact(n) { if n <= 1 { return 1 }\nreturn n * fact(n - 1) }\nprint(fact(5))").unwrap();
+        let mut it = Interp::new(1_000_000);
+        let id = it.spawn_program("o", GcPolicy::RefcountCycle, fact);
+        it.run().unwrap();
+        assert_eq!(it.output(id), vec!["120".to_string()], "fact(5)=120 via shared ir::Interp");
     }
 
     #[test]

@@ -975,6 +975,20 @@ jobs:
           test "$S" = "7" && test "$R" = "31"
           echo "OK: Basalt string map + Result facades"
 
+
+      - name: Opal runs on the shared IR/JIT (unified engine, VM fallback)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --bin easyc opal_runs_on_shared_ir -- --exact
+          cargo build --bin easyc
+          printf 'let s = 0\nlet i = 0\nwhile i < 5 { s = s + i\ni = i + 1 }\nprint(s)\n' > /tmp/ol.op
+          ./target/debug/easyc --opal /tmp/ol.op > /tmp/ol.out 2>/tmp/ol.err
+          grep -qx 10 /tmp/ol.out
+          grep -q "\[aot\]" /tmp/ol.err
+          printf 'fn fact(n) { if n <= 1 { return 1 }\nreturn n * fact(n-1) }\nprint(fact(5))\n' > /tmp/of.op
+          ./target/debug/easyc --opal /tmp/of.op 2>/dev/null | grep -qx 120
+          echo "OK: Opal loop runs [aot] via shared JIT; fact via shared ir::Interp"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

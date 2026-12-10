@@ -708,3 +708,17 @@ and b` evaluates `a`; if falsey the result is `false` (b skipped), else `b`. Low
 Jz/Jmp/PushBool (results are Bools, matching those languages). The whole-program JIT now
 handles `PushBool` (tagged as a bool ref), so these stay native. Verified: side effects on
 the right are skipped, and truth tables are correct.
+
+## Opal on the shared IR / shared JIT (unifying the execution engine)
+
+Opal previously ran only on its private bytecode VM. `opal::to_ir_program` now lowers the
+Opal bytecode subset to the **shared `ir::Instr`** (with pc remapping: `Store`→`Stash;Pop`
+expands by one, and identity `str()/int()` calls are elided). `easyc --opal` is now
+**AOT-first over the shared engine**:
+1. if the lowered program is whole-jittable → run native `[aot]` (same cranelift JIT as the
+   compiled frontends; e.g. a while-loop → `[aot] 712 bytes → 10`);
+2. else run on the shared `ir::Interp` `[ir]` (e.g. recursive `fact(5)=120`);
+3. else fall back to the Opal bytecode VM (full language surface: classes, generators,
+   slicing, etc.).
+So Opal and the compiled frontends now share one IR, one Interp and one JIT; the private VM
+remains only for the Opal features not yet lowered. Test `opal_runs_on_shared_ir`.

@@ -2429,6 +2429,87 @@ pub fn run_source_in_nodule(src: &str, max_steps: u64, nod: &mut Nodule, dom: us
     run_in_nodule(protos, code, n, &mut host, max_steps, nod, dom)
 }
 
+
+/// Lower an Opal program's bytecode to the SHARED `ir::Instr` program, so `--opal`
+/// can reuse the same cranelift whole-program JIT as the compiled frontends. Only the
+/// JIT-able subset maps 1:1; anything else makes `to_ir_program` return `Err`, and the
+/// caller falls back to the Opal bytecode VM. Dynamic values travel as tagged i64 in the
+/// shared JIT (int63 + heap handles), which is exactly what the JIT already supports.
+pub fn to_ir_program(src: &str) -> Result<crate::ir::Program, alloc::string::String> {
+    use crate::ir as IR;
+    let (protos, main_code, _nslots) = compile_module(src).map_err(|e| alloc::format!("{:?}", e))?;
+    // Func index 0 must be the entry; Opal protos carry user fns, main is separate.
+    let main_idx = protos.len();
+    // Build signature list: user fns first (indices 0..np-1), then main.
+    let mut funcs: alloc::vec::Vec<IR::Func> = alloc::vec::Vec::new();
+    for p in &protos { funcs.push(IR::Func { name: alloc::string::String::new(), nparams: p.params as u8, nlocals: p.nslots, code: alloc::vec::Vec::new() }); }
+    funcs.push(IR::Func { name: "main".into(), nparams: 0, nlocals: _nslots, code: alloc::vec::Vec::new() });
+    // lower user fn bodies (Opal CallUser idx == IR Call idx, same order)
+    for (i, p) in protos.iter().enumerate() {
+        funcs[i].code = lower_opal_code(&p.code, main_idx as u16)?;
+    }
+    funcs[main_idx].code = lower_opal_code(&main_code, main_idx as u16)?;
+    // Reorder so main (entry) is function 0 (JIT requires entry == func 0), remapping calls.
+    let mut order: alloc::vec::Vec<usize> = alloc::vec![main_idx];
+    for i in 0..protos.len() { order.push(i); }
+    let mut remap: alloc::vec::Vec<u16> = alloc::vec![0u16; funcs.len()];
+    for (new_i, &old_i) in order.iter().enumerate() { remap[old_i] = new_i as u16; }
+    let mut reordered: alloc::vec::Vec<IR::Func> = alloc::vec::Vec::new();
+    for &old_i in &order {
+        let mut f = funcs[old_i].clone();
+        // remap Call targets
+        for ins in f.code.iter_mut() {
+            if let IR::Instr::Call(t, argc) = ins { *ins = IR::Instr::Call(remap[*t as usize], *argc); }
+        }
+        reordered.push(f);
+    }
+    Ok(IR::Program { funcs: reordered })
+}
+
+fn lower_opal_code(code: &[Instr], _main_idx: u16) -> Result<alloc::vec::Vec<crate::ir::Instr>, alloc::string::String> {
+    use crate::ir::Instr as O;
+    use Instr as P;
+    // Pass 1: compute output size + a per-Opal-pc -> ir-pc map (Store expands 1->2).
+    let mut map: alloc::vec::Vec<u32> = alloc::vec![0u32; code.len() + 1];
+    let mut pc: u32 = 0;
+    for (i, ins) in code.iter().enumerate() {
+        map[i] = pc;
+        let size: u32 = match ins {
+            P::Store(_) => 2,                                   // Stash + Pop
+            P::Call(OpalBuiltin::Str) | P::Call(OpalBuiltin::Int) => 0, // identity, skipped
+            _ => 1,
+        };
+        pc += size;
+    }
+    map[code.len()] = pc;
+    let rem = |t: u32| -> u32 { if (t as usize) < map.len() { map[t as usize] } else { t } };
+    // Pass 2: emit with remapped jump targets.
+    let mut out: alloc::vec::Vec<O> = alloc::vec::Vec::new();
+    for ins in code {
+        match ins {
+            P::PushInt(v) => out.push(O::PushInt(*v)),
+            P::PushBool(b) => out.push(O::PushBool(*b)),
+            P::Add => out.push(O::Add), P::Sub => out.push(O::Sub), P::Mul => out.push(O::Mul),
+            P::Div => out.push(O::Div), P::Rem => out.push(O::Mod),
+            P::Eq => out.push(O::Eq), P::Ne => out.push(O::Ne), P::Lt => out.push(O::Lt),
+            P::Gt => out.push(O::Gt), P::Le => out.push(O::Le), P::Ge => out.push(O::Ge),
+            P::Neg => out.push(O::Neg),
+            P::Jmp(t) => out.push(O::Jmp(rem(*t))),
+            P::Jz(t) => out.push(O::Jz(rem(*t))),
+            P::Load(s) => out.push(O::Load(*s)),
+            P::Store(s) => { out.push(O::Stash(*s)); out.push(O::Pop); }
+            P::CallUser(idx, argc) => out.push(O::Call(*idx, *argc)),
+            P::Return => out.push(O::Return),
+            P::Print => out.push(O::Print),
+            P::Halt => out.push(O::Halt),
+            P::Pop => out.push(O::Pop),
+            P::Call(OpalBuiltin::Str) | P::Call(OpalBuiltin::Int) => {}
+            _ => return Err(alloc::format!("opal->ir: unsupported for JIT: {:?}", ins)),
+        }
+    }
+    Ok(out)
+}
+
 pub fn compile_to_bytecode(src: &str) -> Result<(Vec<Instr>, u16), OpalError> {
     let (_p, code, n) = compile_module(src)?;
     Ok((code, n))
