@@ -23,7 +23,6 @@ mod emit_tests;
 pub mod regs;
 mod stack_switch;
 #[cfg(feature = "unwind")]
-#[cfg(feature = "unwind")]
 pub mod unwind;
 
 use args::*;

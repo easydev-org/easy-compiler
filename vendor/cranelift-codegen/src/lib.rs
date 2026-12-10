@@ -25,8 +25,6 @@ use hashbrown::hash_map;
 #[cfg(not(feature = "std"))]
 pub type HashMap<K, V> = hashbrown::HashMap<K, V, rustc_hash::FxBuildHasher>;
 #[cfg(feature = "std")]
-use alloc::collections::BTreeMap as _StdHashbrownUnused; // keep std path simple
-#[cfg(feature = "std")]
 use std::collections::hash_map;
 #[cfg(feature = "std")]
 pub use std::collections::HashMap;

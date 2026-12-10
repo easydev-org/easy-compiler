@@ -118,6 +118,20 @@ jobs:
           # and identical field offsets
           diff <(grep -oE "\+[0-9]+ +[a-z]+" /tmp/ddl.txt) <(grep -oE "\+[0-9]+ +[a-z]+" /tmp/proto.txt)
           echo "OK: DDL and proto produce identical typed ABI layout from the shared Type IR"
+
+      - name: M1 language (variables, loops, calls) compiles and runs
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --bin easyc
+          ./target/debug/easyc examples/loop.fl -o /tmp/loop.elf --target linux
+          ./target/debug/easyc examples/fact.fl -o /tmp/fact.elf --target linux
+          chmod +x /tmp/loop.elf /tmp/fact.elf
+          set +e
+          /tmp/loop.elf; l=$?; echo "loop exit=$l (expect 10)"
+          /tmp/fact.elf; f=$?; echo "fact exit=$f (expect 42)"
+          set -e
+          test "$l" = "10" && test "$f" = "42"
+          echo "OK: Flint M1 (vars/while/calls/if) runs natively"
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

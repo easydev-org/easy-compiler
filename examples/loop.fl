@@ -1,0 +1,8 @@
+// M1: variables, while loop, function call
+fn add(a: i64, b: i64) -> i64 { return a + b; }
+fn main() -> i64 {
+  let sum = 0;
+  let i = 0;
+  while i < 5 { sum = add(sum, i); i = i + 1; }
+  return sum; // 0+1+2+3+4 = 10
+}

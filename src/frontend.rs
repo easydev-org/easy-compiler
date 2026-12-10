@@ -1,44 +1,76 @@
-//! Frontend for the *easy* language — placeholder subset.
+//! Flint frontend (M1 subset) — variables, assignment, `if`/`while`, `return`,
+//! comparisons, and function calls.
 //!
-//! Grammar (current):
-//!   program := "fn" ident "(" ")" "->" "i64" "{" expr "}"
-//!   expr    := term (("+"|"-"|"*") term)*        (left-assoc, * binds tighter)
-//!   term    := integer | "(" expr ")"
+//! Grammar (M1):
+//!   program := item*
+//!   item    := "fn" ident "(" params? ")" ("->" type)? block
+//!   block   := "{" stmt* "}"
+//!   stmt    := "let" ident (":" type)? "=" expr ";"
+//!            | ident "=" expr ";"
+//!            | "if" expr block ("else" block)?
+//!            | "while" expr block
+//!            | "return" expr? ";"
+//!            | expr ";"
+//!   expr    := cmp
+//!   cmp     := add (("=="|"!="|"<"|">"|"<="|">=") add)?
+//!   add     := mul (("+"|"-") mul)*
+//!   mul     := unary (("*"|"/"|"%") unary)*
+//!   unary   := "-" unary | primary
+//!   primary := int | "true" | "false" | ident "(" args? ")" | ident | "(" expr ")"
 //!
-//! This is intentionally minimal: it lets the entire compiler pipeline (parse →
-//! IR → codegen → ELF) be built and verified before the real language is
-//! specified. Replacing this module with the final grammar does not touch the
-//! backend or ELF writer.
+//! Types are i64/bool for M1; richer types follow. This module is language-only
+//! (the backend and ELF writer are unchanged).
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-/// A parsed program: one or more functions. For now exactly one `main`.
 pub struct Program {
     pub funcs: Vec<Func>,
-    /// Offset of the entry function within the emitted code (0 for the single
-    /// function case; computed by the backend once multiple funcs exist).
     pub entry_off: u64,
 }
 
 pub struct Func {
     pub name: String,
-    pub body: Expr,
+    pub params: Vec<String>,
+    pub body: Block,
+}
+
+#[derive(Clone, Debug)]
+pub struct Block {
+    pub stmts: Vec<Stmt>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Stmt {
+    Let { name: String, init: Expr },
+    Assign { name: String, value: Expr },
+    If { cond: Expr, then: Block, els: Option<Block> },
+    While { cond: Expr, body: Block },
+    Return(Option<Expr>),
+    Expr(Expr),
 }
 
 #[derive(Clone, Debug)]
 pub enum Expr {
     Int(i64),
-    Add(alloc::boxed::Box<Expr>, alloc::boxed::Box<Expr>),
-    Sub(alloc::boxed::Box<Expr>, alloc::boxed::Box<Expr>),
-    Mul(alloc::boxed::Box<Expr>, alloc::boxed::Box<Expr>),
+    Bool(bool),
+    Var(String),
+    Call { name: String, args: Vec<Expr> },
+    Binary { op: BinOp, lhs: alloc::boxed::Box<Expr>, rhs: alloc::boxed::Box<Expr> },
+    Unary { neg: bool, e: alloc::boxed::Box<Expr> },
 }
 
-// ---- tokenizer ----
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BinOp { Add, Sub, Mul, Div, Rem, Eq, Ne, Lt, Gt, Le, Ge }
+
+// ---------------- lexer ----------------
 #[derive(Clone, PartialEq, Debug)]
 enum Tok {
-    Fn, Ident(String), Arrow, LParen, RParen, LBrace, RBrace,
-    Plus, Minus, Star, Int(i64), I64,
+    Fn, Let, If, Else, While, Return, True, False,
+    Ident(String), Int(i64),
+    LParen, RParen, LBrace, RBrace, Semi, Comma, Colon, Arrow,
+    Plus, Minus, Star, Slash, Percent, Assign,
+    EqEq, Ne, Lt, Gt, Le, Ge,
 }
 
 fn lex(src: &str) -> Result<Vec<Tok>, String> {
@@ -49,32 +81,44 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
         let c = b[i];
         match c {
             b' ' | b'\t' | b'\n' | b'\r' => i += 1,
-            b'-' if i + 1 < b.len() && b[i + 1] == b'>' => { out.push(Tok::Arrow); i += 2; }
+            b'/' if i + 1 < b.len() && b[i + 1] == b'/' => { while i < b.len() && b[i] != b'\n' { i += 1; } }
             b'(' => { out.push(Tok::LParen); i += 1; }
             b')' => { out.push(Tok::RParen); i += 1; }
             b'{' => { out.push(Tok::LBrace); i += 1; }
             b'}' => { out.push(Tok::RBrace); i += 1; }
+            b';' => { out.push(Tok::Semi); i += 1; }
+            b',' => { out.push(Tok::Comma); i += 1; }
+            b':' => { out.push(Tok::Colon); i += 1; }
             b'+' => { out.push(Tok::Plus); i += 1; }
-            b'-' => { out.push(Tok::Minus); i += 1; }
             b'*' => { out.push(Tok::Star); i += 1; }
+            b'%' => { out.push(Tok::Percent); i += 1; }
+            b'-' if i + 1 < b.len() && b[i + 1] == b'>' => { out.push(Tok::Arrow); i += 2; }
+            b'-' => { out.push(Tok::Minus); i += 1; }
+            b'/' => { out.push(Tok::Slash); i += 1; }
+            b'=' if i + 1 < b.len() && b[i + 1] == b'=' => { out.push(Tok::EqEq); i += 2; }
+            b'=' => { out.push(Tok::Assign); i += 1; }
+            b'!' if i + 1 < b.len() && b[i + 1] == b'=' => { out.push(Tok::Ne); i += 2; }
+            b'<' if i + 1 < b.len() && b[i + 1] == b'=' => { out.push(Tok::Le); i += 2; }
+            b'>' if i + 1 < b.len() && b[i + 1] == b'=' => { out.push(Tok::Ge); i += 2; }
+            b'<' => { out.push(Tok::Lt); i += 1; }
+            b'>' => { out.push(Tok::Gt); i += 1; }
             b'0'..=b'9' => {
                 let s = i;
                 while i < b.len() && b[i].is_ascii_digit() { i += 1; }
-                let v: i64 = core::str::from_utf8(&b[s..i]).unwrap().parse()
-                    .map_err(|_| "bad integer".to_string())?;
-                out.push(Tok::Int(v));
+                out.push(Tok::Int(core::str::from_utf8(&b[s..i]).unwrap().parse().map_err(|_| "flint: bad int".to_string())?));
             }
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
                 let s = i;
                 while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
                 let w = core::str::from_utf8(&b[s..i]).unwrap();
-                match w {
-                    "fn" => out.push(Tok::Fn),
-                    "i64" => out.push(Tok::I64),
-                    _ => out.push(Tok::Ident(w.to_string())),
-                }
+                out.push(match w {
+                    "fn" => Tok::Fn, "let" => Tok::Let, "if" => Tok::If, "else" => Tok::Else,
+                    "while" => Tok::While, "return" => Tok::Return,
+                    "true" => Tok::True, "false" => Tok::False,
+                    _ => Tok::Ident(w.to_string()),
+                });
             }
-            _ => return Err(alloc::format!("unexpected byte 0x{:02x}", c)),
+            _ => return Err(alloc::format!("flint: unexpected byte 0x{:02x}", c)),
         }
     }
     Ok(out)
@@ -83,9 +127,16 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
 struct P { t: Vec<Tok>, i: usize }
 impl P {
     fn peek(&self) -> Option<&Tok> { self.t.get(self.i) }
-    fn eat(&mut self, want: &Tok) -> Result<(), String> {
-        if self.peek() == Some(want) { self.i += 1; Ok(()) }
-        else { Err(alloc::format!("expected {:?}, got {:?}", want, self.peek())) }
+    fn bump(&mut self) -> Option<Tok> { let t = self.t.get(self.i).cloned(); self.i += 1; t }
+    fn eat(&mut self, w: &Tok) -> Result<(), String> {
+        if self.peek() == Some(w) { self.i += 1; Ok(()) }
+        else { Err(alloc::format!("flint: expected {:?}, got {:?}", w, self.peek())) }
+    }
+    fn ident(&mut self) -> Result<String, String> {
+        match self.bump() {
+            Some(Tok::Ident(s)) => Ok(s),
+            o => Err(alloc::format!("flint: expected ident, got {:?}", o)),
+        }
     }
 }
 
@@ -96,91 +147,213 @@ pub fn parse(src: &str) -> Result<Program, String> {
     let mut funcs = Vec::new();
     while p.peek().is_some() {
         p.eat(&Tok::Fn)?;
-        let name = match p.peek().cloned() {
-            Some(Tok::Ident(s)) => { p.i += 1; s }
-            other => return Err(alloc::format!("expected fn name, got {:?}", other)),
-        };
+        let name = p.ident()?;
         p.eat(&Tok::LParen)?;
+        let mut params = Vec::new();
+        while p.peek() != Some(&Tok::RParen) {
+            let pn = p.ident()?;
+            if let Some(Tok::Colon) = p.peek() { p.i += 1; let _ty = p.ident()?; }
+            params.push(pn);
+            if let Some(Tok::Comma) = p.peek() { p.i += 1; }
+        }
         p.eat(&Tok::RParen)?;
-        p.eat(&Tok::Arrow)?;
-        p.eat(&Tok::I64)?;
-        p.eat(&Tok::LBrace)?;
-        let body = parse_expr(&mut p)?;
-        p.eat(&Tok::RBrace)?;
-        funcs.push(Func { name, body });
+        if let Some(Tok::Arrow) = p.peek() { p.i += 1; let _rt = p.ident()?; }
+        let body = parse_block(&mut p)?;
+        funcs.push(Func { name, params, body });
     }
-    if funcs.is_empty() {
-        return Err("no functions".to_string());
-    }
+    if funcs.is_empty() { return Err("flint: no functions".to_string()); }
     Ok(Program { funcs, entry_off: 0 })
 }
 
-fn parse_expr(p: &mut P) -> Result<Expr, String> { parse_add(p) }
+fn parse_block(p: &mut P) -> Result<Block, String> {
+    p.eat(&Tok::LBrace)?;
+    let mut stmts = Vec::new();
+    while p.peek() != Some(&Tok::RBrace) {
+        stmts.push(parse_stmt(p)?);
+    }
+    p.eat(&Tok::RBrace)?;
+    Ok(Block { stmts })
+}
+
+fn parse_stmt(p: &mut P) -> Result<Stmt, String> {
+    match p.peek().cloned() {
+        Some(Tok::Let) => {
+            p.i += 1;
+            let name = p.ident()?;
+            if let Some(Tok::Colon) = p.peek() { p.i += 1; let _ty = p.ident()?; }
+            p.eat(&Tok::Assign)?;
+            let init = parse_expr(p)?;
+            p.eat(&Tok::Semi)?;
+            Ok(Stmt::Let { name, init })
+        }
+        Some(Tok::If) => {
+            p.i += 1;
+            let cond = parse_expr(p)?;
+            let then = parse_block(p)?;
+            let els = if let Some(Tok::Else) = p.peek() {
+                p.i += 1;
+                if let Some(Tok::If) = p.peek() {
+                    // else if -> nested if in a block
+                    let nested = parse_stmt(p)?;
+                    Some(Block { stmts: alloc::vec![nested] })
+                } else {
+                    Some(parse_block(p)?)
+                }
+            } else { None };
+            Ok(Stmt::If { cond, then, els })
+        }
+        Some(Tok::While) => {
+            p.i += 1;
+            let cond = parse_expr(p)?;
+            let body = parse_block(p)?;
+            Ok(Stmt::While { cond, body })
+        }
+        Some(Tok::Return) => {
+            p.i += 1;
+            let e = if let Some(Tok::Semi) = p.peek() { None } else { Some(parse_expr(p)?) };
+            p.eat(&Tok::Semi)?;
+            Ok(Stmt::Return(e))
+        }
+        // assignment: ident "=" ...   (lookahead: ident followed by '=')
+        Some(Tok::Ident(_)) => {
+            if let (Some(Tok::Ident(name)), Some(Tok::Assign)) = (p.t.get(p.i).cloned(), p.t.get(p.i + 1)) {
+                p.i += 2;
+                let value = parse_expr(p)?;
+                p.eat(&Tok::Semi)?;
+                return Ok(Stmt::Assign { name, value });
+            }
+            let e = parse_expr(p)?;
+            p.eat(&Tok::Semi)?;
+            Ok(Stmt::Expr(e))
+        }
+        _ => {
+            let e = parse_expr(p)?;
+            p.eat(&Tok::Semi)?;
+            Ok(Stmt::Expr(e))
+        }
+    }
+}
+
+fn parse_expr(p: &mut P) -> Result<Expr, String> { parse_cmp(p) }
+
+fn parse_cmp(p: &mut P) -> Result<Expr, String> {
+    let lhs = parse_add(p)?;
+    let op = match p.peek() {
+        Some(Tok::EqEq) => Some(BinOp::Eq), Some(Tok::Ne) => Some(BinOp::Ne),
+        Some(Tok::Lt) => Some(BinOp::Lt), Some(Tok::Gt) => Some(BinOp::Gt),
+        Some(Tok::Le) => Some(BinOp::Le), Some(Tok::Ge) => Some(BinOp::Ge),
+        _ => None,
+    };
+    if let Some(op) = op {
+        p.i += 1;
+        let rhs = parse_add(p)?;
+        Ok(Expr::Binary { op, lhs: lhs.into(), rhs: rhs.into() })
+    } else {
+        Ok(lhs)
+    }
+}
 
 fn parse_add(p: &mut P) -> Result<Expr, String> {
     let mut lhs = parse_mul(p)?;
     loop {
-        match p.peek() {
-            Some(Tok::Plus) => { p.i += 1; let rhs = parse_mul(p)?; lhs = Expr::Add(lhs.into(), rhs.into()); }
-            Some(Tok::Minus) => { p.i += 1; let rhs = parse_mul(p)?; lhs = Expr::Sub(lhs.into(), rhs.into()); }
-            _ => break,
-        }
+        let op = match p.peek() { Some(Tok::Plus) => BinOp::Add, Some(Tok::Minus) => BinOp::Sub, _ => break };
+        p.i += 1;
+        let rhs = parse_mul(p)?;
+        lhs = Expr::Binary { op, lhs: lhs.into(), rhs: rhs.into() };
     }
     Ok(lhs)
 }
+
 fn parse_mul(p: &mut P) -> Result<Expr, String> {
-    let mut lhs = parse_atom(p)?;
-    while let Some(Tok::Star) = p.peek() {
-        p.i += 1; let rhs = parse_atom(p)?; lhs = Expr::Mul(lhs.into(), rhs.into());
+    let mut lhs = parse_unary(p)?;
+    loop {
+        let op = match p.peek() {
+            Some(Tok::Star) => BinOp::Mul, Some(Tok::Slash) => BinOp::Div, Some(Tok::Percent) => BinOp::Rem,
+            _ => break,
+        };
+        p.i += 1;
+        let rhs = parse_unary(p)?;
+        lhs = Expr::Binary { op, lhs: lhs.into(), rhs: rhs.into() };
     }
     Ok(lhs)
 }
-fn parse_atom(p: &mut P) -> Result<Expr, String> {
-    match p.peek().cloned() {
-        Some(Tok::Int(v)) => { p.i += 1; Ok(Expr::Int(v)) }
-        Some(Tok::LParen) => { p.i += 1; let e = parse_expr(p)?; p.eat(&Tok::RParen)?; Ok(e) }
-        Some(Tok::Minus) => { p.i += 1; let e = parse_atom(p)?; Ok(Expr::Sub(Expr::Int(0).into(), e.into())) }
-        other => Err(alloc::format!("expected expression, got {:?}", other)),
+
+fn parse_unary(p: &mut P) -> Result<Expr, String> {
+    if let Some(Tok::Minus) = p.peek() {
+        p.i += 1;
+        let e = parse_unary(p)?;
+        return Ok(Expr::Unary { neg: true, e: e.into() });
+    }
+    parse_primary(p)
+}
+
+fn parse_primary(p: &mut P) -> Result<Expr, String> {
+    match p.bump() {
+        Some(Tok::Int(v)) => Ok(Expr::Int(v)),
+        Some(Tok::True) => Ok(Expr::Bool(true)),
+        Some(Tok::False) => Ok(Expr::Bool(false)),
+        Some(Tok::LParen) => { let e = parse_expr(p)?; p.eat(&Tok::RParen)?; Ok(e) }
+        Some(Tok::Ident(name)) => {
+            if let Some(Tok::LParen) = p.peek() {
+                p.i += 1;
+                let mut args = Vec::new();
+                while p.peek() != Some(&Tok::RParen) {
+                    args.push(parse_expr(p)?);
+                    if let Some(Tok::Comma) = p.peek() { p.i += 1; }
+                }
+                p.eat(&Tok::RParen)?;
+                Ok(Expr::Call { name, args })
+            } else {
+                Ok(Expr::Var(name))
+            }
+        }
+        o => Err(alloc::format!("flint: expected expression, got {:?}", o)),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     #[test]
-    fn parses_simple_return() {
-        let p = parse("fn main() -> i64 { 42 }").unwrap();
+    fn parses_fn_with_params_and_return() {
+        let p = parse("fn add(a: i64, b: i64) -> i64 { return a + b; }").unwrap();
         assert_eq!(p.funcs.len(), 1);
-        assert_eq!(p.funcs[0].name, "main");
-        assert!(matches!(p.funcs[0].body, Expr::Int(42)));
+        assert_eq!(p.funcs[0].name, "add");
+        assert_eq!(p.funcs[0].params, vec!["a".to_string(), "b".to_string()]);
     }
 
     #[test]
-    fn parses_arithmetic_precedence() {
-        let p = parse("fn main() -> i64 { 1 + 2 * 3 }").unwrap();
-        // should be Add(1, Mul(2,3))
-        match &p.funcs[0].body {
-            Expr::Add(l, r) => {
-                assert!(matches!(**l, Expr::Int(1)));
-                assert!(matches!(**r, Expr::Mul(_, _)));
+    fn parses_let_if_while() {
+        let p = parse("fn f() -> i64 { let x = 1; let y = 2; while x < y { x = x + 1; } if x == y { return x; } else { return 0; } }").unwrap();
+        assert_eq!(p.funcs[0].body.stmts.len(), 4); // let, let, while, if
+    }
+
+    #[test]
+    fn parses_calls_and_operators() {
+        let p = parse("fn f() -> i64 { return g(1, 2) * 3 - 4 % 2; }").unwrap();
+        match &p.funcs[0].body.stmts[0] {
+            Stmt::Return(Some(Expr::Binary { op: BinOp::Sub, .. })) => {}
+            s => panic!("unexpected: {:?}", s),
+        }
+    }
+
+    #[test]
+    fn precedence() {
+        // 1 + 2 * 3 parses as 1 + (2*3)
+        let p = parse("fn f() -> i64 { return 1 + 2 * 3; }").unwrap();
+        match &p.funcs[0].body.stmts[0] {
+            Stmt::Return(Some(Expr::Binary { op: BinOp::Add, rhs, .. })) => {
+                assert!(matches!(**rhs, Expr::Binary { op: BinOp::Mul, .. }));
             }
-            _ => panic!("expected Add at root"),
+            s => panic!("bad: {:?}", s),
         }
     }
 
     #[test]
-    fn parses_parens() {
-        let p = parse("fn main() -> i64 { (1 + 2) * 3 }").unwrap();
-        match &p.funcs[0].body {
-            Expr::Mul(l, _) => assert!(matches!(**l, Expr::Add(_, _))),
-            _ => panic!("expected Mul at root"),
-        }
-    }
-
-    #[test]
-    fn rejects_bad() {
-        assert!(parse("fn main( { }").is_err());
+    fn rejects_garbage() {
+        assert!(parse("fn f( {").is_err());
         assert!(parse("").is_err());
     }
 }

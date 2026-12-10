@@ -86,6 +86,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "cranelift-frontend"
+version = "0.116.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4fac41e16729107393174b0c9e3730fb072866100e1e64e80a1a963b2e484d57"
+dependencies = [
+ "cranelift-codegen",
+ "hashbrown 0.14.5",
+ "log",
+ "rustc-hash",
+ "smallvec",
+ "target-lexicon",
+]
+
+[[package]]
 name = "cranelift-isle"
 version = "0.116.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -96,6 +110,7 @@ name = "easy-compiler"
 version = "0.1.0"
 dependencies = [
  "cranelift-codegen",
+ "cranelift-frontend",
  "easy-elf",
  "libm",
  "target-lexicon",

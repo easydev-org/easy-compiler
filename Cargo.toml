@@ -18,3 +18,4 @@ easy-elf = { path = "elf" }
 cranelift-codegen = { version = "0.116", default-features = false, features = ["x86"] }
 target-lexicon = { version = "0.13", default-features = false }
 libm = { version = "0.2", default-features = false }
+cranelift-frontend = { version = "0.116", default-features = false }

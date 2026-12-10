@@ -1,0 +1,9 @@
+// M1: if/else + comparison + loop
+fn fact(n: i64) -> i64 {
+  let r = 1; let i = 1;
+  while i <= n { r = r * i; i = i + 1; }
+  return r;
+}
+fn main() -> i64 {
+  if fact(5) == 120 { return 42; } else { return 7; }
+}

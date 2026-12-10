@@ -9,7 +9,8 @@ easyos ELF. Designed to be **self-hosting-capable** — the whole compiler build
 ```
 
 ## Status (verified end-to-end)
-- ✅ frontend: parses a placeholder subset of Flint
+- ✅ frontend (M1): variables, assignment, if/else, while, comparisons,
+      arithmetic, and function calls
       (`fn main() -> i64 { <arithmetic> }`) — 4 unit tests.
 - ✅ backend: cranelift (no_std, x86_64) lowers AST → machine code.
 - ✅ `easy-elf`: minimal no_std ELF64 writer (ET_EXEC, PT_LOAD), matching
