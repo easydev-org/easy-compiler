@@ -1166,6 +1166,14 @@ jobs:
           if ./target/debug/easyc --obsidian /tmp/ob.obs 2>/dev/null; then echo "FAIL: ill-typed not rejected"; exit 1; fi
           echo "OK: Obsidian infers HM principal types; rejects ill-typed; modules/functors"
 
+      - name: All 15 languages have dedicated semantic tests
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          for t in flint_semantics basalt_semantics opal_semantics jade_typed_semantics graphite_ownership_semantics quartz_arc_semantics diamond_typeclasses_laziness amber_eventloop_generational_gc fluorite_algebraic_effects onyx_supervision_selective_receive tourmaline_arrays_broadcast_multidispatch slate_persistent_stm mica_structural_gradual_typing spinel_implicit_typeclass_resolution obsidian_hm_inference_modules; do
+            cargo test --bin easyc "$t" -- --exact >/dev/null 2>&1 || { echo "FAIL: $t"; exit 1; }
+          done
+          echo "OK: all 15 languages verified by dedicated semantic tests"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

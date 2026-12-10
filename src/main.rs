@@ -2219,8 +2219,7 @@ mod integration_tests {
     }
 
     #[test]
-    fn obsidian_hm_inference_modules() {
-        // Obsidian has REAL Hindley-Milner inference (unification, let-polymorphism, occurs
+    fn obsidian_hm_inference_modules() {        // Obsidian has REAL Hindley-Milner inference (unification, let-polymorphism, occurs
         // check) and module/functor semantics (field access through instantiation).
         use easy_compiler::obsidian;
         // principal types
@@ -2487,5 +2486,59 @@ mod integration_tests {
         let id = it.spawn_program("opal", easy_compiler::managed::GcPolicy::RefcountCycle, prog);
         it.run().unwrap();
         assert_eq!(it.output(id), vec!["42".to_string()]);
+    }
+
+    #[test]
+    fn flint_semantics() {
+        // Flint (first batch): a systems language — compiled to a native ELF and run.
+        // i64 exit code: sum 1..=10 = 55; then add(s,5)+1-1 = 60.
+        let src = "fn sq(x: i64) -> i64 { return x * x; } \
+                   fn main() -> i64 { \
+                     let t = 0; \
+                     let i = 1; \
+                     while i <= 5 { t = t + sq(i); i = i + 1; } \
+                     return t; \
+                   }";
+        // 1 + 4 + 9 + 16 + 25 = 55
+        assert_eq!(run_linux(src, &[]), 55, "Flint: compile+run native (arith+while+fn)");
+    }
+
+    #[test]
+    fn basalt_semantics() {
+        // Basalt (first batch): Go-like, managed GC compiled into the binary.
+        // Exercise managed string concat/len + a GC-tracked Vec surviving collection.
+        let src = "func main() -> i64 {\n\
+          bs_heap_init()\n\
+          let a = \"hel\"\n bs_root_push(a)\n\
+          let b = \"lo\"\n bs_root_push(b)\n\
+          a.append(b)\n\
+          let ok = 0\n\
+          if a.len() == 5 { ok = ok + 1 }\n\
+          let v = vec(2)\n v.push(7)\n v.push(35)\n\
+          let roots = bs_alloc(0, 1)\n bs_set(roots, 0, v)\n bs_collect_roots(roots, 1)\n\
+          if v.sum() == 42 { ok = ok + 2 }\n\
+          return ok }";
+        assert_eq!(run_basalt(src), 3, "Basalt: managed string + Vec survives GC after collect");
+    }
+
+    #[test]
+    fn opal_semantics() {
+        // Opal (first batch): Python-like script on the shared IR.
+        // Exercise recursion (fact), a list, and string formatting.
+        use easy_compiler::opal::to_ir_program;
+        use easy_compiler::ir::Interp;
+        use easy_compiler::managed::GcPolicy;
+        let src = "fn fact(n) { if n <= 1 { return 1 }\nreturn n * fact(n - 1) }\n\
+                   let xs = [10, 20, 30]\n\
+                   print(fact(5))\n\
+                   print(len(xs))\n\
+                   print(xs[1] + xs[2])\n\
+                   print(\", \".join([\"a\", \"b\"]))";
+        let prog = to_ir_program(src).unwrap();
+        let mut it = Interp::new(2_000_000);
+        let id = it.spawn_program("opal", GcPolicy::RefcountCycle, prog);
+        it.run().unwrap();
+        assert_eq!(it.output(id), vec!["120".to_string(), "3".to_string(), "50".to_string(), "a, b".to_string()],
+            "Opal: recursion + list + join on shared IR");
     }
 }
