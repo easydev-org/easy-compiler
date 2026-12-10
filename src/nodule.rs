@@ -23,6 +23,23 @@ pub const STR_TAG: u32 = 0x53;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+/// A GC/heap counter snapshot for one domain (observability, `--gc-stats`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct GcStats {
+    pub live: usize,
+    pub total_alloc: usize,
+    pub total_freed: usize,
+    pub gc_runs: usize,
+    pub policy: &'static str,
+}
+
+impl GcStats {
+    pub fn line(&self) -> String {
+        alloc::format!("live={} alloc={} freed={} gcs={} policy={}",
+            self.live, self.total_alloc, self.total_freed, self.gc_runs, self.policy)
+    }
+}
+
 /// A dynamic value that can cross a mailbox. Heap objects are `Handle`s (per domain).
 #[derive(Clone, Debug, PartialEq)]
 pub enum V {
@@ -288,6 +305,28 @@ impl Nodule {
     }
 
     pub fn output(&self, id: usize) -> Vec<String> { self.domains.get(id).map(|d| d.out.clone()).unwrap_or_default() }
+
+    /// GC observability: a snapshot of a domain's heap counters.
+    pub fn stats(&self, id: usize) -> GcStats {
+        match self.domains.get(id) {
+            Some(d) => GcStats {
+                live: d.heap.live_count(),
+                total_alloc: d.heap.total_alloc,
+                total_freed: d.heap.total_freed,
+                gc_runs: d.heap.gc_runs,
+                policy: d.policy.name(),
+            },
+            None => GcStats { live: 0, total_alloc: 0, total_freed: 0, gc_runs: 0, policy: "?" },
+        }
+    }
+
+    /// All-domain stats (name + snapshot), for `--gc-stats`.
+    pub fn all_stats(&self) -> Vec<(String, GcStats)> {
+        self.domains.iter().enumerate().map(|(i, d)| (d.name.clone(), GcStats {
+            live: d.heap.live_count(), total_alloc: d.heap.total_alloc,
+            total_freed: d.heap.total_freed, gc_runs: d.heap.gc_runs, policy: d.policy.name(),
+        })).collect()
+    }
     pub fn all_output(&self) -> Vec<String> { let mut o = Vec::new(); for d in &self.domains { o.extend(d.out.iter().cloned()); } o }
 }
 
@@ -312,6 +351,25 @@ mod tests {
         assert_eq!(n.live_count(a), 0);
         n.alloc(b, 9, alloc::vec![]);
         assert_eq!(n.live_count(b), 1, "domain B untouched");
+    }
+
+    #[test]
+    fn gc_stats_observability() {
+        let mut n = Nodule::new();
+        let d = n.spawn("a", GcPolicy::MarkSweep);
+        let h = n.str_new(d, b"x").unwrap();
+        let _ = h;
+        let _ = n.str_new(d, b"y").unwrap();
+        let st = n.stats(d);
+        assert_eq!(st.live, 2);
+        assert_eq!(st.total_alloc, 2);
+        assert_eq!(st.gc_runs, 0);
+        n.collect(d, &[]); // free both
+        let st2 = n.stats(d);
+        assert_eq!(st2.live, 0);
+        assert_eq!(st2.total_freed, 2);
+        assert_eq!(st2.gc_runs, 1);
+        assert!(st2.line().contains("policy=mark-sweep"));
     }
 
     #[test]

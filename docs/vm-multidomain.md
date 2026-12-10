@@ -617,3 +617,25 @@ Three more reductions of duplication and gaps:
    map_ok`, plus `safe_div`/`safe_parse_nonneg` demos). This makes the family's
    "Result-not-throw" rule usable in Flint/Basalt call signatures, not just Opal.
    `examples/result_flint.fl` checks Ok/Err, negative payloads, and unwrap-or-default.
+
+## Basalt Result, Flint Vec<String>, unified GC observability
+
+1. **Result channel in Basalt** — `std/result.fl` now ships short, Basalt-idiomatic
+   aliases (`ok/err/is_ok/is_err/unwrap/unwrap_err`) over the one-word encoding. Basalt
+   lowers to Flint and links it with `--import std/result.fl`, so `let r = result.ok(42);
+   if result.is_ok(r) { ... }` works with the same no-throw discipline
+   (`examples/basalt_result.bas`). No exceptions anywhere; a Result word flows through
+   the normal return path.
+
+2. **Flint `Vec<String>`** (`std/strvec.fl`) — strings live in an mmap'd **byte arena**;
+   a parallel `(offset,len)` table indexes them. `sv_new/sv_push/sv_len/sv_byte/
+   sv_count/sv_destroy`. Byte packing is 8/i64-cell (same technique as the Basalt
+   string), so arbitrary-length UTF-8 is stored compactly. This completes the no-GC
+   container set (Vec<i64>, growable HashMap, Vec<String>, Result).
+
+3. **Unified GC observability** — `Heap` tracks lifetime counters (`total_alloc`,
+   `total_freed`, `gc_runs`) alongside `live`; `Nodule::stats(domain)` /
+   `all_stats()` expose a `GcStats` snapshot (live/alloc/freed/gcs/policy) for ANY
+   domain — AOT frontends, Basalt, and Opal alike, since they share the runtime.
+   `easyc --gc-stats` runs a multi-language workload and prints each domain's counters
+   (e.g. Opal `live=51 alloc=51 ... policy=refcount+cycle`).

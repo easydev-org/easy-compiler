@@ -59,15 +59,20 @@ pub struct Heap {
     free: Vec<usize>,
     pub alloc_since_collect: usize,
     pub threshold: usize,
+    /// lifetime stats (for GC observability)
+    pub total_alloc: usize,
+    pub total_freed: usize,
+    pub gc_runs: usize,
 }
 
 impl Heap {
-    pub fn new() -> Self { Heap { objs: Vec::new(), free: Vec::new(), alloc_since_collect: 0, threshold: 32 } }
+    pub fn new() -> Self { Heap { objs: Vec::new(), free: Vec::new(), alloc_since_collect: 0, threshold: 32, total_alloc: 0, total_freed: 0, gc_runs: 0 } }
 
     /// Allocate an object with `tag` and child handles. Returns a Handle.
     pub fn alloc(&mut self, tag: u32, children: Vec<Handle>) -> Handle {
         let o = Obj { header: ObjHeader { gc_word: 0, type_tag: tag, flags: 0 }, data: Vec::new(), children, alive: true };
         self.alloc_since_collect += 1;
+        self.total_alloc += 1;
         let idx = if let Some(i) = self.free.pop() { self.objs[i] = o; i } else { self.objs.push(o); self.objs.len() - 1 };
         Handle(idx)
     }
@@ -104,6 +109,8 @@ impl Heap {
             }
         }
         self.alloc_since_collect = 0;
+        self.total_freed += freed;
+        self.gc_runs += 1;
         freed
     }
 }

@@ -379,6 +379,19 @@ fn main() {
     // --geode-all: ONE heavy VM hosting the compiled languages (golike/kotlinlike/
     // dartlike) AND the script VM (Opal) on a SINGLE shared runtime (one Nodule,
     // per-domain heaps). Proves "one runtime, many languages" end to end.
+    // --gc-stats: run a multi-language workload on one shared runtime and print each
+    // domain's GC counters (live/alloc/freed/gc-runs/policy) — unified observability.
+    if argv[0] == "--gc-stats" {
+        let mut g = easy_compiler::geode::default_geode(5_000_000);
+        let gd = g.submit("golike", "go", "print(6 * 7)").unwrap();
+        let od = g.submit_opal("py", "let xs = [1,2,3,4,5]\nlet i = 0\nwhile i < 50 { let t = [i]\ni = i + 1 }\nprint(len(xs))").unwrap();
+        g.run().unwrap();
+        let _ = (gd, od);
+        println!("GC stats (one runtime, {} domains):", g.vm.rt.count());
+        for (name, st) in g.vm.rt.all_stats() { println!("  {:6} {}", name, st.line()); }
+        return;
+    }
+
     if argv[0] == "--geode-all" {
         let mut g = easy_compiler::geode::default_geode(5_000_000);
         let gd = g.submit("golike", "go", "print(6 * 7)").unwrap();
@@ -719,6 +732,36 @@ mod integration_tests {
           if hashmap.gmap_get(m, 1000) == 0 - 1 { ok = ok + 4; } \
           hashmap.gmap_destroy(m); return ok; }";
         assert_eq!(run_linux(main, &[("hashmap", m)]), 7);
+    }
+
+    #[test]
+    fn flint_vec_string() {
+        let m = include_str!("../std/strvec.fl");
+        let main = "fn main() -> i64 { import strvec; let v: StrVec; strvec.sv_new(v, 8); \
+          let buf = syscall(9,0,4096,3,34,-1,0); let b: ref [i64;512] = buf; \
+          b[0] = 72 + 105*256; strvec.sv_push(v, buf, 2); \
+          b[0] = 65 + 66*256 + 67*65536; strvec.sv_push(v, buf, 3); \
+          let ok = 0; \
+          if strvec.sv_count(v) == 2 { ok = ok + 1; } \
+          if strvec.sv_len(v,0) == 2 { ok = ok + 2; } \
+          if strvec.sv_byte(v,1,2) == 67 { ok = ok + 4; } \
+          strvec.sv_destroy(v); return ok; }";
+        assert_eq!(run_linux(main, &[("strvec", m)]), 7);
+    }
+
+    #[test]
+    fn basalt_result_channel() {
+        // Basalt uses the same one-word Result channel (via std/result.fl aliases).
+        let m = include_str!("../std/result.fl");
+        let flint = easy_compiler::basalt::to_flint(
+            "func main() -> i64 { let ok = 0 \n             let r = result.ok(42) \n if result.is_ok(r) == 1 { ok = ok + 1 } \n             if result.unwrap(r) == 42 { ok = ok + 2 } \n             let e = result.err(7) \n if result.is_err(e) == 1 { ok = ok + 4 } \n             if result.unwrap_err(e) == 7 { ok = ok + 8 } \n return ok }").unwrap();
+        let elf = easy_compiler::compile_source_with_modules(&flint, &[("result".to_string(), m.to_string())], Target::Linux).expect("compile");
+        let path = format!("/tmp/easyc_bres_{}.elf", elf.len());
+        std::fs::write(&path, &elf).unwrap();
+        std::process::Command::new("chmod").arg("+x").arg(&path).status().unwrap();
+        let code = std::process::Command::new(&path).status().unwrap().code().unwrap_or(-1);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(code, 15);
     }
 
     #[test]

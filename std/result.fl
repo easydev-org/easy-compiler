@@ -45,3 +45,14 @@ fn safe_parse_nonneg(x: i64) -> i64 {
   if x < 0 { return result_err(2); }    // error code 2 = negative
   return result_ok(x);
 }
+
+// ---- Basalt-idiomatic aliases (short names for the Result surface) ----
+// In Basalt (which lowers to Flint and links std/result.fl) call these as
+//   let r = ok(42);  if is_ok(r) { ... }
+// keeping the same one-word Result encoding and Result-not-throw discipline.
+fn ok(v: i64) -> i64 { return result_ok(v); }
+fn err(code: i64) -> i64 { return result_err(code); }
+fn is_ok(r: i64) -> i64 { return result_is_ok(r); }
+fn is_err(r: i64) -> i64 { return result_is_err(r); }
+fn unwrap(r: i64) -> i64 { return result_ok_val(r); }
+fn unwrap_err(r: i64) -> i64 { return result_err_val(r); }
