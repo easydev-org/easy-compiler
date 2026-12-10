@@ -1,0 +1,17 @@
+Writing generated file: /root/easy-compiler/target/x86_64-unknown-none/debug/build/cranelift-codegen-06712ced56489f34/out/settings.rs
+Writing generated file: /root/easy-compiler/target/x86_64-unknown-none/debug/build/cranelift-codegen-06712ced56489f34/out/types.rs
+Writing generated file: /root/easy-compiler/target/x86_64-unknown-none/debug/build/cranelift-codegen-06712ced56489f34/out/opcodes.rs
+Writing generated file: /root/easy-compiler/target/x86_64-unknown-none/debug/build/cranelift-codegen-06712ced56489f34/out/inst_builder.rs
+Writing generated file: /root/easy-compiler/target/x86_64-unknown-none/debug/build/cranelift-codegen-06712ced56489f34/out/settings-x86.rs
+Writing generated file: /root/easy-compiler/target/x86_64-unknown-none/debug/build/cranelift-codegen-06712ced56489f34/out/clif_opt.isle
+Writing generated file: /root/easy-compiler/target/x86_64-unknown-none/debug/build/cranelift-codegen-06712ced56489f34/out/clif_lower.isle
+Rebuilding /root/easy-compiler/target/x86_64-unknown-none/debug/build/cranelift-codegen-06712ced56489f34/out/isle_opt.rs
+Writing ISLE-generated Rust code to /root/easy-compiler/target/x86_64-unknown-none/debug/build/cranelift-codegen-06712ced56489f34/out/isle_opt.rs
+Rebuilding /root/easy-compiler/target/x86_64-unknown-none/debug/build/cranelift-codegen-06712ced56489f34/out/isle_x64.rs
+Writing ISLE-generated Rust code to /root/easy-compiler/target/x86_64-unknown-none/debug/build/cranelift-codegen-06712ced56489f34/out/isle_x64.rs
+Rebuilding /root/easy-compiler/target/x86_64-unknown-none/debug/build/cranelift-codegen-06712ced56489f34/out/isle_aarch64.rs
+Writing ISLE-generated Rust code to /root/easy-compiler/target/x86_64-unknown-none/debug/build/cranelift-codegen-06712ced56489f34/out/isle_aarch64.rs
+Rebuilding /root/easy-compiler/target/x86_64-unknown-none/debug/build/cranelift-codegen-06712ced56489f34/out/isle_s390x.rs
+Writing ISLE-generated Rust code to /root/easy-compiler/target/x86_64-unknown-none/debug/build/cranelift-codegen-06712ced56489f34/out/isle_s390x.rs
+Rebuilding /root/easy-compiler/target/x86_64-unknown-none/debug/build/cranelift-codegen-06712ced56489f34/out/isle_riscv64.rs
+Writing ISLE-generated Rust code to /root/easy-compiler/target/x86_64-unknown-none/debug/build/cranelift-codegen-06712ced56489f34/out/isle_riscv64.rs

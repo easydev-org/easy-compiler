@@ -1,5 +1,3 @@
-/target/
-**/target/
-Cargo.lock.bak
+core
 *.elf
-*.o
+/tmp/
