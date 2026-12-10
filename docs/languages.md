@@ -61,6 +61,15 @@ comments. Run: `easyc --opal prog.op`; disassemble: `easyc --opal-bc prog.op`.
 `examples/fizz.op` → 120. (Brace/Newline surface rather than significant
 indentation in v0; Python-like *semantics*, simpler lexer.)
 
+**Dynamic object model (v0.1).** Values are dynamic and reference-typed:
+`Int · Bool · Str · List · Dict`. Lists and dicts are heap objects shared by
+**reference** (`b = a` aliases; `b[0] = 9` mutates `a` too, exactly like Python),
+implemented with `Rc<RefCell<..>>` — deterministic refcount GC (no tracing
+collector). Supported: string/list/dict literals, indexing + index-assignment,
+`+` concatenates strings/lists, deep `==`, builtins `len/str/int`, `print` of any
+value. Example `examples/wordfreq.op` counts words in a list into a dict and
+demonstrates list aliasing.
+
 ## Network proto IDL (`src/net_idl.rs`)
 
 The family's network service description: `message`/`enum` lower to the SHARED

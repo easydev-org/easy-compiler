@@ -462,6 +462,18 @@ jobs:
           ./target/debug/easyc --net-idl examples/users.proto | grep -q "chat \[bidi\]"
           echo "OK: Basalt (runtime compiled in) + Opal (bytecode VM) + network proto IDL"
 
+
+      - name: Opal dynamic object model (str/list/dict, reference semantics)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --bin easyc
+          ./target/debug/easyc --opal examples/wordfreq.op | tee /tmp/wf.txt
+          # expect: 3, 6, "go count = 3", 99 (list aliasing)
+          grep -qx 3 /tmp/wf.txt
+          grep -qx 99 /tmp/wf.txt
+          grep -q "go count = 3" /tmp/wf.txt
+          echo "OK: Opal strings/lists/dicts + reference aliasing + builtins"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

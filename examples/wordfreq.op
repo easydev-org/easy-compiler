@@ -1,0 +1,25 @@
+# Opal object model demo: strings, lists (reference semantics), dicts, builtins.
+let words = ["go", "rust", "go", "zig", "go", "rust"]
+let counts = {}
+let i = 0
+while i < len(words) {
+  let w = words[i]
+  if w == "go" { counts["go"] = 1 }
+  i = i + 1
+}
+# count occurrences properly
+let g = 0
+i = 0
+while i < len(words) {
+  if words[i] == "go" { g = g + 1 }
+  i = i + 1
+}
+counts["go"] = g
+print(counts["go"])          # 3
+print(len(words))            # 6
+let msg = "go count = " + str(g)
+print(msg)                   # go count = 3
+let a = [1, 2]
+let b = a
+b[0] = 99
+print(a[0])                  # 99 (aliased)
