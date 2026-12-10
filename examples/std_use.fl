@@ -1,0 +1,16 @@
+// Uses the Flint std library (std/atomic.fl + std/arena.fl) as imported modules.
+//   easyc examples/std_use.fl --import std/atomic.fl --import std/arena.fl --target linux
+fn main() -> i64 {
+  import atomic;
+  import arena;
+  let a: AtomicU64; atomic.atomic_u64_new(5, a);
+  atomic.atomic_u64_add(a, 10);          // 15
+  let l: SpinLock; atomic.spin_init(l);
+  atomic.spin_lock(l); atomic.spin_unlock(l);
+  let ar: Arena; arena.arena_new(ar, arena.PAGE());
+  let c = arena.arena_alloc(ar);
+  arena.arena_put(ar, c, atomic.atomic_u64_load(a));
+  let v = arena.arena_get(ar, c);
+  arena.arena_destroy(ar);
+  return v;   // 15
+}

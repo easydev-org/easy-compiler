@@ -99,6 +99,8 @@ pub fn compile_with_modules(program: &Program, modules: Option<&crate::module::M
     let mut mod_funcs: Vec<Func> = Vec::new();
     if let Some(ms) = modules {
         for m in ms.modules.values() {
+            // names of this module's own functions (for qualifying internal calls)
+            let own: alloc::collections::BTreeSet<String> = m.funcs.iter().map(|f| f.name.clone()).collect();
             for mf in &m.funcs {
                 let key = alloc::format!("{}.{}", m.name, mf.name);
                 if name_to_idx.contains_key(&key) { continue; }
@@ -107,13 +109,14 @@ pub fn compile_with_modules(program: &Program, modules: Option<&crate::module::M
                 // build a Func to compile the module body (params/ret as text)
                 let params = mf.params.iter().map(|(n, t)| (n.clone(), ty_to_text(t))).collect();
                 let ret_ty = ty_to_text(&mf.ret);
-                let body = match &mf.body {
+                let mut body = match &mf.body {
                     Some(b) => b.clone(),
                     None => return Err(alloc::format!(
                         "module `{}`: function `{}` has no native body (foreign/deployed module) — \
                          it must be reached through the marshalled boundary, not linked in-image",
                         m.name, mf.name)),
                 };
+                qualify_calls(&mut body, &m.name, &own);
                 mod_funcs.push(Func { name: key.clone(), params, ret_ty, type_params: mf.params.iter().map(|_| String::new()).collect(), body, is_export: true });
             }
         }
@@ -840,6 +843,52 @@ impl<'a> BuildState<'a> {
 
     /// Emit a call to a local or imported-module function by its resolved key.
     fn call_named(&mut self, fb: &mut FunctionBuilder, name: &str, args: &[Expr]) -> Result<(Value, Ty), String> {
+        // Atomic intrinsics: neutral machine primitives (sequentially consistent).
+        // `p` is a `ref i64` (an address). These are family-wide reusable primitives;
+        // per-language std wraps them (AtomicU64, Spinlock, ...).
+        match name {
+            "atomic_load" => {
+                let p = self.expr(fb, args.get(0).ok_or("atomic_load needs an address")?)?;
+                let v = fb.ins().atomic_load(types::I64, ir::MemFlags::new(), p);
+                return Ok((v, Ty::I64));
+            }
+            "atomic_store" => {
+                let p = self.expr(fb, args.get(0).ok_or("atomic_store needs an address")?)?;
+                let xv = self.expr(fb, args.get(1).ok_or("atomic_store needs a value")?)?;
+                let x = widen_to_i64(fb, xv, true);
+                fb.ins().atomic_store(ir::MemFlags::new(), x, p);
+                return Ok((fb.ins().iconst(types::I64, 0), Ty::I64));
+            }
+            "atomic_add" | "atomic_sub" | "atomic_xchg" | "atomic_and" | "atomic_or" | "atomic_xor" => {
+                let p = self.expr(fb, args.get(0).ok_or("atomic_* needs an address")?)?;
+                let xv = self.expr(fb, args.get(1).ok_or("atomic_* needs a value")?)?;
+                let x = widen_to_i64(fb, xv, true);
+                let op = match name {
+                    "atomic_add" => ir::AtomicRmwOp::Add,
+                    "atomic_sub" => ir::AtomicRmwOp::Sub,
+                    "atomic_xchg" => ir::AtomicRmwOp::Xchg,
+                    "atomic_and" => ir::AtomicRmwOp::And,
+                    "atomic_or" => ir::AtomicRmwOp::Or,
+                    _ => ir::AtomicRmwOp::Xor,
+                };
+                let v = fb.ins().atomic_rmw(types::I64, ir::MemFlags::new(), op, p, x);
+                return Ok((v, Ty::I64));
+            }
+            "atomic_cas" => {
+                let p = self.expr(fb, args.get(0).ok_or("atomic_cas needs an address")?)?;
+                let ev = self.expr(fb, args.get(1).ok_or("atomic_cas needs expected")?)?;
+                let e = widen_to_i64(fb, ev, true);
+                let xv = self.expr(fb, args.get(2).ok_or("atomic_cas needs new")?)?;
+                let x = widen_to_i64(fb, xv, true);
+                let v = fb.ins().atomic_cas(ir::MemFlags::new(), p, e, x);
+                return Ok((v, Ty::I64));
+            }
+            "fence" => {
+                fb.ins().fence();
+                return Ok((fb.ins().iconst(types::I64, 0), Ty::I64));
+            }
+            _ => {}
+        }
         {
                 let fr = *self.funcrefs.get(name).ok_or_else(|| alloc::format!("undef fn {}", name))?;
                 let params = self.sigs.get(name).cloned().map(|(p, _)| p).unwrap_or_default();
@@ -858,5 +907,43 @@ impl<'a> BuildState<'a> {
                 let rty = self.sigs.get(name).map(|(_, r)| r.clone()).unwrap_or(Ty::I64);
                 match fb.inst_results(call).get(0) { Some(v) => Ok((*v, rty)), None => Ok((fb.ins().iconst(types::I64, 0), rty)) }
         }
+    }
+}
+
+/// Rewrite unqualified calls inside an imported module's body to qualified
+/// `module.func(...)` (PathCall) for the module's OWN functions, so intra-module
+/// calls resolve to the emitted `module.func` symbols in the same image.
+fn qualify_calls(b: &mut crate::frontend::Block, module: &str, own: &alloc::collections::BTreeSet<String>) {
+    for s in &mut b.stmts {
+        match s {
+            crate::frontend::Stmt::Let { init, .. } => qual_expr(init, module, own),
+            crate::frontend::Stmt::Assign { value, .. } => qual_expr(value, module, own),
+            crate::frontend::Stmt::Return(Some(e)) | crate::frontend::Stmt::Expr(e) => qual_expr(e, module, own),
+            crate::frontend::Stmt::FieldAssign { base, value, .. } => { qual_expr(base, module, own); qual_expr(value, module, own); }
+            crate::frontend::Stmt::IndexAssign { base, idx, value } => { qual_expr(base, module, own); qual_expr(idx, module, own); qual_expr(value, module, own); }
+            crate::frontend::Stmt::If { cond, then, els } => { qual_expr(cond, module, own); qualify_calls(then, module, own); if let Some(e) = els { qualify_calls(e, module, own); } }
+            crate::frontend::Stmt::While { cond, body } => { qual_expr(cond, module, own); qualify_calls(body, module, own); }
+            crate::frontend::Stmt::For { body, .. } => qualify_calls(body, module, own),
+            crate::frontend::Stmt::Switch { subject, arms } => { qual_expr(subject, module, own); for a in arms { qualify_calls(&mut a.body, module, own); } }
+            crate::frontend::Stmt::Defer(inner) => { let mut one = crate::frontend::Block { stmts: alloc::vec![(**inner).clone()] }; qualify_calls(&mut one, module, own); if let Some(s0) = one.stmts.pop() { **inner = s0; } }
+            _ => {}
+        }
+    }
+}
+
+fn qual_expr(e: &mut crate::frontend::Expr, module: &str, own: &alloc::collections::BTreeSet<String>) {
+    match e {
+        crate::frontend::Expr::Call { name, args } => {
+            for a in args.iter_mut() { qual_expr(a, module, own); }
+            if own.contains(name) {
+                let f = name.clone();
+                *e = crate::frontend::Expr::PathCall { module: module.to_string(), func: f, args: core::mem::take(args) };
+            }
+        }
+        crate::frontend::Expr::Binary { lhs, rhs, .. } => { qual_expr(lhs, module, own); qual_expr(rhs, module, own); }
+        crate::frontend::Expr::Unary { e, .. } | crate::frontend::Expr::AddrOf(e) => qual_expr(e, module, own),
+        crate::frontend::Expr::Field { base, .. } => qual_expr(base, module, own),
+        crate::frontend::Expr::Index { base, idx } => { qual_expr(base, module, own); qual_expr(idx, module, own); }
+        _ => {}
     }
 }

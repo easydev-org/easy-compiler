@@ -1,0 +1,26 @@
+// std.atomic — thin, family-idiomatic wrappers over the neutral atomic intrinsics
+// (atomic_load/store/add/sub/xchg/cas/fence) that the SHARED backend provides.
+// This wrapper layer is Flint-specific; a Rust-like frontend would wrap the SAME
+// intrinsics as `AtomicU64::fetch_add`, a Swift-like one as `ManagedAtomic`, etc.
+struct AtomicU64 { value: i64 }
+fn atomic_u64_new(v: i64, a: ref AtomicU64) { a.value = v; }
+fn atomic_u64_load(a: ref AtomicU64) -> i64 { return atomic_load(&a.value); }
+fn atomic_u64_store(a: ref AtomicU64, v: i64) { atomic_store(&a.value, v); }
+fn atomic_u64_add(a: ref AtomicU64, v: i64) -> i64 { return atomic_add(&a.value, v); }
+fn atomic_u64_sub(a: ref AtomicU64, v: i64) -> i64 { return atomic_sub(&a.value, v); }
+fn atomic_u64_swap(a: ref AtomicU64, v: i64) -> i64 { return atomic_xchg(&a.value, v); }
+// compare_exchange: if current == expected, set to new; returns old value.
+fn atomic_u64_cas(a: ref AtomicU64, expected: i64, new: i64) -> i64 {
+  return atomic_cas(&a.value, expected, new);
+}
+
+// std.spin — a spinlock built on the atomic primitive (proves the primitive composes).
+struct SpinLock { flag: i64 }
+fn spin_init(l: ref SpinLock) { l.flag = 0; }
+fn spin_lock(l: ref SpinLock) {
+  let acquired = 0;
+  while acquired == 0 {
+    if atomic_cas(&l.flag, 0, 1) == 0 { acquired = 1; }
+  }
+}
+fn spin_unlock(l: ref SpinLock) { atomic_store(&l.flag, 0); }

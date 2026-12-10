@@ -162,6 +162,27 @@ impl<'a> Checker<'a> {
                     }
                     return Ok(Ty::I64);
                 }
+                // Atomic intrinsics: neutral primitives. Args are i64/addresses; ret i64.
+                let atomic_arity = match name.as_str() {
+                    "atomic_load" => Some(1),
+                    "atomic_store" | "atomic_add" | "atomic_sub" | "atomic_xchg"
+                    | "atomic_and" | "atomic_or" | "atomic_xor" => Some(2),
+                    "atomic_cas" => Some(3),
+                    "fence" => Some(0),
+                    _ => None,
+                };
+                if let Some(n) = atomic_arity {
+                    if args.len() != n {
+                        return Err(self.err(format!("`{}` expects {} args, got {}", name, n, args.len())));
+                    }
+                    for a in args {
+                        let t = self.expr(a, false)?;
+                        if !is_int(&t) && !matches!(t, Ty::Ref(_)) && !matches!(t, Ty::Struct(_)) {
+                            return Err(self.err(format!("`{}` args must be addresses/i64", name)));
+                        }
+                    }
+                    return Ok(Ty::I64);
+                }
                 let (params, ret) = self
                     .sigs
                     .get(name)

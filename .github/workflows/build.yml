@@ -395,6 +395,27 @@ jobs:
           cargo test --bin easyc schema_str_struct_roundtrips_marshalled_boundary -- --exact
           echo "OK: generic functions monomorphize per call site; str/optional structs round-trip the marshalled boundary"
 
+
+      - name: Atomics (backend intrinsic) + race test + std library
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --bin easyc
+          ./target/debug/easyc examples/atomic.fl -o /tmp/at.elf --target linux
+          chmod +x /tmp/at.elf
+          set +e; /tmp/at.elf; a=$?; set -e
+          echo "atomic ops exit=$a (expect 4)"; test "$a" = "4"
+          # real two-process race: 2x200000 atomic increments, none lost => 77
+          ./target/debug/easyc examples/atomic_race.fl -o /tmp/ar.elf --target linux
+          chmod +x /tmp/ar.elf
+          set +e; /tmp/ar.elf; r=$?; set -e
+          echo "atomic race exit=$r (expect 77)"; test "$r" = "77"
+          # std library: AtomicU64 + SpinLock + Arena as imported modules
+          ./target/debug/easyc examples/std_use.fl --import std/atomic.fl --import std/arena.fl -o /tmp/su.elf --target linux
+          chmod +x /tmp/su.elf
+          set +e; /tmp/su.elf; s=$?; set -e
+          echo "std use exit=$s (expect 15)"; test "$s" = "15"
+          echo "OK: atomic intrinsics (lock xadd/cmpxchg/mfence) + std.atomic/std.arena"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

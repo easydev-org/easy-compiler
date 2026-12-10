@@ -1,0 +1,16 @@
+struct A { n: i64 }
+fn main() -> i64 {
+  let a: A; a.n = 0;
+  atomic_store(&a.n, 10);
+  let x = atomic_add(&a.n, 5);   // returns old (10), a.n=15
+  let y = atomic_load(&a.n);     // 15
+  let cas_ok = atomic_cas(&a.n, 15, 100); // matches -> a.n=100, returns 15
+  let z = atomic_load(&a.n);     // 100
+  // x=10, y=15, z=100 : encode 10*1 + (y==15)*1 + (z==100)*1 + (cas_ok==15)*1 = 4
+  let ok = 0;
+  if x == 10 { ok = ok + 1; }
+  if y == 15 { ok = ok + 1; }
+  if z == 100 { ok = ok + 1; }
+  if cas_ok == 15 { ok = ok + 1; }
+  return ok;
+}

@@ -1,0 +1,17 @@
+// std.arena — deterministic bump allocator over OS pages (mmap), released with
+// `defer arena_destroy` (munmap). Pure Flint: no compiler magic, uses syscall.
+struct Arena { base: i64, len: i64, cells: i64, used: i64 }
+fn PAGE() -> i64 { return 4096; }
+fn arena_new(a: ref Arena, nbytes: i64) {
+  let len = ((nbytes + PAGE() - 1) / PAGE()) * PAGE();
+  let addr = syscall(9, 0, len, 3, 34, -1, 0);   // mmap RW, PRIVATE|ANON
+  a.base = addr; a.len = len; a.cells = len / 8; a.used = 0;
+}
+fn arena_alloc(a: ref Arena) -> i64 {
+  if a.used >= a.cells { return -1; }
+  let c = a.used; a.used = a.used + 1; return c;
+}
+fn arena_get(a: ref Arena, c: i64) -> i64 { let p: ref [i64; 512] = a.base; return p[c]; }
+fn arena_put(a: ref Arena, c: i64, v: i64) { let p: ref [i64; 512] = a.base; p[c] = v; }
+fn arena_reset(a: ref Arena) { a.used = 0; }   // bump-reset: reuse the whole region
+fn arena_destroy(a: ref Arena) -> i64 { if a.base < 0 { return 0; } return syscall(11, a.base, a.len, 0, 0, 0, 0); }
