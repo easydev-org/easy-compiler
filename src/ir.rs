@@ -402,6 +402,25 @@ mod mini {
             Some(Tk::Id(w)) if w == "let" || w == "var" || w == "val" => {
                 let mut p = p + 1;
                 let name = match cx.toks.get(p) { Some(Tk::Id(n)) => { p += 1; n.clone() }, _ => return Err("name expected".into()) };
+                // array decl: `let name : [ T ; N ]`  -> N consecutive local slots
+                if matches!(cx.toks.get(p), Some(Tk::Op(o)) if o == ":") && matches!(cx.toks.get(p+1), Some(Tk::Op(o)) if o == "[") {
+                    let mut q = p + 2; // skip ': ['
+                    // skip element type tokens until ';'
+                    while !matches!(cx.toks.get(q), Some(Tk::Op(o)) if o == ";" || o == "]") { q += 1; }
+                    let n = if matches!(cx.toks.get(q), Some(Tk::Op(o)) if o == ";") {
+                        let nv = match cx.toks.get(q+1) { Some(Tk::Int(v)) => *v as usize, _ => return Err("array size expected".into()) };
+                        q += 2; nv
+                    } else { q += 1; 0 };
+                    // skip to ']'
+                    while !matches!(cx.toks.get(q), Some(Tk::Op(o)) if o == "]") { q += 1; }
+                    q += 1;
+                    let base = cx.nlocals;
+                    for _ in 0..n { cx.nlocals += 1; }
+                    cx.slots.push((name, base));       // name -> base slot
+                    // zero-initialize
+                    for k in 0..n { cx.code.push(Instr::PushInt(0)); cx.code.push(Instr::Stash(base + k as u16)); cx.code.push(Instr::Pop); }
+                    return Ok(q);
+                }
                 if matches!(cx.toks.get(p), Some(Tk::Op(o)) if o == "=") { p += 1; }
                 p = cmp_expr(cx, p)?;
                 let slot = cx.nlocals; cx.nlocals += 1; cx.slots.push((name, slot)); cx.code.push(Instr::Stash(slot)); cx.code.push(Instr::Pop); Ok(p)
@@ -425,6 +444,16 @@ mod mini {
             }
             Some(Tk::Id(name)) => {
                 // assignment `name = expr` (to an existing local slot)
+                if matches!(cx.toks.get(p + 1), Some(Tk::Op(o)) if o == "[") {
+                    let base = match cx.slots.iter().rev().find(|(x,_)| x == name) { Some((_,s)) => *s, None => { return Ok(p + 1); } };
+                    let mut q = p + 2;
+                    q = cmp_expr(cx, q)?;          // index
+                    q = expect(cx, q, "]")?;
+                    q = expect(cx, q, "=")?;
+                    q = cmp_expr(cx, q)?;          // value
+                    cx.code.push(Instr::StoreIdx(base));
+                    return Ok(q);
+                }
                 if matches!(cx.toks.get(p + 1), Some(Tk::Op(o)) if o == "=") {
                     let name = name.clone();
                     let mut q = p + 2;
@@ -492,6 +521,14 @@ mod mini {
                     cx.code.push(Instr::Call(fi as u16, argc));
                     return Ok(q);
                 }
+                if matches!(cx.toks.get(p + 1), Some(Tk::Op(o)) if o == "[") {
+                    let base = match cx.slots.iter().rev().find(|(x,_)| x == &n2) { Some((_,s)) => *s, None => 0 };
+                    let mut q = p + 2;
+                    q = cmp_expr(cx, q)?;          // index expr
+                    q = expect(cx, q, "]")?;
+                    cx.code.push(Instr::LoadIdx(base));
+                    return Ok(q);
+                }
                 match cx.slots.iter().rev().find(|(x,_)| x == &n2) { Some((_,s)) => cx.code.push(Instr::Load(*s)), None => cx.code.push(Instr::PushInt(0)) }
                 Ok(p + 1)
             }
@@ -527,6 +564,35 @@ func fib(n) { if n < 2 { return n }
 func clamp(x, lo, hi) { if x < lo { return lo }
   if x > hi { return hi }
   return x }
+func sum_squares(n) { let a: [i64; 64]
+  let i = 0
+  while i < n { a[i] = i * i
+    i = i + 1 }
+  let s = 0
+  i = 0
+  while i < n { s = s + a[i]
+    i = i + 1 }
+  return s }
+func sort_demo() { let a: [i64; 8]
+  a[0] = 5
+  a[1] = 3
+  a[2] = 8
+  a[3] = 1
+  a[4] = 9
+  a[5] = 2
+  a[6] = 7
+  a[7] = 4
+  let i = 0
+  while i < 7 { let m = i
+    let j = i + 1
+    while j < 8 { if a[j] < a[m] { m = j }
+      j = j + 1 }
+    let t = a[i]
+    a[i] = a[m]
+    a[m] = t
+    i = i + 1 }
+  // sorted ascending 1..9(minus 6): first=1, last=9 -> 109
+  return a[0] * 100 + a[7] }
 "#;
 
 pub fn compile_golike_with_std(src: &str) -> Result<Program, String> {
@@ -606,6 +672,28 @@ mod tests {
         let id = it.spawn_program("g", GcPolicy::MarkSweep, prog);
         it.run().unwrap();
         assert_eq!(it.output(id), vec!["1157".to_string()]);
+    }
+
+    #[test]
+    fn arrays_and_indexing() {
+        // fill a[0..5]=i*i, then sum -> 0+1+4+9+16=30
+        let src = "func main() { let a: [i64; 5]\nlet i = 0\nwhile i < 5 { a[i] = i * i\ni = i + 1 }\nlet s = 0\ni = 0\nwhile i < 5 { s = s + a[i]\ni = i + 1 }\nprint(s) }";
+        let prog = compile_golike_program(src).unwrap();
+        let mut it = Interp::new(1_000_000);
+        let id = it.spawn_program("g", GcPolicy::MarkSweep, prog);
+        it.run().unwrap();
+        assert_eq!(it.output(id), vec!["30".to_string()]);
+    }
+
+    #[test]
+    fn stdlib_array_algorithms() {
+        // sum_squares(5) = 0+1+4+9+16 = 30 ; sort_demo() = 1*100+9 = 109
+        let prog = compile_golike_with_std(
+            "func main() { print(sum_squares(5))\nprint(sort_demo()) }").unwrap();
+        let mut it = Interp::new(5_000_000);
+        let id = it.spawn_program("g", GcPolicy::MarkSweep, prog);
+        it.run().unwrap();
+        assert_eq!(it.output(id), vec!["30".to_string(), "109".to_string()]);
     }
 
     #[test]

@@ -396,6 +396,8 @@ fn stack_heights_services(program: &[Instr]) -> Result<Vec<i32>, String> {
                 Instr::Send(_) | Instr::Print | Instr::Pop => (h[i] - 1, alloc::vec![i + 1]),
                 Instr::Stash(_) => (h[i], alloc::vec![i + 1]),
                 Instr::Load(_) => (h[i] + 1, alloc::vec![i + 1]),
+                Instr::LoadIdx(_) => (h[i], alloc::vec![i + 1]),
+                Instr::StoreIdx(_) => (h[i] - 2, alloc::vec![i + 1]),
                 Instr::Collect => (h[i], alloc::vec![i + 1]),
                 Instr::Jmp(t) => (h[i], alloc::vec![*t as usize]),
                 Instr::Jz(t) => (h[i] - 1, alloc::vec![i + 1, *t as usize]),
@@ -427,7 +429,7 @@ pub fn is_jittable_program(p: &crate::ir::Program) -> bool {
             | Instr::Eq | Instr::Ne | Instr::Lt | Instr::Gt | Instr::Le | Instr::Ge | Instr::Neg
             | Instr::Jmp(_) | Instr::Jz(_) | Instr::Halt | Instr::Return | Instr::Call(_, _)
             | Instr::Alloc(_, _) | Instr::Collect | Instr::HeapCount | Instr::Send(_) | Instr::Print
-            | Instr::Stash(_) | Instr::Load(_) | Instr::Pop)
+            | Instr::Stash(_) | Instr::Load(_) | Instr::LoadIdx(_) | Instr::StoreIdx(_) | Instr::Pop)
     }
     p.funcs.iter().all(|f| f.nparams <= 3 && f.code.iter().all(ok))
 }
@@ -541,6 +543,23 @@ fn compile_one_fn(isa: &dyn TargetIsa, f: &crate::ir::Func, all: &[crate::ir::Fu
             Instr::Pop => { let _ = st.pop(); fb.ins().jump(blocks[i + 1], &st); }
             Instr::Stash(slot) => { let v = *st.last().ok_or("underflow")?; let base = local_base(&mut fb); fb.ins().store(ir::MemFlags::trusted(), v, base, (*slot as i32) * 8); fb.ins().jump(blocks[i + 1], &st); }
             Instr::Load(slot) => { let base = local_base(&mut fb); let v = fb.ins().load(types::I64, ir::MemFlags::trusted(), base, (*slot as i32) * 8); st.push(v); fb.ins().jump(blocks[i + 1], &st); }
+            Instr::LoadIdx(slot) => {
+                let idx = st.pop().ok_or("underflow")?;
+                let base = local_base(&mut fb);
+                let off = fb.ins().imul_imm(idx, 8);
+                let addr = fb.ins().iadd(base, off);
+                let v = fb.ins().load(types::I64, ir::MemFlags::trusted(), addr, (*slot as i32) * 8);
+                st.push(v); fb.ins().jump(blocks[i + 1], &st);
+            }
+            Instr::StoreIdx(slot) => {
+                let v = st.pop().ok_or("underflow")?;
+                let idx = st.pop().ok_or("underflow")?;
+                let base = local_base(&mut fb);
+                let off = fb.ins().imul_imm(idx, 8);
+                let addr = fb.ins().iadd(base, off);
+                fb.ins().store(ir::MemFlags::trusted(), v, addr, (*slot as i32) * 8);
+                fb.ins().jump(blocks[i + 1], &st);
+            }
             Instr::Alloc(tag, _) => {
                 let f2 = load_svc(&mut fb, vsvc, 8); let ctx = fb.use_var(vctx); let dom = fb.use_var(vdom);
                 let tagv = fb.ins().iconst(types::I64, *tag as i64);

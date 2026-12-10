@@ -734,6 +734,18 @@ jobs:
           test "$F" = "249" && test "$B" = "167"
           echo "OK: one Flint-written hashmap, reused by Flint AND Basalt unchanged"
 
+
+      - name: Array-based stdlib (sorted/summed in-language, AOT)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --lib ir::tests::stdlib_array_algorithms -- --exact
+          cargo test --lib ir::tests::arrays_and_indexing -- --exact
+          cargo build --bin easyc
+          printf 'func main() {\\n print(sum_squares(5))\\n print(sort_demo())\\n}\\n' > /tmp/arrstd.golike
+          ./target/debug/easyc --run golike /tmp/arrstd.golike > /tmp/arrstd.out 2>/dev/null
+          grep -qx 30 /tmp/arrstd.out && grep -qx 109 /tmp/arrstd.out
+          echo "OK: arrays + in-language sort/sum stdlib run through AOT"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

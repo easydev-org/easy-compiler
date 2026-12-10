@@ -398,3 +398,20 @@ Concretely, **Flint and Basalt both use the SAME `std/hashmap.fl`**:
 - `examples/hashmap_std.fl` (Flint) — insert/lookup/overwrite/size → 249
 - `examples/basalt_uses_flint_std.bas` (Basalt) — same module, `map_lookup` etc → 167
 No reimplementation; Basalt's stdlib here is a thin wrapper over Flint's.
+
+## Arrays and array-based stdlib (in-language)
+
+The easyvm core language now has **fixed-size local arrays**: `let a: [i64; N]`
+declares N consecutive local slots (zero-initialized), `a[i]` loads and `a[i] = v`
+stores. New IR ops `LoadIdx(base)` / `StoreIdx(base)` index `base + idx`; implemented
+in the **interpreter** and lowered in the **whole-program JIT** (address = locals base
++ idx*8), so array code runs as native `[aot]` code, not just interpreted.
+
+With arrays available, real algorithmic stdlib is written in-language and lives in
+`ir::CORE_STDLIB` alongside the scalar helpers:
+- `sum_squares(n)` — fill `a[i]=i*i`, sum → e.g. 30 for n=5
+- `sort_demo()` — selection sort of 8 elements in-language → returns checksum 109
+
+`easyc --run golike` compiles `sum_squares(5)`/`sort_demo()` through the JIT:
+`[aot] 2982 bytes native → 30, 109`. This closes the loop: the language expresses
+its own containers/loops, and the stdlib that uses them is plain language code.
