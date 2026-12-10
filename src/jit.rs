@@ -64,7 +64,8 @@ pub fn is_jittable_services(program: &[Instr]) -> bool {
         | Instr::Eq | Instr::Ne | Instr::Lt | Instr::Gt | Instr::Le | Instr::Ge | Instr::Neg
         | Instr::Jmp(_) | Instr::Jz(_) | Instr::Halt
         | Instr::Alloc(_, _) | Instr::Collect | Instr::HeapCount | Instr::Send(_) | Instr::Print
-        | Instr::Stash(_) | Instr::Load(_) | Instr::Pop))
+        | Instr::Stash(_) | Instr::Load(_) | Instr::LoadIdx(_) | Instr::StoreIdx(_) | Instr::Pop
+        | Instr::VecNew | Instr::VecPush | Instr::VecLen | Instr::VecGet | Instr::VecSet))
 }
 
 /// Compile a jittable program to native-code bytes. The result is a function with
@@ -185,6 +186,15 @@ fn stack_heights(program: &[Instr]) -> Result<Vec<i32>, String> {
                 Instr::Jmp(t) => (h[i], alloc::vec![*t as usize]),
                 Instr::Jz(t) => (h[i] - 1, alloc::vec![i + 1, *t as usize]),
                 Instr::Call(_, argc) => (h[i] - *argc as i32 + 1, alloc::vec![i + 1]),
+                Instr::VecNew => (h[i], alloc::vec![i + 1]),
+                Instr::VecPush => (h[i] - 1, alloc::vec![i + 1]),
+                Instr::VecLen => (h[i], alloc::vec![i + 1]),
+                Instr::VecGet => (h[i] - 1, alloc::vec![i + 1]),
+                Instr::VecSet => (h[i] - 3, alloc::vec![i + 1]),
+                Instr::Stash(_) => (h[i], alloc::vec![i + 1]),
+                Instr::Load(_) => (h[i] + 1, alloc::vec![i + 1]),
+                Instr::LoadIdx(_) => (h[i], alloc::vec![i + 1]),
+                Instr::StoreIdx(_) => (h[i] - 2, alloc::vec![i + 1]),
                 Instr::Return => (h[i] - 1, alloc::vec![]),
                 Instr::Halt => (h[i], alloc::vec![]),
                 _ => return Err("non-jittable".into()),
@@ -274,6 +284,11 @@ pub fn compile_services(program: &[Instr]) -> Result<Vec<u8>, String> {
     for _ in 0..3 { csig.params.push(AbiParam::new(types::I64)); }
     csig.returns.push(AbiParam::new(types::I64));
     let call_sig = fb.import_signature(csig);
+    // wide service shape: extern fn(ctx, dom, a, b, c) -> i64 (vector services)
+    let mut wsig = Signature::new(isa.default_call_conv());
+    for _ in 0..5 { wsig.params.push(AbiParam::new(types::I64)); }
+    wsig.returns.push(AbiParam::new(types::I64));
+    let wide_sig = fb.import_signature(wsig);
 
     let heights = stack_heights_services(program)?;
     fb.switch_to_block(entry); fb.seal_block(entry);
@@ -347,6 +362,41 @@ pub fn compile_services(program: &[Instr]) -> Result<Vec<u8>, String> {
                 fb.ins().call_indirect(call_sig, f, &[ctx, dom, v]);
                 fb.ins().jump(blocks[i + 1], &st);
             }
+            Instr::VecNew => {
+                let cap = st.pop().ok_or("underflow")?;
+                let f = load_svc(&mut fb, vsvc, 48);
+                let ctx = fb.use_var(vctx); let dom = fb.use_var(vdom); let z = fb.ins().iconst(types::I64, 0);
+                let c = fb.ins().call_indirect(wide_sig, f, &[ctx, dom, cap, z, z]);
+                let r = fb.inst_results(c)[0]; st.push(r); fb.ins().jump(blocks[i + 1], &st);
+            }
+            Instr::VecPush => {
+                let v = st.pop().ok_or("underflow")?; let h = st.pop().ok_or("underflow")?;
+                let f = load_svc(&mut fb, vsvc, 56);
+                let ctx = fb.use_var(vctx); let dom = fb.use_var(vdom); let z = fb.ins().iconst(types::I64, 0);
+                let c = fb.ins().call_indirect(wide_sig, f, &[ctx, dom, h, v, z]);
+                let r = fb.inst_results(c)[0]; st.push(r); fb.ins().jump(blocks[i + 1], &st);
+            }
+            Instr::VecLen => {
+                let h = st.pop().ok_or("underflow")?;
+                let f = load_svc(&mut fb, vsvc, 64);
+                let ctx = fb.use_var(vctx); let dom = fb.use_var(vdom); let z = fb.ins().iconst(types::I64, 0);
+                let c = fb.ins().call_indirect(wide_sig, f, &[ctx, dom, h, z, z]);
+                let r = fb.inst_results(c)[0]; st.push(r); fb.ins().jump(blocks[i + 1], &st);
+            }
+            Instr::VecGet => {
+                let idx = st.pop().ok_or("underflow")?; let h = st.pop().ok_or("underflow")?;
+                let f = load_svc(&mut fb, vsvc, 72);
+                let ctx = fb.use_var(vctx); let dom = fb.use_var(vdom); let z = fb.ins().iconst(types::I64, 0);
+                let c = fb.ins().call_indirect(wide_sig, f, &[ctx, dom, h, idx, z]);
+                let r = fb.inst_results(c)[0]; st.push(r); fb.ins().jump(blocks[i + 1], &st);
+            }
+            Instr::VecSet => {
+                let val = st.pop().ok_or("underflow")?; let idx = st.pop().ok_or("underflow")?; let h = st.pop().ok_or("underflow")?;
+                let f = load_svc(&mut fb, vsvc, 80);
+                let ctx = fb.use_var(vctx); let dom = fb.use_var(vdom);
+                fb.ins().call_indirect(wide_sig, f, &[ctx, dom, h, idx, val]);
+                fb.ins().jump(blocks[i + 1], &st);
+            }
             Instr::Pop => { let _ = st.pop(); fb.ins().jump(blocks[i + 1], &st); }
             Instr::Stash(slot) => {
                 let v = *st.last().ok_or("underflow")?;
@@ -398,6 +448,11 @@ fn stack_heights_services(program: &[Instr]) -> Result<Vec<i32>, String> {
                 Instr::Load(_) => (h[i] + 1, alloc::vec![i + 1]),
                 Instr::LoadIdx(_) => (h[i], alloc::vec![i + 1]),
                 Instr::StoreIdx(_) => (h[i] - 2, alloc::vec![i + 1]),
+                Instr::VecNew => (h[i], alloc::vec![i + 1]),        // pop cap, push handle
+                Instr::VecPush => (h[i] - 1, alloc::vec![i + 1]),   // pop handle+val, push handle
+                Instr::VecLen => (h[i], alloc::vec![i + 1]),        // pop handle, push len
+                Instr::VecGet => (h[i] - 1, alloc::vec![i + 1]),    // pop handle+idx, push val
+                Instr::VecSet => (h[i] - 3, alloc::vec![i + 1]),    // pop handle+idx+val
                 Instr::Collect => (h[i], alloc::vec![i + 1]),
                 Instr::Jmp(t) => (h[i], alloc::vec![*t as usize]),
                 Instr::Jz(t) => (h[i] - 1, alloc::vec![i + 1, *t as usize]),
@@ -429,7 +484,8 @@ pub fn is_jittable_program(p: &crate::ir::Program) -> bool {
             | Instr::Eq | Instr::Ne | Instr::Lt | Instr::Gt | Instr::Le | Instr::Ge | Instr::Neg
             | Instr::Jmp(_) | Instr::Jz(_) | Instr::Halt | Instr::Return | Instr::Call(_, _)
             | Instr::Alloc(_, _) | Instr::Collect | Instr::HeapCount | Instr::Send(_) | Instr::Print
-            | Instr::Stash(_) | Instr::Load(_) | Instr::LoadIdx(_) | Instr::StoreIdx(_) | Instr::Pop)
+            | Instr::Stash(_) | Instr::Load(_) | Instr::LoadIdx(_) | Instr::StoreIdx(_) | Instr::Pop
+            | Instr::VecNew | Instr::VecPush | Instr::VecLen | Instr::VecGet | Instr::VecSet)
     }
     p.funcs.iter().all(|f| f.nparams <= 3 && f.code.iter().all(ok))
 }
@@ -497,6 +553,11 @@ fn compile_one_fn(isa: &dyn TargetIsa, f: &crate::ir::Func, all: &[crate::ir::Fu
     for _ in 0..3 { csig.params.push(AbiParam::new(types::I64)); }
     csig.returns.push(AbiParam::new(types::I64));
     let call_sig = fb.import_signature(csig);
+    // wide service shape: extern fn(ctx, dom, a, b, c) -> i64 (vector services)
+    let mut wsig = Signature::new(isa.default_call_conv());
+    for _ in 0..5 { wsig.params.push(AbiParam::new(types::I64)); }
+    wsig.returns.push(AbiParam::new(types::I64));
+    let wide_sig = fb.import_signature(wsig);
 
     let heights = stack_heights_services(program)?;
     fb.switch_to_block(entry); fb.seal_block(entry);
@@ -570,6 +631,11 @@ fn compile_one_fn(isa: &dyn TargetIsa, f: &crate::ir::Func, all: &[crate::ir::Fu
             Instr::HeapCount => { let f2 = load_svc(&mut fb, vsvc, 32); let ctx = fb.use_var(vctx); let dom = fb.use_var(vdom); let z = fb.ins().iconst(types::I64, 0); let c = fb.ins().call_indirect(call_sig, f2, &[ctx, dom, z]); let r = fb.inst_results(c)[0]; st.push(r); fb.ins().jump(blocks[i + 1], &st); }
             Instr::Send(to) => { let v = st.pop().ok_or("underflow")?; let f2 = load_svc(&mut fb, vsvc, 40); let ctx = fb.use_var(vctx); let tov = fb.ins().iconst(types::I64, *to as i64); fb.ins().call_indirect(call_sig, f2, &[ctx, tov, v]); fb.ins().jump(blocks[i + 1], &st); }
             Instr::Print => { let v = st.pop().ok_or("underflow")?; let f2 = load_svc(&mut fb, vsvc, 24); let ctx = fb.use_var(vctx); let dom = fb.use_var(vdom); fb.ins().call_indirect(call_sig, f2, &[ctx, dom, v]); fb.ins().jump(blocks[i + 1], &st); }
+            Instr::VecNew => { let cap = st.pop().ok_or("underflow")?; let f2 = load_svc(&mut fb, vsvc, 48); let ctx = fb.use_var(vctx); let dom = fb.use_var(vdom); let z = fb.ins().iconst(types::I64, 0); let c = fb.ins().call_indirect(wide_sig, f2, &[ctx, dom, cap, z, z]); let r = fb.inst_results(c)[0]; st.push(r); fb.ins().jump(blocks[i + 1], &st); }
+            Instr::VecPush => { let v = st.pop().ok_or("underflow")?; let h = st.pop().ok_or("underflow")?; let f2 = load_svc(&mut fb, vsvc, 56); let ctx = fb.use_var(vctx); let dom = fb.use_var(vdom); let z = fb.ins().iconst(types::I64, 0); let c = fb.ins().call_indirect(wide_sig, f2, &[ctx, dom, h, v, z]); let r = fb.inst_results(c)[0]; st.push(r); fb.ins().jump(blocks[i + 1], &st); }
+            Instr::VecLen => { let h = st.pop().ok_or("underflow")?; let f2 = load_svc(&mut fb, vsvc, 64); let ctx = fb.use_var(vctx); let dom = fb.use_var(vdom); let z = fb.ins().iconst(types::I64, 0); let c = fb.ins().call_indirect(wide_sig, f2, &[ctx, dom, h, z, z]); let r = fb.inst_results(c)[0]; st.push(r); fb.ins().jump(blocks[i + 1], &st); }
+            Instr::VecGet => { let idx = st.pop().ok_or("underflow")?; let h = st.pop().ok_or("underflow")?; let f2 = load_svc(&mut fb, vsvc, 72); let ctx = fb.use_var(vctx); let dom = fb.use_var(vdom); let z = fb.ins().iconst(types::I64, 0); let c = fb.ins().call_indirect(wide_sig, f2, &[ctx, dom, h, idx, z]); let r = fb.inst_results(c)[0]; st.push(r); fb.ins().jump(blocks[i + 1], &st); }
+            Instr::VecSet => { let val = st.pop().ok_or("underflow")?; let idx = st.pop().ok_or("underflow")?; let h = st.pop().ok_or("underflow")?; let f2 = load_svc(&mut fb, vsvc, 80); let ctx = fb.use_var(vctx); let dom = fb.use_var(vdom); fb.ins().call_indirect(wide_sig, f2, &[ctx, dom, h, idx, val]); fb.ins().jump(blocks[i + 1], &st); }
             Instr::Call(tfi, argc) => {
                 let mut args: Vec<ir::Value> = Vec::new();
                 for _ in 0..*argc { args.push(st.pop().ok_or("underflow")?); }

@@ -25,6 +25,16 @@ pub enum Instr {
     LoadIdx(u16),
     /// store value into local[base + idx]: stack [.., idx, value]
     StoreIdx(u16),
+    /// pop cap, allocate a heap-backed i64 vector, push its handle
+    VecNew,
+    /// stack [.., handle, value] -> push the (possibly grown) handle back; len grows
+    VecPush,
+    /// stack [.., handle] -> push its length
+    VecLen,
+    /// stack [.., handle, idx] -> push element
+    VecGet,
+    /// stack [.., handle, idx, value] -> store element (no push)
+    VecSet,
     HeapCount,
     Collect,
     Add, Sub, Mul, Div, Mod,
@@ -160,6 +170,11 @@ impl Interp {
                 Instr::Load(slot) => { let base = self.execs[id].frames.last().unwrap().base; let v = self.execs[id].stack.get(base + slot as usize).cloned().unwrap_or(V::Int(0)); self.execs[id].stack.push(v); }
                 Instr::LoadIdx(slot) => { let i = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?.as_int()? as usize; let base = self.execs[id].frames.last().unwrap().base; let v = self.execs[id].stack.get(base + slot as usize + i).cloned().unwrap_or(V::Int(0)); self.execs[id].stack.push(v); }
                 Instr::StoreIdx(slot) => { let v = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let i = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?.as_int()? as usize; let base = self.execs[id].frames.last().unwrap().base; let idx = base + slot as usize + i; if idx < self.execs[id].stack.len() { self.execs[id].stack[idx] = v; } }
+                Instr::VecNew => { let cap = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?.as_int()?; let dom = self.execs[id].dom; let h = self.rt.vec_new(dom, cap.max(0) as usize).ok_or_else(|| ExecError::Domain("vec_new".into()))?; self.execs[id].stack.push(V::Obj(h)); }
+                Instr::VecPush => { let v = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let hv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; match hv { V::Obj(h) => { let val = v.as_int()?; self.rt.vec_push(dom, h, val); self.execs[id].stack.push(V::Obj(h)); }, _ => self.execs[id].stack.push(hv) } }
+                Instr::VecLen => { let hv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; match hv { V::Obj(h) => { let n = self.rt.vec_len(dom, h); self.execs[id].stack.push(V::Int(n)); }, _ => self.execs[id].stack.push(V::Int(0)) } }
+                Instr::VecGet => { let iv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let hv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; let i = iv.as_int()?; match hv { V::Obj(h) => { let v = self.rt.vec_get(dom, h, i); self.execs[id].stack.push(V::Int(v)); }, _ => self.execs[id].stack.push(V::Int(0)) } }
+                Instr::VecSet => { let vv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let iv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let hv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; let v = vv.as_int()?; let i = iv.as_int()?; if let V::Obj(h) = hv { self.rt.vec_set(dom, h, i, v); } }
                 Instr::HeapCount => { let c = self.rt.live_count(self.execs[id].dom) as i64; self.execs[id].stack.push(V::Int(c)); }
                 Instr::Collect => {
                     let roots: Vec<crate::managed::Handle> = self.execs[id].stack.iter().filter_map(|v| if let V::Obj(h) = v { Some(*h) } else { None }).collect();
@@ -261,6 +276,7 @@ mod mini {
                 b'%' => { o.push(Tk::Op("%".into())); i+=1; } b'(' => { o.push(Tk::Op("(".into())); i+=1; }
                 b')' => { o.push(Tk::Op(")".into())); i+=1; } b'[' => { o.push(Tk::Op("[".into())); i+=1; }
                 b']' => { o.push(Tk::Op("]".into())); i+=1; } b':' => { o.push(Tk::Op(":".into())); i+=1; }
+                b'.' => { o.push(Tk::Op(".".into())); i+=1; }
                 b'{' => { o.push(Tk::Op("{".into())); i+=1; }
                 b'}' => { o.push(Tk::Op("}".into())); i+=1; } b';' => { o.push(Tk::Op(";".into())); i+=1; }
                 b',' => { o.push(Tk::Op(",".into())); i+=1; } b'=' => { o.push(Tk::Op("=".into())); i+=1; }
@@ -454,6 +470,12 @@ mod mini {
                     cx.code.push(Instr::StoreIdx(base));
                     return Ok(q);
                 }
+                // method-call statement: a.push(v) / a.set(i,v) (value discarded)
+                if matches!(cx.toks.get(p + 1), Some(Tk::Op(o)) if o == ".") {
+                    let q = factor(cx, p)?;
+                    cx.code.push(Instr::Pop);
+                    return Ok(q);
+                }
                 if matches!(cx.toks.get(p + 1), Some(Tk::Op(o)) if o == "=") {
                     let name = name.clone();
                     let mut q = p + 2;
@@ -520,6 +542,32 @@ mod mini {
                     q += 1; // ')'
                     cx.code.push(Instr::Call(fi as u16, argc));
                     return Ok(q);
+                }
+                // builtin: vec_new(cap) -> heap-backed dynamic array handle
+                if n2 == "vec_new" && matches!(cx.toks.get(p + 1), Some(Tk::Op(o)) if o == "(") {
+                    let mut q = p + 2;
+                    q = cmp_expr(cx, q)?;                 // capacity expr
+                    q = expect(cx, q, ")")?;
+                    cx.code.push(Instr::VecNew);
+                    return Ok(q);
+                }
+                // method call: a.push(v) / a.len() / a.get(i) / a.set(i,v)
+                if matches!(cx.toks.get(p + 1), Some(Tk::Op(o)) if o == ".") {
+                    if let Some(Tk::Id(m)) = cx.toks.get(p + 2) {
+                        let m = m.clone();
+                        let mut q = p + 3;
+                        q = expect(cx, q, "(")?;
+                        // load receiver
+                        match cx.slots.iter().rev().find(|(x,_)| x == &n2) { Some((_,s)) => cx.code.push(Instr::Load(*s)), None => cx.code.push(Instr::PushInt(0)) }
+                        match m.as_str() {
+                            "len" => { q = expect(cx, q, ")")?; cx.code.push(Instr::VecLen); }
+                            "get" => { q = cmp_expr(cx, q)?; q = expect(cx, q, ")")?; cx.code.push(Instr::VecGet); }
+                            "push" => { q = cmp_expr(cx, q)?; q = expect(cx, q, ")")?; cx.code.push(Instr::VecPush); }
+                            "set" => { q = cmp_expr(cx, q)?; q = expect(cx, q, ",")?; q = cmp_expr(cx, q)?; q = expect(cx, q, ")")?; cx.code.push(Instr::VecSet); cx.code.push(Instr::PushInt(0)); }
+                            _ => return Err(alloc::format!("unknown method `{}`", m)),
+                        }
+                        return Ok(q);
+                    }
                 }
                 if matches!(cx.toks.get(p + 1), Some(Tk::Op(o)) if o == "[") {
                     let base = match cx.slots.iter().rev().find(|(x,_)| x == &n2) { Some((_,s)) => *s, None => 0 };
@@ -593,6 +641,30 @@ func sort_demo() { let a: [i64; 8]
     i = i + 1 }
   // sorted ascending 1..9(minus 6): first=1, last=9 -> 109
   return a[0] * 100 + a[7] }
+func vec_sum(n) { let v = vec_new(0)
+  let i = 0
+  while i < n { v.push(i)
+    i = i + 1 }
+  let s = 0
+  i = 0
+  while i < v.len() { s = s + v.get(i)
+    i = i + 1 }
+  return s }
+func vec_sort_check() { let v = vec_new(0)
+  v.push(5)
+  v.push(3)
+  v.push(8)
+  v.push(1)
+  v.push(9)
+  let i = 0
+  while i < v.len() { let j = i + 1
+    while j < v.len() { if v.get(j) < v.get(i) { let t = v.get(i)
+        v.set(i, v.get(j))
+        v.set(j, t) }
+      j = j + 1 }
+    i = i + 1 }
+  // sorted 1,3,5,8,9 -> first*100+last = 109
+  return v.get(0) * 100 + v.get(v.len() - 1) }
 "#;
 
 pub fn compile_golike_with_std(src: &str) -> Result<Program, String> {
@@ -686,14 +758,26 @@ mod tests {
     }
 
     #[test]
+    fn heap_dynamic_array() {
+        // vec_new(0) auto-grows; push 0,10,20,30; sum via get -> 60
+        let src = "func main() { let v = vec_new(0)\nlet i = 0\nwhile i < 4 { v.push(i * 10)\ni = i + 1 }\nprint(v.len())\nlet s = 0\ni = 0\nwhile i < v.len() { s = s + v.get(i)\ni = i + 1 }\nprint(s) }";
+        let prog = compile_golike_program(src).unwrap();
+        let mut it = Interp::new(1_000_000);
+        let id = it.spawn_program("g", GcPolicy::MarkSweep, prog);
+        it.run().unwrap();
+        assert_eq!(it.output(id), vec!["4".to_string(), "60".to_string()]);
+    }
+
+    #[test]
     fn stdlib_array_algorithms() {
         // sum_squares(5) = 0+1+4+9+16 = 30 ; sort_demo() = 1*100+9 = 109
         let prog = compile_golike_with_std(
-            "func main() { print(sum_squares(5))\nprint(sort_demo()) }").unwrap();
+            "func main() { print(sum_squares(5))\nprint(sort_demo())\nprint(vec_sum(10))\nprint(vec_sort_check()) }").unwrap();
         let mut it = Interp::new(5_000_000);
         let id = it.spawn_program("g", GcPolicy::MarkSweep, prog);
         it.run().unwrap();
-        assert_eq!(it.output(id), vec!["30".to_string(), "109".to_string()]);
+        // sum_squares(5)=30, sort_demo=109, vec_sum(10)=45, vec_sort_check=109
+        assert_eq!(it.output(id), vec!["30".to_string(), "109".to_string(), "45".to_string(), "109".to_string()]);
     }
 
     #[test]

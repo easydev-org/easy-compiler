@@ -1008,6 +1008,33 @@ mod integration_tests {
     }
 
     #[test]
+    fn aot_dynamic_arrays() {
+        // Heap-backed dynamic array via services: push 0..4 (*10), sum = 60, len = 4.
+        use easy_compiler::ir::compile_golike_program;
+        use easy_compiler::nodule::{Nodule, Services};
+        use easy_compiler::managed::GcPolicy;
+        use easy_compiler::jit;
+        let prog = compile_golike_program(
+            "func main() { let v = vec_new(0)\nlet i = 0\nwhile i < 4 { v.push(i * 10)\ni = i + 1 }\nprint(v.len())\nlet s = 0\ni = 0\nwhile i < v.len() { s = s + v.get(i)\ni = i + 1 }\nprint(s) }").unwrap();
+        assert!(jit::is_jittable_program(&prog), "vec program should be whole-jittable");
+        let bytes = jit::compile_program(&prog).unwrap_or_else(|e| panic!("compile_program: {}", e));
+        let mut nod = Nodule::new();
+        let d = nod.spawn("g", GcPolicy::MarkSweep);
+        let svc = Services::new(&mut nod as *mut Nodule);
+        unsafe {
+            let len = bytes.len(); let ret: isize;
+            core::arch::asm!("syscall", in("rax") 9usize, in("rdi") 0usize, in("rsi") len, in("rdx") 7usize, in("r10") 0x22usize, in("r8") (-1i64), in("r9") 0usize, lateout("rax") ret);
+            let p = ret as usize; assert!(p != 0, "mmap failed");
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), p as *mut u8, len);
+            let f: extern "C" fn(usize, usize, usize, i64, i64, i64) -> i64 = core::mem::transmute(p);
+            f(svc.ctx, &svc as *const Services as usize, d, 0, 0, 0);
+        }
+        assert_eq!(nod.output(d), vec!["4".to_string(), "60".to_string()], "dynamic array via AOT: len=4, sum=60");
+        // the vector lives on the domain heap
+        assert_eq!(nod.live_count(d), 1, "one vector object on the heap");
+    }
+
+    #[test]
     fn aot_runs_control_flow() {
         // A real golike program WITH a while loop -> AOT native -> Nodule: sum 1..=5 = 15
         use easy_compiler::ir::compile_golike;

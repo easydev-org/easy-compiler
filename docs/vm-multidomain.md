@@ -415,3 +415,28 @@ With arrays available, real algorithmic stdlib is written in-language and lives 
 `easyc --run golike` compiles `sum_squares(5)`/`sort_demo()` through the JIT:
 `[aot] 2982 bytes native → 30, 109`. This closes the loop: the language expresses
 its own containers/loops, and the stdlib that uses them is plain language code.
+
+## Heap-backed dynamic arrays (`vec<T>`)
+
+Fixed-size arrays (`[i64; N]`) live in local slots, but real containers need to grow.
+We added a **heap-backed growable vector of i64** owned by the domain heap, so the
+**shared GC** traces and frees it like any other heap object.
+
+- **Runtime (`Nodule`)**: `vec_new / vec_push / vec_len / vec_get / vec_set`. The
+  payload layout is `[len:u64][cap*8 bytes of i64]` inside `Obj.data`; push doubles
+  capacity on demand. Objects carry `VEC_TAG`; because they hold raw i64s (no handles)
+  the GC trace child list is empty, yet the object itself is a normal heap node —
+  rooted vectors survive a collection, unrooted ones are swept (tested).
+- **Services ABI**: five new entries in the `Services` fn-pointer table
+  (`vec_new/push/len/get/set`), all `extern "C" fn(ctx, dom, a, b, c) -> i64`, so both
+  AOT native code and (future) JIT call them without a Rust borrow.
+- **IR + frontend**: `VecNew/VecPush/VecLen/VecGet/VecSet` instructions; language
+  surface `let v = vec_new(0)`, `v.push(x)`, `v.len()`, `v.get(i)`, `v.set(i, x)`.
+- **Interpreter** handles all five; **whole-program JIT** lowers them to
+  `call_indirect` through the wide service signature, so vectors run as native `[aot]`
+  code too (verified: `vec_sum(10)=45`, in-place selection sort = 109, all AOT).
+- **Stdlib**: `vec_sum(n)` and `vec_sort_check()` are written in-language on top of the
+  vec API and live in `ir::CORE_STDLIB`.
+
+This is the base for containers/strings: everything above (maps, strings, lists) can
+now be built on a GC-managed growable buffer instead of fixed local slots.

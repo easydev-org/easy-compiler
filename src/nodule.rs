@@ -14,6 +14,10 @@
 //! one runtime-service core, two very different front ends (AOT-linked vs JIT-hosted).
 
 use crate::managed::{GcPolicy, Handle, Heap};
+use core::convert::TryInto;
+
+/// Type tag for heap-backed dynamic arrays (i64 vectors).
+pub const VEC_TAG: u32 = 0x56;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -92,6 +96,69 @@ impl Nodule {
     /// Append a line to a domain's captured output.
     pub fn emit(&mut self, id: usize, s: String) { if let Some(d) = self.domains.get_mut(id) { d.out.push(s); } }
 
+    // ---- dynamic array services (heap-backed growable vector of i64) ----
+    // Layout of the object payload (`Obj.data`, bytes):
+    //   [0..8]  : len  (u64, native-endian)
+    //   [8..]   : capacity * 8 bytes of i64 elements
+    // The vector lives ON THE DOMAIN HEAP, so the shared GC traces it (the child
+    // handles list is empty — it holds raw i64s, not handles) and it is owned/freed
+    // by the same collector as every other heap object.
+
+    pub fn vec_new(&mut self, id: usize, cap: usize) -> Option<Handle> {
+        let d = self.domains.get_mut(id)?;
+        let h = d.heap.alloc(VEC_TAG, Vec::new());
+        let o = d.heap.get_mut(h)?;
+        o.data = alloc::vec![0u8; 8 + cap.saturating_mul(8)];
+        Some(h)
+    }
+
+    fn vec_cap_bytes(data_len: usize) -> usize { data_len.saturating_sub(8) / 8 }
+
+    pub fn vec_len(&self, id: usize, h: Handle) -> i64 {
+        self.domains.get(id).and_then(|d| d.heap.get(h)).map(|o| {
+            if o.data.len() < 8 { 0 } else { u64::from_le_bytes(o.data[0..8].try_into().unwrap()) as i64 }
+        }).unwrap_or(0)
+    }
+
+    pub fn vec_push(&mut self, id: usize, h: Handle, val: i64) -> i64 {
+        let d = match self.domains.get_mut(id) { Some(d) => d, None => return -1 };
+        let len = match d.heap.get(h) { Some(o) if o.data.len() >= 8 => u64::from_le_bytes(o.data[0..8].try_into().unwrap()) as usize, _ => 0 };
+        let o = match d.heap.get_mut(h) { Some(o) => o, None => return -1 };
+        if o.data.len() < 8 { o.data = alloc::vec![0u8; 8]; }
+        let cap = Self::vec_cap_bytes(o.data.len());
+        if len >= cap {
+            let newcap = if cap == 0 { 4 } else { cap * 2 };
+            o.data.resize(8 + newcap * 8, 0);
+        }
+        let off = 8 + len * 8;
+        o.data[off..off + 8].copy_from_slice(&val.to_le_bytes());
+        o.data[0..8].copy_from_slice(&((len + 1) as u64).to_le_bytes());
+        h.0 as i64
+    }
+
+    pub fn vec_get(&self, id: usize, h: Handle, idx: i64) -> i64 {
+        self.domains.get(id).and_then(|d| d.heap.get(h)).map(|o| {
+            let len = if o.data.len() >= 8 { u64::from_le_bytes(o.data[0..8].try_into().unwrap()) as usize } else { 0 };
+            let i = idx as usize;
+            if i >= len { return 0; }
+            let off = 8 + i * 8;
+            if off + 8 > o.data.len() { return 0; }
+            i64::from_le_bytes(o.data[off..off + 8].try_into().unwrap())
+        }).unwrap_or(0)
+    }
+
+    pub fn vec_set(&mut self, id: usize, h: Handle, idx: i64, val: i64) -> i64 {
+        let d = match self.domains.get_mut(id) { Some(d) => d, None => return -1 };
+        let o = match d.heap.get_mut(h) { Some(o) => o, None => return -1 };
+        let len = if o.data.len() >= 8 { u64::from_le_bytes(o.data[0..8].try_into().unwrap()) as usize } else { 0 };
+        let i = idx as usize;
+        if i >= len { return -1; }
+        let off = 8 + i * 8;
+        if off + 8 > o.data.len() { return -1; }
+        o.data[off..off + 8].copy_from_slice(&val.to_le_bytes());
+        h.0 as i64
+    }
+
     pub fn output(&self, id: usize) -> Vec<String> { self.domains.get(id).map(|d| d.out.clone()).unwrap_or_default() }
     pub fn all_output(&self) -> Vec<String> { let mut o = Vec::new(); for d in &self.domains { o.extend(d.out.iter().cloned()); } o }
 }
@@ -117,6 +184,26 @@ mod tests {
         assert_eq!(n.live_count(a), 0);
         n.alloc(b, 9, alloc::vec![]);
         assert_eq!(n.live_count(b), 1, "domain B untouched");
+    }
+
+    #[test]
+    fn vec_grows_and_is_gc_traced() {
+        let mut n = Nodule::new();
+        let d = n.spawn("a", GcPolicy::MarkSweep);
+        let h = n.vec_new(d, 0).unwrap();
+        for i in 0..100 { n.vec_push(d, h, i); }
+        assert_eq!(n.vec_len(d, h), 100);
+        assert_eq!(n.vec_get(d, h, 99), 99);
+        n.vec_set(d, h, 0, 1000);
+        assert_eq!(n.vec_get(d, h, 0), 1000);
+        // rooted at h -> survives a collection
+        n.collect(d, &[h]);
+        assert_eq!(n.vec_len(d, h), 100);
+        assert_eq!(n.vec_get(d, h, 50), 50);
+        // unrooted -> swept
+        let freed = n.collect(d, &[]);
+        assert_eq!(freed, 1);
+        assert_eq!(n.vec_len(d, h), 0);
     }
 
     #[test]
@@ -157,6 +244,12 @@ pub struct Services {
     pub emit_int: usize,
     pub live_count: usize,
     pub send: usize,
+    // dynamic-array services (all `extern "C" fn(ctx, dom, a, b) -> i64`)
+    pub vec_new: usize,
+    pub vec_push: usize,
+    pub vec_len: usize,
+    pub vec_get: usize,
+    pub vec_set: usize,
 }
 
 extern "C" fn svc_alloc(ctx: usize, dom: i64, tag: i64) -> i64 {
@@ -176,6 +269,27 @@ extern "C" fn svc_live_count(ctx: usize, dom: i64, _a: i64) -> i64 {
     let n = unsafe { &*(ctx as *const Nodule) };
     n.live_count(dom as usize) as i64
 }
+// All vector services share the wide call shape `extern "C" fn(ctx, dom, a, b, c) -> i64`.
+extern "C" fn svc_vec_new(ctx: usize, dom: i64, cap: i64, _b: i64, _c: i64) -> i64 {
+    let n = unsafe { &mut *(ctx as *mut Nodule) };
+    n.vec_new(dom as usize, cap.max(0) as usize).map(|h| h.0 as i64).unwrap_or(-1)
+}
+extern "C" fn svc_vec_push(ctx: usize, dom: i64, h: i64, val: i64, _c: i64) -> i64 {
+    let n = unsafe { &mut *(ctx as *mut Nodule) };
+    n.vec_push(dom as usize, Handle(h as usize), val)
+}
+extern "C" fn svc_vec_len(ctx: usize, dom: i64, h: i64, _b: i64, _c: i64) -> i64 {
+    let n = unsafe { &*(ctx as *const Nodule) };
+    n.vec_len(dom as usize, Handle(h as usize))
+}
+extern "C" fn svc_vec_get(ctx: usize, dom: i64, h: i64, idx: i64, _c: i64) -> i64 {
+    let n = unsafe { &*(ctx as *const Nodule) };
+    n.vec_get(dom as usize, Handle(h as usize), idx)
+}
+extern "C" fn svc_vec_set(ctx: usize, dom: i64, h: i64, idx: i64, val: i64) -> i64 {
+    let n = unsafe { &mut *(ctx as *mut Nodule) };
+    n.vec_set(dom as usize, Handle(h as usize), idx, val)
+}
 extern "C" fn svc_send(ctx: usize, to: i64, val: i64) -> i64 {
     let n = unsafe { &mut *(ctx as *mut Nodule) };
     n.send(to as usize, V::Int(val));
@@ -193,10 +307,15 @@ impl Services {
             emit_int: svc_emit_int as usize,
             live_count: svc_live_count as usize,
             send: svc_send as usize,
+            vec_new: svc_vec_new as usize,
+            vec_push: svc_vec_push as usize,
+            vec_len: svc_vec_len as usize,
+            vec_get: svc_vec_get as usize,
+            vec_set: svc_vec_set as usize,
         }
     }
     /// Byte size for the JIT to know where the table ends (sanity).
-    pub const SIZE: usize = 48;
+    pub const SIZE: usize = 88;
 }
 
 #[cfg(test)]

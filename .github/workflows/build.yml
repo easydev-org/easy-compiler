@@ -746,6 +746,19 @@ jobs:
           grep -qx 30 /tmp/arrstd.out && grep -qx 109 /tmp/arrstd.out
           echo "OK: arrays + in-language sort/sum stdlib run through AOT"
 
+
+      - name: Heap-backed dynamic arrays (vec), AOT + GC-traced
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --lib ir::tests::heap_dynamic_array -- --exact
+          cargo test --lib nodule::tests::vec_grows_and_is_gc_traced -- --exact
+          cargo test --bin easyc aot_dynamic_arrays -- --exact
+          cargo build --bin easyc
+          printf 'func main() {\\n print(vec_sum(10))\\n print(vec_sort_check())\\n}\\n' > /tmp/vecstd.golike
+          ./target/debug/easyc --run golike /tmp/vecstd.golike > /tmp/vecstd.out 2>/dev/null
+          grep -qx 45 /tmp/vecstd.out && grep -qx 109 /tmp/vecstd.out
+          echo "OK: heap vectors grow, are GC-traced, and run as native AOT code"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
