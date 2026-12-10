@@ -98,6 +98,24 @@ impl Geode {
         Ok(self.vm.output(id))
     }
 
+    /// Host a script VM language (Opal) on Geode's SHARED runtime: the program runs
+    /// as a domain on the very same `Nodule` the compiled languages use, allocating
+    /// its objects on that domain's managed heap. Returns the domain id.
+    pub fn submit_opal(&mut self, name: &str, source: &str) -> Result<usize, String> {
+        let dom = self.vm.rt.spawn(name, GcPolicy::RefcountCycle);
+        crate::opal::run_source_in_nodule(source, 50_000_000, &mut self.vm.rt, dom)
+            .map_err(|e| format!("opal: {:?}", e))?;
+        self.jobs.push(Job { language: "opal".to_string(), name: name.to_string(), native: false, native_bytes: 0 });
+        Ok(dom)
+    }
+
+    /// Output of a domain hosted on Geode's shared runtime (works for both compiled
+    /// languages and Opal, since they share the same Nodule).
+    pub fn output(&self, dom: usize) -> Vec<String> { self.vm.rt.output(dom) }
+
+    /// Live heap-object count on a domain (shared managed heap introspection).
+    pub fn live_objects(&self, dom: usize) -> usize { self.vm.rt.live_count(dom) }
+
     /// Run all pending domains.
     pub fn run(&mut self) -> Result<(), String> { self.vm.run().map_err(|e| format!("{:?}", e)) }
 
@@ -176,6 +194,34 @@ mod tests {
         g.submit("kotlinlike", "send_side", "send 41 to 0\nprintln(0)").unwrap();
         g.run().unwrap();
         assert_eq!(g.vm.output(recv_id), vec!["42".to_string()]);
+    }
+
+    #[test]
+    fn opal_runs_on_shared_runtime() {
+        // Opal executes as a domain on Geode's shared Nodule: its lists live on that
+        // domain's managed heap alongside Geode's compiled languages.
+        let mut g = default_geode(5_000_000);
+        let d = g.submit_opal("py", "let xs = [1, 2, 3]\nprint(len(xs))").unwrap();
+        assert_eq!(g.output(d), vec!["3".to_string()]);
+        assert!(g.live_objects(d) >= 1, "Opal list lives on the shared domain heap");
+    }
+
+    #[test]
+    fn three_languages_one_runtime() {
+        // golike + kotlinlike + opal all hosted by ONE Geode / one Nodule, each on its
+        // own domain with its own GC policy, objects on the shared runtime.
+        let mut g = default_geode(5_000_000);
+        let gd = g.submit("golike", "go", "print(6 * 7)").unwrap();
+        let kd = g.submit("kotlinlike", "kt", "println(100 - 1)").unwrap();
+        let od = g.submit_opal("py", "let d = {\"a\": 1}\nprint(d[\"a\"])").unwrap();
+        g.run().unwrap();
+        assert_eq!(g.output(gd), vec!["42".to_string()]);
+        assert_eq!(g.output(kd), vec!["99".to_string()]);
+        assert_eq!(g.output(od), vec!["1".to_string()]);
+        // one shared runtime, three domains
+        assert_eq!(g.vm.rt.count(), 3);
+        assert_eq!(g.vm.rt.policy(gd), Some(GcPolicy::MarkSweep));
+        assert_eq!(g.vm.rt.policy(od), Some(GcPolicy::RefcountCycle));
     }
 
     #[test]

@@ -341,6 +341,25 @@ fn main() {
 
     // --geode-demo: the EXTERNAL heavy VM hosting multiple language frontends as a
     // service (connect-once, run-many), distinct from the embedded Nodule.
+    // --geode-all: ONE heavy VM hosting the compiled languages (golike/kotlinlike/
+    // dartlike) AND the script VM (Opal) on a SINGLE shared runtime (one Nodule,
+    // per-domain heaps). Proves "one runtime, many languages" end to end.
+    if argv[0] == "--geode-all" {
+        let mut g = easy_compiler::geode::default_geode(5_000_000);
+        let gd = g.submit("golike", "go", "print(6 * 7)").unwrap();
+        let kd = g.submit("kotlinlike", "kt", "println((1 + 2) * (3 + 4))").unwrap();
+        let dd = g.submit("dartlike", "dart", "write(2 + 3)").unwrap();
+        let od = g.submit_opal("py", "let xs = [1, 2, 3]\nxs[0] = 10\nprint(len(xs) + xs[0])").unwrap();
+        g.run().unwrap();
+        println!("Geode: one runtime, {} domains across {} languages", g.vm.rt.count(),
+            g.languages().len() + 1);
+        println!("  golike  6*7      = {:?}", g.output(gd));
+        println!("  kotlin  (1+2)*(3+4) = {:?}", g.output(kd));
+        println!("  dart    2+3      = {:?}", g.output(dd));
+        println!("  opal    len+[0]  = {:?} (live objs={})", g.output(od), g.live_objects(od));
+        return;
+    }
+
     if argv[0] == "--geode-demo" {
         let mut g = easy_compiler::geode::default_geode(1_000_000);
         println!("Geode hosts: {:?}", g.languages());

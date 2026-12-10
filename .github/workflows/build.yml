@@ -827,6 +827,18 @@ jobs:
           grep -qx hello /tmp/ts.out && grep -qx 5 /tmp/ts.out && grep -qx 1 /tmp/ts.out && grep -qx 5000000000 /tmp/ts.out
           echo "OK: strings and >32-bit ints run as native tagged-value code"
 
+
+      - name: Geode hosts compiled languages + Opal on one shared runtime
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --lib geode::tests::opal_runs_on_shared_runtime -- --exact
+          cargo test --lib geode::tests::three_languages_one_runtime -- --exact
+          cargo test --lib opal::tests::containers_live_on_nodule_domain_heap -- --exact
+          cargo build --bin easyc
+          ./target/debug/easyc --geode-all > /tmp/ga.out 2>/dev/null
+          grep -q "42" /tmp/ga.out && grep -q "21" /tmp/ga.out && grep -q "5" /tmp/ga.out && grep -q "13" /tmp/ga.out
+          echo "OK: Geode runs golike/kotlinlike/dartlike/opal as domains on one Nodule"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

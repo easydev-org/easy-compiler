@@ -627,22 +627,23 @@ struct Frame { proto: usize, pc: usize, base: usize, ret_pc: usize, ret_base: us
 enum TaskState { Ready, Waiting(usize), Done(Val) }
 struct Task { frames: Vec<Frame>, stack: Vec<Val>, state: TaskState }
 
-pub struct Vm<'h> {
+pub struct Vm<'h, 'n> {
     protos: Vec<FnProto>,
     main_code: Vec<Instr>,
     tasks: Vec<Task>,
     current: usize,
     out: Vec<String>,
     host: &'h mut dyn Host,
-    /// The shared runtime: Opal objects live on this domain's managed heap, and the
-    /// domain's `GcPolicy` collector reclaims them (same machinery as every language).
-    nod: Nodule,
+    /// The shared runtime (borrowed): Opal objects live on this domain's managed heap,
+    /// and the domain's `GcPolicy` collector reclaims them — Geode can hand the SAME
+    /// runtime it hosts other languages on.
+    nod: &'n mut Nodule,
     dom: usize,
     gc_threshold: usize,
     gc_since: usize,
 }
 
-impl<'h> Vm<'h> {
+impl<'h, 'n> Vm<'h, 'n> {
     fn new_task(protos: &[FnProto], fetch: impl Fn(usize) -> Vec<Instr>, proto: usize, args: Vec<Val>) -> Task {
         let p = &protos[proto];
         let mut stack = args;
@@ -824,21 +825,23 @@ fn collect_handles(v: &Val, out: &mut Vec<Handle>) {
     match v { Val::List(h) | Val::Dict(h) => out.push(*h), Val::Result { val, .. } => collect_handles(val, out), _ => {} }
 }
 
-/// Public task/task-run driver: create main task, then run the event loop.
+/// Public task/task-run driver: create main task, then run the event loop on a
+/// FRESH private runtime (standalone `opal::run`).
 fn run_program(protos: Vec<FnProto>, main_code: Vec<Instr>, nslots: u16, host: &mut dyn Host, max_steps: u64) -> Result<RunOutput, OpalError> {
     let mut nod = Nodule::new();
     let dom = nod.spawn("opal", GcPolicy::RefcountCycle);
-    let (out, _nod) = run_on_domain(protos, main_code, nslots, host, max_steps, nod, dom)?;
-    Ok(out)
+    run_in_nodule(protos, main_code, nslots, host, max_steps, &mut nod, dom)
 }
 
 /// Run an Opal program on a caller-supplied shared runtime + domain. Objects are
 /// allocated on `nod.domains[dom]`'s heap and `print` is captured into that domain's
-/// output buffer — Opal genuinely executes as a domain on the shared runtime.
-fn run_on_domain(protos: Vec<FnProto>, main_code: Vec<Instr>, nslots: u16, host: &mut dyn Host, max_steps: u64, mut nod: Nodule, dom: usize) -> Result<(RunOutput, Nodule), OpalError> {
+/// output buffer — Opal genuinely executes as a domain on the shared runtime (Geode
+/// can pass the runtime it also hosts other languages on).
+pub fn run_in_nodule(protos: Vec<FnProto>, main_code: Vec<Instr>, nslots: u16, host: &mut dyn Host, max_steps: u64, nod: &mut Nodule, dom: usize) -> Result<RunOutput, OpalError> {
     let main_idx = protos.len();
     let mut all = protos;
     all.push(FnProto { params: 0, nslots, code: main_code, is_async: false });
+    {
     let mut vm = Vm { protos: all, main_code: Vec::new(), tasks: Vec::new(), current: 0, out: Vec::new(), host, nod, dom, gc_threshold: 64, gc_since: 0 };
     vm.tasks.push(Vm::spawn_task(&vm.protos, main_idx, Vec::new()));
     let mut steps = max_steps;
@@ -857,10 +860,8 @@ fn run_on_domain(protos: Vec<FnProto>, main_code: Vec<Instr>, nslots: u16, host:
             }
         }
         if let TaskState::Done(v) = vm.tasks[0].state.clone() {
-            let nod = vm.nod; // heap objects stay on this domain
-            let mut nod = nod;
-            for line in vm.out.iter().cloned() { nod.emit(vm.dom, line); }
-            return Ok((RunOutput { exit: match v { Val::Int(i) => i, Val::Bool(b) => b as i64, _ => 0 }, stdout: vm.out }, nod));
+            for line in vm.out.iter().cloned() { vm.nod.emit(vm.dom, line); }
+            return Ok(RunOutput { exit: match v { Val::Int(i) => i, Val::Bool(b) => b as i64, _ => 0 }, stdout: vm.out });
         }
         let mut ran = false;
         let n = vm.tasks.len();
@@ -875,11 +876,11 @@ fn run_on_domain(protos: Vec<FnProto>, main_code: Vec<Instr>, nslots: u16, host:
         }
         if !ran {
             if vm.tasks.iter().all(|t| matches!(t.state, TaskState::Done(_) | TaskState::Waiting(_))) {
-                let mut nod = vm.nod;
-                for line in vm.out.iter().cloned() { nod.emit(vm.dom, line); }
-                return Ok((RunOutput { exit: 0, stdout: vm.out }, nod));
+                for line in vm.out.iter().cloned() { vm.nod.emit(vm.dom, line); }
+                return Ok(RunOutput { exit: 0, stdout: vm.out });
             }
         }
+    }
     }
 }
 
@@ -970,8 +971,17 @@ pub fn run_on_nodule(src: &str, max_steps: u64) -> Result<(crate::nodule::Nodule
     let mut host = NoHost;
     let mut nod = Nodule::new();
     let d = nod.spawn("opal", crate::managed::GcPolicy::RefcountCycle);
-    let (_out, nod) = run_on_domain(protos, code, n, &mut host, max_steps, nod, d)?;
+    let _out = run_in_nodule(protos, code, n, &mut host, max_steps, &mut nod, d)?;
     Ok((nod, d))
+}
+
+/// Compile `src` and run it as a domain on a caller-supplied shared runtime. This is
+/// the hook Geode uses: Opal executes on the SAME `Nodule` that hosts the other
+/// languages, allocating its lists/dicts on that runtime's domain heap.
+pub fn run_source_in_nodule(src: &str, max_steps: u64, nod: &mut Nodule, dom: usize) -> Result<RunOutput, OpalError> {
+    let (protos, code, n) = compile_module(src)?;
+    let mut host = NoHost;
+    run_in_nodule(protos, code, n, &mut host, max_steps, nod, dom)
 }
 
 pub fn compile_to_bytecode(src: &str) -> Result<(Vec<Instr>, u16), OpalError> {

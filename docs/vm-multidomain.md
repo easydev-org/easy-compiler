@@ -516,3 +516,23 @@ shift/mask and costs nothing at the boundary (the ABI stays a single `i64` word)
 String/vector bytes live on the same managed heap as before; the JIT just carries
 their handles as tagged refs. Verified natively: `"hel"+"lo"="hello"`,
 `len=5`, `==`/`<`, `greet("X")="Hello, X!"`, and `5000000000` — all `[aot]`.
+
+## Geode hosting many languages on ONE shared runtime
+
+Geode is the external heavy VM; the remaining gap was that Opal (the script VM) ran on
+its own private `Nodule`. Now Opal executes as a **domain on Geode's shared runtime**:
+
+- `opal::run_in_nodule(&mut Nodule, dom, ...)` / `run_source_in_nodule(...)` run an
+  Opal program on a caller-supplied runtime — allocating lists/dicts on that domain's
+  managed heap and emitting into that domain's output buffer.
+- `Geode::submit_opal(name, src)` spawns an Opal domain on `vm.rt` (the same `Nodule`
+  the compiled languages use) and runs it there.
+- `Geode::output(dom)` / `Geode::live_objects(dom)` read any domain — compiled or
+  script — because they share one runtime.
+
+`easyc --geode-all` demonstrates it: ONE Geode / one `Nodule` hosting four domains —
+golike (`6*7=42`), kotlinlike (`(1+2)*(3+4)=21`), dartlike (`2+3=5`), and Opal
+(`len([1,2,3])+[0]=13`, with its list living on the shared heap). Each domain keeps its
+own `GcPolicy` (MarkSweep / RefcountCycle / Generational). So the family's claim "one
+runtime, many languages, one collector per heap" is exercised end to end: AOT-compiled
+frontends and the bytecode VM are peers on the same runtime.
