@@ -681,6 +681,17 @@ jobs:
           grep -q "\[aot\]" /tmp/e.txt
           echo "OK: single-func loop runs as native code; multifunc falls back to interp"
 
+
+      - name: Whole-program JIT (functions + Call/Return; recursion native)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --bin easyc whole_program_jit_recursion -- --exact
+          cargo build --bin easyc
+          printf 'func fact(n) { if n <= 1 { return 1 }\n return n * fact(n-1) }\nfunc main() { print(fact(6)) }\n' > /tmp/fact.golike
+          ./target/debug/easyc --run golike /tmp/fact.golike 2>/tmp/e.txt | grep -qx 720
+          grep -q "\[aot\]" /tmp/e.txt
+          echo "OK: multi-function/recursive program runs as native code via whole-program JIT"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

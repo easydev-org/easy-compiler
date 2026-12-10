@@ -185,6 +185,8 @@ fn stack_heights(program: &[Instr]) -> Result<Vec<i32>, String> {
                 | Instr::Eq | Instr::Ne | Instr::Lt | Instr::Gt | Instr::Le | Instr::Ge => (h[i] - 1, alloc::vec![i + 1]),
                 Instr::Jmp(t) => (h[i], alloc::vec![*t as usize]),
                 Instr::Jz(t) => (h[i] - 1, alloc::vec![i + 1, *t as usize]),
+                Instr::Call(_, argc) => (h[i] - *argc as i32 + 1, alloc::vec![i + 1]),
+                Instr::Return => (h[i] - 1, alloc::vec![]),
                 Instr::Halt => (h[i], alloc::vec![]),
                 _ => return Err("non-jittable".into()),
             };
@@ -399,6 +401,8 @@ fn stack_heights_services(program: &[Instr]) -> Result<Vec<i32>, String> {
                 Instr::Collect => (h[i], alloc::vec![i + 1]),
                 Instr::Jmp(t) => (h[i], alloc::vec![*t as usize]),
                 Instr::Jz(t) => (h[i] - 1, alloc::vec![i + 1, *t as usize]),
+                Instr::Call(_, argc) => (h[i] - *argc as i32 + 1, alloc::vec![i + 1]),
+                Instr::Return => (h[i] - 1, alloc::vec![]),
                 Instr::Halt => (h[i], alloc::vec![]),
                 _ => return Err("non-service-jittable".into()),
             };
@@ -406,4 +410,190 @@ fn stack_heights_services(program: &[Instr]) -> Result<Vec<i32>, String> {
         }
     }
     Ok(h)
+}
+
+// ==================== whole-program JIT (Call/Return) ====================
+// Each function compiles to: extern "C" fn(ctx, svc, dom, a0, a1, a2) -> i64
+// (up to 3 params in registers — enough for the mini frontends). Functions are laid
+// out contiguously; inter-function `Call` relocations are patched to their starts.
+// Frame locals live in a per-call machine-stack array (cranelift stack slot).
+struct CompiledFn2 { bytes: Vec<u8>, /// (field_off, target_func_idx)
+    call_fixups: Vec<(usize, u16)> }
+
+/// Can this multi-function program be JIT-compiled whole? (service-jittable bodies,
+/// ≤3 params per function, no strings.)
+pub fn is_jittable_program(p: &crate::ir::Program) -> bool {
+    fn ok(i: &Instr) -> bool {
+        matches!(i,
+            Instr::PushInt(_) | Instr::Add | Instr::Sub | Instr::Mul | Instr::Div | Instr::Mod
+            | Instr::Eq | Instr::Ne | Instr::Lt | Instr::Gt | Instr::Le | Instr::Ge | Instr::Neg
+            | Instr::Jmp(_) | Instr::Jz(_) | Instr::Halt | Instr::Return | Instr::Call(_, _)
+            | Instr::Alloc(_, _) | Instr::Collect | Instr::HeapCount | Instr::Send(_) | Instr::Print
+            | Instr::Stash(_) | Instr::Load(_) | Instr::Pop)
+    }
+    p.funcs.iter().all(|f| f.nparams <= 3 && f.code.iter().all(ok))
+}
+
+/// Compile a whole program to native code; entry is function 0. Returns (bytes, entry_offset=0).
+pub fn compile_program(p: &crate::ir::Program) -> Result<Vec<u8>, String> {
+    let _guard = JitGuard::acquire();
+    if !is_jittable_program(p) { return Err("program not whole-jittable".into()); }
+    let isa = make_isa()?;
+    let mut compiled: Vec<CompiledFn2> = Vec::new();
+    for (fi, f) in p.funcs.iter().enumerate() {
+        compiled.push(compile_one_fn(&*isa, f, &p.funcs, fi as u16)?);
+    }
+    // layout
+    let mut starts: Vec<usize> = Vec::new();
+    let mut off = 0usize;
+    for cf in &compiled { starts.push(off); off += cf.bytes.len(); }
+    let mut body: Vec<u8> = Vec::with_capacity(off);
+    for cf in &compiled { body.extend_from_slice(&cf.bytes); }
+    // patch inter-function call relocs
+    for (fi, cf) in compiled.iter().enumerate() {
+        for &(field_off, target) in &cf.call_fixups {
+            let field_pos = starts[fi] + field_off;
+            let rel = starts[target as usize] as i64 - (field_pos as i64 + 4);
+            body[field_pos..field_pos + 4].copy_from_slice(&(rel as i32).to_le_bytes());
+        }
+    }
+    Ok(body)
+}
+
+fn compile_one_fn(isa: &dyn TargetIsa, f: &crate::ir::Func, all: &[crate::ir::Func], fi: u16) -> Result<CompiledFn2, String> {
+    let program = &f.code;
+    let mut sig = Signature::new(isa.default_call_conv());
+    for _ in 0..6 { sig.params.push(AbiParam::new(types::I64)); } // ctx,svc,dom,a0,a1,a2
+    sig.returns.push(AbiParam::new(types::I64));
+    let mut func = Function::with_name_signature(UserFuncName::user(0, 0), sig);
+    let mut ctx2 = FunctionBuilderContext::new();
+    let mut fb = FunctionBuilder::new(&mut func, &mut ctx2);
+
+    // import every function so we can `call` them (patched later)
+    let mut funcrefs: Vec<ir::FuncRef> = Vec::new();
+    for (j, g) in all.iter().enumerate() {
+        let mut csig = Signature::new(isa.default_call_conv());
+        for _ in 0..6 { csig.params.push(AbiParam::new(types::I64)); }
+        csig.returns.push(AbiParam::new(types::I64));
+        let sr = fb.import_signature(csig);
+        let nref = fb.func.declare_imported_user_function(ir::UserExternalName { namespace: 0, index: j as u32 });
+        let fr = fb.import_function(ir::ExtFuncData { name: ir::ExternalName::user(nref), signature: sr, colocated: true });
+        funcrefs.push(fr);
+    }
+
+    let n = program.len();
+    let mut nslots: usize = f.nlocals as usize + 1;
+    let locals_slot = fb.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData {
+        kind: cranelift_codegen::ir::StackSlotKind::ExplicitSlot, size: (nslots * 8) as u32, align_shift: 3,
+    });
+    let entry = fb.create_block();
+    fb.append_block_params_for_function_params(entry);
+    let mut blocks: Vec<ir::Block> = Vec::with_capacity(n);
+    for _ in 0..n { blocks.push(fb.create_block()); }
+
+    let vctx = Variable::from_u32(0); let vsvc = Variable::from_u32(1); let vdom = Variable::from_u32(2);
+    fb.declare_var(vctx, types::I64); fb.declare_var(vsvc, types::I64); fb.declare_var(vdom, types::I64);
+    let mut csig = Signature::new(isa.default_call_conv());
+    for _ in 0..3 { csig.params.push(AbiParam::new(types::I64)); }
+    csig.returns.push(AbiParam::new(types::I64));
+    let call_sig = fb.import_signature(csig);
+
+    let heights = stack_heights_services(program)?;
+    fb.switch_to_block(entry); fb.seal_block(entry);
+    let params = fb.block_params(entry).to_vec();
+    fb.def_var(vctx, params[0]); fb.def_var(vsvc, params[1]); fb.def_var(vdom, params[2]);
+    // store param args (params[3..3+nparams]) into locals slots 0..nparams
+    let local_base = |fb: &mut FunctionBuilder| fb.ins().stack_addr(types::I64, locals_slot, 0);
+    for k in 0..f.nparams as usize {
+        let a = params[3 + k];
+        let base = local_base(&mut fb);
+        fb.ins().store(ir::MemFlags::trusted(), a, base, (k as i32) * 8);
+    }
+    let mut block_params: Vec<Vec<ir::Value>> = Vec::with_capacity(n);
+    for i in 0..n {
+        let h = heights[i].max(0) as usize;
+        let mut ps = Vec::with_capacity(h);
+        for _ in 0..h { ps.push(fb.append_block_param(blocks[i], types::I64)); }
+        block_params.push(ps);
+    }
+    fb.ins().jump(blocks[0], &[]); fb.seal_block(blocks[0]);
+
+    let load_svc = |fb: &mut FunctionBuilder, vsvc: Variable, off: i64| -> ir::Value {
+        let svc = fb.use_var(vsvc); fb.ins().load(types::I64, ir::MemFlags::trusted(), svc, off as i32)
+    };
+
+    let mut i = 0usize;
+    while i < n {
+        fb.switch_to_block(blocks[i]);
+        let mut st: Vec<ir::Value> = block_params[i].clone();
+        match &program[i] {
+            Instr::PushInt(v) => { let x = fb.ins().iconst(types::I64, *v); st.push(x); fb.ins().jump(blocks[i + 1], &st); }
+            Instr::Add | Instr::Sub | Instr::Mul | Instr::Div | Instr::Mod => {
+                let b = st.pop().ok_or("underflow")?; let a = st.pop().ok_or("underflow")?;
+                let v = match &program[i] { Instr::Add => fb.ins().iadd(a, b), Instr::Sub => fb.ins().isub(a, b), Instr::Mul => fb.ins().imul(a, b), Instr::Div => fb.ins().sdiv(a, b), _ => fb.ins().srem(a, b) };
+                st.push(v); fb.ins().jump(blocks[i + 1], &st);
+            }
+            Instr::Neg => { let a = st.pop().ok_or("underflow")?; let v = fb.ins().ineg(a); st.push(v); fb.ins().jump(blocks[i + 1], &st); }
+            Instr::Eq | Instr::Ne | Instr::Lt | Instr::Gt | Instr::Le | Instr::Ge => {
+                use ir::condcodes::IntCC;
+                let b = st.pop().ok_or("underflow")?; let a = st.pop().ok_or("underflow")?;
+                let cc = match &program[i] { Instr::Eq => IntCC::Equal, Instr::Ne => IntCC::NotEqual, Instr::Lt => IntCC::SignedLessThan, Instr::Gt => IntCC::SignedGreaterThan, Instr::Le => IntCC::SignedLessThanOrEqual, _ => IntCC::SignedGreaterThanOrEqual };
+                let c = fb.ins().icmp(cc, a, b); let w = fb.ins().uextend(types::I64, c); st.push(w); fb.ins().jump(blocks[i + 1], &st);
+            }
+            Instr::Pop => { let _ = st.pop(); fb.ins().jump(blocks[i + 1], &st); }
+            Instr::Stash(slot) => { let v = *st.last().ok_or("underflow")?; let base = local_base(&mut fb); fb.ins().store(ir::MemFlags::trusted(), v, base, (*slot as i32) * 8); fb.ins().jump(blocks[i + 1], &st); }
+            Instr::Load(slot) => { let base = local_base(&mut fb); let v = fb.ins().load(types::I64, ir::MemFlags::trusted(), base, (*slot as i32) * 8); st.push(v); fb.ins().jump(blocks[i + 1], &st); }
+            Instr::Alloc(tag, _) => {
+                let f2 = load_svc(&mut fb, vsvc, 8); let ctx = fb.use_var(vctx); let dom = fb.use_var(vdom);
+                let tagv = fb.ins().iconst(types::I64, *tag as i64);
+                let h = fb.ins().call_indirect(call_sig, f2, &[ctx, dom, tagv]); let r = fb.inst_results(h)[0];
+                st.push(r); fb.ins().jump(blocks[i + 1], &st);
+            }
+            Instr::Collect => { let f2 = load_svc(&mut fb, vsvc, 16); let ctx = fb.use_var(vctx); let dom = fb.use_var(vdom); let z = fb.ins().iconst(types::I64, 0); fb.ins().call_indirect(call_sig, f2, &[ctx, dom, z]); fb.ins().jump(blocks[i + 1], &st); }
+            Instr::HeapCount => { let f2 = load_svc(&mut fb, vsvc, 32); let ctx = fb.use_var(vctx); let dom = fb.use_var(vdom); let z = fb.ins().iconst(types::I64, 0); let c = fb.ins().call_indirect(call_sig, f2, &[ctx, dom, z]); let r = fb.inst_results(c)[0]; st.push(r); fb.ins().jump(blocks[i + 1], &st); }
+            Instr::Send(to) => { let v = st.pop().ok_or("underflow")?; let f2 = load_svc(&mut fb, vsvc, 40); let ctx = fb.use_var(vctx); let tov = fb.ins().iconst(types::I64, *to as i64); fb.ins().call_indirect(call_sig, f2, &[ctx, tov, v]); fb.ins().jump(blocks[i + 1], &st); }
+            Instr::Print => { let v = st.pop().ok_or("underflow")?; let f2 = load_svc(&mut fb, vsvc, 24); let ctx = fb.use_var(vctx); let dom = fb.use_var(vdom); fb.ins().call_indirect(call_sig, f2, &[ctx, dom, v]); fb.ins().jump(blocks[i + 1], &st); }
+            Instr::Call(tfi, argc) => {
+                let mut args: Vec<ir::Value> = Vec::new();
+                for _ in 0..*argc { args.push(st.pop().ok_or("underflow")?); }
+                args.reverse();
+                let ctx = fb.use_var(vctx); let svc = fb.use_var(vsvc); let dom = fb.use_var(vdom);
+                let mut callargs = alloc::vec![ctx, svc, dom];
+                for k in 0..3 { callargs.push(if k < args.len() { args[k] } else { fb.ins().iconst(types::I64, 0) }); }
+                let c = fb.ins().call(funcrefs[*tfi as usize], &callargs);
+                let r = fb.inst_results(c)[0]; st.push(r);
+                fb.ins().jump(blocks[i + 1], &st);
+            }
+            Instr::Return => { let v = st.pop().unwrap_or_else(|| fb.ins().iconst(types::I64, 0)); fb.ins().return_(&[v]); }
+            Instr::Jmp(t) => { fb.ins().jump(blocks[*t as usize], &st); }
+            Instr::Jz(t) => { let c = st.pop().ok_or("underflow")?; let z = fb.ins().iconst(types::I64, 0); let isz = fb.ins().icmp(ir::condcodes::IntCC::Equal, c, z); fb.ins().brif(isz, blocks[*t as usize], &st, blocks[i + 1], &st); }
+            Instr::Halt => { let v = st.pop().unwrap_or_else(|| fb.ins().iconst(types::I64, 0)); fb.ins().return_(&[v]); }
+            _ => return Err("non-whole-jittable instr".into()),
+        }
+        i += 1;
+    }
+    fb.seal_all_blocks(); fb.finalize();
+
+    // compile + capture inter-function call relocs (X86CallPCRel4 to user funcs)
+    let mut user_idx: alloc::collections::BTreeMap<u32, u16> = alloc::collections::BTreeMap::new();
+    {
+        let table = func.params.user_named_funcs();
+        for (r, un) in table.iter() { user_idx.insert(r.as_u32(), un.index as u16); }
+    }
+    let mut ctx = Context::for_function(func);
+    let mut cp = ControlPlane::default();
+    let compiled = ctx.compile(isa, &mut cp).map_err(|e| alloc::format!("{:?}", e))?;
+    let bytes = compiled.code_buffer().to_vec();
+    let mut call_fixups = Vec::new();
+    for r in compiled.buffer.relocs() {
+        use cranelift_codegen::binemit::Reloc;
+        use cranelift_codegen::FinalizedRelocTarget;
+        if let FinalizedRelocTarget::ExternalName(ir::ExternalName::User(tref)) = &r.target {
+            if matches!(r.kind, Reloc::X86CallPCRel4) {
+                if let Some(&tgt) = user_idx.get(&tref.as_u32()) { call_fixups.push((r.offset as usize, tgt)); }
+            }
+        }
+    }
+    let _ = fi;
+    Ok(CompiledFn2 { bytes, call_fixups })
 }

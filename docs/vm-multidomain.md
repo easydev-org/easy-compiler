@@ -317,3 +317,17 @@ falls back to the interpreter (`[interp]`). So the release-first behavior is vis
 and exercised: a loop program runs as ~153 bytes of native code, while a multi-function
 recursive program currently uses the interpreter (whole-program `Call` JIT is the next
 step).
+
+## Whole-program JIT (functions + Call/Return)
+
+`jit::compile_program(&Program)` compiles a **multi-function** program to native code:
+each function becomes `extern "C" fn(ctx, svc, dom, a0, a1, a2) -> i64` (params in
+registers, frame locals in a machine-stack array), functions are laid out contiguously,
+and inter-function `Call` relocations are patched to their code offsets (same linking
+idea as the Flint backend). `is_jittable_program` gates it (service-jittable bodies,
+≤3 params).
+
+So recursion runs native: `fact(6)` → **720** as ~220 bytes of machine code
+(`main.rs::whole_program_jit_recursion`). `easyc --run` now uses this first, so
+**multi-function/recursive programs go AOT** — a loop is 153 B, `fact` 220 B, both
+`[aot]`. The interpreter is the fallback (strings, >3 params, non-jittable ops).

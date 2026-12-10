@@ -309,11 +309,9 @@ fn main() {
             other => { eprintln!("unknown language: {}", other); std::process::exit(2); }
         };
         let prog = match prog { Ok(p) => p, Err(e) => { eprintln!("compile error: {}", e); std::process::exit(1); } };
-        // AOT-FIRST: if every function is service-jittable, run entry as native code
-        // against a Nodule domain; else fall back to the interpreter.
-        let all_jit = prog.funcs.iter().all(|f| easy_compiler::jit::is_jittable_services(&f.code));
-        if all_jit {
-            if let Ok(bytes) = easy_compiler::jit::compile_services(&prog.funcs[0].code) {
+        // AOT-FIRST: whole-program JIT (functions + Call/Return) when possible.
+        if easy_compiler::jit::is_jittable_program(&prog) {
+            if let Ok(bytes) = easy_compiler::jit::compile_program(&prog) {
                 let mut nod = easy_compiler::nodule::Nodule::new();
                 let d = nod.spawn("main", easy_compiler::managed::GcPolicy::MarkSweep);
                 let svc = easy_compiler::nodule::Services::new(&mut nod as *mut easy_compiler::nodule::Nodule);
@@ -324,8 +322,8 @@ fn main() {
                     let ptr = ret as usize;
                     if ptr != 0 {
                         core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, len);
-                        let f: extern "C" fn(usize, usize, usize) -> i64 = core::mem::transmute(ptr);
-                        f(svc.ctx, &svc as *const easy_compiler::nodule::Services as usize, d);
+                        let f: extern "C" fn(usize, usize, usize, i64, i64, i64) -> i64 = core::mem::transmute(ptr);
+                        f(svc.ctx, &svc as *const easy_compiler::nodule::Services as usize, d, 0, 0, 0);
                         eprintln!("[aot] {} bytes native", len);
                         for line in nod.output(d) { println!("{}", line); }
                         std::process::exit(0);
@@ -921,6 +919,32 @@ mod integration_tests {
             f(svc.ctx, &svc as *const Services as usize, d);
         }
         assert_eq!(nod.output(d), vec!["10".to_string()], "AOT ran a real golike program via Nodule");
+    }
+
+    #[test]
+    fn whole_program_jit_recursion() {
+        // Whole-program JIT: functions + Call/Return. fact(6)=720 as native code.
+        use easy_compiler::ir::compile_golike_program;
+        use easy_compiler::nodule::{Nodule, Services};
+        use easy_compiler::managed::GcPolicy;
+        use easy_compiler::jit;
+        let prog = compile_golike_program(
+            "func fact(n) { if n <= 1 { return 1 }\nreturn n * fact(n - 1) }\nfunc main() { print(fact(6)) }").unwrap();
+        assert!(jit::is_jittable_program(&prog), "program should be whole-jittable");
+        let bytes = jit::compile_program(&prog).unwrap_or_else(|e| panic!("compile_program: {}", e));
+        let mut nod = Nodule::new();
+        let d = nod.spawn("g", GcPolicy::MarkSweep);
+        let svc = Services::new(&mut nod as *mut Nodule);
+        unsafe {
+            let len = bytes.len(); let ret: isize;
+            core::arch::asm!("syscall", in("rax") 9usize, in("rdi") 0usize, in("rsi") len, in("rdx") 7usize, in("r10") 0x22usize, in("r8") (-1i64), in("r9") 0usize, lateout("rax") ret);
+            let p = ret as usize; assert!(p != 0, "mmap failed");
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), p as *mut u8, len);
+            // entry = function 0 = extern "C" fn(ctx, svc, dom, a0, a1, a2)
+            let f: extern "C" fn(usize, usize, usize, i64, i64, i64) -> i64 = core::mem::transmute(p);
+            f(svc.ctx, &svc as *const Services as usize, d, 0, 0, 0);
+        }
+        assert_eq!(nod.output(d), vec!["720".to_string()], "fact(6)=720 via whole-program JIT");
     }
 
     #[test]
