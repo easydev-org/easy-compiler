@@ -150,6 +150,31 @@ fn main() {
         return;
     }
 
+    // --json-roundtrip <schema> <type>: demonstrate the SHARED, schema-driven JSON
+    // codec (one implementation serves every language and every schema type).
+    if argv[0] == "--json-roundtrip" {
+        let (sp, tn) = match (argv.get(1), argv.get(2)) {
+            (Some(a), Some(b)) => (a.clone(), b.clone()),
+            _ => { eprintln!("usage: easyc --json-roundtrip <schema> <type>"); std::process::exit(2); }
+        };
+        let src = std::fs::read_to_string(&sp).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
+        let env = match easy_compiler::schema::parse(&src) { Ok(e) => e, Err(e) => { eprintln!("schema: {}", e); std::process::exit(1); } };
+        let ty = easy_compiler::types::Type::Named(tn.clone());
+        // Build a sample value of this type from its schema shape, then round-trip.
+        let v = match easy_compiler::json::sample_value(&env, &ty) {
+            Ok(v) => v, Err(e) => { eprintln!("sample: {:?}", e); std::process::exit(1); }
+        };
+        let json = match easy_compiler::json::to_string(&env, &ty, &v) { Ok(j) => j, Err(e) => { eprintln!("encode: {:?}", e); std::process::exit(1); } };
+        let back = match easy_compiler::json::decode(&env, &ty, &json) { Ok(b) => b, Err(e) => { eprintln!("decode: {:?}", e); std::process::exit(1); } };
+        println!("type {}: {}", tn, json);
+        if back == v {
+            println!("OK: schema-driven JSON round-trip (structure decided once, shared by all languages)");
+        } else {
+            eprintln!("ERROR: round-trip mismatch"); std::process::exit(1);
+        }
+        return;
+    }
+
     // --check-version <deprecations-file> <at-version> [present-item,...]:
     // enforce the family version/deprecation policy (docs/family-charter.md §4).
     if argv[0] == "--check-version" {

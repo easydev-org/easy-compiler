@@ -1,0 +1,4 @@
+// A schema type used to demonstrate the SHARED, schema-driven JSON codec: one
+// implementation (src/json.rs) serves every language and every schema type.
+struct User { id: u64, name: str, email: str?, roles: [str] }
+enum Role { Admin, Guest }

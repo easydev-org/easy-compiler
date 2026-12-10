@@ -31,6 +31,7 @@ pub mod proto;
 pub mod schema;
 pub mod interop;
 pub mod marshal;
+pub mod json;
 pub mod stub;
 pub mod manifest;
 pub mod callcheck;

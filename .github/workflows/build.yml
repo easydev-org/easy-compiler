@@ -416,6 +416,16 @@ jobs:
           echo "std use exit=$s (expect 15)"; test "$s" = "15"
           echo "OK: atomic intrinsics (lock xadd/cmpxchg/mfence) + std.atomic/std.arena"
 
+
+      - name: Schema-driven JSON codec (one implementation, all languages)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --bin easyc
+          ./target/debug/easyc --json-roundtrip examples/demo.schema User | tee /tmp/j.txt
+          grep -q "OK: schema-driven JSON round-trip" /tmp/j.txt
+          ./target/debug/easyc --json-roundtrip examples/demo.schema Role | grep -q "OK:"
+          echo "OK: JSON structure decided once from the Type IR (structs, str?, lists, enums, unicode)"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
