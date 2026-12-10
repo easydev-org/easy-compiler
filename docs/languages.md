@@ -457,3 +457,13 @@ Example `examples/containers_misc.op`; test `type_copy_join_expect`.
 - `d.setdefault(key, default)` returns the existing value, else inserts `default`.
 - `any(list)` / `all(list)` test element truthiness (empty list: `any`=False, `all`=True).
 Example `examples/dict_mutation.op`; test `dict_mutation_and_anyall`.
+
+## Opal str.format and %-formatting
+
+- `s.format(a, b, ...)` — `{}` auto-indexed and `{0}`/`{1}` positional placeholders;
+  `{{`/`}}` escape braces; results formatted via each value's display form. Lowered with
+  `Instr::StrFormat` (fmt string + args list).
+- `fmt % args` — printf-style `%s` (display), `%d`/`%i` (integer), `%f` (integer, since
+  Opal numbers are i64), `%%` (literal). `args` may be a single value or a list. The `%`
+  operator still does integer modulo when the left operand is not a string.
+Example `examples/formatting.op`; test `str_format`.

@@ -1,0 +1,8 @@
+# Opal str.format(...) and %-style formatting
+print("{} {}".format("hello", "world"))
+print("{} + {} = {}".format(2, 3, 5))
+print("{1} before {0}".format("B", "A"))
+print("need {{literal}} braces: {}".format(42))
+print("%s is %d years" % ["Bob", 30])
+print("%d%%" % 50)
+print("score: %d, name: %s" % [99, "ann"])

@@ -218,6 +218,8 @@ pub enum Instr {
     IndexSet,
     /// slice: pop end, start (i64; MIN=omitted start, MAX=omitted end), container; push sub-slice
     Slice,
+    /// str.format: pop args-list, then fmt string; push formatted string
+    StrFormat,
     /// dict.get(key, default): pop key, default, dict; push value or default.
     DictGet,
     Add, Sub, Mul, Div, Rem, Pow, FloorDiv,
@@ -889,6 +891,17 @@ fn unary(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
             "replace" => { expr(p, c)?; p.eat(&Tok::Comma)?; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call3(OpalBuiltin::Replace)); }
             "copy"   => { p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::Copy)); }
             "join"   => { expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call2(OpalBuiltin::Join)); }
+            "format" => {
+                // receiver (fmt str) is already on the stack; collect args into a list.
+                let mut n = 0;
+                while p.peek() != Some(&Tok::RParen) {
+                    expr(p, c)?; n += 1;
+                    if matches!(p.peek(), Some(Tok::Comma)) { p.i += 1; }
+                }
+                p.eat(&Tok::RParen)?;
+                c.emit(Instr::List(n));      // args list (on top of fmt string)
+                c.emit(Instr::StrFormat);    // pops args list, then fmt; pushes result
+            }
             other => return Err(OpalError::Parse(format!("unknown method '.{}'", other))),
         }
     }
@@ -1359,6 +1372,16 @@ impl<'h, 'n> Vm<'h, 'n> {
                     let startv = self.tpop(tid)?.as_int_compat();
                     let cont = self.tpop(tid)?;
                     let r = self.slice(&cont, startv, endv)?;
+                    self.tasks[tid].stack.push(r);
+                }
+                Instr::StrFormat => {
+                    let args = self.tpop(tid)?;
+                    let fmtv = self.tpop(tid)?;
+                    let heap = &self.nod.domains[self.dom].heap;
+                    let fmt = match &fmtv { Val::Str(h) => heap_str(heap, *h), _ => String::new() };
+                    let items = match &args { Val::List(h) => opal_list(heap, *h), _ => Vec::new() };
+                    let out = brace_format(&fmt, &items, heap)?;
+                    let r = self.mk_str_owned(out);
                     self.tasks[tid].stack.push(r);
                 }
                 Instr::DictGet => { let dflt = self.tpop(tid)?; let k = self.tpop(tid)?; let c = self.tpop(tid)?; let heap = &self.nod.domains[self.dom].heap; let r = match &c { Val::Dict(hd) => opal_dict(heap, *hd).into_iter().find(|(kk, _)| kk.eq(&k, heap)).map(|(_, v)| v).unwrap_or(dflt), _ => dflt }; self.tasks[tid].stack.push(r); }
@@ -1918,6 +1941,55 @@ fn ipow(mut base: i64, mut exp: i64) -> i64 {
     acc
 }
 
+/// printf-style formatting: `%s` (display), `%d`/`%i` (integer), `%f` (integer here, since
+/// Opal numbers are i64), `%%` (literal %). Consumes args left-to-right.
+fn percent_format(fmt: &str, args: &[Val], h: &Heap) -> Result<String, OpalError> {
+    let chars: Vec<char> = fmt.chars().collect();
+    let mut out = String::new();
+    let mut ai = 0usize;
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '%' && i + 1 < chars.len() {
+            let c = chars[i + 1];
+            if c == '%' { out.push('%'); i += 2; continue; }
+            let arg = args.get(ai).ok_or_else(|| OpalError::Runtime("not enough arguments for format string".into()))?;
+            match c {
+                's' => out.push_str(&arg.display(h)),
+                'd' | 'i' => out.push_str(&arg.as_int_compat().to_string()),
+                'f' => out.push_str(&arg.as_int_compat().to_string()),
+                _ => { out.push('%'); out.push(c); }
+            }
+            ai += 1; i += 2; continue;
+        }
+        out.push(chars[i]); i += 1;
+    }
+    Ok(out)
+}
+
+/// str.format: `{}` / `{0}` positional placeholders, `{{`/`}}` escapes.
+fn brace_format(fmt: &str, args: &[Val], h: &Heap) -> Result<String, OpalError> {
+    let chars: Vec<char> = fmt.chars().collect();
+    let mut out = String::new();
+    let mut auto = 0usize;
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '{' && i + 1 < chars.len() && chars[i + 1] == '{' { out.push('{'); i += 2; continue; }
+        if chars[i] == '}' && i + 1 < chars.len() && chars[i + 1] == '}' { out.push('}'); i += 2; continue; }
+        if chars[i] == '{' {
+            let mut j = i + 1; let start = j;
+            while j < chars.len() && chars[j] != '}' { j += 1; }
+            if j >= chars.len() { return Err(OpalError::Runtime("unterminated '{' in format".into())); }
+            let spec: String = chars[start..j].iter().collect();
+            let idx = if spec.is_empty() { let k = auto; auto += 1; k } else { spec.parse::<usize>().map_err(|_| OpalError::Runtime(format!("bad format field '{}'", spec)))? };
+            let arg = args.get(idx).ok_or_else(|| OpalError::Runtime("format index out of range".into()))?;
+            out.push_str(&arg.display(h));
+            i = j + 1; continue;
+        }
+        out.push(chars[i]); i += 1;
+    }
+    Ok(out)
+}
+
 fn arith(nod: &mut Nodule, dom: usize, ins: &Instr, a: Val, b: Val) -> Result<Val, OpalError> {
     use Instr::*;
     let heap = &nod.domains[dom].heap;
@@ -1952,6 +2024,16 @@ fn arith(nod: &mut Nodule, dom: usize, ins: &Instr, a: Val, b: Val) -> Result<Va
                 return Ok(Val::Str(hh));
             }
             _ => {}
+        }
+    }
+    if let Rem = ins {
+        // "%s"/"%d"/"%f"/"%%" formatting when the left operand is a string.
+        if let Val::Str(h) = &a {
+            let fmt = heap_str(&nod.domains[dom].heap, *h);
+            let args: Vec<Val> = match &b { Val::List(lh) => opal_list(&nod.domains[dom].heap, *lh), _ => alloc::vec![b.clone()] };
+            let out = percent_format(&fmt, &args, &nod.domains[dom].heap)?;
+            let hh = nod.str_new(dom, out.as_bytes()).ok_or_else(|| OpalError::Runtime("str alloc".into()))?;
+            return Ok(Val::Str(hh));
         }
     }
     let to_i = |v: &Val| -> Result<i64, OpalError> { match v { Val::Int(i) => Ok(*i), Val::Bool(b) => Ok(*b as i64), _ => Err(OpalError::Runtime(format!("expected number, got {}", v.type_name()))) } };
@@ -2188,6 +2270,22 @@ mod tests {
         assert_eq!(out("print(7 and 9)"), vec!["9"]);
         assert_eq!(out("print(5 or 99)"), vec!["5"]);
         assert_eq!(out("print(0 and 99)"), vec!["0"]);
+    }
+
+    #[test] fn str_format() {
+        // .format
+        assert_eq!(out("print(\"{} {}\".format(\"hello\", \"world\"))"), vec!["hello world"]);
+        assert_eq!(out("print(\"{} + {} = {}\".format(2, 3, 5))"), vec!["2 + 3 = 5"]);
+        assert_eq!(out("print(\"{1} before {0}\".format(\"B\", \"A\"))"), vec!["A before B"]);
+        assert_eq!(out("print(\"escaped {{braces}} {}\".format(42))"), vec!["escaped {braces} 42"]);
+        // %-style
+        assert_eq!(out("print(\"%s is %d years\" % [\"Bob\", 30])"), vec!["Bob is 30 years"]);
+        assert_eq!(out("print(\"%d%%\" % 50)"), vec!["50%"]);
+        assert_eq!(out("print(\"plain %s\" % \"x\")"), vec!["plain x"]);
+        assert_eq!(out("print(\"%s-%s\" % [\"a\", \"b\"])"), vec!["a-b"]);
+        // integer modulo unaffected
+        assert_eq!(out("print(17 % 5)"), vec!["2"]);
+        assert_eq!(out("print(7 % 2)"), vec!["1"]);
     }
 
     #[test] fn dict_mutation_and_anyall() {
