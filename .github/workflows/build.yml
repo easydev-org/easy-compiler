@@ -277,6 +277,17 @@ jobs:
           echo "ill-typed exit=$rc (expect nonzero)"; test "$rc" != "0"
           echo "OK: arithmetic on a struct is rejected at compile time"
 
+
+      - name: Integer widths & unsigned semantics (u8..u64, i8..i64, usize, byte)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --bin easyc
+          ./target/debug/easyc examples/ints.fl -o /tmp/ints.elf --target linux
+          chmod +x /tmp/ints.elf
+          set +e; /tmp/ints.elf; r=$?; set -e
+          echo "ints demo exit=$r (expect 10)"; test "$r" = "10"
+          echo "OK: true field widths (no overlap), unsigned compare/div, byte wrap"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

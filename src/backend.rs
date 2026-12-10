@@ -53,36 +53,10 @@ fn build_tyctx(program: &Program) -> Result<TyCtx, String> {
     Ok(c)
 }
 
-fn ty_to_text(t: &Ty) -> String {
-    match t {
-        Ty::I64 => "i64".into(),
-        Ty::Bool => "bool".into(),
-        Ty::Struct(n) => n.clone(),
-        Ty::Ref(i) => alloc::format!("ref {}", ty_to_text(i)),
-        Ty::Array(e, n) => alloc::format!("[{}; {}]", ty_to_text(e), n),
-    }
-}
+fn ty_to_text(t: &Ty) -> String { crate::flint_ty::ty_text(t) }
 
 fn parse_ty(t: &str) -> Result<Ty, String> {
-    let t = t.trim();
-    if let Some(rest) = t.strip_prefix("ref ") {
-        return Ok(Ty::Ref(alloc::boxed::Box::new(parse_ty(rest)?)));
-    }
-    // array: "[T; N]"
-    if t.starts_with('[') && t.ends_with(']') {
-        let inner = &t[1..t.len()-1];
-        // split on last ';'
-        if let Some(pos) = inner.rfind(';') {
-            let elem = parse_ty(inner[..pos].trim())?;
-            let n: usize = inner[pos+1..].trim().parse().map_err(|_| "flint: bad array size".to_string())?;
-            return Ok(Ty::Array(alloc::boxed::Box::new(elem), n));
-        }
-    }
-    Ok(match t {
-        "i64" => Ty::I64,
-        "bool" => Ty::Bool,
-        other => Ty::Struct(other.to_string()),
-    })
+    return crate::flint_ty::parse_ty_text(t);
 }
 
 pub fn compile_with_entry(program: &Program, target: easy_elf::Target) -> Result<(Vec<u8>, u64), String> {
@@ -256,7 +230,7 @@ fn compile_one(
         let val = fb.block_params(entry)[i];
         fb.def_var(var, val);
         match ty {
-            Ty::I64 | Ty::Bool | Ty::Ref(_) => {
+            Ty::Int { .. } | Ty::Bool | Ty::Ref(_) => {
                 vars.insert(pname.clone(), var);
                 locals.insert(pname.clone(), Local::Scalar(ty));
             }
@@ -324,6 +298,42 @@ enum Local {
 
 fn widen(fb: &mut FunctionBuilder, b: Value) -> Value {
     fb.ins().uextend(types::I64, b)
+}
+
+/// Cranelift type for an integer of `bits` width.
+fn int_type(bits: u8) -> ir::Type {
+    match bits { 8 => types::I8, 16 => types::I16, 32 => types::I32, _ => types::I64 }
+}
+
+/// The in-register value type for a Flint scalar: its own integer width, or I64
+/// for bool/ref (both kept as full words). Narrow ints stay narrow in registers so
+/// that loads/stores use exact widths; arithmetic must use `widen_to` first.
+fn reg_type(t: &Ty) -> ir::Type {
+    match t { Ty::Int { bits, .. } => int_type(*bits), _ => types::I64 }
+}
+
+/// Zero/sign-extend a value to i64 (for arithmetic, comparisons and call args).
+fn widen_to_i64(fb: &mut FunctionBuilder, v: Value, signed: bool) -> Value {
+    let cur = fb.func.dfg.value_type(v);
+    if cur == types::I64 { return v; }
+    if signed { fb.ins().sextend(types::I64, v) } else { fb.ins().uextend(types::I64, v) }
+}
+
+/// Narrow an i64 (or wider) value down to `bits` width for storing into a field.
+fn narrow(fb: &mut FunctionBuilder, v: Value, bits: u8) -> Value {
+    let t = int_type(bits);
+    let cur = fb.func.dfg.value_type(v);
+    if cur == t { return v; }
+    fb.ins().ireduce(t, v)
+}
+
+/// Normalize an i64 value to a declared integer width, keeping it an i64 register:
+/// truncate to `bits` then zero-extend (unsigned) or sign-extend (signed). This is
+/// how assignment to a narrow variable wraps (e.g. store -1 into u8 -> 255).
+fn normalize(fb: &mut FunctionBuilder, v: Value, bits: u8, signed: bool) -> Value {
+    if bits >= 64 { return v; }
+    let small = fb.ins().ireduce(int_type(bits), v);
+    if signed { fb.ins().sextend(types::I64, small) } else { fb.ins().uextend(types::I64, small) }
 }
 
 struct BuildState<'a> {
@@ -446,6 +456,7 @@ impl<'a> BuildState<'a> {
                 // This is how a raw address (i64 from syscall) becomes a
                 // usable `ref [T; N]` base: `let p: ref [i64; N] = addr;`
                 let ty = match decl { Some(t) => parse_ty(t)?, None => inferred };
+                let v = match &ty { Ty::Int { bits, signed } => normalize(fb, v, *bits, *signed), _ => v };
                 let var = self.new_var(fb, name, ty.clone());
                 match &ty {
                     // a declared ref-to-aggregate arrives as a pointer word: keep the
@@ -485,17 +496,28 @@ impl<'a> BuildState<'a> {
             }
             Stmt::Assign { name, value } => {
                 let v = self.expr(fb, value)?;
+                let ty = match self.locals.get(name) { Some(Local::Scalar(t)) => Some(t.clone()), _ => None };
+                let v = match &ty {
+                    Some(Ty::Int { bits, signed }) => normalize(fb, v, *bits, *signed),
+                    _ => v,
+                };
                 let var = *self.vars.get(name).ok_or_else(|| alloc::format!("undef var {}", name))?;
                 fb.def_var(var, v);
             }
             Stmt::IndexAssign { base, idx, value } => {
-                let addr = self.index_addr(fb, base, idx)?.0;
+                let (addr, ety) = self.index_addr(fb, base, idx)?;
                 let v = self.expr(fb, value)?;
+                let v = match ety.scalar_bytes() { Some(n) => narrow(fb, v, (n * 8) as u8), None => v };
                 fb.ins().store(ir::MemFlags::new(), v, addr, 0);
             }
             Stmt::FieldAssign { base, field, value } => {
                 let addr = self.addr_of_field(fb, base, field)?;
+                // field width: look up the struct field type.
+                let (_, bty) = self.lvalue_addr(fb, base)?;
+                let sname = match bty { Ty::Struct(n) => n, Ty::Ref(i) => match *i { Ty::Struct(n) => n, _ => return Err("flint: bad".into()) }, _ => return Err("flint: field assign on non-struct".into()) };
+                let fty = self.tyctx.field_type(&sname, field).map_err(|e| alloc::format!("{:?}", e))?;
                 let v = self.expr(fb, value)?;
+                let v = match fty.scalar_bytes() { Some(n) => narrow(fb, v, (n * 8) as u8), None => v };
                 fb.ins().store(ir::MemFlags::new(), v, addr, 0);
             }
             Stmt::Return(e) => {
@@ -721,6 +743,23 @@ impl<'a> BuildState<'a> {
         }
     }
 
+    /// Load a scalar of type `ty` from `addr`, zero/sign-extended to an i64
+    /// register (aggregates are handled as addresses elsewhere).
+    fn load_scalar(&mut self, fb: &mut FunctionBuilder, addr: Value, ty: &Ty) -> Value {
+        match ty {
+            Ty::Int { bits, signed } => {
+                let lt = int_type(*bits);
+                let v = fb.ins().load(lt, ir::MemFlags::new(), addr, 0);
+                if *bits < 64 { widen_to_i64(fb, v, *signed) } else { v }
+            }
+            Ty::Bool => {
+                let v = fb.ins().load(types::I8, ir::MemFlags::new(), addr, 0);
+                widen_to_i64(fb, v, false)
+            }
+            _ => fb.ins().load(types::I64, ir::MemFlags::new(), addr, 0),
+        }
+    }
+
     fn expr(&mut self, fb: &mut FunctionBuilder, e: &Expr) -> Result<Value, String> {
         Ok(self.expr_ty(fb, e)?.0)
     }
@@ -743,33 +782,46 @@ impl<'a> BuildState<'a> {
                     }
                 }
             }
-            Expr::Unary { neg, e } => { let (v, t) = self.expr_ty(fb, e)?; Ok((if *neg { fb.ins().ineg(v) } else { v }, t)) }
+            Expr::Unary { neg, e } => {
+                let (v, t) = self.expr_ty(fb, e)?;
+                if *neg { let w = widen_to_i64(fb, v, t.signed()); Ok((fb.ins().ineg(w), Ty::I64)) } else { Ok((v, t)) }
+            }
             Expr::Binary { op, lhs, rhs } => {
-                let l = self.expr(fb, lhs)?;
-                let r = self.expr(fb, rhs)?;
+                let (lv, lt) = self.expr_ty(fb, lhs)?;
+                let (rv, rt) = self.expr_ty(fb, rhs)?;
+                // Unsigned if any integer operand is unsigned: lets `u64_val > 1`
+                // compare unsigned even though the literal `1` is a signed literal.
+                let unsigned = (lt.is_int() && !lt.signed()) || (rt.is_int() && !rt.signed());
+                let l = widen_to_i64(fb, lv, lt.signed());
+                let r = widen_to_i64(fb, rv, rt.signed());
+                use ir::condcodes::IntCC::*;
                 let v = match op {
                     BinOp::Add => fb.ins().iadd(l, r), BinOp::Sub => fb.ins().isub(l, r),
-                    BinOp::Mul => fb.ins().imul(l, r), BinOp::Div => fb.ins().sdiv(l, r), BinOp::Rem => fb.ins().srem(l, r),
-                    BinOp::Eq => { let c = fb.ins().icmp(ir::condcodes::IntCC::Equal, l, r); return Ok((widen(fb, c), Ty::Bool)); }
-                    BinOp::Ne => { let c = fb.ins().icmp(ir::condcodes::IntCC::NotEqual, l, r); return Ok((widen(fb, c), Ty::Bool)); }
-                    BinOp::Lt => { let c = fb.ins().icmp(ir::condcodes::IntCC::SignedLessThan, l, r); return Ok((widen(fb, c), Ty::Bool)); }
-                    BinOp::Gt => { let c = fb.ins().icmp(ir::condcodes::IntCC::SignedGreaterThan, l, r); return Ok((widen(fb, c), Ty::Bool)); }
-                    BinOp::Le => { let c = fb.ins().icmp(ir::condcodes::IntCC::SignedLessThanOrEqual, l, r); return Ok((widen(fb, c), Ty::Bool)); }
-                    BinOp::Ge => { let c = fb.ins().icmp(ir::condcodes::IntCC::SignedGreaterThanOrEqual, l, r); return Ok((widen(fb, c), Ty::Bool)); }
+                    BinOp::Mul => fb.ins().imul(l, r),
+                    BinOp::Div => if unsigned { fb.ins().udiv(l, r) } else { fb.ins().sdiv(l, r) },
+                    BinOp::Rem => if unsigned { fb.ins().urem(l, r) } else { fb.ins().srem(l, r) },
+                    BinOp::Eq => { let c = fb.ins().icmp(Equal, l, r); return Ok((widen(fb, c), Ty::Bool)); }
+                    BinOp::Ne => { let c = fb.ins().icmp(NotEqual, l, r); return Ok((widen(fb, c), Ty::Bool)); }
+                    BinOp::Lt => { let cc = if unsigned { UnsignedLessThan } else { SignedLessThan }; let c = fb.ins().icmp(cc, l, r); return Ok((widen(fb, c), Ty::Bool)); }
+                    BinOp::Gt => { let cc = if unsigned { UnsignedGreaterThan } else { SignedGreaterThan }; let c = fb.ins().icmp(cc, l, r); return Ok((widen(fb, c), Ty::Bool)); }
+                    BinOp::Le => { let cc = if unsigned { UnsignedLessThanOrEqual } else { SignedLessThanOrEqual }; let c = fb.ins().icmp(cc, l, r); return Ok((widen(fb, c), Ty::Bool)); }
+                    BinOp::Ge => { let cc = if unsigned { UnsignedGreaterThanOrEqual } else { SignedGreaterThanOrEqual }; let c = fb.ins().icmp(cc, l, r); return Ok((widen(fb, c), Ty::Bool)); }
                 };
-                Ok((v, Ty::I64))
+                // result type: unsigned if both unsigned, else the default i64.
+                let rt_out = if unsigned { Ty::U64 } else { Ty::I64 };
+                Ok((v, rt_out))
             }
             Expr::Field { base, field } => {
                 let addr = self.addr_of_field(fb, base, field)?;
                 let (_, bty) = self.lvalue_addr(fb, base)?;
                 let sname = match bty { Ty::Struct(n) => n, Ty::Ref(i) => match *i { Ty::Struct(n) => n, _ => return Err("flint: bad".into()) }, _ => return Err("flint: field on non-struct".into()) };
                 let fty = self.tyctx.field_type(&sname, field).map_err(|e| alloc::format!("{:?}", e))?;
-                let v = fb.ins().load(types::I64, ir::MemFlags::new(), addr, 0);
+                let v = self.load_scalar(fb, addr, &fty);
                 Ok((v, fty))
             }
             Expr::Index { base, idx } => {
                 let (addr, ety) = self.index_addr(fb, base, idx)?;
-                let v = fb.ins().load(types::I64, ir::MemFlags::new(), addr, 0);
+                let v = self.load_scalar(fb, addr, &ety);
                 Ok((v, ety))
             }
             Expr::AddrOf(inner) => {

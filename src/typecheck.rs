@@ -20,41 +20,15 @@ use crate::flint_ty::{StructDef, Ty, TyCtx};
 use crate::frontend::{Block, Expr, Func, Program, Stmt, SwitchPat};
 use crate::module::ModuleSet;
 
-fn parse_ty(t: &str) -> Result<Ty, String> {
-    let t = t.trim();
-    if let Some(rest) = t.strip_prefix("ref ") {
-        return Ok(Ty::Ref(alloc::boxed::Box::new(parse_ty(rest)?)));
-    }
-    if t.starts_with('[') && t.ends_with(']') {
-        let inner = &t[1..t.len() - 1];
-        if let Some(pos) = inner.rfind(';') {
-            let elem = parse_ty(inner[..pos].trim())?;
-            let n: usize = inner[pos + 1..].trim().parse().map_err(|_| "flint: bad array size".to_string())?;
-            return Ok(Ty::Array(alloc::boxed::Box::new(elem), n));
-        }
-    }
-    Ok(match t {
-        "i64" => Ty::I64,
-        "bool" => Ty::Bool,
-        other => Ty::Struct(other.to_string()),
-    })
-}
+fn parse_ty(t: &str) -> Result<Ty, String> { crate::flint_ty::parse_ty_text(t) }
 
-fn ty_name(t: &Ty) -> String {
-    match t {
-        Ty::I64 => "i64".into(),
-        Ty::Bool => "bool".into(),
-        Ty::Struct(n) => n.clone(),
-        Ty::Ref(i) => format!("ref {}", ty_name(i)),
-        Ty::Array(e, n) => format!("[{}; {}]", ty_name(e), n),
-    }
-}
+fn ty_name(t: &Ty) -> String { crate::flint_ty::ty_text(t) }
 
 /// Numeric = arithmetic-operand type (i64; bool is separate).
 fn is_int(t: &Ty) -> bool {
-    // bool is represented as an i64 word by the backend, so arithmetic and
-    // comparisons accept it too (e.g. `let neg = r < 0; r + neg * 16;`).
-    matches!(t, Ty::I64 | Ty::Bool)
+    // Every integer (any width/sign) and bool is a word the backend operates on,
+    // so arithmetic/comparisons accept them (e.g. `let neg = r < 0; r + neg*16`).
+    t.is_int() || matches!(t, Ty::Bool)
 }
 
 struct Checker<'a> {
@@ -388,10 +362,13 @@ fn assignable(want: &Ty, got: &Ty) -> bool {
     // i64/bool are both 8-byte words; allow int<->bool coercion only where the
     // backend treats them identically (it does: both are I64 words). We keep this
     // permissive to match current codegen but still catch struct/array mismatches.
+    // integer/bool words interchange (backend keeps them all in GPRs).
+    if (want.is_int() || matches!(want, Ty::Bool)) && (got.is_int() || matches!(got, Ty::Bool)) {
+        return true;
+    }
     match (want, got) {
-        (Ty::I64, Ty::Bool) | (Ty::Bool, Ty::I64) => true,
         // raw-address -> pointer cast: `let p: ref [i64; N] = addr;` (pointer-as-array).
-        (Ty::Ref(_), Ty::I64) => true,
+        (Ty::Ref(_), g) if g.is_int() => true,
         // a struct value is passed as its address; `ref T` and `T` are interchangeable
         // at call boundaries in this backend (auto-ref), so accept ref<->value.
         (Ty::Ref(a), b) | (b, Ty::Ref(a)) => **a == *b,
@@ -508,6 +485,11 @@ mod tests {
         let e = t("fn main() -> i64 { return zzz; }");
         assert!(e.is_err());
         assert!(e.unwrap_err().contains("undefined variable"));
+    }
+
+    #[test]
+    fn accepts_integer_widths_and_aliases() {
+        assert!(t("struct S { a: u8, b: u16, c: u32, d: u64, e: i8, f: usize, g: bool } fn main() -> i64 { let s: S; s.a = 1; s.b = 2; s.c = 3; s.d = 4; s.e = 5; s.f = 6; s.g = true; return 0; }").is_ok());
     }
 
     #[test]

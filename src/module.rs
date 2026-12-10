@@ -73,15 +73,7 @@ pub struct ModuleIr {
     pub funcs: Vec<ModFn>,
 }
 
-fn ty_text(t: &Ty) -> String {
-    match t {
-        Ty::I64 => "i64".into(),
-        Ty::Bool => "bool".into(),
-        Ty::Struct(n) => n.clone(),
-        Ty::Ref(i) => format!("ref {}", ty_text(i)),
-        Ty::Array(e, n) => format!("[{}; {}]", ty_text(e), n),
-    }
-}
+fn ty_text(t: &Ty) -> String { crate::flint_ty::ty_text(t) }
 
 impl ModuleIr {
     /// Build a module IR from a parsed program: exported structs + `export fn`s

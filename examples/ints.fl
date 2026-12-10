@@ -1,0 +1,30 @@
+// Integer types: signed/unsigned with explicit widths, plus aliases.
+//   i8 i16 i32 i64 | u8 u16 u32 u64 | bool(1 byte)
+//   aliases: size/usize/uint = u64 ; int/isize = i64 ; byte = u8
+// Memory layout uses the true width (no overlap); arithmetic widens to 64 bits and
+// is signed unless an operand is unsigned.
+struct Sizes { a: u8, b: u16, c: u32, d: u64, e: i8, f: i16, g: i32, h: size }
+fn main() -> i64 {
+  let s: Sizes;
+  s.a = 250; s.b = 65000; s.c = 4000000000; s.d = 1000000;
+  s.e = -128; s.f = -32768; s.g = -2000000000; s.h = 123456789;
+  let ok = 0;
+  if s.a == 250 { ok = ok + 1; }
+  if s.b == 65000 { ok = ok + 1; }
+  if s.c == 4000000000 { ok = ok + 1; }      // > 2^31: must be u32, not i32
+  if s.e == -128 { ok = ok + 1; }            // i8 min
+  if s.f == -32768 { ok = ok + 1; }          // i16 min
+  if s.g == -2000000000 { ok = ok + 1; }
+  if s.h == 123456789 { ok = ok + 1; }
+
+  // unsigned semantics: max u64 compares greater than 1; unsigned division
+  let big: u64; big = 0 - 1;
+  if big > 1 { ok = ok + 1; }
+  if big / 2 > 1 { ok = ok + 1; }
+
+  // u8 truncation: 0-1 stored into a byte wraps to 255
+  let by: byte; by = 0 - 1;
+  if by == 255 { ok = ok + 1; }
+
+  return ok; // expect 10
+}
