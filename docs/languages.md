@@ -412,3 +412,11 @@ and read/write fields (`p.x = 3`, `p.x`), including struct-pointer function para
 semicolon normalizer is struct-aware (no `;` inside field lists, trailing `,` dropped).
 Example `examples/basalt_structs.bas`; test `basalt_structs` (field round-trip,
 struct-ref param, field update).
+
+## Basalt fixed-size arrays
+
+Basalt supports `let a: [i64; N]` fixed-size arrays that lower straight through to Flint's
+arrays: indexed read/write (`a[i]`, `a[i] = v`), in-place update (`a[i] = a[i] + k`), and
+arbitrary/sparse index access, all bounds-checked in the Flint backend. Example
+`examples/basalt_arrays.bas`; test `basalt_arrays` (loop fill+sum, direct writes +
+update, sparse writes).

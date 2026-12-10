@@ -717,6 +717,19 @@ mod integration_tests {
     }
 
     #[test]
+    fn basalt_arrays() {
+        // Fixed-size array: fill via loop, read back, sum.
+        let src = "func main() -> i64 {\nlet a: [i64; 5]\nlet i = 0\nwhile i < 5 { a[i] = i * i; i = i + 1 }\nlet s = 0\ni = 0\nwhile i < 5 { s = s + a[i]; i = i + 1 }\nreturn s }";
+        assert_eq!(run_basalt(src), 30, "sum of i*i for i in 0..5");
+        // Direct index writes + in-place update round-trip (result < 256 for exit code).
+        let src2 = "func main() -> i64 {\nlet a: [i64; 3]\na[0] = 10\na[1] = 20\na[2] = 30\na[1] = a[1] + 1\nreturn a[0] + a[1] + a[2] }";
+        assert_eq!(run_basalt(src2), 61, "10 + 21 + 30");
+        // descending writes / reading arbitrary indices
+        let src3 = "func main() -> i64 {\nlet a: [i64; 4]\na[3] = 7\na[0] = 1\nreturn a[3] * 10 + a[0] }";
+        assert_eq!(run_basalt(src3), 71, "sparse index writes");
+    }
+
+    #[test]
     fn basalt_structs() {
         // Basalt user-defined struct: declare, construct, write/read fields.
         let src = "struct Point { x: i64, y: i64 }\nfunc main() -> i64 {\nlet p: Point\np.x = 3\np.y = 4\nreturn p.x * 10 + p.y }";
