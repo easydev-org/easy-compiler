@@ -525,3 +525,11 @@ rewrites each `"literal"` into a generated builder (`fn __fl_lit__N()`) that mma
 `let s = "hi"; str_len(s)` directly — length/equality/concatenation are first-class, no
 manual byte pushes, and consistent with the family's `[len][bytes]` string layout.
 Example `examples/flint_strings.fl`; test `flint_native_strings`.
+
+## Opal method-on-literal / method-on-call chaining
+
+Postfix methods work on any expression receiver, including literals and call results:
+`"abc".len()`, `[1,2,3].len()`, `{...}.len()`, `"Hi".lower()`, `"a,b,c".split(",")`,
+`mk().len()`, `mk().upper()`, and chained `"a b c".split(" ").len()`. `.len()` is now a
+first-class method (the `len` keyword is accepted as a method name) dispatching by value
+type. Example `examples/method_chain.op`; test `method_on_literal_and_call`.

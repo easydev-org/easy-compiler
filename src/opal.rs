@@ -917,7 +917,12 @@ fn unary(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
     // postfix method calls: recv.method(args) — receiver value already pushed by atom.
     while let Some(Tok::Dot) = p.peek() {
         p.i += 1;
-        let m = match p.bump() { Some(Tok::Ident(x)) => x, o => return Err(OpalError::Parse(format!("method name expected after '.', got {:?}", o))) };
+        let m = match p.bump() {
+            Some(Tok::Ident(x)) => x,
+            Some(Tok::Len) => String::from("len"),
+            Some(Tok::Print) => String::from("print"),
+            o => return Err(OpalError::Parse(format!("method name expected after '.', got {:?}", o))),
+        };
         p.eat(&Tok::LParen)?;
         match m.as_str() {
             "append" => { expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call2(OpalBuiltin::ListAppend)); }
@@ -938,6 +943,7 @@ fn unary(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
             }
             "update" => { expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call2(OpalBuiltin::DictUpdate)); }
             "setdefault" => { expr(p, c)?; p.eat(&Tok::Comma)?; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call3(OpalBuiltin::SetDefault)); }
+            "len"    => { p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::Len)); }
             "keys"   => { p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::DictKeys)); }
             "values" => { p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::DictValues)); }
             "items"  => { p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::DictItems)); }
@@ -2432,6 +2438,19 @@ mod tests {
         assert_eq!(out("print(7 and 9)"), vec!["9"]);
         assert_eq!(out("print(5 or 99)"), vec!["5"]);
         assert_eq!(out("print(0 and 99)"), vec!["0"]);
+    }
+
+    #[test] fn method_on_literal_and_call() {
+        // .len() on literals and call results (len is a keyword token -> method name)
+        assert_eq!(out("print(\"abc\".len())"), vec!["3"]);
+        assert_eq!(out("print([1,2,3].len())"), vec!["3"]);
+        assert_eq!(out("print({\"a\":1}.len())"), vec!["1"]);
+        // method chaining on a literal / call result
+        assert_eq!(out("print(\"Hi\".lower())"), vec!["hi"]);
+        assert_eq!(out("print(\"a,b,c\".split(\",\"))"), vec!["[\"a\", \"b\", \"c\"]"]);
+        assert_eq!(out("fn mk() { return \"hello\" }\nprint(mk().len())\nprint(mk().upper())"), vec!["5","HELLO"]);
+        assert_eq!(out("let xs = [3,1,2]\nprint(xs.copy().len())"), vec!["3"]);
+        assert_eq!(out("print(\"a b c\".split(\" \").len())"), vec!["3"]);
     }
 
     #[test] fn seq_methods() {

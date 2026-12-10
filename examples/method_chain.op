@@ -1,0 +1,9 @@
+# Opal method-on-literal and method-on-call chaining
+print("abc".len())
+print([1, 2, 3].len())
+print("Hi".lower())
+print("a,b,c".split(","))
+fn mk() { return "hello" }
+print(mk().len())
+print(mk().upper())
+print("a b c".split(" ").len())
