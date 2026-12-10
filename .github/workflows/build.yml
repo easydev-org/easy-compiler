@@ -1,0 +1,60 @@
+name: build
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust + bare-metal target
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add x86_64-unknown-none
+
+      - name: Host tests (frontend + ELF writer)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --lib
+          ( cd elf && cargo test )
+
+      - name: Build easyc (host)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --bin easyc
+
+      - name: Compile + execute generated ELFs (end-to-end proof)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          ./target/debug/easyc examples/answer.easy -o /tmp/answer.elf
+          ./target/debug/easyc examples/arith.easy  -o /tmp/arith.elf
+          # tiny harness: mmap the code segment and call it
+          cat > /tmp/h.c <<'C'
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <stdint.h>
+          #include <sys/mman.h>
+          int main(int c,char**v){FILE*f=fopen(v[1],"rb");fseek(f,0,SEEK_END);long n=ftell(f);fseek(f,0,SEEK_SET);
+            unsigned char*b=malloc(n);fread(b,1,n,f);fclose(f);
+            uint64_t o=*(uint64_t*)(b+72),s=*(uint64_t*)(b+96);
+            void*m=mmap(0,4096,PROT_READ|PROT_WRITE|PROT_EXEC,MAP_PRIVATE|MAP_ANON,-1,0);
+            memcpy(m,b+o,s);printf("%ld\n",((long(*)(void))m)());return 0;}
+          C
+          gcc -O0 -o /tmp/h /tmp/h.c
+          a=$(/tmp/h /tmp/answer.elf); echo "answer => $a"; test "$a" = "42"
+          r=$(/tmp/h /tmp/arith.elf);  echo "arith => $r";  test "$r" = "7"
+          echo "OK: generated ELFs execute correctly"
+
+      - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          # the lib must compile for the bare target (no std) — this is the
+          # self-hosting prerequisite. It uses the vendored no_std cranelift.
+          cargo build --lib --target x86_64-unknown-none
+          echo "lib builds no_std for x86_64-unknown-none"

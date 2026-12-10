@@ -1,0 +1,9 @@
+[package]
+name = "easy-elf"
+version = "0.1.0"
+edition = "2021"
+description = "Minimal no_std ELF64 writer for easyos user programs"
+license = "MIT"
+
+[lib]
+path = "src/lib.rs"
