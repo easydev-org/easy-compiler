@@ -61,7 +61,7 @@ bindings), **COM** (interfaces + handles), **D-Bus** (schema'd messages).
 * A Go-like library and a Zig-like library **can call each other** — via the
   schema-defined interface, marshalled at the boundary.
 * They **cannot** pass raw internal object pointers to each other (barring
-  identical memory models like Zig ↔ Rust over the C ABI).
+  identical memory models).
 * "Looks like a direct call" is achievable: generate stubs from the schema; the
   marshalling/IPC is hidden.
 
@@ -75,3 +75,37 @@ bindings), **COM** (interfaces + handles), **D-Bus** (schema'd messages).
       functions per language)
 - [ ] per-language runtime kinds registered with the compiler (gc / dynamic /
       manual) so codegen knows how a value crosses the boundary
+
+## ABI vs runtime semantics — two different things
+
+A common confusion: "can these languages share one binary?" is NOT an ABI
+question. Separate the layers:
+
+| Layer | Who handles it | Effect on single-binary |
+|---|---|---|
+| Object-passing rule ("don't hand a GC object to a manual language") | **compile-time** type/ownership check | decides direct/copy/handle — same in single- and multi-binary. NOT a blocker. |
+| **Runtime coexistence** (two GCs, two allocators, two schedulers, TLS, panic/unwind, init) | **link-time + run-time** | **this is the real single-binary gate** |
+
+So:
+* **Unifying the calling convention / struct layout (a family ABI) is entirely
+  yours to define** — all easy languages share the cranelift backend, so define
+  one family ABI. That is *not* the obstacle (and "waiting for C-ABI" was an
+  inaccurate way to say it — the right phrase is "waiting for the runtimes to
+  coexist").
+* **The compile-time check does not make single-binary feasible or infeasible.**
+  It only makes *data* safe across the boundary (copy/handle), which holds in
+  both forms. Single-binary additionally requires the **runtimes** to fit in one
+  address space: two GC heaps, two allocators, two schedulers, TLS, panic/unwind
+  and init must not collide — a link/runtime problem, not a type-check problem.
+* **When are they compatible enough for one binary?** Only when their memory
+  ownership models agree (all no-GC/manual sharing one allocator; or all using
+  the *same* GC). A no-GC ↔ GC pair must go through copy/handle even inside one
+  address space — because they disagree on *who owns / may move* a value.
+
+### Deployment forms
+* **Form A (default): multiple processes.** Each language is its own server ELF
+  in its own address space — isolation *is* how differing runtimes avoid
+  conflict. Cross-language calls = capability IPC + marshalling.
+* **Form B: single binary.** Only for runtime-compatible languages. The
+  compile-time contract is unchanged; only the `Transport` changes from IPC to a
+  direct call (zero marshalling). `stub::Transport` already abstracts this.
