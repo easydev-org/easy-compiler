@@ -595,6 +595,15 @@ fn main() {
             Err(e) => { eprintln!("fluorite error: {}", e); std::process::exit(1); }
         }
     }
+    // --onyx <file.onyx>: run Onyx (isolate actors + supervision + selective receive).
+    if argv[0] == "--onyx" {
+        let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --onyx <file.onyx>"); std::process::exit(2); } };
+        let src = std::fs::read_to_string(file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
+        match easy_compiler::onyx::run(&src) {
+            Ok(lines) => { for l in lines { println!("{}", l); } std::process::exit(0); }
+            Err(e) => { eprintln!("onyx error: {}", e); std::process::exit(1); }
+        }
+    }
     // --opal-bc <file.op>: print the Opal bytecode (disassembly).
     if argv[0] == "--opal-bc" {
         let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --opal-bc <file.op>"); std::process::exit(2); } };
@@ -2162,6 +2171,29 @@ mod integration_tests {
         let pb = easy_compiler::module::ModuleIr::parse(&b).unwrap();
         assert_eq!(pa.structs, pb.structs);
         assert_eq!(pa.funcs, pb.funcs);
+    }
+
+    #[test]
+    fn onyx_supervision_selective_receive() {
+        // Onyx has isolated actor processes under a supervision tree (restart-on-failure)
+        // and selective receive (wait for a specific tag, leaving others queued).
+        use easy_compiler::onyx;
+        // healthy actor under a supervisor: 0 restarts
+        let ok = "actor Worker do\nprint(1)\nend\nsupervisor S { child = Worker, max = 3 }\ndef main do\nprint(0)\nend";
+        assert_eq!(onyx::run(ok).unwrap(), vec!["1".to_string(), "0".to_string(), "supervisor S ok (0 restarts)".to_string()], "healthy supervision");
+        // crashing actor: restarted up to the limit, then escalated
+        let flaky = "actor Flaky do\ncrash()\nend\nsupervisor S { child = Flaky, max = 2 }\ndef main do\nprint(9)\nend";
+        let out = onyx::run(flaky).unwrap();
+        assert!(out.iter().any(|l| l.contains("restart 1/2")), "restart 1");
+        assert!(out.iter().any(|l| l.contains("restart 2/2")), "restart 2");
+        assert!(out.iter().any(|l| l.contains("escalated")), "escalates past limit");
+        // selective receive: wait for a specific tag, leave others queued
+        let sel = "def main do\nsend(self, (\"hello\", 1))\nsend(self, (\"bye\", 2))\nprint(recv {bye})\nprint(recv {hello})\nprint(recv {missing})\nend";
+        assert_eq!(onyx::run(sel).unwrap(), vec!["bye=2".to_string(), "hello=1".to_string(), "none".to_string()], "selective receive");
+        // static: supervising an unknown actor is rejected
+        assert!(onyx::run("supervisor S { child = Ghost, max = 1 }\ndef main do\nprint(0)\nend").is_err(), "unknown supervised actor rejected");
+        // static: spawning an unknown actor is rejected
+        assert!(onyx::run("actor A do\nend\ndef main do\nlet p = spawn(Ghost)\nprint(0)\nend").is_err(), "unknown spawn rejected");
     }
 
     #[test]
