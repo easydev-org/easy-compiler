@@ -767,7 +767,17 @@ jobs:
           cargo test --lib opal::tests::heap_gc_traces_nested_containers -- --exact
           cargo test --lib opal -- --skip net
           cargo build --bin easyc
-          printf 'fn fact(n) { if n <= 1 { return 1 }\\n return n * fact(n - 1) }\\nlet xs = [1, 2, 3]\\nxs[0] = 10\\nlet d = {"a": 1}\\nd["a"] = 5\\nprint(xs)\\nprint(d["a"])\\nprint(fact(5))\\n' > /tmp/opal.op
+          cat > /tmp/opal.op <<'OPAL'
+          fn fact(n) { if n <= 1 { return 1 }
+            return n * fact(n - 1) }
+          let xs = [1, 2, 3]
+          xs[0] = 10
+          let d = {"a": 1}
+          d["a"] = 5
+          print(xs)
+          print(d["a"])
+          print(fact(5))
+          OPAL
           ./target/debug/easyc --opal /tmp/opal.op > /tmp/opal.out 2>/dev/null
           grep -qx '\[10, 2, 3\]' /tmp/opal.out && grep -qx 5 /tmp/opal.out && grep -qx 120 /tmp/opal.out
           echo "OK: Opal lists/dicts live on the shared managed heap"
