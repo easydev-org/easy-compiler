@@ -13,6 +13,30 @@ fn main() {
         eprintln!("usage: easyc <input.easy> [-o out.elf | --check-schema <schema>]");
         std::process::exit(2);
     }
+    // --surface-layout <ddl|proto|schema> <file> <type>: parse with the given
+    // surface language and print the typed ABI layout (proves they share the IR).
+    if argv[0] == "--surface-layout" {
+        let (kind, file, tn) = match (argv.get(1), argv.get(2), argv.get(3)) {
+            (Some(a), Some(b), Some(c)) => (a.clone(), b.clone(), c.clone()),
+            _ => { eprintln!("usage: easyc --surface-layout <ddl|proto|schema> <file> <type>"); std::process::exit(2); }
+        };
+        let src = std::fs::read_to_string(&file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1) });
+        let env = match kind.as_str() {
+            "ddl" => easy_compiler::ddl::parse(&src),
+            "proto" => easy_compiler::proto::parse(&src),
+            "schema" => easy_compiler::schema::parse(&src),
+            other => { eprintln!("unknown surface: {}", other); std::process::exit(2); }
+        }.unwrap_or_else(|e| { eprintln!("parse: {}", e); std::process::exit(1) });
+        match easy_compiler::abi::struct_layout(&env, &tn, &mut Vec::new()) {
+            Ok(sl) => {
+                println!("[{}] struct {}  size={} align={}", kind, tn, sl.layout.size, sl.layout.align);
+                for (f, off, t) in &sl.fields { println!("  +{:<3} {}: {:?}", off, f, t); }
+            }
+            Err(e) => { eprintln!("layout error: {:?}", e); std::process::exit(1); }
+        }
+        return;
+    }
+
     // --layout <schema> <type>: print the schema-derived typed ABI layout.
     if argv[0] == "--layout" {
         let (sp, tn) = match (argv.get(1), argv.get(2)) {

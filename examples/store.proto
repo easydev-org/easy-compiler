@@ -1,0 +1,11 @@
+// Web proto (same logical types, wire-oriented)
+message Account {
+  id: i64 = 1,
+  owner: str = 2,
+  balance: i64 = 3,
+  email: str? = 4,
+}
+service AccountSvc {
+  get_balance(id: i64) -> i64;
+  deposit(id: i64, amount: i64) -> bool;
+}

@@ -105,6 +105,19 @@ jobs:
           grep -q "struct User  size=56 align=8" /tmp/layout.txt
           grep -q "id: I64" /tmp/layout.txt
           echo "OK: canonical typed ABI layout derived from schema"
+
+      - name: DB-DDL and proto surfaces lower to the SAME typed ABI
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --bin easyc
+          ./target/debug/easyc --surface-layout ddl   examples/store.ddl   Account | tee /tmp/ddl.txt
+          ./target/debug/easyc --surface-layout proto examples/store.proto Account | tee /tmp/proto.txt
+          # both must report the identical layout line (size=56 align=8)
+          grep -q "size=56 align=8" /tmp/ddl.txt
+          grep -q "size=56 align=8" /tmp/proto.txt
+          # and identical field offsets
+          diff <(grep -oE "\+[0-9]+ +[a-z]+" /tmp/ddl.txt) <(grep -oE "\+[0-9]+ +[a-z]+" /tmp/proto.txt)
+          echo "OK: DDL and proto produce identical typed ABI layout from the shared Type IR"
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
