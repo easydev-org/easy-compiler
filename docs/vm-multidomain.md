@@ -163,3 +163,35 @@ only the mmap+call glue is std.
 This is the R3 "heavy runtime" foundation: one Domain/IR model, two execution
 tiers (bytecode interpreter + native JIT). The multi-domain/messaging/per-domain-GC
 work already done sits underneath, unchanged.
+
+## Two runtimes, one model: Nodule (embedded) vs Geode (external) — `src/geode.rs`
+
+The naming now maps to deployment:
+
+- **Nodule** (`src/nodule.rs`) — *embedded*: the multi-domain engine (interpreter +
+  JIT tier) compiled into a user binary. One process, one configuration.
+- **Geode** (`src/geode.rs`) — *external heavy service*: a persistent host you
+  connect to that **registers many language frontends**, compiles their source to
+  the shared `nodule::Instr` IR, runs them as isolated domains in one VM, and reports
+  JIT eligibility. It **reuses Nodule's Domain/IR verbatim** — the difference is role
+  (multi-tenant service) and lifecycle, not the object model.
+
+Geode v0 API:
+```
+let mut g = default_geode(max_steps);   // registers golike/kotlinlike/dartlike
+g.languages();                            // ["dartlike","golike","kotlinlike"]
+let id = g.submit("golike", "job", src)?; // compile + spawn a domain; records a Job
+g.run()?;                                 // run all hosted domains (messaging works)
+g.vm.domains[id].out                      // per-domain output
+```
+- `submit` picks the language's **default GC policy** (MarkSweep / RefcountCycle /
+  Generational), so one Geode hosts languages with *different* GC choices — each in
+  its own domain/heap.
+- `Job.jitted` reports whether the program is in the numeric JIT subset.
+- Verified (`easyc --geode-demo`): three languages hosted, ran in one VM, and a
+  Kotlin-like job sends 41 to a Go-like job which prints 42 — **cross-language
+  service messaging on the shared hosted VM**.
+
+So the inner/outer split is real and shares one Domain/IR core:
+- pick **Nodule** to bake the runtime into your binary;
+- pick **Geode** to centralize many languages/services behind one VM.

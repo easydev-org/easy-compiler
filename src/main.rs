@@ -296,6 +296,22 @@ fn main() {
     }
     thread_local! { static HOST_CONNS: std::cell::RefCell<Vec<Option<std::net::TcpStream>>> = std::cell::RefCell::new(Vec::new()); }
 
+    // --geode-demo: the EXTERNAL heavy VM hosting multiple language frontends as a
+    // service (connect-once, run-many), distinct from the embedded Nodule.
+    if argv[0] == "--geode-demo" {
+        let mut g = easy_compiler::geode::default_geode(1_000_000);
+        println!("Geode hosts: {:?}", g.languages());
+        // submit ALL jobs, then run once (the VM sees them together; messaging works)
+        let gid = g.submit("golike", "go", "recv got\nprint(got + 1)").unwrap(); // domain 0
+        let kid = g.submit("kotlinlike", "kt", "send 41 to 0\nprintln(100 - 1)").unwrap(); // domain 1
+        let did = g.submit("dartlike", "dart", "write(2 + 3)").unwrap(); // domain 2
+        g.run().unwrap();
+        println!("golike (recv 41 +1): {:?}", g.vm.domains[gid].out);
+        println!("kotlinlike (100-1): {:?}", g.vm.domains[kid].out);
+        println!("dartlike (2+3): {:?}", g.vm.domains[did].out);
+        return;
+    }
+
     // --nodule-demo: run THREE language frontends (Go/Kotlin/Dart-like) on the ONE
     // shared multi-domain runtime, with cross-domain message passing.
     if argv[0] == "--nodule-demo" {

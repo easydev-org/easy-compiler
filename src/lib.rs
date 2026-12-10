@@ -48,6 +48,7 @@ pub mod borrow;
 pub mod version;
 pub mod managed;
 pub mod nodule;
+pub mod geode;
 pub mod jit;
 pub mod conformance;
 pub mod typecheck;

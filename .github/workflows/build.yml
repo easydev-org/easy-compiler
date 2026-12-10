@@ -620,6 +620,17 @@ jobs:
           cargo test --bin easyc jit_loop_matches -- --exact
           echo "OK: Nodule Instr -> cranelift native code, executes and matches the interpreter"
 
+
+      - name: Geode — external heavy VM hosting multiple languages
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --bin easyc
+          cargo test --lib geode:: | grep -E "test result"
+          ./target/debug/easyc --geode-demo | tee /tmp/geode.txt
+          grep -q "golike (recv 41 +1): \[\"42\"\]" /tmp/geode.txt
+          grep -q "kotlinlike (100-1): \[\"99\"\]" /tmp/geode.txt
+          echo "OK: Geode hosts golike/kotlinlike/dartlike; cross-language messaging on one VM"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
