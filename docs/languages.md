@@ -353,3 +353,9 @@ chars), `.replace(old, new)`. Added `Instr::Call3` for the 3-value `replace`
 is a multi-target loop: each iteration destructures the pair into `k` and `v`. A
 single-target `for pair in d.items()` yields the pair-lists themselves. Test
 `dict_items_and_kv_for`; example `examples/dict_items.op`.
+
+## Opal multi-argument print
+
+`print(a, b, c)` joins arguments with single spaces (each converted via `str()`),
+so `print("x", 1 + 2, "y")` -> `x 3 y`. `print()` is a blank line; single-arg unchanged.
+Test `print_multiple_args`.

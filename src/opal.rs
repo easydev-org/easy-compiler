@@ -485,7 +485,8 @@ fn stmt(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
             Ok(())
         }
         Some(Tok::Print) if p.peek2() == Some(&Tok::LParen) => {
-            p.i += 1; p.eat(&Tok::LParen)?; expr(p, c)?; p.eat(&Tok::RParen)?;
+            p.i += 1;
+            compile_print_args(p, c)?;
             c.emit(Instr::Print);
             Ok(())
         }
@@ -830,6 +831,27 @@ fn compile_fstring(raw: &str, c: &mut Compiler) -> Result<(), OpalError> {
 
 enum FStringPart { Lit(String), Expr(String) }
 
+/// Compile `print(args...)`: join each arg (as str) with single spaces and emit Print.
+/// Handles the statement form (leaves the args on the stack under one Print).
+fn compile_print_args(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
+    p.eat(&Tok::LParen)?;
+    if matches!(p.peek(), Some(Tok::RParen)) {
+        p.i += 1;
+        c.emit(Instr::PushStr(String::new()));
+    } else {
+        expr(p, c)?; c.emit(Instr::Call(OpalBuiltin::Str));
+        while matches!(p.peek(), Some(Tok::Comma)) {
+            p.i += 1;
+            c.emit(Instr::PushStr(String::from(" ")));
+            c.emit(Instr::Add);
+            expr(p, c)?; c.emit(Instr::Call(OpalBuiltin::Str));
+            c.emit(Instr::Add);
+        }
+        p.eat(&Tok::RParen)?;
+    }
+    Ok(())
+}
+
 fn atom(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
     match p.bump() {
         Some(Tok::Int(v)) => { c.emit(Instr::PushInt(v)); Ok(()) }
@@ -867,7 +889,10 @@ fn atom(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
             p.eat(&Tok::RBrace)?; c.emit(Instr::Dict(n)); Ok(())
         }
         Some(Tok::Len) => { p.eat(&Tok::LParen)?; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::Len)); Ok(()) }
-        Some(Tok::Print) => { p.eat(&Tok::LParen)?; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Print); c.emit(Instr::PushInt(0)); Ok(()) }
+        Some(Tok::Print) => {
+            compile_print_args(p, c)?;
+            c.emit(Instr::Print); c.emit(Instr::PushInt(0)); Ok(())
+        }
         Some(Tok::Ident(name)) => {
             // builtin 1-arg
             if p.peek() == Some(&Tok::LParen) {
@@ -1585,6 +1610,14 @@ mod tests {
         assert_eq!(out("print(7 and 9)"), vec!["9"]);
         assert_eq!(out("print(5 or 99)"), vec!["5"]);
         assert_eq!(out("print(0 and 99)"), vec!["0"]);
+    }
+
+    #[test] fn print_multiple_args() {
+        assert_eq!(out("print(\"a\", \"b\", 3)"), vec!["a b 3"]);
+        assert_eq!(out("print(42)"), vec!["42"]);
+        assert_eq!(out("print(\"x\", 1 + 2, \"y\")"), vec!["x 3 y"]);
+        assert_eq!(out("print()"), vec![""]);
+        assert_eq!(out("let a = \"q\"\nprint(a, a)"), vec!["q q"]);
     }
 
     #[test] fn dict_items_and_kv_for() {
