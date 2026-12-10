@@ -1,0 +1,129 @@
+// Debug-hardened allocator (Zig GeneralPurposeAllocator-style safety checks,
+// implemented in plain Flint on top of a fixed pool).
+//
+// This is the *runtime* half of Flint's memory safety: `defer` + escape checks
+// (compile time) handle the structural hazards; this allocator catches the
+// discipline bugs a static pass cannot prove — double free, free of a
+// never-allocated cell, and use-after-free observed as a poisoned payload.
+//
+// Metadata per cell (parallel arrays):
+//   status[i] : 0 = free, 1 = allocated, 57005 = freed+poisoned
+//   magic[i]  : 0 if never touched, else a per-cell magic tag
+// On free we (a) verify status == 1, (b) write the poison byte 0xAAAAAAAA into
+// the payload word, (c) mark status = 57005. A second free sees status 57005
+// and bumps `double_frees`; reading a freed payload yields 0xAAAAAAAA.
+
+struct Heap {
+  status: [i64; 64],
+  magic: [i64; 64],
+  payload: [i64; 64],
+  free_head: i64,
+  live: i64,
+  total_allocs: i64,
+  double_frees: i64,
+  bad_frees: i64,
+  use_after_free: i64,
+}
+
+// A recognizable poison pattern (0xAAAAAAAA repeated; as i64 it is negative).
+fn POISON() -> i64 { return 0 - 6148914691236517206; } // 0xAAAA...AAAA as signed
+
+fn heap_init(h: ref Heap, n: i64) {
+  h.free_head = 0; h.live = 0; h.total_allocs = 0;
+  h.double_frees = 0; h.bad_frees = 0; h.use_after_free = 0;
+  let i = 0;
+  while i < n {
+    h.status[i] = 0; h.magic[i] = 0; h.payload[i] = 0;
+    i = i + 1;
+  }
+}
+
+fn h_alloc(h: ref Heap) -> i64 {
+  // scan for a free cell (status 0)
+  let i = 0;
+  while i < 64 {
+    if h.status[i] == 0 {
+      h.status[i] = 1;
+      h.magic[i] = i * 2654435761; // per-cell magic tag
+      h.payload[i] = 0;
+      h.live = h.live + 1;
+      h.total_allocs = h.total_allocs + 1;
+      return i;
+    }
+    i = i + 1;
+  }
+  return -1;
+}
+
+fn h_free(h: ref Heap, c: i64) {
+  if c < 0 { h.bad_frees = h.bad_frees + 1; return; }
+  if h.status[c] == 1 {
+    // poison payload, mark freed
+    h.payload[c] = POISON();
+    h.status[c] = 57005;
+    h.live = h.live - 1;
+    return;
+  }
+  if h.status[c] == 57005 {
+    // freeing an already-freed cell → double free
+    h.double_frees = h.double_frees + 1;
+    return;
+  }
+  // status 0: freeing something that was never allocated
+  h.bad_frees = h.bad_frees + 1;
+}
+
+fn h_store(h: ref Heap, c: i64, v: i64) {
+  // writing to a freed cell is use-after-free
+  if h.status[c] != 1 { h.use_after_free = h.use_after_free + 1; }
+  h.payload[c] = v;
+}
+
+fn h_load(h: ref Heap, c: i64) -> i64 {
+  if h.status[c] != 1 { h.use_after_free = h.use_after_free + 1; }
+  return h.payload[c];
+}
+
+fn main() -> i64 {
+  let h: Heap;
+  heap_init(h, 64);
+
+  // --- Scenario 1: correct alloc/defer-free => no diagnostics ---
+  if 1 == 1 {
+    let a = h_alloc(h);
+    let b = h_alloc(h);
+    h_store(h, a, 111);
+    h_store(h, b, 222);
+    defer h_free(h, a);
+    defer h_free(h, b);
+  }
+  let s1 = h.double_frees * 100 + h.bad_frees * 10 + h.use_after_free; // expect 0
+
+  // --- Scenario 2: double free is caught ---
+  let c = h_alloc(h);
+  h_free(h, c);
+  h_free(h, c);          // second free → double_frees++
+  let s2 = h.double_frees; // expect 1
+
+  // --- Scenario 3: use-after-free is caught (payload poisoned) ---
+  let d = h_alloc(h);
+  h_free(h, d);
+  let _ = h_load(h, d);  // reading freed cell → use_after_free++ ; value == POISON
+
+  // --- Scenario 4: free of a never-allocated cell ---
+  h_free(h, 999);        // bad_frees++
+
+  // live should be 0 now (everything freed): leak check
+  let leak = h.live;
+
+  // Pack the *whole* verdict into one small number for the exit code:
+  // each component is expected at specific counts; encode pass/fail bits.
+  let ok = 1;
+  if s1 != 0 { ok = 0; }
+  if s2 != 1 { ok = 0; }
+  if h.use_after_free != 1 { ok = 0; }
+  if h.bad_frees != 1 { ok = 0; }
+  if leak != 0 { ok = 0; }
+  // ok == 1 means every detector fired exactly as expected and no leak.
+  return ok;
+}

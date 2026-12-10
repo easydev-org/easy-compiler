@@ -207,6 +207,31 @@ jobs:
           set +e; /tmp/sc.elf; r=$?; set -e
           echo "mmap+munmap exit=$r (expect 0)"; test "$r" = "0"
           echo "OK: Flint issues mmap/munmap syscalls"
+
+      - name: Static escape checks (reject refs to locals escaping the frame)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --bin easyc
+          cat > /tmp/esc.fl <<'FL'
+          struct S { a: i64 }
+          fn bad() -> i64 { let s: S; s.a = 1; return &s; }
+          fn main() -> i64 { return bad(); }
+          FL
+          set +e; ./target/debug/easyc /tmp/esc.fl -o /tmp/esc.elf --target linux; rc=$?; set -e
+          echo "escape compile exit=$rc (expect nonzero)"
+          test "$rc" != "0"
+          echo "OK: returning a reference to a local is rejected at compile time"
+
+      - name: Debug-hardened allocator (double-free / UAF / bad-free detected)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --bin easyc
+          ./target/debug/easyc examples/allocator_hardened.fl -o /tmp/ah.elf --target linux
+          chmod +x /tmp/ah.elf
+          set +e; /tmp/ah.elf; r=$?; set -e
+          echo "hardened allocator verdict=$r (expect 1 = all detectors fired, no leak)"
+          test "$r" = "1"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

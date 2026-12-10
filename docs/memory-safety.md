@@ -26,6 +26,42 @@ model, which guarantees memory safety WITHOUT a garbage collector:
 | double free / use-after-free | allocator's free-list discipline; `free(-1)` ignored |
 | GC pauses / nondeterminism | none — no GC |
 
+
+## Static escape checks (compile time) — `src/borrow.rs`
+
+Not a borrow checker (Flint stays Zig-like), but a *sound, cheap* check of the one
+hazard `ref` introduces: **a reference to a function-local must not outlive the
+frame.** The compiler rejects:
+
+- `return <ref-to-local>` / `return &local` (and taint `let r = &s; return r;`);
+- storing a ref-to-local **into caller-owned memory** (`p.field = &local`).
+
+Correct code passes untouched: writes to integer fields through a `ref` param,
+returning a caller-owned `ref` param, and a local struct keeping a ref to another
+local of the same frame. Provenance from struct fields / call results is treated
+as *unknown* and never flagged (no false positives). Tests: `src/borrow.rs`.
+
+## Debug-hardened allocator (runtime) — `examples/allocator_hardened.fl`
+
+The Zig-`GeneralPurposeAllocator` equivalent, in plain Flint: per-cell
+`status` (free / allocated / freed-poison) + `magic`. It **detects the discipline
+bugs a static pass can't prove**:
+
+| detector | triggers on | verified |
+|---|---|---|
+| `double_frees` | freeing an already-freed cell | fires exactly once |
+| `use_after_free` | load/store through a freed cell (payload poisoned with 0xAA..) | fires exactly once |
+| `bad_frees` | free of a never-allocated cell (or negative) | fires exactly once |
+| `live` | leak accounting: must return to 0 | 0 after all frees |
+
+The demo packs its verdict into exit code `1` = every detector fired exactly as
+expected **and** `live == 0` (no leak). So the checks are real, not vacuous.
+
+## Where the safety comes from (layered)
+1. **compile time** — value semantics + `ref` escape checks (reject dangling refs);
+2. **structural** — `defer` frees on every exit path (no leak on early return);
+3. **runtime (debug)** — hardened allocator catches double-free / UAF / bad-free.
+
 ## Next
 - a `syscall`/intrinsic so the allocator can obtain pages from the OS (Linux
   mmap / easyos region capability) instead of a fixed buffer.
