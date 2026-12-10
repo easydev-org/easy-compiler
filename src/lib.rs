@@ -37,7 +37,13 @@ use alloc::vec::Vec;
 
 /// Compile easy-language source to a loadable easyos ELF image.
 pub fn compile_source(source: &str) -> Result<Vec<u8>, String> {
+    compile_source_for(source, easy_elf::Target::Easyos)
+}
+
+/// Compile to an ELF for a specific target OS (easyos or Linux). Only the base
+/// address and entry convention differ — the backend/ELF machinery is shared.
+pub fn compile_source_for(source: &str, target: easy_elf::Target) -> Result<Vec<u8>, String> {
     let program = frontend::parse(source)?;
-    let code = backend::compile(&program)?;
-    Ok(easy_elf::build_elf(&code, program.entry_off, easy_elf::USER_BASE))
+    let (code, entry_off) = backend::compile_with_entry(&program, target)?;
+    Ok(easy_elf::build_for(target, &code, entry_off))
 }

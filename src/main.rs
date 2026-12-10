@@ -74,11 +74,20 @@ fn main() {
     let input = &argv[0];
     let mut output: Option<String> = None;
     let mut schema_path: Option<String> = None;
+    let mut target = easy_elf::Target::Easyos;
     let mut i = 1;
     while i < argv.len() {
         match argv[i].as_str() {
             "-o" => { output = argv.get(i + 1).cloned(); i += 2; }
             "--check-schema" => { schema_path = argv.get(i + 1).cloned(); i += 2; }
+            "--target" => {
+                target = match argv.get(i + 1).map(|s| s.as_str()) {
+                    Some("linux") => easy_elf::Target::Linux,
+                    Some("easyos") | None => easy_elf::Target::Easyos,
+                    Some(other) => { eprintln!("unknown target: {}", other); std::process::exit(2); }
+                };
+                i += 2;
+            }
             other => { eprintln!("unknown arg: {}", other); std::process::exit(2); }
         }
     }
@@ -116,7 +125,7 @@ fn main() {
         let stem = input.strip_suffix(".easy").unwrap_or(input);
         format!("{}.elf", stem)
     });
-    match easy_compiler::compile_source(&src) {
+    match easy_compiler::compile_source_for(&src, target) {
         Ok(elf) => {
             if let Err(e) = std::fs::write(&output, &elf) {
                 eprintln!("write error: {}", e);

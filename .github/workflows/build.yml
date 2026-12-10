@@ -92,6 +92,20 @@ jobs:
           cargo test --lib mock:: | tee /tmp/mock.txt
           grep -q "test result: ok" /tmp/mock.txt
           echo "OK: python-like test process drives go-like code via a recording mock"
+
+      - name: Cross-target output (produce + run a Linux-native ELF)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --bin easyc
+          ./target/debug/easyc examples/answer.easy -o /tmp/a_linux.elf --target linux
+          ./target/debug/easyc examples/arith.easy  -o /tmp/r_linux.elf --target linux
+          chmod +x /tmp/a_linux.elf /tmp/r_linux.elf
+          /tmp/a_linux.elf; a=$?; echo "linux answer exit=$a"; test "$a" = "42"
+          /tmp/r_linux.elf; r=$?; echo "linux arith exit=$r";  test "$r" = "7"
+          # easyos target still has the easyos entry
+          ./target/debug/easyc examples/answer.easy -o /tmp/a_easyos.elf --target easyos
+          readelf -h /tmp/a_easyos.elf | grep -q "0x800000"
+          echo "OK: same compiler emits easyos ELF and a runnable Linux ELF"
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

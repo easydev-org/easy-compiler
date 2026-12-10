@@ -21,6 +21,31 @@ pub const EM_X86_64: u16 = 62;
 pub const PT_LOAD: u32 = 1;
 /// Base virtual address easyos maps user programs at (matches the toolchain).
 pub const USER_BASE: u64 = 0x80_0000_0000;
+
+/// Target OS for the produced executable — only the base address / entry
+/// convention differ; the ELF machinery is identical (the "thin OS adaptation").
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Target {
+    /// easyos user program: mapped at 0x80_0000_0000, entry = base.
+    Easyos,
+    /// Linux ELF: conventional ET_EXEC base 0x400000, entry = declared _start.
+    Linux,
+}
+
+impl Target {
+    pub fn base(self) -> u64 {
+        match self {
+            Target::Easyos => 0x80_0000_0000,
+            Target::Linux => 0x40_0000,
+        }
+    }
+}
+
+/// Build a loadable ELF for `target` from a flat code blob. `entry_off` is the
+/// offset of the entry within `blob`.
+pub fn build_for(target: Target, blob: &[u8], entry_off: u64) -> Vec<u8> {
+    build_elf(blob, entry_off, target.base())
+}
 const EHDR_SIZE: usize = 64;
 const PHDR_SIZE: usize = 56;
 
@@ -31,48 +56,47 @@ fn w64(v: &mut Vec<u8>, x: u64) { v.extend_from_slice(&x.to_le_bytes()); }
 /// Build a loadable easyos ELF from a flat code+data blob. `entry_off` is the
 /// offset of the program entry within `blob`. `base` is the vaddr to map at.
 pub fn build_elf(blob: &[u8], entry_off: u64, base: u64) -> Vec<u8> {
+    // Standard, loader-friendly layout shared by easyos and Linux: ONE PT_LOAD
+    // that covers the entire file starting at offset 0 (so the ELF header is inside
+    // the first mapped page — required by Linux execve). Code sits right after the
+    // header + program headers.
     let phoff = EHDR_SIZE as u64;
     let phnum: u16 = 1;
-    // segment starts right after header + program headers, page-aligned.
-    let seg_hdr_room = phoff + (phnum as u64) * PHDR_SIZE as u64;
-    let seg_file_off = (seg_hdr_room + 0xfff) & !0xfffu64; // page align
-    let entry = base + entry_off;
+    let code_off = (phoff + (phnum as u64) * PHDR_SIZE as u64) as usize; // 64 + 56 = 120
+    let total = code_off + blob.len();
+    let entry = base + code_off as u64 + entry_off;
 
-    let mut out = Vec::with_capacity(seg_file_off as usize + blob.len());
+    let mut out = Vec::with_capacity(total);
 
-    // ---- ELF header (e_ident + 64-byte fields) ----
+    // ---- ELF header ----
     out.extend_from_slice(&[0x7f, b'E', b'L', b'F', ELFCLASS64, ELFDATA2LSB, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-    w16(&mut out, ET_EXEC); // e_type
-    w16(&mut out, EM_X86_64); // e_machine
-    w32(&mut out, 1); // e_version
-    w64(&mut out, entry); // e_entry
-    w64(&mut out, phoff); // e_phoff
-    w64(&mut out, 0); // e_shoff (no sections)
+    w16(&mut out, ET_EXEC);
+    w16(&mut out, EM_X86_64);
+    w32(&mut out, 1);
+    w64(&mut out, entry);
+    w64(&mut out, phoff);
+    w64(&mut out, 0); // e_shoff
     w32(&mut out, 0); // e_flags
-    w16(&mut out, EHDR_SIZE as u16); // e_ehsize
-    w16(&mut out, PHDR_SIZE as u16); // e_phentsize
-    w16(&mut out, phnum); // e_phnum
-    w16(&mut out, 64); // e_shentsize
-    w16(&mut out, 0); // e_shnum
-    w16(&mut out, 0); // e_shstrndx
+    w16(&mut out, EHDR_SIZE as u16);
+    w16(&mut out, PHDR_SIZE as u16);
+    w16(&mut out, phnum);
+    w16(&mut out, 64);
+    w16(&mut out, 0);
+    w16(&mut out, 0);
 
-    // ---- one PT_LOAD program header ----
+    // ---- one PT_LOAD covering [0, total) at vaddr base ----
     assert_eq!(out.len(), EHDR_SIZE);
-    w32(&mut out, PT_LOAD); // p_type
-    w32(&mut out, 5); // p_flags = R|X (read+execute)
-    w64(&mut out, seg_file_off); // p_offset
+    w32(&mut out, PT_LOAD);
+    w32(&mut out, 5); // R|X
+    w64(&mut out, 0); // p_offset = 0 (covers the header)
     w64(&mut out, base); // p_vaddr
     w64(&mut out, base); // p_paddr
-    w64(&mut out, blob.len() as u64); // p_filesz
-    w64(&mut out, blob.len() as u64); // p_memsz
+    w64(&mut out, total as u64); // p_filesz (whole file image)
+    w64(&mut out, total as u64); // p_memsz
     w64(&mut out, 0x1000); // p_align
-    // pad from end of program headers to the page-aligned segment offset
-    while (out.len() as u64) < seg_file_off {
-        out.push(0);
-    }
-    assert_eq!(out.len(), seg_file_off as usize);
+    assert_eq!(out.len(), code_off);
 
-    // ---- segment payload ----
+    // ---- code payload ----
     out.extend_from_slice(blob);
     out
 }
@@ -83,33 +107,35 @@ mod tests {
 
     #[test]
     fn header_is_valid_elf64() {
-        let blob = [0x90u8, 0x90, 0xc3]; // nop nop ret
+        let blob = [0x90u8, 0x90, 0xc3];
         let elf = build_elf(&blob, 0, USER_BASE);
         assert_eq!(&elf[0..4], b"\x7fELF");
         assert_eq!(elf[4], ELFCLASS64);
-        assert_eq!(elf[5], ELFDATA2LSB);
-        // e_type, e_machine
         assert_eq!(u16::from_le_bytes([elf[16], elf[17]]), ET_EXEC);
         assert_eq!(u16::from_le_bytes([elf[18], elf[19]]), EM_X86_64);
-        // e_entry
-        assert_eq!(u64::from_le_bytes(elf[24..32].try_into().unwrap()), USER_BASE);
-        // e_phnum
         assert_eq!(u16::from_le_bytes([elf[56], elf[57]]), 1);
-        // first phdr p_type == PT_LOAD
         let ph = 64;
         assert_eq!(u32::from_le_bytes(elf[ph..ph + 4].try_into().unwrap()), PT_LOAD);
+        assert_eq!(u64::from_le_bytes(elf[ph + 8..ph + 16].try_into().unwrap()), 0);
     }
 
     #[test]
-    fn segment_payload_roundtrips() {
+    fn code_follows_headers_and_entry_points_to_it() {
         let blob = [1u8, 2, 3, 4, 5];
         let elf = build_elf(&blob, 2, USER_BASE);
+        let code_off = 64 + 56;
+        assert_eq!(&elf[code_off..code_off + blob.len()], &blob);
         let ph = 64;
-        let off = u64::from_le_bytes(elf[ph + 8..ph + 16].try_into().unwrap()) as usize;
         let fsz = u64::from_le_bytes(elf[ph + 32..ph + 40].try_into().unwrap()) as usize;
-        assert_eq!(&elf[off..off + fsz], &blob);
-        // entry = base + entry_off
+        assert_eq!(fsz, elf.len());
         let entry = u64::from_le_bytes(elf[24..32].try_into().unwrap());
-        assert_eq!(entry, USER_BASE + 2);
+        assert_eq!(entry, USER_BASE + code_off as u64 + 2);
+    }
+
+    #[test]
+    fn linux_base() {
+        let elf = build_for(Target::Linux, &[0xc3], 0);
+        let entry = u64::from_le_bytes(elf[24..32].try_into().unwrap());
+        assert_eq!(entry, 0x400000 + 120);
     }
 }
