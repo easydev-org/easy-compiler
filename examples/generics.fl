@@ -1,0 +1,22 @@
+// Generics — monomorphization (Zig/Rust style: each concrete use is a separate,
+// fully-typed, zero-overhead struct; no boxing, no type erasure, no runtime tag).
+//
+// `struct W<T> { v: T }` is a template. `W<i64>` and `W<Box<i64>>` each become a
+// distinct concrete struct with its own exact layout, generated at compile time.
+// Works with the value/ref model: pass generics `ref` to mutate, by pointer to read.
+struct Box<T> { v: T }
+struct Pair<T> { a: T, b: T }
+
+fn boxed_sum(p: ref Pair<Box<i64>>) -> i64 {
+  return p.a.v + p.b.v;
+}
+fn add(a: ref Box<i64>, b: ref Box<i64>) -> i64 { return a.v + b.v; }
+
+fn main() -> i64 {
+  let x: Box<i64>; x.v = 10;
+  let y: Box<i64>; y.v = 5;
+  let p: Pair<Box<i64>>;        // nested instantiation Pair<Box<i64>>
+  p.a.v = 100; p.b.v = 200;
+  // 10+5 + 100+200 = 315 ; low byte for the exit code
+  return (add(x, y) + boxed_sum(p)) % 256;   // 315 % 256 = 59
+}

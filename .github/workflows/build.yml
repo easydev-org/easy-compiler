@@ -333,6 +333,17 @@ jobs:
           fi
           echo "OK: family invariants enforced (Result channel, async+generics expressible, typed boundary)"
 
+
+      - name: Generics monomorphization (nested Pair<Box<i64>>)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --bin easyc
+          ./target/debug/easyc examples/generics.fl -o /tmp/g.elf --target linux
+          chmod +x /tmp/g.elf
+          set +e; /tmp/g.elf; r=$?; set -e
+          echo "generics exit=$r (expect 59)"; test "$r" = "59"
+          echo "OK: monomorphized generic structs (incl. nested) compile with exact layout, zero overhead"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

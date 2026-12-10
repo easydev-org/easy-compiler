@@ -36,6 +36,7 @@ pub mod manifest;
 pub mod callcheck;
 pub mod mock;
 pub mod frontend;
+pub mod mono;
 pub mod borrow;
 pub mod version;
 pub mod conformance;
@@ -53,7 +54,8 @@ pub fn compile_source(source: &str) -> Result<Vec<u8>, String> {
 /// Compile to an ELF for a specific target OS (easyos or Linux). Only the base
 /// address and entry convention differ — the backend/ELF machinery is shared.
 pub fn compile_source_for(source: &str, target: easy_elf::Target) -> Result<Vec<u8>, String> {
-    let program = frontend::parse(source)?;
+    let mut program = frontend::parse(source)?;
+    mono::monomorphize(&mut program)?;
     // static type check, then escape checks, before codegen.
     typecheck::check(&program)?;
     borrow::check(&program)?;
@@ -69,12 +71,13 @@ pub fn compile_source_with_modules(
     sources: &[(String, String)],
     target: easy_elf::Target,
 ) -> Result<Vec<u8>, String> {
-    let program = frontend::parse(source)?;
+    let mut program = frontend::parse(source)?;
     let mut set = module::ModuleSet::default();
     for (name, src) in sources {
         let prog = frontend::parse(src)?;
         set.insert(module::ModuleIr::from_program(name, "flint", &prog));
     }
+    mono::monomorphize(&mut program)?;
     typecheck::check_with_modules(&program, Some(&set))?;
     borrow::check(&program)?;
     let (code, entry_off) = backend::compile_with_modules(&program, Some(&set), target)?;

@@ -32,8 +32,11 @@ pub struct Program {
     pub entry_off: u64,
 }
 
+#[derive(Clone, Debug)]
 pub struct StructDecl {
     pub name: String,
+    /// Generic type parameters (`struct Page<T>` -> ["T"]). Empty = non-generic.
+    pub params: Vec<String>,
     pub fields: Vec<(String, String)>, // (field, type text like "i64","ref Vec","Pair")
 }
 
@@ -223,6 +226,17 @@ fn parse_type_text(p: &mut P) -> Result<String, String> {
         return Ok(alloc::format!("[{}; {}]", elem, n));
     }
     let n = p.ident()?;
+    // generic type application `Name<A, B>` -> text "Name<A,B>" (monomorphized later)
+    if let Some(Tok::Lt) = p.peek() {
+        p.i += 1;
+        let mut args: Vec<String> = Vec::new();
+        while p.peek() != Some(&Tok::Gt) {
+            args.push(parse_type_text(p)?);
+            if let Some(Tok::Comma) = p.peek() { p.i += 1; }
+        }
+        p.eat(&Tok::Gt)?;
+        return Ok(alloc::format!("{}<{}>", n, args.join(",")));
+    }
     Ok(n)
 }
 
@@ -241,6 +255,15 @@ pub fn parse(src: &str) -> Result<Program, String> {
         if let Some(Tok::Struct) = p.peek() {
             p.i += 1;
             let name = p.ident()?;
+            let mut params: Vec<String> = Vec::new();
+            if let Some(Tok::Lt) = p.peek() {
+                p.i += 1;
+                while p.peek() != Some(&Tok::Gt) {
+                    params.push(p.ident()?);
+                    if let Some(Tok::Comma) = p.peek() { p.i += 1; }
+                }
+                p.eat(&Tok::Gt)?;
+            }
             p.eat(&Tok::LBrace)?;
             let mut fields = Vec::new();
             while p.peek() != Some(&Tok::RBrace) {
@@ -251,7 +274,7 @@ pub fn parse(src: &str) -> Result<Program, String> {
                 if let Some(Tok::Comma) = p.peek() { p.i += 1; }
             }
             p.eat(&Tok::RBrace)?;
-            structs.push(StructDecl { name, fields });
+            structs.push(StructDecl { name, params, fields });
             continue;
         }
         let is_export = if let Some(Tok::Export) = p.peek() { p.i += 1; true } else { false };
