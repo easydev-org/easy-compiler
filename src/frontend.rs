@@ -42,6 +42,9 @@ pub struct Func {
     /// (param name, type text) — type text like "i64", "ref Vec".
     pub params: Vec<(String, String)>,
     pub body: Block,
+    /// `export fn` — part of the library's typed-ABI surface (linkable by other
+    /// easy languages with zero marshalling).
+    pub is_export: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -83,7 +86,7 @@ pub enum BinOp { Add, Sub, Mul, Div, Rem, Eq, Ne, Lt, Gt, Le, Ge }
 // ---------------- lexer ----------------
 #[derive(Clone, PartialEq, Debug)]
 enum Tok {
-    Fn, Let, If, Else, While, Return, True, False, Struct, Ref,
+    Fn, Let, If, Else, While, Return, True, False, Struct, Ref, Export,
     Ident(String), Int(i64),
     LParen, RParen, LBrace, RBrace, Semi, Comma, Colon, Arrow,
     Plus, Minus, Star, Slash, Percent, Assign, Dot, Amp,
@@ -131,7 +134,7 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                 while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
                 let w = core::str::from_utf8(&b[s..i]).unwrap();
                 out.push(match w {
-                    "fn" => Tok::Fn, "let" => Tok::Let, "if" => Tok::If, "else" => Tok::Else,
+                    "export" => Tok::Export, "fn" => Tok::Fn, "let" => Tok::Let, "if" => Tok::If, "else" => Tok::Else,
                     "while" => Tok::While, "return" => Tok::Return,
                     "true" => Tok::True, "false" => Tok::False,
                     "struct" => Tok::Struct, "ref" => Tok::Ref,
@@ -195,6 +198,7 @@ pub fn parse(src: &str) -> Result<Program, String> {
             structs.push(StructDecl { name, fields });
             continue;
         }
+        let is_export = if let Some(Tok::Export) = p.peek() { p.i += 1; true } else { false };
         p.eat(&Tok::Fn)?;
         let name = p.ident()?;
         p.eat(&Tok::LParen)?;
@@ -208,7 +212,7 @@ pub fn parse(src: &str) -> Result<Program, String> {
         p.eat(&Tok::RParen)?;
         if let Some(Tok::Arrow) = p.peek() { p.i += 1; let _rt = parse_type_text(&mut p)?; }
         let body = parse_block(&mut p)?;
-        funcs.push(Func { name, params, body });
+        funcs.push(Func { name, params, body, is_export });
     }
     if funcs.is_empty() { return Err("flint: no functions".to_string()); }
     Ok(Program { funcs, structs, entry_off: 0 })

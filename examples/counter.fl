@@ -1,0 +1,11 @@
+// M2 + export: a library fn linked into the same binary as its caller (static,
+// direct call, zero marshalling).
+struct Counter { n: i64 }
+export fn counter_inc(c: ref Counter, d: i64) -> i64 { c.n = c.n + d; return c.n; }
+fn main() -> i64 {
+  let c: Counter;
+  c.n = 100;
+  counter_inc(c, 5);
+  counter_inc(c, 10);
+  return c.n; // 100+5+10 = 115
+}

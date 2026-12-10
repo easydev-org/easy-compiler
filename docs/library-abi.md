@@ -1,0 +1,38 @@
+# Flint library ABI — typed, zero-overhead, static-link
+
+`export fn` marks a Flint function as part of a library's public ABI. Because the
+only consumers are OUR languages (never foreign C/Go/Python), the ABI is **not the
+C ABI** — it is derived from the same Flint/schema Type IR, so types stay strong
+and both sides agree exactly.
+
+## ABI mapping (in-process, zero marshalling)
+- `i64` / `bool`  -> by value (one i64 word)
+- `ref T`         -> a pointer (u64); `T`'s layout is the canonical ABI layout
+- struct `T`      -> by pointer (caller-owned or library-allocated)
+Return follows the same rule.
+
+## Zero overhead, static binary
+A Flint library is compiled with the same cranelift backend as its callers, so
+linking the library into another program's binary is an **ordinary direct `call`**
+(relocated `X86CallPCRel4`) — no marshalling, no IPC, no dynamic loading: a single
+static binary. Proven: `counter_inc(ref Counter, i64)` exported and called directly
+from `main` in one ELF returns the correct value (115).
+
+Contrast:
+| Path | Product |
+|---|---|
+| **export + static link (this)** | one static binary, direct call, zero marshalling |
+| schema interface + IPC (`stub.rs`) | separate processes, marshalled boundary |
+
+## Descriptor
+`easyc --lib-abi <file.fl> [name]` prints the neutral typed-ABI descriptor that
+other easy-language compilers consume to synthesize their own zero-cost bindings:
+```
+fn map_len(m: *Map) -> i64
+fn map_put(m: *Map, k: i64, v: i64) -> i64
+```
+Only `export fn`s appear; internal helpers are excluded.
+
+## Ownership across the boundary
+Returned buffers are caller-allocated or come with a paired free export — the
+universal discipline, so no GC crosses and the library is safe with any runtime.

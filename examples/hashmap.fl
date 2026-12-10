@@ -1,0 +1,14 @@
+// A Flint library: hashmap-like, exported with the typed ABI for other languages.
+// (Real hashing is a later step; this defines the export surface + state.)
+struct Map { len: i64, cap: i64 }
+export fn map_new(cap: i64) -> i64 {
+  let m: Map;
+  m.len = 0; m.cap = cap;
+  return 0; // (pointer-return wired once allocator lands)
+}
+export fn map_len(m: ref Map) -> i64 { return m.len; }
+export fn map_put(m: ref Map, k: i64, v: i64) -> i64 {
+  m.len = m.len + 1;
+  return v;
+}
+fn internal_helper() -> i64 { return 999; }

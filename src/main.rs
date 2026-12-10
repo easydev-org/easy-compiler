@@ -37,6 +37,17 @@ fn main() {
         return;
     }
 
+    // --lib-abi <file.fl> [name]: print the typed-ABI descriptor of exported fns.
+    if argv[0] == "--lib-abi" {
+        let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --lib-abi <file.fl> [name]"); std::process::exit(2); } };
+        let name = argv.get(2).cloned().unwrap_or_else(|| "lib".to_string());
+        let src = std::fs::read_to_string(file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
+        let prog = easy_compiler::frontend::parse(&src).unwrap_or_else(|e| { eprintln!("parse: {}", e); std::process::exit(1); });
+        let abi = easy_compiler::library::library_abi(&prog);
+        print!("{}", abi.render(&name));
+        return;
+    }
+
     // --layout <schema> <type>: print the schema-derived typed ABI layout.
     if argv[0] == "--layout" {
         let (sp, tn) = match (argv.get(1), argv.get(2)) {

@@ -146,6 +146,20 @@ jobs:
           set -e
           test "$s" = "40" && test "$a" = "105"
           echo "OK: Flint M2 structs + ref + auto-deref run natively"
+
+      - name: Flint library ABI + zero-overhead static link
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --bin easyc
+          ./target/debug/easyc --lib-abi examples/hashmap.fl map | tee /tmp/abi.txt
+          grep -q "fn map_put(m: \*Map, k: i64, v: i64) -> i64" /tmp/abi.txt
+          ! grep -q internal_helper /tmp/abi.txt
+          # static link: export fn + caller in one binary, direct call, zero marshalling
+          ./target/debug/easyc examples/counter.fl -o /tmp/c.elf --target linux
+          chmod +x /tmp/c.elf
+          set +e; /tmp/c.elf; c=$?; set -e
+          echo "counter exit=$c (expect 115)"; test "$c" = "115"
+          echo "OK: exported lib fn type-checks into ABI and links zero-overhead"
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
