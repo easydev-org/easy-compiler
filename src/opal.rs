@@ -256,6 +256,8 @@ pub enum OpalError {
 enum Tok {
     Int(i64),
     Str(String),
+    /// f-string payload: raw inner text with {expr} holes (lexed after the prefix).
+    FStr(String),
     Ident(String),
     Let, If, Else, Elif, While, For, In, Break, Continue, And, Or, Not, Print, True, False, Len,
     Fn, Async, Await, Spawn, Return, Yield,
@@ -305,6 +307,20 @@ fn lex(src: &str) -> Result<Vec<Tok>, OpalError> {
             b'0'..=b'9' => {
                 let s = i; while i < b.len() && b[i].is_ascii_digit() { i += 1; }
                 out.push(Tok::Int(core::str::from_utf8(&b[s..i]).unwrap().parse().map_err(|_| OpalError::Lex("bad int".into()))?));
+            }
+            b'f' if i + 1 < b.len() && (b[i+1] == b'"' || b[i+1] == b'\'') => {
+                let q = b[i+1]; i += 2; let s = i;
+                let mut depth = 0i32;   // track { } so quotes inside holes don't close
+                while i < b.len() {
+                    if b[i] == b'\\' && i + 1 < b.len() { i += 2; continue; }
+                    if b[i] == b'{' { depth += 1; i += 1; continue; }
+                    if b[i] == b'}' { if depth > 0 { depth -= 1; } i += 1; continue; }
+                    if b[i] == q && depth == 0 { break; }
+                    i += 1;
+                }
+                let raw = core::str::from_utf8(&b[s..i]).unwrap_or("");
+                out.push(Tok::FStr(raw.to_string()));
+                i += 1;
             }
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
                 let s = i; while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
@@ -737,10 +753,64 @@ fn unary(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
     Ok(())
 }
 
+/// Compile an f-string body: literal text + `{expr}` holes. Lowers to string
+/// concatenation where each hole is inserted via the `str()` builtin. `{{`/`}}` are
+/// literal braces. Emits exactly one value (a string) onto the stack.
+fn compile_fstring(raw: &str, c: &mut Compiler) -> Result<(), OpalError> {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut parts: Vec<FStringPart> = Vec::new();
+    let mut lit = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '{' if i + 1 < chars.len() && chars[i + 1] == '{' => { lit.push('{'); i += 2; }
+            '}' if i + 1 < chars.len() && chars[i + 1] == '}' => { lit.push('}'); i += 2; }
+            '{' => {
+                if !lit.is_empty() { parts.push(FStringPart::Lit(core::mem::take(&mut lit))); }
+                i += 1;
+                let start = i;
+                let mut depth = 1i32;
+                while i < chars.len() {
+                    if chars[i] == '{' { depth += 1; }
+                    if chars[i] == '}' { depth -= 1; if depth == 0 { break; } }
+                    i += 1;
+                }
+                if i >= chars.len() { return Err(OpalError::Parse("unterminated f-string {".into())); }
+                let expr_src: String = chars[start..i].iter().collect();
+                parts.push(FStringPart::Expr(expr_src));
+                i += 1; // skip '}'
+            }
+            ch => { lit.push(ch); i += 1; }
+        }
+    }
+    if !lit.is_empty() { parts.push(FStringPart::Lit(lit)); }
+
+    // Emit: fold parts with string concatenation. Start with an empty string so an
+    // all-expr f-string works and the result is always a str.
+    c.emit(Instr::PushStr(String::new()));
+    for part in parts {
+        match part {
+            FStringPart::Lit(t) => { c.emit(Instr::PushStr(t)); }
+            FStringPart::Expr(src) => {
+                let toks = lex(&src)?;
+                let mut sp = Parser { t: toks, i: 0 };
+                expr(&mut sp, c)?;
+                if sp.peek().is_some() { return Err(OpalError::Parse(format!("trailing tokens in f-string expr: {:?}", sp.peek()))); }
+                c.emit(Instr::Call(OpalBuiltin::Str));   // str(expr)
+            }
+        }
+        c.emit(Instr::Add);   // concat (str + str)
+    }
+    Ok(())
+}
+
+enum FStringPart { Lit(String), Expr(String) }
+
 fn atom(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
     match p.bump() {
         Some(Tok::Int(v)) => { c.emit(Instr::PushInt(v)); Ok(()) }
         Some(Tok::Str(s)) => { c.emit(Instr::PushStr(s)); Ok(()) }
+        Some(Tok::FStr(raw)) => { compile_fstring(&raw, c)?; Ok(()) }
         Some(Tok::True) => { c.emit(Instr::PushBool(true)); Ok(()) }
         Some(Tok::False) => { c.emit(Instr::PushBool(false)); Ok(()) }
         Some(Tok::LParen) => { expr(p, c)?; p.eat(&Tok::RParen)?; Ok(()) }
@@ -1466,6 +1536,16 @@ mod tests {
         assert_eq!(out("print(7 and 9)"), vec!["9"]);
         assert_eq!(out("print(5 or 99)"), vec!["5"]);
         assert_eq!(out("print(0 and 99)"), vec!["0"]);
+    }
+
+    #[test] fn fstrings() {
+        assert_eq!(out("let name = \"bob\"\nprint(f\"hello {name}!\")"), vec!["hello bob!"]);
+        assert_eq!(out("let n = 42\nprint(f\"{n} {n * 2}\")"), vec!["42 84"]);
+        assert_eq!(out("print(f\"{1 + 2} is three\")"), vec!["3 is three"]);
+        assert_eq!(out("let x = 5\nprint(f\"{{literal}} {x}\")"), vec!["{literal} 5"]);
+        assert_eq!(out("let d = {\"k\": 7}\nprint(f\"v={d[\"k\"]}\")"), vec!["v=7"]);
+        // f-string with no holes is just the literal
+        assert_eq!(out("print(f\"plain\")"), vec!["plain"]);
     }
 
     #[test] fn loop_else() {

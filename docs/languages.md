@@ -324,3 +324,12 @@ Basalt `for init; cond; post { body }` desugars to `while cond { body; post }`. 
 - The body is recursively lowered, so **nested `for`** loops and `:=` inside the body are
   handled (previously copied verbatim and mis-compiled). `break` already worked.
 Verified: `for ... { if i==2 continue; if i==5 break; s+=i }` -> 8; nested `for` 3x2 -> 6.
+
+## Opal f-strings
+
+`f"..."` / `f'...'` interpolate `{expr}` holes: each hole is parsed as a full Opal
+expression and inserted via `str(expr)`; the f-string lowers to string concatenation
+(starting from an empty string, so it is always a `str`). `{{` and `}}` are literal
+braces. The lexer is brace-depth-aware, so quotes/brackets inside a hole (e.g.
+`f"{d["k"]}"`) do not terminate the string. Verified: names, arithmetic, escaped braces,
+dict indexing, and hole-free f-strings (`examples/fstrings.op`, test `fstrings`).

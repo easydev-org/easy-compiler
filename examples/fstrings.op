@@ -1,0 +1,8 @@
+# Opal f-strings: {expr} holes interpolate via str(); {{ }} escape braces.
+let name = "world"
+let n = 6
+print(f"hello {name}")
+print(f"{n} * 7 = {n * 7}")
+print(f"literal braces: {{not a hole}}")
+let d = {"k": 42}
+print(f"d[k] = {d["k"]}")
