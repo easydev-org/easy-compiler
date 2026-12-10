@@ -1,8 +1,8 @@
 //! `easyc` — the easy compiler driver (host binary).
 //!
 //! Modes:
-//!   easyc <input.easy> [-o out.elf]                 compile to easyos ELF
-//!   easyc <input.easy> --check-schema <schema>      type-check against a schema
+//!   easyc <input.fl> [-o out.elf]                 compile to easyos ELF
+//!   easyc <input.fl> --check-schema <schema>      type-check against a schema
 //!                                                    (multi-language interop demo:
 //!                                                     types defined once in the
 //!                                                     schema, imported here)
@@ -10,7 +10,7 @@
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.is_empty() {
-        eprintln!("usage: easyc <input.easy> [-o out.elf | --check-schema <schema>]");
+        eprintln!("usage: easyc <input.fl> [-o out.elf | --check-schema <schema>]");
         std::process::exit(2);
     }
     // --surface-layout <ddl|proto|schema> <file> <type>: parse with the given
@@ -79,7 +79,7 @@ fn main() {
     if argv[0] == "--check-calls" {
         let (sp, iname, file) = match (argv.get(1), argv.get(2), argv.get(3)) {
             (Some(a), Some(b), Some(c)) => (a, b, c),
-            _ => { eprintln!("usage: easyc --check-calls <schema> <iface> <file.easy>"); std::process::exit(2); }
+            _ => { eprintln!("usage: easyc --check-calls <schema> <iface> <file.fl>"); std::process::exit(2); }
         };
         let schema_src = std::fs::read_to_string(sp).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1) });
         let env = easy_compiler::schema::parse(&schema_src).unwrap_or_else(|e| { eprintln!("schema: {}", e); std::process::exit(1) });
@@ -175,7 +175,7 @@ fn main() {
 
     // Normal compile.
     let output = output.unwrap_or_else(|| {
-        let stem = input.strip_suffix(".easy").unwrap_or(input);
+        let stem = input.strip_suffix(".fl").unwrap_or(input);
         format!("{}.elf", stem)
     });
     match easy_compiler::compile_source_for(&src, target) {

@@ -1,6 +1,6 @@
 # easy-compiler
 
-The **compiler for easyos**: turns source of *the easy language* into a loadable
+The **compiler for easyos**: turns source of *Flint* into a loadable
 easyos ELF. Designed to be **self-hosting-capable** — the whole compiler builds
 `no_std` for `x86_64-unknown-none`, so it can eventually run *on* easyos.
 
@@ -9,17 +9,17 @@ easyos ELF. Designed to be **self-hosting-capable** — the whole compiler build
 ```
 
 ## Status (verified end-to-end)
-- ✅ frontend: parses a placeholder subset of the easy language
+- ✅ frontend: parses a placeholder subset of Flint
       (`fn main() -> i64 { <arithmetic> }`) — 4 unit tests.
 - ✅ backend: cranelift (no_std, x86_64) lowers AST → machine code.
 - ✅ `easy-elf`: minimal no_std ELF64 writer (ET_EXEC, PT_LOAD), matching
       easyos's loader — 2 unit tests.
-- ✅ **proven**: `easyc examples/answer.easy` → ELF that executes and returns 42;
-      `examples/arith.easy` (`1 + 2*3`) returns 7.
+- ✅ **proven**: `easyc examples/answer.fl` → ELF that executes and returns 42;
+      `examples/arith.fl` (`1 + 2*3`) returns 7.
 
 ## Layout
 ```
-src/frontend.rs   lexer + parser for the easy language (placeholder subset)
+src/frontend.rs   lexer + parser for Flint (placeholder subset)
 src/backend.rs    AST -> cranelift IR -> machine code (no_std path)
 src/main.rs       `easyc` driver (host binary: read file, write ELF)
 elf/              `easy-elf` crate: no_std ELF64 writer for easyos
@@ -38,12 +38,12 @@ To be **self-hosted on easyos** (an OS with no libc/std), the compiler must be
 ```
 rustup target add x86_64-unknown-none
 cargo build --bin easyc
-./target/debug/easyc examples/answer.easy -o answer.elf
+./target/debug/easyc examples/answer.fl -o answer.elf
 ```
 Host tests: `cargo test`.
 
 ## Roadmap (toward a usable, self-hosting compiler)
-- [ ] define the real *easy language* (syntax, types) — replaces `frontend.rs`
+- [ ] define the real *Flint* language (syntax, types) — replaces `frontend.rs`
 - [ ] variables, control flow (if/while/return), function calls
 - [ ] multiple functions + symbol table + relocations in `easy-elf`
 - [ ] no_std `cranelift-frontend` (or continue on the low-level dfg API)

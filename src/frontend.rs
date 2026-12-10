@@ -89,7 +89,7 @@ impl P {
     }
 }
 
-/// Parse easy source into a Program.
+/// Parse Flint source into a Program.
 pub fn parse(src: &str) -> Result<Program, String> {
     let toks = lex(src)?;
     let mut p = P { t: toks, i: 0 };

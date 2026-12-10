@@ -1,6 +1,6 @@
 //! # easy-compiler
 //!
-//! The compiler for the easyos ecosystem: it turns source of *the easy language*
+//! The compiler for the easyos ecosystem: it turns source of *Flint*
 //! into a loadable easyos ELF. Architecture (see docs/):
 //!
 //! ```text

@@ -32,8 +32,8 @@ jobs:
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           cargo build --bin easyc
-          ./target/debug/easyc examples/answer.easy -o /tmp/answer.elf
-          ./target/debug/easyc examples/arith.easy  -o /tmp/arith.elf
+          ./target/debug/easyc examples/answer.fl -o /tmp/answer.elf
+          ./target/debug/easyc examples/arith.fl  -o /tmp/arith.elf
           # default target is easyos: entry must be in easyos user space (0x800000...)
           readelf -h /tmp/answer.elf | grep -q "0x800000"
           readelf -h /tmp/arith.elf  | grep -q "0x800000"
@@ -43,11 +43,11 @@ jobs:
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           cargo build --bin easyc
-          ./target/debug/easyc examples/app.easy --check-schema examples/app.schema | tee /tmp/interop.txt
+          ./target/debug/easyc examples/app.fl --check-schema examples/app.schema | tee /tmp/interop.txt
           grep -q "OK: 4 annotation" /tmp/interop.txt
           echo "undefined type must be rejected:"
-          echo 'let z: Missing;' > /tmp/bad.easy
-          if ./target/debug/easyc /tmp/bad.easy --check-schema examples/app.schema; then
+          echo 'let z: Missing;' > /tmp/bad.fl
+          if ./target/debug/easyc /tmp/bad.fl --check-schema examples/app.schema; then
             echo "ERROR: undefined type was accepted"; exit 1
           fi
           echo "OK: interop type-check works (accepts schema types, rejects unknown)"
@@ -65,10 +65,10 @@ jobs:
           export PATH="$HOME/.cargo/bin:$PATH"
           ./target/debug/easyc --manifest examples/kv.schema | tee /tmp/manifest.txt
           grep -q "interface KvStore" /tmp/manifest.txt
-          ./target/debug/easyc --check-calls examples/kv.schema KvStore examples/app2.easy | tee /tmp/calls.txt
+          ./target/debug/easyc --check-calls examples/kv.schema KvStore examples/app2.fl | tee /tmp/calls.txt
           grep -q "OK: 3 call" /tmp/calls.txt
-          echo 'let s: KvStore; s.put(5, "v");' > /tmp/bad.easy
-          if ./target/debug/easyc --check-calls examples/kv.schema KvStore /tmp/bad.easy; then
+          echo 'let s: KvStore; s.put(5, "v");' > /tmp/bad.fl
+          if ./target/debug/easyc --check-calls examples/kv.schema KvStore /tmp/bad.fl; then
             echo "ERROR: wrong-type call accepted"; exit 1
           fi
           echo "OK: wrong arg type rejected at call site"
@@ -84,8 +84,8 @@ jobs:
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           cargo build --bin easyc
-          ./target/debug/easyc examples/answer.easy -o /tmp/a_linux.elf --target linux
-          ./target/debug/easyc examples/arith.easy  -o /tmp/r_linux.elf --target linux
+          ./target/debug/easyc examples/answer.fl -o /tmp/a_linux.elf --target linux
+          ./target/debug/easyc examples/arith.fl  -o /tmp/r_linux.elf --target linux
           chmod +x /tmp/a_linux.elf /tmp/r_linux.elf
           set +e
           /tmp/a_linux.elf; a=$?; echo "linux answer exit=$a"
@@ -93,7 +93,7 @@ jobs:
           set -e
           test "$a" = "42" && test "$r" = "7"
           # easyos target still has the easyos entry
-          ./target/debug/easyc examples/answer.easy -o /tmp/a_easyos.elf --target easyos
+          ./target/debug/easyc examples/answer.fl -o /tmp/a_easyos.elf --target easyos
           readelf -h /tmp/a_easyos.elf | grep -q "0x800000"
           echo "OK: same compiler emits easyos ELF and a runnable Linux ELF"
 

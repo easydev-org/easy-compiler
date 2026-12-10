@@ -1,4 +1,4 @@
-# The easy language family — full design
+# The Flint language family — full design
 
 Three surface languages + one shared core, all lowering to the same **Type IR**
 and the same backend (cranelift, no_std). Types are defined ONCE (schema) and

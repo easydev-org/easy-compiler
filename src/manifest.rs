@@ -1,7 +1,7 @@
 //! Language-neutral interface manifest.
 //!
 //! Rather than emitting code for a specific language (Rust/Go/Python — which we
-//! do NOT target; the easy family languages are our own), we emit ONE neutral
+//! do NOT target; the Flint-family languages are our own), we emit ONE neutral
 //! interface description that every easy-language compiler consumes to synthesize
 //! its own native stubs. This is the WIT-style approach: describe the contract
 //! once, bind per language at that language's compile time.
@@ -63,7 +63,7 @@ pub fn interface_manifest(env: &TypeEnv, name: &str) -> Result<String, String> {
 /// named types, so a consumer has the full schema).
 pub fn full_manifest(env: &TypeEnv) -> String {
     let mut out = String::new();
-    out.push_str("# easy language-neutral manifest\n");
+    out.push_str("# Flint language-neutral manifest\n");
     // types
     for nm in env.names() {
         match env.get(nm) {

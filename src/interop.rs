@@ -4,25 +4,25 @@
 //!
 //! Minimal but real demonstration of the multi-language goal:
 //!   * a schema (`schema::parse`) declares types ONCE,
-//!   * easy source uses `let <name>: <Type>` where `<Type>` names a schema type,
+//!   * Flint source uses `let <name>: <Type>` where `<Type>` names a schema type,
 //!   * `check_program` resolves every annotation through the imported `TypeEnv`
 //!     and reports unknown/undefined types.
 //!
-//! This is checked at compile time by the easy frontend, using the very same
+//! This is checked at compile time by the Flint frontend, using the very same
 //! `types::Type` IR the schema lowers to — the shared type source of truth.
 
 use crate::types::{Type, TypeEnv};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-/// A `let name: Type` annotation found in easy source.
+/// A `let name: Type` annotation found in Flint source.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LetAnn {
     pub name: String,
     pub ty: Type,
 }
 
-/// Extract `let ident : Type ;` annotations from easy source. A tiny, dedicated
+/// Extract `let ident : Type ;` annotations from Flint source. A tiny, dedicated
 /// scanner (the full expression parser is separate; this focuses on the
 /// cross-language type surface).
 pub fn scan_lets(src: &str) -> Result<Vec<LetAnn>, String> {
@@ -52,7 +52,7 @@ pub fn scan_lets(src: &str) -> Result<Vec<LetAnn>, String> {
     Ok(out)
 }
 
-/// Type-check easy source against an imported `TypeEnv`: every `let` annotation's
+/// Type-check Flint source against an imported `TypeEnv`: every `let` annotation's
 /// named types must resolve. Returns the resolved annotations on success.
 pub fn check_program(src: &str, env: &TypeEnv) -> Result<Vec<LetAnn>, String> {
     let lets = scan_lets(src)?;
