@@ -403,6 +403,11 @@ struct Compiler {
 }
 
 impl Compiler {
+    /// Look up an existing slot without creating one (for unpacking into known names).
+    fn slots_existing(&self, name: &str) -> Option<u16> {
+        for sc in self.scopes.iter().rev() { if let Some(s) = sc.get(name) { return Some(*s); } }
+        None
+    }
     fn slot(&mut self, name: &str) -> u16 {
         // search scopes innermost-out
         for sc in self.scopes.iter().rev() { if let Some(s) = sc.get(name) { return *s; } }
@@ -515,6 +520,31 @@ fn stmt(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
         Some(Tok::Let) => {
             p.i += 1;
             let name = match p.bump() { Some(Tok::Ident(s)) => s, o => return Err(OpalError::Parse(format!("let name, got {:?}", o))) };
+            // `let a, b = ...` tuple unpacking
+            if matches!(p.peek(), Some(Tok::Comma)) {
+                let mut targets: Vec<String> = alloc::vec![name.clone()];
+                while matches!(p.peek(), Some(Tok::Comma)) {
+                    p.i += 1;
+                    match p.bump() { Some(Tok::Ident(t)) => targets.push(t), o => return Err(OpalError::Parse(format!("let unpack target, got {:?}", o))) }
+                }
+                p.eat(&Tok::Assign)?;
+                expr(p, c)?;
+                if matches!(p.peek(), Some(Tok::Comma)) {
+                    let mut n = 1;
+                    while matches!(p.peek(), Some(Tok::Comma)) { p.i += 1; expr(p, c)?; n += 1; }
+                    c.emit(Instr::List(n));
+                }
+                let tmp = c.declare("__unpack");
+                c.emit(Instr::Store(tmp));
+                for (i, t) in targets.iter().enumerate() {
+                    c.emit(Instr::Load(tmp));
+                    c.emit(Instr::PushInt(i as i64));
+                    c.emit(Instr::IndexGet);
+                    let slot = match c.slots_existing(t) { Some(sl) => sl, None => c.declare(t) };
+                    c.emit(Instr::Store(slot));
+                }
+                return Ok(());
+            }
             p.eat(&Tok::Assign)?;
             expr(p, c)?;
             let s = c.declare(&name);
@@ -717,6 +747,34 @@ fn stmt(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
                 expr(p, c)?; c.emit(Instr::Pop); return Ok(());
             }
             p.i += 1;
+            // multiple assignment / tuple unpacking: `a, b = RHS` (or `a, b = b, a`)
+            if matches!(p.peek(), Some(Tok::Comma)) {
+                let mut targets: Vec<String> = alloc::vec![name.clone()];
+                while matches!(p.peek(), Some(Tok::Comma)) {
+                    p.i += 1;
+                    match p.bump() { Some(Tok::Ident(t)) => targets.push(t), o => return Err(OpalError::Parse(format!("unpack target, got {:?}", o))) }
+                }
+                p.eat(&Tok::Assign)?;
+                // RHS: if comma-separated, build a tuple list; else a single expr (list/pair).
+                expr(p, c)?;
+                if matches!(p.peek(), Some(Tok::Comma)) {
+                    let mut n = 1;
+                    while matches!(p.peek(), Some(Tok::Comma)) { p.i += 1; expr(p, c)?; n += 1; }
+                    c.emit(Instr::List(n));
+                }
+                // evaluate RHS fully into a temp (so swaps see original values), then unpack.
+                let tmp = c.declare("__unpack");
+                c.emit(Instr::Store(tmp));
+                for (i, t) in targets.iter().enumerate() {
+                    c.emit(Instr::Load(tmp));
+                    c.emit(Instr::PushInt(i as i64));
+                    c.emit(Instr::IndexGet);
+                    // declare if new, else reuse existing slot
+                    let slot = match c.slots_existing(t) { Some(sl) => sl, None => c.declare(t) };
+                    c.emit(Instr::Store(slot));
+                }
+                return Ok(());
+            }
             if let Some(Tok::LBracket) = p.peek() {
                 let s = c.slot(&name);
                 c.emit(Instr::Load(s));
@@ -2270,6 +2328,20 @@ mod tests {
         assert_eq!(out("print(7 and 9)"), vec!["9"]);
         assert_eq!(out("print(5 or 99)"), vec!["5"]);
         assert_eq!(out("print(0 and 99)"), vec!["0"]);
+    }
+
+    #[test] fn multiple_assignment() {
+        // basic
+        assert_eq!(out("a, b = 1, 2\nprint(a)\nprint(b)"), vec!["1","2"]);
+        // swap (uses original values via temp)
+        assert_eq!(out("let x = 10\nlet y = 20\nx, y = y, x\nprint(x)\nprint(y)"), vec!["20","10"]);
+        // unpack a list variable
+        assert_eq!(out("let p = [3, 4]\nlet c = 0\nlet d = 0\nc, d = p\nprint(c)\nprint(d)"), vec!["3","4"]);
+        // let-unpack declaring new vars
+        assert_eq!(out("let a, b = 100, 200\nprint(a + b)"), vec!["300"]);
+        // three-way, and consistency with for k, v
+        assert_eq!(out("let a, b, c = 1, 2, 3\nprint(a + b + c)"), vec!["6"]);
+        assert_eq!(out("let d = {\"a\": 1}\nfor k, v in d.items() { print(k + str(v)) }"), vec!["a1"]);
     }
 
     #[test] fn str_format() {

@@ -467,3 +467,11 @@ Example `examples/dict_mutation.op`; test `dict_mutation_and_anyall`.
   Opal numbers are i64), `%%` (literal). `args` may be a single value or a list. The `%`
   operator still does integer modulo when the left operand is not a string.
 Example `examples/formatting.op`; test `str_format`.
+
+## Opal multiple assignment / unpacking
+
+`a, b = 1, 2`, `a, b = b, a` (swap), `a, b = some_list`, and `let a, b = ...` all work.
+The RHS is fully evaluated into a temp list first, then targets are assigned by index, so
+swaps see the original values. Existing names are reused (not redeclared); new ones are
+declared. Consistent with `for k, v in ...` destructuring. Example
+`examples/unpacking.op`; test `multiple_assignment`.

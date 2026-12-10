@@ -1,0 +1,21 @@
+# Opal multiple assignment / tuple unpacking
+a, b = 1, 2
+print(a)
+print(b)
+
+# swap
+let x = 10
+let y = 20
+x, y = y, x
+print(x)
+print(y)
+
+# unpack a list
+let p = [3, 4]
+let c, d = 0, 0
+c, d = p
+print(c + d)
+
+# let-unpack
+let m, n = 5, 6
+print(m * n)
