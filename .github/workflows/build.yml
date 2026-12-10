@@ -1142,6 +1142,14 @@ jobs:
           ./target/debug/easyc --slate /tmp/s.slt | head -1 | grep -qx 0
           echo "OK: Slate assoc is persistent; STM aborts/rolls back on invariant violation"
 
+      - name: Mica structural + gradual typing
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --bin easyc mica_structural_gradual_typing -- --exact
+          printf 'function main() {\nlet x: Int = true;\nconsole.log(x);\n}\n' > /tmp/me.mic
+          if ./target/debug/easyc --mica /tmp/me.mic 2>/dev/null; then echo "FAIL: type error not rejected"; exit 1; fi
+          echo "OK: Mica structural subtyping + gradual any; concrete mismatch rejected"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

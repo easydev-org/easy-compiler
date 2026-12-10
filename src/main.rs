@@ -622,6 +622,15 @@ fn main() {
             Err(e) => { eprintln!("slate error: {}", e); std::process::exit(1); }
         }
     }
+    // --mica <file.mic>: run Mica (structural + gradual typing).
+    if argv[0] == "--mica" {
+        let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --mica <file.mic>"); std::process::exit(2); } };
+        let src = std::fs::read_to_string(file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
+        match easy_compiler::mica::run(&src) {
+            Ok(lines) => { for l in lines { println!("{}", l); } std::process::exit(0); }
+            Err(e) => { eprintln!("mica error: {}", e); std::process::exit(1); }
+        }
+    }
     // --opal-bc <file.op>: print the Opal bytecode (disassembly).
     if argv[0] == "--opal-bc" {
         let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --opal-bc <file.op>"); std::process::exit(2); } };
@@ -2189,6 +2198,24 @@ mod integration_tests {
         let pb = easy_compiler::module::ModuleIr::parse(&b).unwrap();
         assert_eq!(pa.structs, pb.structs);
         assert_eq!(pa.funcs, pb.funcs);
+    }
+
+    #[test]
+    fn mica_structural_gradual_typing() {
+        // Mica has REAL structural typing + gradual (optional) checking.
+        use easy_compiler::mica;
+        // structural width subtyping: a wider object is assignable to a narrower type
+        let ok = "function main() {\nlet p: {x: Int, y: Int} = {x: 1, y: 2, z: 3};\nconsole.log(p.x + p.y);\n}";
+        assert_eq!(mica::run(ok).unwrap(), vec!["3".to_string()], "width subtyping accepted");
+        // structural mismatch: {x} is NOT assignable to {x,y}
+        let bad = "function take(p: {x: Int, y: Int}) -> Int {\nreturn p.x + p.y;\n}\nfunction main() {\nlet q = {x: 1};\nconsole.log(take(q));\n}";
+        assert!(mica::run(bad).is_err(), "missing required field rejected");
+        // gradual: `any` flows dynamically (no static error)
+        assert_eq!(mica::run("function main() {\nlet a = 5;\nlet b: any = a + 3;\nconsole.log(b);\n}").unwrap(), vec!["8".to_string()], "any is dynamic");
+        // gradual: field access on `any` is a dynamic operation (allowed)
+        assert_eq!(mica::run("function main() {\nlet p: any = {v: 7};\nconsole.log(p.v);\n}").unwrap(), vec!["7".to_string()], "any field access");
+        // static: concrete annotation mismatch is rejected
+        assert!(mica::run("function main() {\nlet x: Int = true;\nconsole.log(x);\n}").is_err(), "Bool to Int rejected");
     }
 
     #[test]
