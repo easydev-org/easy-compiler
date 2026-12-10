@@ -65,3 +65,30 @@ Do **not** build "easyVM" now. Instead:
 This mirrors the whole project's rule: **backend-neutral primitives reuse freely;
 the higher the memory/object model, the higher the reuse bar.** Sharing a heap is
 the highest bar — it is a runtime decision, deferred until there is a second tenant.
+
+## The foundation is now REAL (not just a spec) — `src/managed.rs`
+
+Concrete, tested implementations proving GC is a pluggable strategy over one object
+model:
+
+- **`Heap`** — a non-moving slab of `Obj { header, data, children:[Handle] }`.
+  `Handle` is an index, so a collection never invalidates references.
+- **`Trace` protocol** — `trace_children(&self, out)` enumerates outgoing handles.
+- **`Gc` trait** — `alloc / safepoint / collect / name / moving`.
+- **Two working policies over the SAME heap** (this is the pluggability proof):
+  - `MarkSweepGc` — mark from roots, sweep unmarked; frees unreachable objects and
+    **cycles**; reuses freed slots; threshold-driven safepoint. Non-moving.
+  - `RefcountGc` — refcount+cycle: recompute incoming-edge counts, then the same
+    root-mark sweep reclaims refcount>0-but-unreachable cycles (CPython's model).
+- **`can_native_interop(a,b,handle_refs)`** — the gate: same policy, and a moving
+  policy requires handle-based refs.
+
+Tests: frees unreachable, collects unreachable cycle, rooted cycle survives, freed
+slots reused, threshold safepoints, both policies reclaim the same cycle, reachable
+set, interop gate. So "different GC per managed language" is now concretely
+"different `Gc` impl selected at deployment over one `Heap`" — exactly the JVM model.
+
+What's intentionally NOT done: wiring this into Opal (Opal keeps its own
+`Rc`-based cycle collector for now) or building a multi-language runtime. The bar
+to merge runtimes is "a second managed language exists"; this foundation is ready
+for that day.

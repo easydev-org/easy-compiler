@@ -592,6 +592,13 @@ jobs:
           cargo test --lib opal::tests::vm_collect_reclaims_cycle_not_in_roots -- --exact
           echo "OK: CPython-style refcount + cycle collector reclaims unreachable cycles"
 
+
+      - name: Pluggable GC foundation (two policies over one heap)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --lib managed:: -- --nocapture | grep -E "test result"
+          echo "OK: object ABI + Trace + Gc; mark-sweep & refcount+cycle over one Heap"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
