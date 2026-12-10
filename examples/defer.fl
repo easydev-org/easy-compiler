@@ -1,0 +1,14 @@
+// defer: runs at block exit AND on early return, LIFO — the basis of deterministic
+// resource cleanup (replaces GC for memory safety).
+struct S { a: i64 }
+fn with_defer(s: ref S) -> i64 {
+  defer s.a = s.a + 100;   // runs even on the early return below
+  if 1 == 1 { return 5; }
+  return 99;
+}
+fn main() -> i64 {
+  let s: S; s.a = 0;
+  if 1 == 1 { defer s.a = s.a + 1; defer s.a = s.a + 10; } // block exit: +10 then +1 => 11
+  let r = with_defer(s);   // r=5, s.a += 100 => 111
+  return r * 1000 + s.a;   // 5000 + 111 = 5111 -> low 8 bits; verify via small calc
+}

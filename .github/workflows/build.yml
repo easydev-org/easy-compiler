@@ -174,6 +174,16 @@ jobs:
           set -e
           test "$a" = "30" && test "$h" = "149"
           echo "OK: arrays + hashmap (put/get/overwrite) run natively"
+
+      - name: defer semantics (block exit + early return, LIFO)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --bin easyc
+          ./target/debug/easyc examples/defer.fl -o /tmp/df.elf --target linux
+          chmod +x /tmp/df.elf
+          set +e; /tmp/df.elf; d=$?; set -e
+          echo "defer demo exit=$d (expect 247)"; test "$d" = "247"
+          echo "OK: defer runs at block exit and on early return, LIFO"
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

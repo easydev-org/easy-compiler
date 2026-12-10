@@ -29,7 +29,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 pub fn make_isa() -> Result<Arc<dyn TargetIsa>, String> {
     let mut b = settings::builder();
     b.set("is_pic", "true").map_err(|e| alloc::format!("{}", e))?;
-    b.set("opt_level", "speed").map_err(|e| alloc::format!("{}", e))?;
+    // opt level: default (none) for now
     let flags = settings::Flags::new(b);
     use core::str::FromStr;
     let triple = target_lexicon::Triple::from_str("x86_64-unknown-none")
@@ -184,7 +184,7 @@ fn compile_one(
     {
         let mut bs = BuildState {
             vars: &mut vars, locals: &mut locals, next_var: f.params.len() as u32,
-            funcrefs: &funcrefs, tyctx, sigs: &prog_sigs, ret: None,
+            funcrefs: &funcrefs, tyctx, sigs: &prog_sigs, ret: None, defers: Vec::new(),
         };
         bs.block(&mut fb, &f.body)?;
         if !fb.is_unreachable() {
@@ -243,6 +243,8 @@ struct BuildState<'a> {
     tyctx: &'a TyCtx,
     sigs: &'a BTreeMap<String, (Vec<Ty>, Ty)>,
     ret: Option<Value>,
+    /// defer stack: one Vec per lexical block scope, LIFO within a scope.
+    defers: Vec<Vec<Stmt>>,
 }
 
 impl<'a> BuildState<'a> {
@@ -256,7 +258,32 @@ impl<'a> BuildState<'a> {
     }
 
     fn block(&mut self, fb: &mut FunctionBuilder, b: &Block) -> Result<(), String> {
+        self.defers.push(Vec::new());
         for s in &b.stmts { self.stmt(fb, s)?; }
+        let scoped = self.defers.pop().unwrap_or_default();
+        // Only run scoped defers on normal fall-through. If the block already
+        // terminated (a `return`), `return` already ran all defers.
+        if !fb.is_unreachable() {
+            self.run_defers(fb, &scoped)?;
+        }
+        Ok(())
+    }
+
+    fn run_defers(&mut self, fb: &mut FunctionBuilder, defers: &[Stmt]) -> Result<(), String> {
+        // LIFO
+        for d in defers.iter().rev() {
+            self.stmt(fb, d)?;
+        }
+        Ok(())
+    }
+
+    /// Run ALL pending defers (all enclosing scopes, innermost first) for `return`.
+    fn run_all_defers(&mut self, fb: &mut FunctionBuilder) -> Result<(), String> {
+        // clone to avoid borrow issues while executing
+        let all: Vec<Vec<Stmt>> = self.defers.clone();
+        for scope in all.iter().rev() {
+            for d in scope.iter().rev() { self.stmt(fb, d)?; }
+        }
         Ok(())
     }
 
@@ -307,19 +334,30 @@ impl<'a> BuildState<'a> {
             }
             Stmt::Return(e) => {
                 let v = match e { Some(x) => self.expr(fb, x)?, None => fb.ins().iconst(types::I64, 0) };
-                fb.ins().return_(&[v]);
-                self.ret = Some(v);
+                // guard return value against defers clobbering registers
+                let rvar = Variable::from_u32(self.next_var);
+                self.next_var += 1;
+                fb.declare_var(rvar, types::I64);
+                fb.def_var(rvar, v);
+                self.run_all_defers(fb)?;
+                let rv = fb.use_var(rvar);
+                fb.ins().return_(&[rv]);
+                self.ret = Some(rv);
+                // fresh block for the implicit trailing return (filled by compile_one)
                 let dead = fb.create_block();
                 fb.switch_to_block(dead);
                 fb.seal_block(dead);
             }
             Stmt::Expr(e) => { self.expr(fb, e)?; }
+            Stmt::Defer(inner) => {
+                if let Some(top) = self.defers.last_mut() { top.push((**inner).clone()); }
+            }
             Stmt::If { cond, then, els } => {
                 let c = self.expr(fb, cond)?;
                 let then_b = fb.create_block(); let else_b = fb.create_block(); let join = fb.create_block();
                 fb.ins().brif(c, then_b, &[], else_b, &[]);
-                fb.switch_to_block(then_b); self.block(fb, then)?; fb.ins().jump(join, &[]);
-                fb.switch_to_block(else_b); if let Some(e) = els { self.block(fb, e)?; } fb.ins().jump(join, &[]);
+                fb.switch_to_block(then_b); self.block(fb, then)?; if !fb.is_unreachable() { fb.ins().jump(join, &[]); }
+                fb.switch_to_block(else_b); if let Some(e) = els { self.block(fb, e)?; } if !fb.is_unreachable() { fb.ins().jump(join, &[]); }
                 fb.switch_to_block(join);
                 fb.seal_block(then_b); fb.seal_block(else_b); fb.seal_block(join);
             }
@@ -329,7 +367,7 @@ impl<'a> BuildState<'a> {
                 fb.switch_to_block(head);
                 let c = self.expr(fb, cond)?;
                 fb.ins().brif(c, body_b, &[], exit, &[]);
-                fb.switch_to_block(body_b); self.block(fb, body)?; fb.ins().jump(head, &[]);
+                fb.switch_to_block(body_b); self.block(fb, body)?; if !fb.is_unreachable() { fb.ins().jump(head, &[]); }
                 fb.switch_to_block(exit);
                 fb.seal_block(head); fb.seal_block(body_b); fb.seal_block(exit);
             }

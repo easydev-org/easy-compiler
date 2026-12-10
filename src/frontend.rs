@@ -66,6 +66,8 @@ pub enum Stmt {
     While { cond: Expr, body: Block },
     Return(Option<Expr>),
     Expr(Expr),
+    /// `defer <stmt>;` — runs at block exit and on return (LIFO).
+    Defer(alloc::boxed::Box<Stmt>),
 }
 
 #[derive(Clone, Debug)]
@@ -90,7 +92,7 @@ pub enum BinOp { Add, Sub, Mul, Div, Rem, Eq, Ne, Lt, Gt, Le, Ge }
 // ---------------- lexer ----------------
 #[derive(Clone, PartialEq, Debug)]
 enum Tok {
-    Fn, Let, If, Else, While, Return, True, False, Struct, Ref, Export,
+    Fn, Let, If, Else, While, Return, True, False, Struct, Ref, Export, Defer,
     Ident(String), Int(i64),
     LParen, RParen, LBrace, RBrace, LBracket, RBracket, Semi, Comma, Colon, Arrow,
     Plus, Minus, Star, Slash, Percent, Assign, Dot, Amp,
@@ -140,7 +142,7 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                 while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
                 let w = core::str::from_utf8(&b[s..i]).unwrap();
                 out.push(match w {
-                    "export" => Tok::Export, "fn" => Tok::Fn, "let" => Tok::Let, "if" => Tok::If, "else" => Tok::Else,
+                    "export" => Tok::Export, "defer" => Tok::Defer, "fn" => Tok::Fn, "let" => Tok::Let, "if" => Tok::If, "else" => Tok::Else,
                     "while" => Tok::While, "return" => Tok::Return,
                     "true" => Tok::True, "false" => Tok::False,
                     "struct" => Tok::Struct, "ref" => Tok::Ref,
@@ -253,6 +255,11 @@ fn assign_from_lvalue(lhs: Expr, value: Expr) -> Stmt {
 
 fn parse_stmt(p: &mut P) -> Result<Stmt, String> {
     match p.peek().cloned() {
+        Some(Tok::Defer) => {
+            p.i += 1;
+            let inner = parse_stmt(p)?;
+            return Ok(Stmt::Defer(alloc::boxed::Box::new(inner)));
+        }
         Some(Tok::Let) => {
             p.i += 1;
             let name = p.ident()?;
@@ -473,6 +480,12 @@ mod tests {
             }
             s => panic!("bad: {:?}", s),
         }
+    }
+
+    #[test]
+    fn parses_defer() {
+        let p = parse("fn f() -> i64 { defer g(); return 1; }").unwrap();
+        assert!(matches!(p.funcs[0].body.stmts[0], Stmt::Defer(_)));
     }
 
     #[test]
