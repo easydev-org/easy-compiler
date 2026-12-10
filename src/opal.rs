@@ -268,7 +268,7 @@ pub enum Instr {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OpalBuiltin { Len, Str, Int, NetConnect, NetSend, NetRecvLine, NetClose, NetTryRecv, IsOk, IsErr, Unwrap, UnwrapErr, SendTo, RecvFrom, ListAppend, ListPop, DictKeys, DictValues, Contains, Upper, Lower, Strip, Find, StartsWith, EndsWith, Split, Replace, DictItems, Range, Sum, Min, Max, Abs, Sorted, Enumerate, Zip, Expect, Copy, TypeOf, Join, DictPop, DictUpdate, SetDefault, Any, All, SetNew, SetAdd, SetUnion, SetIntersection, SetDifference, TupleNew, ListIndex, ListCount, Reversed }
+pub enum OpalBuiltin { Len, Str, Int, NetConnect, NetSend, NetRecvLine, NetClose, NetTryRecv, IsOk, IsErr, Unwrap, UnwrapErr, SendTo, RecvFrom, ListAppend, ListPop, DictKeys, DictValues, Contains, Upper, Lower, Strip, Find, StartsWith, EndsWith, Split, Replace, DictItems, Range, Sum, Min, Max, Abs, Sorted, Enumerate, Zip, Expect, Copy, TypeOf, Join, DictPop, DictUpdate, SetDefault, Any, All, SetNew, SetAdd, SetUnion, SetIntersection, SetDifference, TupleNew, ListIndex, ListCount, Reversed, OkNew, ErrNew, UnwrapOr, OkVal, ErrVal, MapOk, MapErr, AndThen }
 
 /// Host services an embedding provides (the interpreted language's "stdlib host").
 pub trait Host {
@@ -1437,6 +1437,14 @@ fn atom(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
                     "is_ok" => { p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::IsOk)); return Ok(()); }
                     "is_err" => { p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::IsErr)); return Ok(()); }
                     "unwrap" => { p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::Unwrap)); return Ok(()); }
+                    "ok" => { p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::OkNew)); return Ok(()); }
+                    "err" => { p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::ErrNew)); return Ok(()); }
+                    "ok_val" => { p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::OkVal)); return Ok(()); }
+                    "err_val" => { p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::ErrVal)); return Ok(()); }
+                    "unwrap_or" => { p.i += 1; expr(p, c)?; p.eat(&Tok::Comma)?; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call2(OpalBuiltin::UnwrapOr)); return Ok(()); }
+                    "map_ok" => { p.i += 1; expr(p, c)?; p.eat(&Tok::Comma)?; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call2(OpalBuiltin::MapOk)); return Ok(()); }
+                    "map_err" => { p.i += 1; expr(p, c)?; p.eat(&Tok::Comma)?; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call2(OpalBuiltin::MapErr)); return Ok(()); }
+                    "and_then" => { p.i += 1; expr(p, c)?; p.eat(&Tok::Comma)?; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call2(OpalBuiltin::AndThen)); return Ok(()); }
                     "unwrap_err" => { p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::UnwrapErr)); return Ok(()); }
                     "net_try_recv" => { p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::NetTryRecv)); return Ok(()); }
                     "send" => { p.i += 1; expr(p, c)?; p.eat(&Tok::Comma)?; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call2(OpalBuiltin::SendTo)); return Ok(()); }
@@ -1691,6 +1699,26 @@ impl<'h, 'n> Vm<'h, 'n> {
                         let heap = &self.nod.domains[self.dom].heap;
                         let items = match &a1 { Val::List(h) => opal_list(heap, *h), Val::Tuple(h) => opal_list(heap, *h), _ => Vec::new() };
                         Val::Int(items.iter().filter(|x| x.eq(&a2, heap)).count() as i64)
+                    }
+                    OpalBuiltin::UnwrapOr => {
+                        match a1 { Val::Result { ok: true, val } => *val, Val::Result { ok: false, .. } => a2, other => other }
+                    }
+                    OpalBuiltin::MapOk => {
+                        // map_ok(r, delta): shift the Ok payload by delta (numeric); Err passes through.
+                        match a1 {
+                            Val::Result { ok: true, val } => { let n = val.as_int_compat() + a2.as_int_compat(); Val::Result { ok: true, val: alloc::boxed::Box::new(Val::Int(n)) } }
+                            other => other,
+                        }
+                    }
+                    OpalBuiltin::MapErr => {
+                        match a1 {
+                            Val::Result { ok: false, val } => { let n = val.as_int_compat() + a2.as_int_compat(); Val::Result { ok: false, val: alloc::boxed::Box::new(Val::Int(n)) } }
+                            other => other,
+                        }
+                    }
+                    OpalBuiltin::AndThen => {
+                        // and_then(r, x): if r is Ok, continue with Ok(x); if Err, propagate.
+                        match a1 { Val::Result { ok: true, .. } => Val::Result { ok: true, val: alloc::boxed::Box::new(a2) }, other => other }
                     }
                     OpalBuiltin::SetAdd => {
                         // in-place add to a set(list); returns the (same) set handle
@@ -1958,6 +1986,11 @@ impl<'h, 'n> Vm<'h, 'n> {
             },
             OpalBuiltin::UnwrapErr => match a { Val::Result { ok: false, val } => *val, Val::Result { val, .. } => *val, other => other },
             OpalBuiltin::IsErr => match a { Val::Result { ok, .. } => Val::Bool(!ok), _ => Val::Bool(true) },
+            OpalBuiltin::OkNew => Val::Result { ok: true, val: alloc::boxed::Box::new(a) },
+            OpalBuiltin::ErrNew => Val::Result { ok: false, val: alloc::boxed::Box::new(a) },
+            // ok_val(r): the Ok payload, or 0 for Err. err_val(r): the Err payload, or 0.
+            OpalBuiltin::OkVal => match a { Val::Result { ok: true, val } => *val, _ => Val::Int(0) },
+            OpalBuiltin::ErrVal => match a { Val::Result { ok: false, val } => *val, _ => Val::Int(0) },
             OpalBuiltin::RecvFrom => { let _ = a; match self.nod.recv(self.dom) { Some(v) => self.nodule_to_val(v), None => Val::Int(0) } },
             OpalBuiltin::ListPop => {
                 if let Val::List(hd) = a {
@@ -1989,7 +2022,7 @@ impl<'h, 'n> Vm<'h, 'n> {
                 } else { self.mk_list(Vec::new()) }
             }
             OpalBuiltin::Contains | OpalBuiltin::ListAppend | OpalBuiltin::DictKeys | OpalBuiltin::DictValues | OpalBuiltin::ListPop
-            | OpalBuiltin::Find | OpalBuiltin::StartsWith | OpalBuiltin::EndsWith | OpalBuiltin::Split | OpalBuiltin::Replace | OpalBuiltin::DictItems | OpalBuiltin::Range | OpalBuiltin::Zip | OpalBuiltin::Expect | OpalBuiltin::Join | OpalBuiltin::DictPop | OpalBuiltin::DictUpdate | OpalBuiltin::SetDefault | OpalBuiltin::SetAdd | OpalBuiltin::SetUnion | OpalBuiltin::SetIntersection | OpalBuiltin::SetDifference | OpalBuiltin::ListIndex | OpalBuiltin::ListCount => unreachable!(),
+            | OpalBuiltin::Find | OpalBuiltin::StartsWith | OpalBuiltin::EndsWith | OpalBuiltin::Split | OpalBuiltin::Replace | OpalBuiltin::DictItems | OpalBuiltin::Range | OpalBuiltin::Zip | OpalBuiltin::Expect | OpalBuiltin::Join | OpalBuiltin::DictPop | OpalBuiltin::DictUpdate | OpalBuiltin::SetDefault | OpalBuiltin::SetAdd | OpalBuiltin::SetUnion | OpalBuiltin::SetIntersection | OpalBuiltin::SetDifference | OpalBuiltin::ListIndex | OpalBuiltin::ListCount | OpalBuiltin::UnwrapOr | OpalBuiltin::MapOk | OpalBuiltin::MapErr | OpalBuiltin::AndThen => unreachable!(),
         })
     }
 
@@ -2579,6 +2612,24 @@ mod tests {
         assert_eq!(out("print(7 and 9)"), vec!["9"]);
         assert_eq!(out("print(5 or 99)"), vec!["5"]);
         assert_eq!(out("print(0 and 99)"), vec!["0"]);
+    }
+
+    #[test] fn result_helpers() {
+        // constructors + predicates
+        assert_eq!(out("print(is_ok(ok(1)))\nprint(is_err(err(\"e\")))"), vec!["True","True"]);
+        // unwrap_or: value on Ok, default on Err
+        assert_eq!(out("print(unwrap_or(ok(42), 0))\nprint(unwrap_or(err(\"x\"), 99))"), vec!["42","99"]);
+        // ok_val / err_val extraction (sentinel 0 when not present)
+        assert_eq!(out("print(ok_val(ok(7)))\nprint(ok_val(err(1)))\nprint(err_val(err(\"bad\")))\nprint(err_val(ok(1)))"), vec!["7","0","bad","0"]);
+        // map_ok / map_err
+        assert_eq!(out("print(unwrap(map_ok(ok(42), 8)))"), vec!["50"]);
+        assert_eq!(out("let e = map_err(err(5), 3)\nprint(is_err(e))\nprint(err_val(e))"), vec!["True","8"]);
+        // map_ok leaves Err unchanged, map_err leaves Ok unchanged
+        assert_eq!(out("print(is_err(map_ok(err(1), 9)))"), vec!["True"]);
+        assert_eq!(out("print(is_ok(map_err(ok(1), 9)))"), vec!["True"]);
+        // and_then: Ok chains to Ok(arg); Err propagates
+        assert_eq!(out("print(unwrap(and_then(ok(1), 7)))"), vec!["7"]);
+        assert_eq!(out("print(is_err(and_then(err(1), 7)))"), vec!["True"]);
     }
 
     #[test] fn format_specs() {

@@ -1,0 +1,13 @@
+# Opal exception-free Result helpers
+let a = ok(42)
+let b = err("bad")
+print(is_ok(a))
+print(is_err(b))
+print(unwrap_or(a, 0))
+print(unwrap_or(b, 99))
+print(ok_val(a))
+print(ok_val(b))
+print(err_val(b))
+print(unwrap(map_ok(a, 8)))
+print(is_err(and_then(b, 7)))
+print(unwrap(and_then(a, 7)))

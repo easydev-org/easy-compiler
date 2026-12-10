@@ -551,3 +551,14 @@ classes, and mutation across calls all work. Example `examples/classes.op`; test
 are supported (leading and trailing), including inside class bodies — covered by the
 `comments` test (previously untested). Examples `examples/format_specs.op`; tests
 `format_specs`, `comments`.
+
+## Opal Result helpers (exception-free error model)
+
+Alongside is_ok/is_err/unwrap/unwrap_err/expect:
+- `ok(x)` / `err(x)` — construct a Result (Ok/Err).
+- `unwrap_or(r, default)` — the Ok value, else default.
+- `ok_val(r)` / `err_val(r)` — extract the payload (sentinel `0` when that variant is absent).
+- `map_ok(r, delta)` / `map_err(r, delta)` — shift the Ok (resp. Err) payload by delta; the
+  other variant passes through unchanged.
+- `and_then(r, x)` — if `r` is Ok, continue with Ok(x); if Err, propagate the Err.
+Example `examples/result_helpers.op`; test `result_helpers`.
