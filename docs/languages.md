@@ -420,3 +420,11 @@ arrays: indexed read/write (`a[i]`, `a[i] = v`), in-place update (`a[i] = a[i] +
 arbitrary/sparse index access, all bounds-checked in the Flint backend. Example
 `examples/basalt_arrays.bas`; test `basalt_arrays` (loop fill+sum, direct writes +
 update, sparse writes).
+
+## Opal numeric & sequence builtins
+
+`sum(list)`, `min(x, y, ...)` / `max(...)` (variadic; a single list arg reduces the list),
+`abs(x)`, `sorted(list)` (ascending, ints/bools), `enumerate(list)` -> `[[i, value], ...]`,
+and `zip(a, b)` -> `[[a_i, b_i], ...]` (truncated to the shorter). All lower to builtin
+Instr::Call/Call2; enumerate/zip build heap lists so they compose with `for k, v`.
+Example `examples/builtins.op`; test `numeric_and_seq_builtins`.

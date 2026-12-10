@@ -254,7 +254,7 @@ pub enum Instr {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OpalBuiltin { Len, Str, Int, NetConnect, NetSend, NetRecvLine, NetClose, NetTryRecv, IsOk, IsErr, Unwrap, UnwrapErr, SendTo, RecvFrom, ListAppend, ListPop, DictKeys, DictValues, Contains, Upper, Lower, Strip, Find, StartsWith, EndsWith, Split, Replace, DictItems, Range }
+pub enum OpalBuiltin { Len, Str, Int, NetConnect, NetSend, NetRecvLine, NetClose, NetTryRecv, IsOk, IsErr, Unwrap, UnwrapErr, SendTo, RecvFrom, ListAppend, ListPop, DictKeys, DictValues, Contains, Upper, Lower, Strip, Find, StartsWith, EndsWith, Split, Replace, DictItems, Range, Sum, Min, Max, Abs, Sorted, Enumerate, Zip }
 
 /// Host services an embedding provides (the interpreted language's "stdlib host").
 pub trait Host {
@@ -1210,6 +1210,27 @@ fn atom(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
                     "unwrap_err" => { p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::UnwrapErr)); return Ok(()); }
                     "net_try_recv" => { p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::NetTryRecv)); return Ok(()); }
                     "send" => { p.i += 1; expr(p, c)?; p.eat(&Tok::Comma)?; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call2(OpalBuiltin::SendTo)); return Ok(()); }
+                    "sum" => { p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::Sum)); return Ok(()); }
+                    "abs" => { p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::Abs)); return Ok(()); }
+                    "sorted" => { p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::Sorted)); return Ok(()); }
+                    "enumerate" => { p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::Enumerate)); return Ok(()); }
+                    "zip" => { p.i += 1; expr(p, c)?; p.eat(&Tok::Comma)?; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call2(OpalBuiltin::Zip)); return Ok(()); }
+                    "min" | "max" => {
+                        let is_min = name == "min";
+                        p.i += 1;
+                        // variadic: min(a, b, ...) -> fold with binary Min2/Max2; 1 arg -> list-min
+                        let mut argc = 0;
+                        expr(p, c)?; argc += 1;
+                        while matches!(p.peek(), Some(Tok::Comma)) { p.i += 1; expr(p, c)?; argc += 1; }
+                        p.eat(&Tok::RParen)?;
+                        if argc == 1 {
+                            c.emit(Instr::Call(if is_min { OpalBuiltin::Min } else { OpalBuiltin::Max }));
+                        } else {
+                            // fold left: ((a op b) op c) ...  using binary builtins
+                            for _ in 1..argc { c.emit(Instr::Call2(if is_min { OpalBuiltin::Min } else { OpalBuiltin::Max })); }
+                        }
+                        return Ok(());
+                    }
                     "recv" => { p.i += 1; p.eat(&Tok::RParen)?; c.emit(Instr::PushInt(0)); c.emit(Instr::Call(OpalBuiltin::RecvFrom)); return Ok(()); }
                     "next" => {
                         p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?;
@@ -1405,6 +1426,17 @@ impl<'h, 'n> Vm<'h, 'n> {
                     OpalBuiltin::SendTo => { let to = match a2 { Val::Int(v) => v as usize, _ => 0 }; let mv = self.val_to_nodule(&a1); self.nod.send_value(self.dom, to, mv); Val::Int(0) }
                     OpalBuiltin::ListAppend => { if let Val::List(hd) = a1 { let mut l = opal_list(&self.nod.domains[self.dom].heap, hd); l.push(a2); opal_list_set(&mut self.nod, self.dom, hd, &l); } Val::Int(0) }
                     OpalBuiltin::Range => { let start = match a1 { Val::Int(v) => v, _ => 0 }; let end = match a2 { Val::Int(v) => v, _ => 0 }; let mut items = Vec::new(); let mut i = start; while i < end { items.push(Val::Int(i)); i += 1; } self.mk_list(items) }
+                    OpalBuiltin::Min => { if a2.as_int_compat() < a1.as_int_compat() { a2 } else { a1 } }
+                    OpalBuiltin::Max => { if a2.as_int_compat() > a1.as_int_compat() { a2 } else { a1 } }
+                    OpalBuiltin::Zip => {
+                        let heap = &self.nod.domains[self.dom].heap;
+                        let xs = match &a1 { Val::List(h) => opal_list(heap, *h), _ => Vec::new() };
+                        let ys = match &a2 { Val::List(h) => opal_list(heap, *h), _ => Vec::new() };
+                        let n = xs.len().min(ys.len());
+                        let mut out = Vec::new();
+                        for i in 0..n { out.push(self.mk_list(alloc::vec![xs[i].clone(), ys[i].clone()])); }
+                        self.mk_list(out)
+                    }
                     OpalBuiltin::Contains => { let heap_hd = match &a1 { Val::List(hd) => Some(*hd), _ => None }; match heap_hd { Some(hd) => { let l = opal_list(&self.nod.domains[self.dom].heap, hd); let h = &self.nod.domains[self.dom].heap; Val::Bool(l.iter().any(|x| x.eq(&a2, h))) }, None => Val::Bool(false) } }
                     OpalBuiltin::Find => { let heap = &self.nod.domains[self.dom].heap; let sv = match &a1 { Val::Str(h) => heap_str(heap, *h), _ => String::new() }; let nd = match &a2 { Val::Str(h) => heap_str(heap, *h), _ => String::new() }; Val::Int(sv.find(&nd).map(|b| sv[..b].chars().count() as i64).unwrap_or(-1)) }
                     OpalBuiltin::StartsWith => { let heap = &self.nod.domains[self.dom].heap; let sv = match &a1 { Val::Str(h) => heap_str(heap, *h), _ => String::new() }; let p = match &a2 { Val::Str(h) => heap_str(heap, *h), _ => String::new() }; Val::Bool(sv.starts_with(&p)) }
@@ -1472,6 +1504,39 @@ impl<'h, 'n> Vm<'h, 'n> {
                 let mut items = Vec::new(); let mut i = 0; while i < n { items.push(Val::Int(i)); i += 1; }
                 self.mk_list(items)
             }
+            OpalBuiltin::Sum => {
+                let heap = &self.nod.domains[self.dom].heap;
+                let items = match &a { Val::List(hd) => opal_list(heap, *hd), _ => Vec::new() };
+                let mut tot: i64 = 0;
+                for v in &items { tot = tot.wrapping_add(match v { Val::Int(i) => *i, Val::Bool(b) => *b as i64, _ => 0 }); }
+                Val::Int(tot)
+            },
+            OpalBuiltin::Abs => Val::Int(match a { Val::Int(i) => i.abs(), Val::Bool(b) => (b as i64).abs(), _ => 0 }),
+            OpalBuiltin::Sorted => {
+                let heap = &self.nod.domains[self.dom].heap;
+                let mut items = match &a { Val::List(hd) => opal_list(heap, *hd), _ => Vec::new() };
+                items.sort_by(|x, y| x.as_int_compat().cmp(&y.as_int_compat()));
+                self.mk_list(items)
+            },
+            OpalBuiltin::Enumerate => {
+                let heap = &self.nod.domains[self.dom].heap;
+                let items = match &a { Val::List(hd) => opal_list(heap, *hd), _ => Vec::new() };
+                let mut out = Vec::new();
+                for (i, v) in items.into_iter().enumerate() { out.push(self.mk_list(alloc::vec![Val::Int(i as i64), v])); }
+                self.mk_list(out)
+            },
+            OpalBuiltin::Min | OpalBuiltin::Max => {
+                let is_min = matches!(b, OpalBuiltin::Min);
+                let heap = &self.nod.domains[self.dom].heap;
+                let items = match &a { Val::List(hd) => opal_list(heap, *hd), _ => Vec::new() };
+                if items.is_empty() { return Err(OpalError::Runtime("min()/max() of empty sequence".into())); }
+                let mut best = items[0].clone();
+                for v in items.into_iter().skip(1) {
+                    let (bv, xv) = (best.as_int_compat(), v.as_int_compat());
+                    if (is_min && xv < bv) || (!is_min && xv > bv) { best = v; }
+                }
+                best
+            }
             OpalBuiltin::Int => match &a {
                 Val::Int(v) => Val::Int(*v), Val::Bool(b) => Val::Int(*b as i64),
                 Val::Str(hd) => { let sv = heap_str(&self.nod.domains[self.dom].heap, *hd); Val::Int(sv.trim().parse().map_err(|_| OpalError::Runtime("int() of non-numeric".into()))?) }
@@ -1534,7 +1599,7 @@ impl<'h, 'n> Vm<'h, 'n> {
                 } else { self.mk_list(Vec::new()) }
             }
             OpalBuiltin::Contains | OpalBuiltin::ListAppend | OpalBuiltin::DictKeys | OpalBuiltin::DictValues | OpalBuiltin::ListPop
-            | OpalBuiltin::Find | OpalBuiltin::StartsWith | OpalBuiltin::EndsWith | OpalBuiltin::Split | OpalBuiltin::Replace | OpalBuiltin::DictItems | OpalBuiltin::Range => unreachable!(),
+            | OpalBuiltin::Find | OpalBuiltin::StartsWith | OpalBuiltin::EndsWith | OpalBuiltin::Split | OpalBuiltin::Replace | OpalBuiltin::DictItems | OpalBuiltin::Range | OpalBuiltin::Zip => unreachable!(),
         })
     }
 
@@ -2025,6 +2090,23 @@ mod tests {
         assert_eq!(out("print(7 and 9)"), vec!["9"]);
         assert_eq!(out("print(5 or 99)"), vec!["5"]);
         assert_eq!(out("print(0 and 99)"), vec!["0"]);
+    }
+
+    #[test] fn numeric_and_seq_builtins() {
+        assert_eq!(out("print(sum([1, 2, 3, 4]))"), vec!["10"]);
+        assert_eq!(out("print(sum([]))"), vec!["0"]);
+        assert_eq!(out("print(min([5, 2, 8, 1]))"), vec!["1"]);
+        assert_eq!(out("print(max([5, 2, 8, 1]))"), vec!["8"]);
+        assert_eq!(out("print(min(3, 9))"), vec!["3"]);
+        assert_eq!(out("print(max(3, 9))"), vec!["9"]);
+        assert_eq!(out("print(min(9, 2, 7, 5))"), vec!["2"]);   // variadic
+        assert_eq!(out("print(max(9, 2, 7, 5))"), vec!["9"]);
+        assert_eq!(out("print(abs(-7))"), vec!["7"]);
+        assert_eq!(out("print(abs(5))"), vec!["5"]);
+        assert_eq!(out("print(sorted([3, 1, 2]))"), vec!["[1, 2, 3]"]);
+        assert_eq!(out("print(sorted([-3, 0, -1, 2]))"), vec!["[-3, -1, 0, 2]"]);
+        assert_eq!(out("let e = enumerate([\"a\", \"b\"])\nprint(len(e))\nprint(e[1])"), vec!["2","[1, \"b\"]"]);
+        assert_eq!(out("let z = zip([1, 2, 3], [\"x\", \"y\"])\nprint(len(z))\nprint(z[0])"), vec!["2","[1, \"x\"]"]);
     }
 
     #[test] fn power_and_floor_div() {
