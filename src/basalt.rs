@@ -119,7 +119,7 @@ fn bs_heap_init() -> i64 {
   let base = syscall(9, OBJ_LO(), 16777216, 3, 50, -1, 0);
   let c: ref [i64; 512] = BCTL();
   c[0] = 0; c[1] = 0; c[2] = 4096; c[3] = 0; c[4] = 0;
-  c[5] = base; c[6] = base; c[7] = OBJ_HI(); c[8] = 0;
+  c[5] = base; c[6] = base; c[7] = OBJ_HI(); c[8] = 0; c[9] = 0; c[10] = 0;
   let f = 64; while f < 98 { c[f] = 0; f = f + 1; }
   return 0;
 }
@@ -198,7 +198,7 @@ fn bs_collect_roots(roots: i64, n: i64) {
   let i = 0;
   while i < n { bs_trace(r[i]); i = i + 1; }
   let c: ref [i64; 512] = BCTL();
-  let prev = 0; let cur = c[0]; let live = 0; let newhead = -1;
+  let prev = 0; let cur = c[0]; let live = 0; let newhead = -1; let freed = 0;
   while cur != 0 {
     let nx: ref [i64; 4] = cur;
     let next = nx[0];
@@ -211,12 +211,13 @@ fn bs_collect_roots(roots: i64, n: i64) {
       // reclaim: push the block onto its size-class free list for reuse
       let sz: ref [i64; 4] = cur + 16;
       bs_free_push(cur, sz[0]);
+      freed = freed + 1;
     }
     cur = next;
   }
   if prev != 0 { let pw: ref [i64; 4] = prev; pw[0] = 0; }
   if newhead == -1 { c[0] = 0; } else { c[0] = newhead; }
-  c[3] = live; c[1] = 0;
+  c[3] = live; c[1] = 0; c[9] = c[9] + freed; c[10] = c[10] + 1;
   // NOTE: do NOT reset the bump cursor here — live (marked) objects still occupy
   // that space; resetting would overwrite them. Reclamation of bump space needs a
   // real free-list/compaction (future); unlinking keeps the heap consistent.
@@ -226,6 +227,10 @@ fn bs_gc() { bs_collect_stack(); }
 
 fn bs_should_collect() -> i64 { let c: ref [i64; 512] = BCTL(); if c[1] >= c[2] { return 1; } return 0; }
 fn bs_live() -> i64 { let c: ref [i64; 512] = BCTL(); return c[3]; }
+fn bs_total() -> i64 { let c: ref [i64; 512] = BCTL(); return c[4]; }
+fn bs_freed() -> i64 { let c: ref [i64; 512] = BCTL(); return c[9]; }
+fn bs_gc_runs() -> i64 { let c: ref [i64; 512] = BCTL(); return c[10]; }
+
 
 // ---------- managed Vec<i64> (tag 1) : payload [len][cap][data_ptr] ----------
 fn BS_VEC() -> i64 { return 1; }

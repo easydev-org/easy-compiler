@@ -1,0 +1,125 @@
+// std/strmap.fl — a String -> i64 hash map for the NO-GC tier (Flint), built on the
+// string arena from std/strvec.fl: keys are stored as (offset,len) in a byte arena and
+// hashed by their bytes; values are i64. Open addressing + linear probing, growable.
+//
+// Requires: std/strvec.fl (for sv_pow256 / byte storage helpers we re-derive here).
+// This is the string-keyed counterpart to the i64-keyed maps in std/hashmap.fl.
+
+struct SMap { cap: i64, count: i64, keys_base: i64, keys_used: i64, koff: i64, klen: i64, vals: i64, used: i64 }
+
+fn sm_page() -> i64 { return 4096; }
+fn sm_pages(n: i64) -> i64 { return ((n * 8 + sm_page() - 1) / sm_page()) * sm_page(); }
+fn sm_pow256(n: i64) -> i64 { if n == 0 { return 1; } if n == 1 { return 256; } if n == 2 { return 65536; } if n == 3 { return 16777216; } if n == 4 { return 4294967296; } if n == 5 { return 1099511627776; } if n == 6 { return 281474976710656; } return 72057594037927936; }
+
+fn sm_arena_byte(base: i64, p: i64) -> i64 {
+  let b: ref [i64; 256] = base;
+  let cell = p / 8; let c = p - cell * 8;
+  let w = b[cell]; return (w / sm_pow256(c)) % 256;
+}
+fn sm_arena_setbyte(base: i64, p: i64, v: i64) {
+  let b: ref [i64; 256] = base;
+  let cell = p / 8; let c = p - cell * 8;
+  let pow = sm_pow256(c);
+  let w = b[cell]; let cur = (w / pow) % 256;
+  b[cell] = w - cur * pow + v * pow;
+}
+
+// hash a (offset,len) key slice stored at `kbase`, folding bytes (FNV-ish, mod cap).
+fn sm_hash(kbase: i64, off: i64, len: i64, cap: i64) -> i64 {
+  let h = 2166136261;
+  let i = 0;
+  while i < len {
+    let b = sm_arena_byte(kbase, off + i);
+    h = (h * 16777619) % 1000000007;
+    h = (h + b) % 1000000007;
+    i = i + 1;
+  }
+  let r = h % cap; if r < 0 { return r + cap; } return r;
+}
+fn sm_keq(kbase: i64, o1: i64, l1: i64, o2: i64, l2: i64) -> i64 {
+  if l1 != l2 { return 0; }
+  let i = 0;
+  while i < l1 { if sm_arena_byte(kbase, o1 + i) != sm_arena_byte(kbase, o2 + i) { return 0; } i = i + 1; }
+  return 1;
+}
+
+fn sm_arrays(m: ref SMap) {
+  // per-slot: koff, klen, used, plus vals ; index arrays sized by cap
+  m.koff = syscall(9, 0, sm_pages(m.cap), 3, 34, -1, 0);
+  m.klen = syscall(9, 0, sm_pages(m.cap), 3, 34, -1, 0);
+  m.vals = syscall(9, 0, sm_pages(m.cap), 3, 34, -1, 0);
+  m.used = syscall(9, 0, sm_pages(m.cap), 3, 34, -1, 0);
+  let u: ref [i64; 256] = m.used;
+  let i = 0; while i < m.cap { u[i] = 0; i = i + 1; }
+}
+fn sm_new(m: ref SMap, cap: i64) {
+  m.cap = cap; m.count = 0;
+  m.keys_base = syscall(9, 0, sm_pages(65536), 3, 34, -1, 0);   // 64KiB key arena
+  m.keys_used = 0;
+  sm_arrays(m);
+}
+
+fn sm_put_raw(m: ref SMap, off: i64, len: i64, v: i64) {
+  let offs: ref [i64; 256] = m.koff;
+  let lens: ref [i64; 256] = m.klen;
+  let vals: ref [i64; 256] = m.vals;
+  let used: ref [i64; 256] = m.used;
+  let i = sm_hash(m.keys_base, off, len, m.cap); let probes = 0;
+  while probes < m.cap {
+    if used[i] == 0 { offs[i] = off; lens[i] = len; vals[i] = v; used[i] = 1; m.count = m.count + 1; return; }
+    if sm_keq(m.keys_base, offs[i], lens[i], off, len) == 1 { vals[i] = v; return; }
+    i = i + 1; if i == m.cap { i = 0; }
+    probes = probes + 1;
+  }
+}
+// Insert a key given as (srcptr, len): copies the bytes into the key arena.
+fn sm_put(m: ref SMap, src: i64, len: i64, v: i64) {
+  if (m.count + 1) * 10 > m.cap * 7 {
+    let oldcap = m.cap; let ok_ = m.koff; let ol = m.klen; let ov = m.vals; let ou = m.used;
+    m.cap = oldcap * 2; m.count = 0; sm_arrays(m);
+    let oo: ref [i64; 256] = ok_;
+    let oll: ref [i64; 256] = ol;
+    let ovv: ref [i64; 256] = ov;
+    let ouu: ref [i64; 256] = ou;
+    let j = 0;
+    while j < oldcap { if ouu[j] == 1 { sm_put_raw(m, oo[j], oll[j], ovv[j]); } j = j + 1; }
+    syscall(11, ok_, sm_pages(oldcap), 0,0,0,0);
+    syscall(11, ol, sm_pages(oldcap), 0,0,0,0);
+    syscall(11, ov, sm_pages(oldcap), 0,0,0,0);
+    syscall(11, ou, sm_pages(oldcap), 0,0,0,0);
+  }
+  let off = m.keys_used;
+  let i = 0;
+  while i < len { sm_arena_setbyte(m.keys_base, off + i, sm_arena_byte(src, i)); i = i + 1; }
+  m.keys_used = off + len;
+  sm_put_raw(m, off, len, v);
+}
+// Look up key (srcptr,len): returns value or -1 if absent.
+fn sm_get(m: ref SMap, src: i64, len: i64) -> i64 {
+  let offs: ref [i64; 256] = m.koff;
+  let lens: ref [i64; 256] = m.klen;
+  let vals: ref [i64; 256] = m.vals;
+  let used: ref [i64; 256] = m.used;
+  // temporary key must be compared byte-wise against src; hash src directly by copying
+  // to a scratch? simpler: linear probe comparing stored key bytes to src bytes.
+  let i = 0;
+  while i < m.cap {
+    if used[i] == 1 {
+      if lens[i] == len {
+        let eq = 1; let j = 0;
+        while j < len { if sm_arena_byte(m.keys_base, offs[i] + j) != sm_arena_byte(src, j) { eq = 0; } j = j + 1; }
+        if eq == 1 { return vals[i]; }
+      }
+    }
+    i = i + 1;
+  }
+  return -1;
+}
+fn sm_size(m: ref SMap) -> i64 { return m.count; }
+fn sm_destroy(m: ref SMap) {
+  syscall(11, m.keys_base, sm_pages(65536), 0,0,0,0);
+  syscall(11, m.koff, sm_pages(m.cap), 0,0,0,0);
+  syscall(11, m.klen, sm_pages(m.cap), 0,0,0,0);
+  syscall(11, m.vals, sm_pages(m.cap), 0,0,0,0);
+  syscall(11, m.used, sm_pages(m.cap), 0,0,0,0);
+}

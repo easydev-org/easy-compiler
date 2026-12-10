@@ -922,6 +922,26 @@ jobs:
           test "$B" = "15"
           echo "OK: Basalt Result, Flint Vec<String>, unified GC stats"
 
+
+      - name: GC stats on normal paths + Basalt counters + String map
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --bin easyc flint_string_map -- --exact
+          cargo build --bin easyc
+          cat > /tmp/opal.op <<'EOF2'
+          let xs = [1,2,3]
+          print(len(xs))
+          EOF2
+          EASYC_GC_STATS=1 ./target/debug/easyc --opal-on-runtime /tmp/opal.op 2>/tmp/gc.err >/tmp/gc.out
+          grep -q "\[gc\]" /tmp/gc.err
+          ./target/debug/easyc --basalt examples/basalt_gc_stats.bas -o /tmp/bst.elf --target linux
+          chmod +x /tmp/bst.elf; set +e; /tmp/bst.elf; B=$?; set -e
+          ./target/debug/easyc examples/string_map_flint.fl --import std/strmap.fl -o /tmp/sm.elf --target linux
+          chmod +x /tmp/sm.elf; set +e; /tmp/sm.elf; S=$?; set -e
+          echo "basalt_stats=$B strmap=$S"
+          test "$B" = "15" && test "$S" = "15"
+          echo "OK: gc stats on paths, Basalt counters, String map"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

@@ -639,3 +639,17 @@ Three more reductions of duplication and gaps:
    domain — AOT frontends, Basalt, and Opal alike, since they share the runtime.
    `easyc --gc-stats` runs a multi-language workload and prints each domain's counters
    (e.g. Opal `live=51 alloc=51 ... policy=refcount+cycle`).
+
+## GC stats on normal paths, Basalt counters, String-keyed map
+
+1. **`EASYC_GC_STATS` on normal execution** — setting the env var makes any run print
+   per-domain `[gc] name live=.. alloc=.. freed=.. gcs=.. policy=..` at exit: `--run`
+   (AOT and interp paths) and `--opal-on-runtime` now go through `maybe_print_gc_stats`.
+2. **Basalt GC counters unified in vocabulary** — the in-binary Basalt runtime exposes
+   `bs_live/bs_total/bs_freed/bs_gc_runs` (same four fields as `nodule::GcStats`), so a
+   Basalt program can report the same metrics as a Nodule/Opal domain even though its GC
+   is a separate in-image collector (`examples/basalt_gc_stats.bas`).
+3. **`std/strmap.fl` — String→i64 map** for the no-GC tier: keys live in a 64 KiB byte
+   arena (like `std/strvec.fl`), hashed by bytes (FNV-ish), open addressing + linear
+   probing, growable (rehash at 70%). `sm_new/sm_put/sm_get/sm_size/sm_destroy`
+   (`examples/string_map_flint.fl`: 50 keys, lookups correct).

@@ -361,6 +361,7 @@ fn main() {
                         f(svc.ctx, &svc as *const easy_compiler::nodule::Services as usize, d, 0, 0, 0);
                         eprintln!("[aot] {} bytes native", len);
                         for line in nod.output(d) { println!("{}", line); }
+                        maybe_print_gc_stats(&nod);
                         std::process::exit(0);
                     }
                 }
@@ -369,7 +370,7 @@ fn main() {
         let mut it = easy_compiler::ir::Interp::new(10_000_000);
         let id = it.spawn_program("main", easy_compiler::managed::GcPolicy::MarkSweep, prog);
         match it.run() {
-            Ok(()) => { eprintln!("[interp]"); for line in it.output(id) { println!("{}", line); } std::process::exit(0); }
+            Ok(()) => { eprintln!("[interp]"); for line in it.output(id) { println!("{}", line); } maybe_print_gc_stats(&it.rt); std::process::exit(0); }
             Err(e) => { eprintln!("runtime error: {:?}", e); std::process::exit(1); }
         }
     }
@@ -448,7 +449,7 @@ fn main() {
         let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --opal-on-runtime <file.op>"); std::process::exit(2); } };
         let src = std::fs::read_to_string(file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
         match easy_compiler::opal::run_on_nodule(&src, 50_000_000) {
-            Ok((nod, d)) => { for line in nod.output(d) { println!("{}", line); } std::process::exit(0); }
+            Ok((nod, d)) => { for line in nod.output(d) { println!("{}", line); } maybe_print_gc_stats(&nod); std::process::exit(0); }
             Err(e) => { eprintln!("opal error: {:?}", e); std::process::exit(1); }
         }
     }
@@ -635,6 +636,12 @@ fn main() {
     }
 }
 
+/// Print per-domain GC stats if `EASYC_GC_STATS` is set (any non-empty value).
+fn maybe_print_gc_stats(nod: &easy_compiler::nodule::Nodule) {
+    if std::env::var_os("EASYC_GC_STATS").is_none() { return; }
+    for (name, st) in nod.all_stats() { eprintln!("[gc] {} {}", name, st.line()); }
+}
+
 /// Remove `-> Type` return annotations so typed languages can lower to the untyped IR.
 fn strip_return_types(src: &str) -> String {
     let mut out = String::new();
@@ -732,6 +739,20 @@ mod integration_tests {
           if hashmap.gmap_get(m, 1000) == 0 - 1 { ok = ok + 4; } \
           hashmap.gmap_destroy(m); return ok; }";
         assert_eq!(run_linux(main, &[("hashmap", m)]), 7);
+    }
+
+    #[test]
+    fn flint_string_map() {
+        let m = include_str!("../std/strmap.fl");
+        let main = "fn main() -> i64 { import strmap; let m: SMap; strmap.sm_new(m, 4); \
+          let buf = syscall(9,0,4096,3,34,-1,0); let b: ref [i64;256] = buf; \
+          let i = 0; while i < 50 { b[0] = 65 + i; strmap.sm_put(m, buf, 1, i*3); i = i + 1; } \
+          let ok = 0; \
+          if strmap.sm_size(m) == 50 { ok = ok + 1; } \
+          b[0] = 65 + 25; if strmap.sm_get(m, buf, 1) == 75 { ok = ok + 2; } \
+          b[0] = 65 + 49; if strmap.sm_get(m, buf, 1) == 147 { ok = ok + 4; } \
+          strmap.sm_destroy(m); return ok; }";
+        assert_eq!(run_linux(main, &[("strmap", m)]), 7);
     }
 
     #[test]
