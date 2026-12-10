@@ -631,6 +631,14 @@ jobs:
           grep -q "kotlinlike (100-1): \[\"99\"\]" /tmp/geode.txt
           echo "OK: Geode hosts golike/kotlinlike/dartlike; cross-language messaging on one VM"
 
+
+      - name: AOT native code calls Nodule services (release path)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --lib jit:: | grep -E "test result"
+          cargo test --bin easyc aot_calls_nodule_services -- --exact
+          echo "OK: JIT/AOT machine code calls Nodule alloc/collect/emit via a C-ABI service table"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

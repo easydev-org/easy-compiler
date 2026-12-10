@@ -40,6 +40,16 @@ pub fn is_jittable(program: &[Instr]) -> bool {
         | Instr::Neg | Instr::Jmp(_) | Instr::Jz(_) | Instr::Halt))
 }
 
+/// Can this program be JIT-compiled WITH runtime-service calls? (numeric + the
+/// service ops Alloc/Collect/HeapCount/Send/Print; no Stash/Load/Str/Recv.)
+pub fn is_jittable_services(program: &[Instr]) -> bool {
+    program.iter().all(|i| matches!(i,
+        Instr::PushInt(_) | Instr::Add | Instr::Sub | Instr::Mul | Instr::Div | Instr::Mod
+        | Instr::Eq | Instr::Ne | Instr::Lt | Instr::Gt | Instr::Le | Instr::Ge | Instr::Neg
+        | Instr::Jmp(_) | Instr::Jz(_) | Instr::Halt
+        | Instr::Alloc(_, _) | Instr::Collect | Instr::HeapCount | Instr::Send(_) | Instr::Print))
+}
+
 /// Compile a jittable program to native-code bytes. The result is a function with
 /// signature `fn() -> i64` returning the value on top of the (virtual) stack at Halt.
 /// Uses a real machine stack of `V`-slots for pushes so the JIT matches the
@@ -190,8 +200,169 @@ mod tests {
         assert!(compile(&prog).is_err());
     }
     #[test]
+    fn compiles_service_program() {
+        let prog = vec![Instr::Alloc(1, 0), Instr::HeapCount, Instr::Print, Instr::Halt];
+        assert!(is_jittable_services(&prog));
+        let bytes = compile_services(&prog).unwrap();
+        assert!(!bytes.is_empty());
+    }
+
+    #[test]
     fn heights_ok() {
         let prog = vec![Instr::PushInt(1), Instr::PushInt(2), Instr::Add, Instr::Halt];
         assert_eq!(stack_heights(&prog).unwrap()[0], 0);
     }
+}
+
+/// Compile a service-capable program to native code that CALLS BACK into the runtime.
+/// Signature: `extern "C" fn(ctx: i64, svc_table: i64, dom: i64) -> i64`. Service
+/// ops load a fn pointer from `svc_table` (a `nodule::Services`) and `call_indirect`:
+///   Alloc(tag):   push val = alloc(ctx, dom, tag)      (a handle as i64)
+///   Collect:      collect(ctx, dom, 0)
+///   HeapCount:    push live_count(ctx, dom, 0)
+///   Send(to):     v=pop; send(ctx, to, v)
+///   Print:        v=pop; emit_int(ctx, dom, v)
+pub fn compile_services(program: &[Instr]) -> Result<Vec<u8>, String> {
+    if !is_jittable_services(program) { return Err("program not service-jittable".into()); }
+    let isa = make_isa()?;
+    let mut sig = Signature::new(isa.default_call_conv());
+    for _ in 0..3 { sig.params.push(AbiParam::new(types::I64)); } // ctx, svc, dom
+    sig.returns.push(AbiParam::new(types::I64));
+    let mut func = Function::with_name_signature(UserFuncName::user(0, 0), sig);
+    let mut ctx2 = FunctionBuilderContext::new();
+    let mut fb = FunctionBuilder::new(&mut func, &mut ctx2);
+
+    let n = program.len();
+    let entry = fb.create_block();
+    fb.append_block_params_for_function_params(entry);
+    let mut blocks: Vec<ir::Block> = Vec::with_capacity(n);
+    for _ in 0..n { blocks.push(fb.create_block()); }
+
+    // ctx/svc/dom as variables so every block can use them.
+    let vctx = Variable::from_u32(0); let vsvc = Variable::from_u32(1); let vdom = Variable::from_u32(2);
+    fb.declare_var(vctx, types::I64); fb.declare_var(vsvc, types::I64); fb.declare_var(vdom, types::I64);
+    // a flat "call shape": extern fn(ctx,a,b)->i64
+    let mut csig = Signature::new(isa.default_call_conv());
+    for _ in 0..3 { csig.params.push(AbiParam::new(types::I64)); }
+    csig.returns.push(AbiParam::new(types::I64));
+    let call_sig = fb.import_signature(csig);
+
+    let heights = stack_heights_services(program)?;
+    fb.switch_to_block(entry); fb.seal_block(entry);
+    let params = fb.block_params(entry).to_vec();
+    fb.def_var(vctx, params[0]); fb.def_var(vsvc, params[1]); fb.def_var(vdom, params[2]);
+
+    let mut block_params: Vec<Vec<ir::Value>> = Vec::with_capacity(n);
+    for i in 0..n {
+        let h = heights[i].max(0) as usize;
+        let mut ps = Vec::with_capacity(h);
+        for _ in 0..h { ps.push(fb.append_block_param(blocks[i], types::I64)); }
+        block_params.push(ps);
+    }
+    fb.ins().jump(blocks[0], &[]);
+    fb.seal_block(blocks[0]);
+
+    // helper to load a service fn pointer at byte offset `off`
+    let load_svc = |fb: &mut FunctionBuilder, vsvc: Variable, off: i64| -> ir::Value {
+        let svc = fb.use_var(vsvc);
+        fb.ins().load(types::I64, ir::MemFlags::trusted(), svc, off as i32)
+    };
+
+    let mut i = 0usize;
+    while i < n {
+        fb.switch_to_block(blocks[i]);
+        let mut st: Vec<ir::Value> = block_params[i].clone();
+        match &program[i] {
+            Instr::PushInt(v) => { let x = fb.ins().iconst(types::I64, *v); st.push(x); fb.ins().jump(blocks[i + 1], &st); }
+            Instr::Add | Instr::Sub | Instr::Mul | Instr::Div | Instr::Mod => {
+                let b = st.pop().ok_or("underflow")?; let a = st.pop().ok_or("underflow")?;
+                let v = match &program[i] { Instr::Add => fb.ins().iadd(a, b), Instr::Sub => fb.ins().isub(a, b), Instr::Mul => fb.ins().imul(a, b), Instr::Div => fb.ins().sdiv(a, b), _ => fb.ins().srem(a, b) };
+                st.push(v); fb.ins().jump(blocks[i + 1], &st);
+            }
+            Instr::Neg => { let a = st.pop().ok_or("underflow")?; let v = fb.ins().ineg(a); st.push(v); fb.ins().jump(blocks[i + 1], &st); }
+            Instr::Eq | Instr::Ne | Instr::Lt | Instr::Gt | Instr::Le | Instr::Ge => {
+                use ir::condcodes::IntCC;
+                let b = st.pop().ok_or("underflow")?; let a = st.pop().ok_or("underflow")?;
+                let cc = match &program[i] { Instr::Eq => IntCC::Equal, Instr::Ne => IntCC::NotEqual, Instr::Lt => IntCC::SignedLessThan, Instr::Gt => IntCC::SignedGreaterThan, Instr::Le => IntCC::SignedLessThanOrEqual, _ => IntCC::SignedGreaterThanOrEqual };
+                let c = fb.ins().icmp(cc, a, b); let w = fb.ins().uextend(types::I64, c); st.push(w); fb.ins().jump(blocks[i + 1], &st);
+            }
+            Instr::Alloc(tag, _n) => {
+                let f = load_svc(&mut fb, vsvc, 8);   // offset 8 = alloc
+                let ctx = fb.use_var(vctx); let dom = fb.use_var(vdom);
+                let tagv = fb.ins().iconst(types::I64, *tag as i64);
+                let h = fb.ins().call_indirect(call_sig, f, &[ctx, dom, tagv]);
+                let r = fb.inst_results(h)[0];
+                st.push(r); fb.ins().jump(blocks[i + 1], &st);
+            }
+            Instr::Collect => {
+                let f = load_svc(&mut fb, vsvc, 16); // collect
+                let ctx = fb.use_var(vctx); let dom = fb.use_var(vdom); let z = fb.ins().iconst(types::I64, 0);
+                fb.ins().call_indirect(call_sig, f, &[ctx, dom, z]);
+                fb.ins().jump(blocks[i + 1], &st);
+            }
+            Instr::HeapCount => {
+                let f = load_svc(&mut fb, vsvc, 32); // live_count
+                let ctx = fb.use_var(vctx); let dom = fb.use_var(vdom); let z = fb.ins().iconst(types::I64, 0);
+                let c = fb.ins().call_indirect(call_sig, f, &[ctx, dom, z]);
+                let r = fb.inst_results(c)[0]; st.push(r); fb.ins().jump(blocks[i + 1], &st);
+            }
+            Instr::Send(to) => {
+                let v = st.pop().ok_or("underflow")?;
+                let f = load_svc(&mut fb, vsvc, 40); // send
+                let ctx = fb.use_var(vctx); let tov = fb.ins().iconst(types::I64, *to as i64);
+                fb.ins().call_indirect(call_sig, f, &[ctx, tov, v]);
+                fb.ins().jump(blocks[i + 1], &st);
+            }
+            Instr::Print => {
+                let v = st.pop().ok_or("underflow")?;
+                let f = load_svc(&mut fb, vsvc, 24); // emit_int
+                let ctx = fb.use_var(vctx); let dom = fb.use_var(vdom);
+                fb.ins().call_indirect(call_sig, f, &[ctx, dom, v]);
+                fb.ins().jump(blocks[i + 1], &st);
+            }
+            Instr::Jmp(t) => { fb.ins().jump(blocks[*t as usize], &st); }
+            Instr::Jz(t) => {
+                let c = st.pop().ok_or("underflow")?;
+                let z = fb.ins().iconst(types::I64, 0);
+                let isz = fb.ins().icmp(ir::condcodes::IntCC::Equal, c, z);
+                fb.ins().brif(isz, blocks[*t as usize], &st, blocks[i + 1], &st);
+            }
+            Instr::Halt => { let v = st.pop().unwrap_or_else(|| fb.ins().iconst(types::I64, 0)); fb.ins().return_(&[v]); }
+            _ => return Err("non-service-jittable instr".into()),
+        }
+        i += 1;
+    }
+    fb.seal_all_blocks();
+    fb.finalize();
+    let mut ctx = Context::for_function(func);
+    let mut cp = ControlPlane::default();
+    let compiled = ctx.compile(&*isa, &mut cp).map_err(|e| alloc::format!("{:?}", e))?;
+    Ok(compiled.code_buffer().to_vec())
+}
+
+fn stack_heights_services(program: &[Instr]) -> Result<Vec<i32>, String> {
+    let n = program.len();
+    let mut h = alloc::vec![-1i32; n];
+    h[0] = 0;
+    let mut changed = true; let mut guard = 0;
+    while changed {
+        changed = false; guard += 1; if guard > 10_000 { return Err("height analysis did not converge".into()); }
+        for i in 0..n {
+            if h[i] < 0 { continue; }
+            let (out_h, succs): (i32, Vec<usize>) = match &program[i] {
+                Instr::PushInt(_) | Instr::Alloc(_, _) | Instr::HeapCount => (h[i] + 1, alloc::vec![i + 1]),
+                Instr::Neg => (h[i], alloc::vec![i + 1]),
+                Instr::Add | Instr::Sub | Instr::Mul | Instr::Div | Instr::Mod
+                | Instr::Eq | Instr::Ne | Instr::Lt | Instr::Gt | Instr::Le | Instr::Ge => (h[i] - 1, alloc::vec![i + 1]),
+                Instr::Send(_) | Instr::Print => (h[i] - 1, alloc::vec![i + 1]),
+                Instr::Collect => (h[i], alloc::vec![i + 1]),
+                Instr::Jmp(t) => (h[i], alloc::vec![*t as usize]),
+                Instr::Jz(t) => (h[i] - 1, alloc::vec![i + 1, *t as usize]),
+                Instr::Halt => (h[i], alloc::vec![]),
+                _ => return Err("non-service-jittable".into()),
+            };
+            for s in succs { if s < n { if h[s] < 0 { h[s] = out_h; changed = true; } else if h[s] != out_h { return Err(alloc::format!("stack height mismatch at {}", s)); } } }
+        }
+    }
+    Ok(h)
 }

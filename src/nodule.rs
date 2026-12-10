@@ -138,3 +138,84 @@ mod tests {
         assert_eq!(n.output(a), alloc::vec!["hi".to_string()]);
     }
 }
+
+// ======================= AOT service boundary =======================
+// JIT/AOT-produced native code cannot call Rust `&mut self` methods directly, so
+// the runtime exposes a flat C-ABI table of function pointers. Native code receives
+// a pointer to `Services` and calls through fixed offsets. Every thunk has the
+// uniform signature `extern "C" fn(ctx: usize, a: i64, b: i64) -> i64` so the JIT
+// only ever needs one call shape.
+//
+// Layout (all 8 bytes, offsets used by jit.rs):
+//   0  ctx*        8  alloc     16  collect    24  emit_int   32  live_count   40  send
+
+#[repr(C)]
+pub struct Services {
+    pub ctx: usize,
+    pub alloc: usize,
+    pub collect: usize,
+    pub emit_int: usize,
+    pub live_count: usize,
+    pub send: usize,
+}
+
+extern "C" fn svc_alloc(ctx: usize, dom: i64, tag: i64) -> i64 {
+    let n = unsafe { &mut *(ctx as *mut Nodule) };
+    n.alloc(dom as usize, tag as u32, alloc::vec::Vec::new()).map(|h| h.0 as i64).unwrap_or(-1)
+}
+extern "C" fn svc_collect(ctx: usize, dom: i64, _roots: i64) -> i64 {
+    let n = unsafe { &mut *(ctx as *mut Nodule) };
+    n.collect(dom as usize, &[]) as i64
+}
+extern "C" fn svc_emit_int(ctx: usize, dom: i64, val: i64) -> i64 {
+    let n = unsafe { &mut *(ctx as *mut Nodule) };
+    n.emit(dom as usize, alloc::format!("{}", val));
+    0
+}
+extern "C" fn svc_live_count(ctx: usize, dom: i64, _a: i64) -> i64 {
+    let n = unsafe { &*(ctx as *const Nodule) };
+    n.live_count(dom as usize) as i64
+}
+extern "C" fn svc_send(ctx: usize, to: i64, val: i64) -> i64 {
+    let n = unsafe { &mut *(ctx as *mut Nodule) };
+    n.send(to as usize, V::Int(val));
+    0
+}
+
+impl Services {
+    /// Build a service table bound to `nodule` (raw pointer; caller must keep it alive
+    /// and ensure no aliasing Rust borrow is active while native code runs).
+    pub fn new(nodule: *mut Nodule) -> Services {
+        Services {
+            ctx: nodule as usize,
+            alloc: svc_alloc as usize,
+            collect: svc_collect as usize,
+            emit_int: svc_emit_int as usize,
+            live_count: svc_live_count as usize,
+            send: svc_send as usize,
+        }
+    }
+    /// Byte size for the JIT to know where the table ends (sanity).
+    pub const SIZE: usize = 48;
+}
+
+#[cfg(test)]
+mod svc_tests {
+    use super::*;
+
+    #[test]
+    fn service_table_calls_into_nodule() {
+        let mut n = Nodule::new();
+        let d = n.spawn("d", GcPolicy::MarkSweep);
+        let svc = Services::new(&mut n as *mut Nodule);
+        // call through the table exactly like native code would
+        let alloc = unsafe { core::mem::transmute::<usize, extern "C" fn(usize, i64, i64) -> i64>(svc.alloc) };
+        let h = alloc(svc.ctx, d as i64, 7);
+        assert!(h >= 0);
+        let lc = unsafe { core::mem::transmute::<usize, extern "C" fn(usize, i64, i64) -> i64>(svc.live_count) };
+        assert_eq!(lc(svc.ctx, d as i64, 0), 1);
+        let emit = unsafe { core::mem::transmute::<usize, extern "C" fn(usize, i64, i64) -> i64>(svc.emit_int) };
+        emit(svc.ctx, d as i64, 42);
+        assert_eq!(n.output(d), alloc::vec!["42".to_string()]);
+    }
+}

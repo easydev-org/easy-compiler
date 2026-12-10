@@ -226,3 +226,25 @@ debug tool.
 So the answer to "Nodule 轻量、Geode 全面": **Nodule keeps only the runtime services
 (nothing dev-facing); Geode keeps the whole toolchain (IR/interp/JIT/AOT/frontends/
 registry).** They share one runtime-service core — Geode *drives* Nodule.
+
+## AOT native code calls Nodule services (release path, end-to-end)
+
+The release path is now real: JIT/AOT-produced machine code **calls back into
+Nodule's runtime services** through a flat C-ABI function-pointer table.
+
+- `nodule::Services` (`src/nodule.rs`) — a `#[repr(C)]` table of `extern "C"` thunks
+  bound to a Nodule pointer: `alloc / collect / emit_int / live_count / send`, each
+  with the uniform shape `fn(ctx, a, b) -> i64`. Native code never touches Rust
+  `&mut self`; it loads a fn pointer from the table and `call_indirect`s it.
+- `jit::compile_services` (`src/jit.rs`) compiles a service-capable program to
+  `extern "C" fn(ctx, svc_table, dom) -> i64`, lowering
+  `Alloc/Collect/HeapCount/Send/Print` to indirect calls through the table at fixed
+  byte offsets (8/16/24/32/40). Numeric ops stay inline.
+- Verified end-to-end (`main.rs::aot_calls_nodule_services`): native code allocates 2
+  objects into a real `Nodule` domain heap and emits "1","2" — i.e. **AOT code drove
+  Nodule's allocator/GC/emit**, exactly the "release links Nodule services" model.
+
+So the full picture:
+- **Geode (dev, JIT)**: interpret + JIT, in-process, drives Nodule services.
+- **AOT/release**: `jit::compile_services` → native code that calls Nodule services.
+- **Nodule**: unchanged — just the services (heap/GC/mailbox/emit), ~services only.

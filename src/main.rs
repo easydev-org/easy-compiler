@@ -852,6 +852,39 @@ mod integration_tests {
     }
 
     #[test]
+    fn aot_calls_nodule_services() {
+        use easy_compiler::ir::Instr;
+        use easy_compiler::nodule::{Nodule, Services};
+        use easy_compiler::managed::GcPolicy;
+        use easy_compiler::jit;
+        // program: alloc 2 objects, collect? no — alloc, heapcount, print, alloc, heapcount, print, halt
+        let prog = vec![
+            Instr::Alloc(1, 0), Instr::HeapCount, Instr::Print,   // live=1, print 1
+            Instr::Alloc(2, 0), Instr::HeapCount, Instr::Print,   // live=2, print 2
+            Instr::Halt,
+        ];
+        assert!(jit::is_jittable_services(&prog));
+        let bytes = jit::compile_services(&prog).unwrap();
+        // run native with a Services table bound to a real Nodule domain
+        let mut n = Nodule::new();
+        let d = n.spawn("d", GcPolicy::MarkSweep);
+        let svc = Services::new(&mut n as *mut Nodule);
+        // mmap + copy + call extern "C" fn(ctx, svc, dom) -> i64
+        unsafe {
+            let len = bytes.len();
+            let ret: isize;
+            core::arch::asm!("syscall", in("rax") 9usize, in("rdi") 0usize, in("rsi") len, in("rdx") 7usize, in("r10") 0x22usize, in("r8") (-1i64), in("r9") 0usize, lateout("rax") ret);
+            let p = ret as usize; assert!(p != 0, "mmap failed");
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), p as *mut u8, len);
+            let f: extern "C" fn(usize, usize, usize) -> i64 = core::mem::transmute(p);
+            let _r = f(svc.ctx, &svc as *const Services as usize, d);
+        }
+        // native code called Nodule::alloc + emit through the service table:
+        assert_eq!(n.live_count(d), 2, "AOT allocated 2 objects in Nodule heap");
+        assert_eq!(n.output(d), vec!["1".to_string(), "2".to_string()], "AOT emitted via services");
+    }
+
+    #[test]
     fn jit_matches_interpreter() {
         use easy_compiler::ir::{Instr, Interp};
         use easy_compiler::managed::GcPolicy;
