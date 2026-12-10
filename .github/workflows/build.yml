@@ -676,6 +676,7 @@ jobs:
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           cargo build --bin easyc
+          printf 'func main() {\n  let s = 0\n  let i = 1\n  while i <= 10 { s = s + i\n    i = i + 1 }\n  print(s)\n}\n' > /tmp/loop.golike
           ./target/debug/easyc --run golike /tmp/loop.golike 2>/tmp/e.txt | grep -qx 55
           grep -q "\[aot\]" /tmp/e.txt
           echo "OK: single-func loop runs as native code; multifunc falls back to interp"
