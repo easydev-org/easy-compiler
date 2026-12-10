@@ -205,6 +205,9 @@ pub fn parse_ty_text(t: &str) -> Result<Ty, String> {
         return Err(alloc::format!("flint: `{}` is not supported yet (needs a two-register ABI)", t));
     }
     if let Some(it) = int_ty_from_name(t) { return Ok(it); }
+    if t == "str" {
+        return Err("flint: `str` is not a Flint value type yet (strings cross the language boundary via the schema/marshal layer, not as in-language values)".to_string());
+    }
     Ok(Ty::Struct(t.to_string()))
 }
 
