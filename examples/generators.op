@@ -1,0 +1,25 @@
+# Opal generators: functions with `yield` produce lazy iterators.
+fn count(n) {
+  let i = 0
+  while i < n {
+    yield i
+    i = i + 1
+  }
+}
+for x in count(3) { print(x) }
+
+fn squares(n) {
+  let i = 1
+  while i <= n {
+    yield i * i
+    i = i + 1
+  }
+}
+let s = 0
+for v in squares(4) { s = s + v }
+print(f"sum of squares = {s}")
+
+# manual next()
+let g = squares(2)
+print(next(g))
+print(next(g))

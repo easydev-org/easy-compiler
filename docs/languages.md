@@ -386,3 +386,12 @@ empty result. Lowered with `Instr::Slice` (pops end, start, container; sentinels
 omitted bounds). Postfix `[...]` is handled in the expression parser (after `atom`), so it
 applies to literals and chained indexing/slicing too (`f[1][0]`, `[10,20,30][1:2]`).
 Example `examples/slicing.op`; test `slicing`.
+
+## Opal generators
+
+A function whose body contains `yield` is a **generator**: calling it returns a lazy
+iterator (`Val::Gen`, backed by a suspended VM task), not a value. `for x in gen()`
+pulls values lazily via `Instr::GenNext` (used by both `for` and the `next(gen)` builtin,
+which drives it statefully and returns 0 once exhausted). `yield expr`, `yield(expr)`,
+and bare `yield` are all supported; the generator's frame resumes after each yield, so
+loop/conditional state is preserved. Example `examples/generators.op`; test `generators`.

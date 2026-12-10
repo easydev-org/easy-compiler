@@ -43,6 +43,8 @@ pub enum Val {
     Dict(Handle),
     /// Result<T,E> — the family's ONE error channel (Opal has no exceptions).
     Result { ok: bool, val: alloc::boxed::Box<Val> },
+    /// A suspended generator: the index of its task in `Vm::tasks`.
+    Gen(usize),
 }
 
 impl Val {
@@ -55,6 +57,7 @@ impl Val {
             Val::List(x) => !opal_list(h, *x).is_empty(),
             Val::Dict(x) => !opal_dict(h, *x).is_empty(),
             Val::Result { .. } => true,
+            Val::Gen(_) => true,
         }
     }
     pub fn eq(&self, other: &Val, h: &Heap) -> bool {
@@ -74,6 +77,7 @@ impl Val {
                 x.len() == y.len() && x.iter().all(|(k, v)| y.iter().any(|(k2, v2)| k.eq(k2, h) && v.eq(v2, h)))
             }
             (Val::Result { ok: a, val: av }, Val::Result { ok: b, val: bv }) => a == b && av.eq(bv, h),
+            (Val::Gen(a), Val::Gen(b)) => a == b,
             _ => false,
         }
     }
@@ -85,13 +89,14 @@ impl Val {
             Val::List(x) => { let it: Vec<String> = opal_list(h, *x).into_iter().map(|v| v.repr(h)).collect(); format!("[{}]", it.join(", ")) }
             Val::Dict(x) => { let it: Vec<String> = opal_dict(h, *x).into_iter().map(|(k, v)| format!("{}: {}", k.repr(h), v.repr(h))).collect(); format!("{{{}}}", it.join(", ")) }
             Val::Result { ok, val } => if *ok { format!("Ok({})", val.repr(h)) } else { format!("Err({})", val.repr(h)) },
+            Val::Gen(t) => format!("gen#{}", t),
         }
     }
     /// Coerce to i64 for slice bounds (Int direct; Bool 0/1; else 0).
     pub fn as_int_compat(&self) -> i64 { match self { Val::Int(v) => *v, Val::Bool(b) => *b as i64, _ => 0 } }
     pub fn repr(&self, h: &Heap) -> String { match self { Val::Str(hd) => format!("\"{}\"", heap_str(h, *hd)), o => o.display(h) } }
     pub fn type_name(&self) -> &'static str {
-        match self { Val::Int(_) => "int", Val::Bool(_) => "bool", Val::Str(_) => "str", Val::List(_) => "list", Val::Dict(_) => "dict", Val::Result { .. } => "result" }
+        match self { Val::Int(_) => "int", Val::Bool(_) => "bool", Val::Str(_) => "str", Val::List(_) => "list", Val::Dict(_) => "dict", Val::Result { .. } => "result", Val::Gen(_) => "generator" }
     }
 }
 
@@ -113,6 +118,7 @@ fn write_val(buf: &mut Vec<u8>, v: &Val) {
         Val::List(h) => { buf.push(3); buf.extend_from_slice(&(h.0 as u64).to_le_bytes()); }
         Val::Dict(h) => { buf.push(4); buf.extend_from_slice(&(h.0 as u64).to_le_bytes()); }
         Val::Result { ok, val } => { buf.push(5); buf.push(*ok as u8); write_val(buf, val); }
+        Val::Gen(t) => { buf.push(6); buf.extend_from_slice(&(*t as u64).to_le_bytes()); }
     }
 }
 fn read_u32(b: &[u8], p: usize) -> u32 { u32::from_le_bytes(b[p..p + 4].try_into().unwrap()) }
@@ -125,6 +131,7 @@ fn read_val(b: &[u8], p: &mut usize) -> Val {
         2 => { let h = read_u64(b, *p) as usize; *p += 8; Val::Str(Handle(h)) }
         3 => { let h = read_u64(b, *p) as usize; *p += 8; Val::List(Handle(h)) }
         4 => { let h = read_u64(b, *p) as usize; *p += 8; Val::Dict(Handle(h)) }
+        6 => { let t = read_u64(b, *p) as usize; *p += 8; Val::Gen(t) }
         _ => { let ok = b[*p] != 0; *p += 1; let v = read_val(b, p); Val::Result { ok, val: alloc::boxed::Box::new(v) } }
     }
 }
@@ -226,6 +233,10 @@ pub enum Instr {
     JnzKeep(u32),
     /// call user function `idx` with `argc` args (args are on the stack).
     CallUser(u16, u8),
+    /// create a generator from user fn `idx` with `argc` args; push Val::Gen.
+    GenNew(u16, u8),
+    /// advance the generator Val::Gen on top of stack: push (value, 1) or (0, 0) at end.
+    GenNext,
     /// return the top of stack to the caller.
     Return,
     /// spawn task for the user fn whose index is popped + argc args; push handle.
@@ -374,7 +385,7 @@ fn unescape(s: &str) -> String {
 // ---------------- compiler ----------------
 /// A compiled function.
 #[derive(Clone, Debug)]
-struct FnProto { params: usize, nslots: u16, code: Vec<Instr>, is_async: bool }
+struct FnProto { params: usize, nslots: u16, code: Vec<Instr>, is_async: bool, is_gen: bool }
 
 struct Compiler {
     code: Vec<Instr>,
@@ -434,7 +445,7 @@ fn compile_module(src: &str) -> Result<(Vec<FnProto>, Vec<Instr>, u16), OpalErro
             p.eat(&Tok::RParen)?;
             // body block
             let body = skip_block(&mut p)?;
-            c.protos.push(FnProto { params: params.len(), nslots: 0, code: Vec::new(), is_async });
+            c.protos.push(FnProto { params: params.len(), nslots: 0, code: Vec::new(), is_async, is_gen: body_has_yield(&body) && !is_async });
             let idx = (c.protos.len() - 1) as u16;
             c.fns.insert(name.clone(), idx);
             // compile body into its own sub-compiler
@@ -458,6 +469,16 @@ fn compile_module(src: &str) -> Result<(Vec<FnProto>, Vec<Instr>, u16), OpalErro
 }
 
 /// Collect a balanced `{ ... }` block's inner tokens.
+/// Does a function body contain a `yield` token (making it a generator)?
+/// Tokens that terminate a statement (so `yield` with no value stops before them).
+fn stmt_boundary(t: Option<&Tok>) -> bool {
+    matches!(t, Some(Tok::RBrace) | Some(Tok::Print) | Some(Tok::Return)
+        | Some(Tok::If) | Some(Tok::While) | Some(Tok::For) | Some(Tok::Let) | Some(Tok::Yield)
+        | Some(Tok::Break) | Some(Tok::Continue)) || t.is_none()
+}
+
+fn body_has_yield(body: &[Tok]) -> bool { body.iter().any(|t| matches!(t, Tok::Yield)) }
+
 fn skip_block(p: &mut Parser) -> Result<Vec<Tok>, OpalError> {
     p.eat(&Tok::LBrace)?;
     let mut depth = 1;
@@ -567,6 +588,41 @@ fn stmt(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
                 if let Instr::Jz(t) = &mut c.code[jz] { *t = else_start; }
                 Ok(())
             } else {
+                // Is the iterable a generator call `genname(...)`? Then iterate lazily.
+                let is_gen_iter = matches!(p.peek(), Some(Tok::Ident(n)) if c.protos.get(*c.fns.get(n).unwrap_or(&u16::MAX) as usize).map(|pp| pp.is_gen).unwrap_or(false))
+                    && matches!(p.t.get(p.i + 1), Some(Tok::LParen));
+                if is_gen_iter {
+                    // g = genname(args); loop { (v, ok)=GenNext(g); if !ok break; VAR=v; body }
+                    let gslot = c.declare("__for_gen");
+                    expr(p, c)?; c.emit(Instr::Store(gslot));
+                    let vslot = c.declare(&var);
+                    let okslot = c.declare("__for_genok");
+                    let head = c.code.len() as u32;
+                    c.emit(Instr::Load(gslot)); c.emit(Instr::GenNext);   // value, ok
+                    c.emit(Instr::Store(okslot));                          // pop ok -> value on stack
+                    c.emit(Instr::Store(vslot));                           // pop value -> var
+                    c.emit(Instr::Load(okslot));
+                    let jz = c.emit(Instr::Jz(0));
+                    c.loops.push((Vec::new(), Vec::new(), 0));
+                    c.push_scope(); p.eat(&Tok::LBrace)?;
+                    while p.peek() != Some(&Tok::RBrace) { stmt(p, c)?; }
+                    p.eat(&Tok::RBrace)?; c.pop_scope();
+                    let inc_pc = c.code.len() as u32;
+                    c.emit(Instr::Jmp(head));
+                    let else_start = c.code.len() as u32;
+                    if let Some(Tok::Else) = p.peek() {
+                        p.i += 1;
+                        c.push_scope(); p.eat(&Tok::LBrace)?;
+                        while p.peek() != Some(&Tok::RBrace) { stmt(p, c)?; }
+                        p.eat(&Tok::RBrace)?; c.pop_scope();
+                    }
+                    let end = c.code.len() as u32;
+                    let (breaks, conts, _) = c.loops.pop().unwrap();
+                    for j in breaks { if let Instr::Jmp(t) = &mut c.code[j] { *t = end; } }
+                    for j in conts { if let Instr::Jmp(t) = &mut c.code[j] { *t = inc_pc; } }
+                    if let Instr::Jz(t) = &mut c.code[jz] { *t = else_start; }
+                    return Ok(());
+                }
                 // for VAR in <listexpr>: iterate elements
                 let lslot = c.declare("__for_list");
                 let islot = c.declare("__for_i");
@@ -672,7 +728,20 @@ fn stmt(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
             p.i += 1; expr(p, c)?; c.emit(Instr::Await); c.emit(Instr::Pop); Ok(())
         }
         Some(Tok::Yield) => {
-            p.i += 1; p.eat(&Tok::LParen)?; p.eat(&Tok::RParen)?; c.emit(Instr::Yield); Ok(())
+            p.i += 1;
+            // yield / yield(expr) / yield expr
+            if matches!(p.peek(), Some(Tok::LParen)) {
+                p.i += 1;
+                if matches!(p.peek(), Some(Tok::RParen)) { c.emit(Instr::PushInt(0)); }
+                else { expr(p, c)?; }
+                p.eat(&Tok::RParen)?;
+            } else if !matches!(p.peek(), Some(Tok::RBrace) | None) && !stmt_boundary(p.peek()) {
+                expr(p, c)?;
+            } else {
+                c.emit(Instr::PushInt(0));
+            }
+            c.emit(Instr::Yield);
+            Ok(())
         }
         o => Err(OpalError::Parse(format!("unexpected statement start {:?}", o))),
     }
@@ -1057,7 +1126,11 @@ fn atom(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
         Some(Tok::False) => { c.emit(Instr::PushBool(false)); Ok(()) }
         Some(Tok::LParen) => { expr(p, c)?; p.eat(&Tok::RParen)?; Ok(()) }
         Some(Tok::Await) => { expr(p, c)?; c.emit(Instr::Await); Ok(()) }
-        Some(Tok::Yield) => { p.eat(&Tok::LParen)?; p.eat(&Tok::RParen)?; c.emit(Instr::Yield); c.emit(Instr::PushInt(0)); Ok(()) }
+        Some(Tok::Yield) => {
+            if matches!(p.peek(), Some(Tok::LParen)) { p.i += 1; if matches!(p.peek(), Some(Tok::RParen)) { c.emit(Instr::PushInt(0)); } else { expr(p, c)?; } p.eat(&Tok::RParen)?; }
+            else { c.emit(Instr::PushInt(0)); }
+            c.emit(Instr::Yield); c.emit(Instr::PushInt(0)); Ok(())
+        }
         Some(Tok::Spawn) => {
             p.eat(&Tok::LParen)?;
             // spawn(fnname(args...)) — we require a call form
@@ -1126,6 +1199,13 @@ fn atom(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
                     "net_try_recv" => { p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::NetTryRecv)); return Ok(()); }
                     "send" => { p.i += 1; expr(p, c)?; p.eat(&Tok::Comma)?; expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call2(OpalBuiltin::SendTo)); return Ok(()); }
                     "recv" => { p.i += 1; p.eat(&Tok::RParen)?; c.emit(Instr::PushInt(0)); c.emit(Instr::Call(OpalBuiltin::RecvFrom)); return Ok(()); }
+                    "next" => {
+                        p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?;
+                        c.emit(Instr::GenNext);                 // pushes value, then ok
+                        let ok_slot = c.declare("__next_ok");
+                        c.emit(Instr::Store(ok_slot));          // pop ok -> leaves value
+                        return Ok(());
+                    }
                     _ => {
                         // user function call
                         if let Some(&idx) = c.fns.get(&name) {
@@ -1133,7 +1213,12 @@ fn atom(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
                             let mut argc = 0u8;
                             while p.peek() != Some(&Tok::RParen) { expr(p, c)?; argc += 1; if let Some(Tok::Comma) = p.peek() { p.i += 1; } }
                             p.eat(&Tok::RParen)?;
-                            c.emit(Instr::CallUser(idx, argc));
+                            // A generator function returns a lazy generator on call.
+                            if c.protos.get(idx as usize).map(|p| p.is_gen).unwrap_or(false) {
+                                c.emit(Instr::GenNew(idx, argc));
+                            } else {
+                                c.emit(Instr::CallUser(idx, argc));
+                            }
                             return Ok(());
                         }
                     }
@@ -1153,8 +1238,8 @@ pub struct RunOutput { pub exit: i64, pub stdout: Vec<String> }
 struct Frame { proto: usize, pc: usize, base: usize, ret_pc: usize, ret_base: usize }
 
 #[derive(Clone)]
-enum TaskState { Ready, Waiting(usize), Done(Val) }
-struct Task { frames: Vec<Frame>, stack: Vec<Val>, state: TaskState }
+enum TaskState { Ready, Waiting(usize), Done(Val), GenYielded(Val) }
+struct Task { frames: Vec<Frame>, stack: Vec<Val>, state: TaskState, gen: bool }
 
 pub struct Vm<'h, 'n> {
     protos: Vec<FnProto>,
@@ -1180,7 +1265,7 @@ impl<'h, 'n> Vm<'h, 'n> {
         let slots = p.nslots as usize;
         while stack.len() < slots { stack.push(Val::Int(0)); }
         let code = fetch(proto);
-        Task { frames: alloc::vec![Frame { proto, pc: 0, base: 0, ret_pc: usize::MAX, ret_base: 0 }], stack, state: TaskState::Ready }
+        Task { frames: alloc::vec![Frame { proto, pc: 0, base: 0, ret_pc: usize::MAX, ret_base: 0 }], stack, state: TaskState::Ready, gen: false }
         // note: code stored in protos[proto].code; fetch unused for now
     }
 
@@ -1191,7 +1276,7 @@ impl<'h, 'n> Vm<'h, 'n> {
             *max_steps -= 1;
             // check state
             match self.tasks[tid].state {
-                TaskState::Done(_) | TaskState::Waiting(_) => return Ok(()),
+                TaskState::Done(_) | TaskState::Waiting(_) | TaskState::GenYielded(_) => return Ok(()),
                 TaskState::Ready => {}
             }
             let (proto_idx, pc) = match self.tasks[tid].frames.last() {
@@ -1251,7 +1336,49 @@ impl<'h, 'n> Vm<'h, 'n> {
                     let handle = Val::Int((self.tasks.len() - 1) as i64);
                     self.tasks[tid].stack.push(handle);
                 }
-                Instr::Yield => { return Ok(()); }
+                Instr::Yield => {
+                    // Opal `yield x` pushes x before Yield (see atom handler). For a
+                    // generator task, capture the top-of-stack as the yielded value and
+                    // suspend; mark GenYielded so GenNext can resume later.
+                    if self.tasks[tid].gen {
+                        let v = self.tasks[tid].stack.pop().unwrap_or(Val::Int(0));
+                        self.tasks[tid].state = TaskState::GenYielded(v);
+                        return Ok(());
+                    }
+                    return Ok(());
+                }
+                Instr::GenNew(idx, argc) => {
+                    let mut args = Vec::new(); for _ in 0..argc { args.push(self.tpop(tid)?); } args.reverse();
+                    let mut nt = Self::spawn_task(&self.protos, idx as usize, args);
+                    nt.gen = true; nt.state = TaskState::Ready;
+                    self.tasks.push(nt);
+                    let gi = self.tasks.len() - 1;
+                    self.tasks[tid].stack.push(Val::Gen(gi));
+                }
+                Instr::GenNext => {
+                    let g = self.tpop(tid)?;
+                    let gt = match g { Val::Gen(t) => t, _ => return Err(OpalError::Runtime("next() of non-generator".into())) };
+                    // resume the generator task until it yields or completes
+                    match self.tasks[gt].state.clone() {
+                        TaskState::GenYielded(v) => {
+                            // staged value already produced by a previous run; but we
+                            // resume here: earlier GenNext consumed it. So resume.
+                            let _ = v;
+                        }
+                        TaskState::Done(_) => { self.tasks[tid].stack.push(Val::Int(0)); self.tasks[tid].stack.push(Val::Int(0)); continue; }
+                        _ => {}
+                    }
+                    // Run the gen task to its next yield/done.
+                    self.tasks[gt].state = TaskState::Ready;
+                    // Temporarily run just the gen task.
+                    let mut budget: u64 = 1_000_000;
+                    self.run_task(gt, &mut budget)?;
+                    match self.tasks[gt].state.clone() {
+                        TaskState::GenYielded(v) => { self.tasks[tid].stack.push(v); self.tasks[tid].stack.push(Val::Int(1)); }
+                        TaskState::Done(_) => { self.tasks[tid].stack.push(Val::Int(0)); self.tasks[tid].stack.push(Val::Int(0)); }
+                        _ => { self.tasks[tid].stack.push(Val::Int(0)); self.tasks[tid].stack.push(Val::Int(0)); }
+                    }
+                }
                 Instr::Await => {
                     let h = match self.tpop(tid)? { Val::Int(v) => v as usize, _ => return Err(OpalError::Runtime("await: need a task handle".into())) };
                     // if target already done, push result
@@ -1295,7 +1422,7 @@ impl<'h, 'n> Vm<'h, 'n> {
         let mut stack = args; stack.truncate(p.params);
         let slots = p.nslots as usize;
         while stack.len() < slots { stack.push(Val::Int(0)); }
-        Task { frames: alloc::vec![Frame { proto: idx, pc: 0, base: 0, ret_pc: usize::MAX, ret_base: 0 }], stack, state: TaskState::Ready }
+        Task { frames: alloc::vec![Frame { proto: idx, pc: 0, base: 0, ret_pc: usize::MAX, ret_base: 0 }], stack, state: TaskState::Ready, gen: protos[idx].is_gen }
     }
 
     fn do_return(&mut self, tid: usize, v: Val) {
@@ -1427,6 +1554,7 @@ impl<'h, 'n> Vm<'h, 'n> {
             Val::Str(hd) => V::Str(heap_str(&self.nod.domains[self.dom].heap, *hd)),
             Val::List(h) | Val::Dict(h) => V::Obj(*h),
             Val::Result { val, .. } => self.val_to_nodule(val),
+            Val::Gen(t) => V::Int(*t as i64),
         }
     }
     /// Marshal a runtime message value back into an Opal value. Obj handles arrive
@@ -1513,7 +1641,7 @@ fn run_program(protos: Vec<FnProto>, main_code: Vec<Instr>, nslots: u16, host: &
 pub fn run_in_nodule(protos: Vec<FnProto>, main_code: Vec<Instr>, nslots: u16, host: &mut dyn Host, max_steps: u64, nod: &mut Nodule, dom: usize) -> Result<RunOutput, OpalError> {
     let main_idx = protos.len();
     let mut all = protos;
-    all.push(FnProto { params: 0, nslots, code: main_code, is_async: false });
+    all.push(FnProto { params: 0, nslots, code: main_code, is_async: false, is_gen: false });
     {
     let mut vm = Vm { protos: all, main_code: Vec::new(), tasks: Vec::new(), current: 0, out: Vec::new(), host, nod, dom, gc_threshold: 64, gc_since: 0 };
     vm.tasks.push(Vm::spawn_task(&vm.protos, main_idx, Vec::new()));
@@ -1864,6 +1992,19 @@ mod tests {
         assert_eq!(out("print(7 and 9)"), vec!["9"]);
         assert_eq!(out("print(5 or 99)"), vec!["5"]);
         assert_eq!(out("print(0 and 99)"), vec!["0"]);
+    }
+
+    #[test] fn generators() {
+        // for over a generator
+        assert_eq!(out("fn count(n) { let i = 0 while i < n { yield i i = i + 1 } }\nfor x in count(3) { print(x) }"), vec!["0","1","2"]);
+        // generator computing values, summed
+        assert_eq!(out("fn sq(n) { let i = 1 while i <= n { yield i * i i = i + 1 } }\nlet s = 0\nfor v in sq(4) { s = s + v }\nprint(s)"), vec!["30"]);
+        // next() drives statefully (interleaved resume)
+        assert_eq!(out("fn sq(n) { let i = 1 while i <= n { yield i * i i = i + 1 } }\nlet g = sq(2)\nprint(next(g))\nprint(next(g))"), vec!["1","4"]);
+        // explicit yields + exhaustion -> 0
+        assert_eq!(out("fn one() { yield 42 }\nlet g = one()\nprint(next(g))\nprint(next(g))"), vec!["42","0"]);
+        // generator with a loop + condition
+        assert_eq!(out("fn evens(n) { let i = 0 while i < n { if i % 2 == 0 { yield i } i = i + 1 } }\nfor e in evens(6) { print(e) }"), vec!["0","2","4"]);
     }
 
     #[test] fn slicing() {
