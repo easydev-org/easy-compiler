@@ -206,7 +206,7 @@ fn compile_one(
     {
         let mut bs = BuildState {
             vars: &mut vars, locals: &mut locals, next_var: f.params.len() as u32,
-            funcrefs: &funcrefs, tyctx, sigs: &prog_sigs, ret: None, defers: Vec::new(),
+            funcrefs: &funcrefs, tyctx, sigs: &prog_sigs, ret: None, defers: Vec::new(), loops: Vec::new(),
         };
         bs.block(&mut fb, &f.body)?;
         if !fb.is_unreachable() {
@@ -267,6 +267,8 @@ struct BuildState<'a> {
     ret: Option<Value>,
     /// defer stack: one Vec per lexical block scope, LIFO within a scope.
     defers: Vec<Vec<Stmt>>,
+    /// enclosing loops for `break`/`continue`: (continue_bt, break_bt, defers_floor).
+    loops: Vec<(ir::Block, ir::Block, usize)>,
 }
 
 impl<'a> BuildState<'a> {
@@ -280,12 +282,35 @@ impl<'a> BuildState<'a> {
     }
 
     fn block(&mut self, fb: &mut FunctionBuilder, b: &Block) -> Result<(), String> {
+        self.block_exits(fb, b, true)
+    }
+
+    /// True if the block the builder is currently positioned at is already
+    /// terminated (has a terminator). Unlike is_unreachable() this is true even
+    /// for the entry block and for a `break`/`continue`-terminated block.
+    fn cur_filled(fb: &FunctionBuilder) -> bool {
+        // A block has "ended" (no more instructions may be appended) if it is
+        // already terminated (return/jump/brif/trap, e.g. break/continue), or if it
+        // is a sealed, predecessor-less dead block (created after a `return`).
+        let terminated = match fb.current_block() {
+            Some(b) => fb.func.layout.last_inst(b).map(|i| {
+                fb.func.dfg.insts[i].opcode().is_terminator()
+            }).unwrap_or(false),
+            None => false,
+        };
+        terminated || fb.is_unreachable()
+    }
+
+    /// Compile a block. `run_scoped_defers_on_exit` runs this scope's defers when
+    /// the block falls through (`break`/`continue`/`return` compile their own
+    /// exits and run defers themselves, so pass false for loop bodies).
+    fn block_exits(&mut self, fb: &mut FunctionBuilder, b: &Block, run_scoped_defers_on_exit: bool) -> Result<(), String> {
         self.defers.push(Vec::new());
         for s in &b.stmts { self.stmt(fb, s)?; }
         let scoped = self.defers.pop().unwrap_or_default();
-        // Only run scoped defers on normal fall-through. If the block already
-        // terminated (a `return`), `return` already ran all defers.
-        if !fb.is_unreachable() {
+        // return / break / continue already ran (and terminated) this block's
+        // defers; only run them on normal fall-through.
+        if run_scoped_defers_on_exit && !Self::cur_filled(fb) {
             self.run_defers(fb, &scoped)?;
         }
         Ok(())
@@ -295,6 +320,19 @@ impl<'a> BuildState<'a> {
         // LIFO
         for d in defers.iter().rev() {
             self.stmt(fb, d)?;
+        }
+        Ok(())
+    }
+
+    /// Run pending defers for scopes with index >= floor (innermost first), without
+    /// popping. Used by break/continue: a loop body's inner scopes unwind, but the
+    /// loop's own scope(s) (index < floor) stay live.
+    fn run_defers_upto(&mut self, fb: &mut FunctionBuilder, floor: usize) -> Result<(), String> {
+        let all: Vec<Vec<Stmt>> = self.defers.clone();
+        let mut idx = all.len();
+        while idx > floor {
+            idx -= 1;
+            for d in all[idx].iter().rev() { self.stmt(fb, d)?; }
         }
         Ok(())
     }
@@ -311,6 +349,28 @@ impl<'a> BuildState<'a> {
 
     fn stmt(&mut self, fb: &mut FunctionBuilder, s: &Stmt) -> Result<(), String> {
         match s {
+            Stmt::Break => {
+                if let Some((_, brk, floor)) = self.loops.last().copied() {
+                    self.run_defers_upto(fb, floor)?;
+                    fb.ins().jump(brk, &[]);
+                } else { return Err("flint: break outside loop".into()); }
+                return Ok(());
+            }
+            Stmt::Continue => {
+                if let Some((cont, _, floor)) = self.loops.last().copied() {
+                    self.run_defers_upto(fb, floor)?;
+                    fb.ins().jump(cont, &[]);
+                } else { return Err("flint: continue outside loop".into()); }
+                return Ok(());
+            }
+            _ => {}
+        }
+        self.stmt_core(fb, s)
+    }
+
+    fn stmt_core(&mut self, fb: &mut FunctionBuilder, s: &Stmt) -> Result<(), String> {
+        match s {
+            Stmt::Break | Stmt::Continue => unreachable!("handled in stmt()"),
             Stmt::Let { name, ty: decl, init } => {
                 let (v, inferred) = self.expr_ty(fb, init)?;
                 // `let name: T = expr;` — an explicit type overrides inference.
@@ -385,6 +445,95 @@ impl<'a> BuildState<'a> {
                 fb.switch_to_block(dead);
                 fb.seal_block(dead);
             }
+            Stmt::Switch { subject, arms } => {
+                let v = self.expr(fb, subject)?;
+                let join = fb.create_block();
+                // one block per arm, plus a chain of test blocks.
+                let mut armed: Vec<(Option<&crate::frontend::SwitchPat>, &Block, ir::Block)> = Vec::new();
+                for arm in arms {
+                    let b = fb.create_block();
+                    armed.push((arm.pat.as_ref(), &arm.body, b));
+                }
+                let mut default_blk: Option<ir::Block> = None;
+                let mut test = fb.create_block();
+                fb.ins().jump(test, &[]);
+                for (pat, _body, blk) in &armed {
+                    fb.switch_to_block(test);
+                    match pat {
+                        Some(crate::frontend::SwitchPat::One(e)) => {
+                            let k = self.expr(fb, e)?;
+                            let c = fb.ins().icmp(ir::condcodes::IntCC::Equal, v, k);
+                            let miss = fb.create_block();
+                            fb.ins().brif(c, *blk, &[], miss, &[]);
+                            fb.seal_block(test);
+                            test = miss;
+                        }
+                        Some(crate::frontend::SwitchPat::Range { lo, hi, inclusive }) => {
+                            let lo_v = self.expr(fb, lo)?;
+                            let hi_v = self.expr(fb, hi)?;
+                            let ge = fb.ins().icmp(ir::condcodes::IntCC::SignedGreaterThanOrEqual, v, lo_v);
+                            let cc = if *inclusive { ir::condcodes::IntCC::SignedLessThanOrEqual } else { ir::condcodes::IntCC::SignedLessThan };
+                            let le = fb.ins().icmp(cc, v, hi_v);
+                            let hit = fb.ins().band(ge, le);
+                            let miss = fb.create_block();
+                            fb.ins().brif(hit, *blk, &[], miss, &[]);
+                            fb.seal_block(test);
+                            test = miss;
+                        }
+                        None => { default_blk = Some(*blk); }
+                    }
+                }
+                // end of chain: default or join.
+                fb.switch_to_block(test);
+                if let Some(d) = default_blk { fb.ins().jump(d, &[]); } else { fb.ins().jump(join, &[]); }
+                fb.seal_block(test);
+                // bodies
+                for (_pat, body, blk) in &armed {
+                    fb.switch_to_block(*blk);
+                    fb.seal_block(*blk);
+                    self.block(fb, body)?;
+                    if !Self::cur_filled(fb) { fb.ins().jump(join, &[]); }
+                }
+                fb.switch_to_block(join);
+                fb.seal_block(join);
+            }
+            Stmt::For { var, start, end, inclusive, body } => {
+                let lo = self.expr(fb, start)?;
+                let hi = self.expr(fb, end)?;   // loop-invariant bound (dominates head)
+                let cvar = self.new_var(fb, var, Ty::I64);
+                fb.def_var(cvar, lo);
+                let head = fb.create_block(); let body_b = fb.create_block();
+                let step_b = fb.create_block(); let exit = fb.create_block();
+                fb.ins().jump(head, &[]);
+                fb.switch_to_block(head);
+                let cv = fb.use_var(cvar);
+                let cc = if *inclusive { ir::condcodes::IntCC::SignedLessThanOrEqual } else { ir::condcodes::IntCC::SignedLessThan };
+                let cond = fb.ins().icmp(cc, cv, hi);
+                fb.ins().brif(cond, body_b, &[], exit, &[]);
+                // body: continue -> step_b, break -> exit; defers floor = current depth.
+                fb.switch_to_block(body_b);
+                let floor = self.defers.len();
+                self.loops.push((step_b, exit, floor));
+                // compile the body inline (NOT via block()): a `break`/`continue`
+                // already terminated the current block, so the trailing defers must
+                // run only on real fall-through — handled here, after the body.
+                self.defers.push(Vec::new());
+                for st in &body.stmts { self.stmt(fb, st)?; }
+                let scoped = self.defers.pop().unwrap_or_default();
+                self.loops.pop();
+                if !Self::cur_filled(fb) {
+                    self.run_defers(fb, &scoped)?;
+                    fb.ins().jump(step_b, &[]);
+                }
+                fb.switch_to_block(step_b);
+                let cv2 = fb.use_var(cvar);
+                let one = fb.ins().iconst(types::I64, 1);
+                let nx = fb.ins().iadd(cv2, one);
+                fb.def_var(cvar, nx);
+                fb.ins().jump(head, &[]);
+                fb.switch_to_block(exit);
+                fb.seal_block(head); fb.seal_block(body_b); fb.seal_block(step_b); fb.seal_block(exit);
+            }
             Stmt::Expr(e) => { self.expr(fb, e)?; }
             Stmt::Defer(inner) => {
                 if let Some(top) = self.defers.last_mut() { top.push((**inner).clone()); }
@@ -393,8 +542,8 @@ impl<'a> BuildState<'a> {
                 let c = self.expr(fb, cond)?;
                 let then_b = fb.create_block(); let else_b = fb.create_block(); let join = fb.create_block();
                 fb.ins().brif(c, then_b, &[], else_b, &[]);
-                fb.switch_to_block(then_b); self.block(fb, then)?; if !fb.is_unreachable() { fb.ins().jump(join, &[]); }
-                fb.switch_to_block(else_b); if let Some(e) = els { self.block(fb, e)?; } if !fb.is_unreachable() { fb.ins().jump(join, &[]); }
+                fb.switch_to_block(then_b); self.block(fb, then)?; if !Self::cur_filled(fb) { fb.ins().jump(join, &[]); }
+                fb.switch_to_block(else_b); if let Some(e) = els { self.block(fb, e)?; } if !Self::cur_filled(fb) { fb.ins().jump(join, &[]); }
                 fb.switch_to_block(join);
                 fb.seal_block(then_b); fb.seal_block(else_b); fb.seal_block(join);
             }
@@ -404,7 +553,12 @@ impl<'a> BuildState<'a> {
                 fb.switch_to_block(head);
                 let c = self.expr(fb, cond)?;
                 fb.ins().brif(c, body_b, &[], exit, &[]);
-                fb.switch_to_block(body_b); self.block(fb, body)?; if !fb.is_unreachable() { fb.ins().jump(head, &[]); }
+                fb.switch_to_block(body_b);
+                let floor = self.defers.len();
+                self.loops.push((head, exit, floor));   // continue -> head, break -> exit
+                self.block(fb, body)?;
+                self.loops.pop();
+                if !Self::cur_filled(fb) { fb.ins().jump(head, &[]); }
                 fb.switch_to_block(exit);
                 fb.seal_block(head); fb.seal_block(body_b); fb.seal_block(exit);
             }

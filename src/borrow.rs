@@ -169,6 +169,14 @@ impl<'a> Checker<'a> {
                 let _ = self.origin_of(e, env);
             }
             Stmt::Defer(inner) => self.check_stmt(inner, env)?,
+            Stmt::Break | Stmt::Continue => {}
+            Stmt::Switch { subject, arms } => {
+                let _ = self.origin_of(subject, env);
+                for arm in arms {
+                    self.check_block(&arm.body, env)?;
+                }
+            }
+            Stmt::For { body, .. } => self.check_block(body, env)?,
         }
         Ok(())
     }

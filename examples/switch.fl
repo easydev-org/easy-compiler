@@ -1,0 +1,24 @@
+fn classify(x: i64) -> i64 {
+  switch x {
+    case 0 { return 100; }
+    case 1..=3 { return 200; }
+    case 4..5 { return 300; }   // exclusive: 4 only
+    default { return 400; }
+  }
+  return 0;
+}
+fn main() -> i64 {
+  // switch + for + break/continue demo
+  let a = classify(0) + classify(1) + classify(2) + classify(3) + classify(4) + classify(5);
+  // for loop sum 1..=4 = 10
+  let s = 0;
+  for i in 1..=4 { s = s + i; }
+  // for loop with break/continue: skip 3, stop at 6 -> sum 1+2+4+5 = 12
+  let t = 0;
+  for i in 1..=10 {
+    if i == 3 { continue; }
+    if i == 6 { break; }
+    t = t + i;
+  }
+  return a / 100 + s + t;  // 14 + 10 + 12 = 36
+}

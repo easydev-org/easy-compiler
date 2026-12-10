@@ -68,6 +68,27 @@ pub enum Stmt {
     Expr(Expr),
     /// `defer <stmt>;` — runs at block exit and on return (LIFO).
     Defer(alloc::boxed::Box<Stmt>),
+    /// `break;` / `continue;` inside a loop.
+    Break,
+    Continue,
+    /// `switch v { case k {..} case a..=b {..} case a..b {..} default {..} }`
+    Switch { subject: Expr, arms: Vec<SwitchArm> },
+    /// `for i in a..b { .. }` (exclusive) / `for i in a..=b { .. }` (inclusive).
+    For { var: String, start: Expr, end: Expr, inclusive: bool, body: Block },
+}
+
+#[derive(Clone, Debug)]
+pub struct SwitchArm {
+    /// `None` = default arm.
+    pub pat: Option<SwitchPat>,
+    pub body: Block,
+}
+
+#[derive(Clone, Debug)]
+pub enum SwitchPat {
+    One(Expr),
+    /// `a..b` / `a..=b`
+    Range { lo: Expr, hi: Expr, inclusive: bool },
 }
 
 #[derive(Clone, Debug)]
@@ -93,10 +114,12 @@ pub enum BinOp { Add, Sub, Mul, Div, Rem, Eq, Ne, Lt, Gt, Le, Ge }
 #[derive(Clone, PartialEq, Debug)]
 enum Tok {
     Fn, Let, If, Else, While, Return, True, False, Struct, Ref, Export, Defer,
+    Switch, Case, Default, For, Break, Continue,
     Ident(String), Int(i64),
     LParen, RParen, LBrace, RBrace, LBracket, RBracket, Semi, Comma, Colon, Arrow,
     Plus, Minus, Star, Slash, Percent, Assign, Dot, Amp,
     EqEq, Ne, Lt, Gt, Le, Ge,
+    DotDot, DotDotEq,
 }
 
 fn lex(src: &str) -> Result<Vec<Tok>, String> {
@@ -120,6 +143,8 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
             b'+' => { out.push(Tok::Plus); i += 1; }
             b'*' => { out.push(Tok::Star); i += 1; }
             b'%' => { out.push(Tok::Percent); i += 1; }
+            b'.' if i + 2 < b.len() && b[i + 1] == b'.' && b[i + 2] == b'=' => { out.push(Tok::DotDotEq); i += 3; }
+            b'.' if i + 1 < b.len() && b[i + 1] == b'.' => { out.push(Tok::DotDot); i += 2; }
             b'.' => { out.push(Tok::Dot); i += 1; }
             b'&' => { out.push(Tok::Amp); i += 1; }
             b'-' if i + 1 < b.len() && b[i + 1] == b'>' => { out.push(Tok::Arrow); i += 2; }
@@ -144,6 +169,8 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                 out.push(match w {
                     "export" => Tok::Export, "defer" => Tok::Defer, "fn" => Tok::Fn, "let" => Tok::Let, "if" => Tok::If, "else" => Tok::Else,
                     "while" => Tok::While, "return" => Tok::Return,
+                    "switch" => Tok::Switch, "case" => Tok::Case, "default" => Tok::Default,
+                    "for" => Tok::For, "break" => Tok::Break, "continue" => Tok::Continue,
                     "true" => Tok::True, "false" => Tok::False,
                     "struct" => Tok::Struct, "ref" => Tok::Ref,
                     _ => Tok::Ident(w.to_string()),
@@ -297,6 +324,51 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, String> {
             let cond = parse_expr(p)?;
             let body = parse_block(p)?;
             Ok(Stmt::While { cond, body })
+        }
+        Some(Tok::Break) => { p.i += 1; p.eat(&Tok::Semi)?; Ok(Stmt::Break) }
+        Some(Tok::Continue) => { p.i += 1; p.eat(&Tok::Semi)?; Ok(Stmt::Continue) }
+        Some(Tok::For) => {
+            p.i += 1;
+            let var = p.ident()?;
+            match p.bump() {
+                Some(Tok::Ident(k)) if k == "in" => {}
+                o => return Err(alloc::format!("flint: expected 'in' in for, got {:?}", o)),
+            }
+            let start = parse_expr(p)?;
+            let inclusive = match p.bump() {
+                Some(Tok::DotDotEq) => true,
+                Some(Tok::DotDot) => false,
+                o => return Err(alloc::format!("flint: expected '..'/'..=' in for, got {:?}", o)),
+            };
+            let end = parse_expr(p)?;
+            let body = parse_block(p)?;
+            Ok(Stmt::For { var, start, end, inclusive, body })
+        }
+        Some(Tok::Switch) => {
+            p.i += 1;
+            let subject = parse_expr(p)?;
+            p.eat(&Tok::LBrace)?;
+            let mut arms: Vec<SwitchArm> = Vec::new();
+            while p.peek() != Some(&Tok::RBrace) {
+                let pat = match p.peek() {
+                    Some(Tok::Case) => {
+                        p.i += 1;
+                        let lo = parse_expr(p)?;
+                        let pat = match p.peek() {
+                            Some(Tok::DotDot) => { p.i += 1; let hi = parse_expr(p)?; SwitchPat::Range { lo, hi, inclusive: false } }
+                            Some(Tok::DotDotEq) => { p.i += 1; let hi = parse_expr(p)?; SwitchPat::Range { lo, hi, inclusive: true } }
+                            _ => SwitchPat::One(lo),
+                        };
+                        Some(pat)
+                    }
+                    Some(Tok::Default) => { p.i += 1; None }
+                    o => return Err(alloc::format!("flint: expected case/default in switch, got {:?}", o)),
+                };
+                let body = parse_block(p)?;
+                arms.push(SwitchArm { pat, body });
+            }
+            p.eat(&Tok::RBrace)?;
+            Ok(Stmt::Switch { subject, arms })
         }
         Some(Tok::Return) => {
             p.i += 1;
@@ -479,6 +551,17 @@ mod tests {
                 assert!(matches!(**rhs, Expr::Binary { op: BinOp::Mul, .. }));
             }
             s => panic!("bad: {:?}", s),
+        }
+    }
+
+    #[test]
+    fn parses_switch_for_break_continue() {
+        let p = parse("fn f(x: i64) -> i64 { switch x { case 0 { return 1; } case 1..=3 { return 2; } default { return 0; } } }").unwrap();
+        assert!(matches!(p.funcs[0].body.stmts[0], Stmt::Switch { .. }));
+        let p2 = parse("fn g() -> i64 { for i in 0..10 { if i == 3 { continue; } if i == 5 { break; } } return 0; }").unwrap();
+        match &p2.funcs[0].body.stmts[0] {
+            Stmt::For { var, inclusive, .. } => { assert_eq!(var, "i"); assert!(!inclusive); }
+            s => panic!("unexpected {:?}", s),
         }
     }
 
