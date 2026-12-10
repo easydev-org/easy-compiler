@@ -2502,6 +2502,12 @@ fn lower_opal_code(code: &[Instr], _main_idx: u16) -> Result<alloc::vec::Vec<cra
             P::Or => out.push(O::Or),
             P::Jmp(t) => out.push(O::Jmp(rem(*t))),
             P::Jz(t) => out.push(O::Jz(rem(*t))),
+            P::JzKeep(t) => { out.push(O::Dup); out.push(O::Jz(rem(*t))); out.push(O::Pop); }
+            P::JnzKeep(t) => { out.push(O::Dup); out.push(O::Jnz(rem(*t))); out.push(O::Pop); }
+            P::List(n) => out.push(O::List(*n as u32)),
+            P::Dict(n) => out.push(O::Dict(*n as u32)),
+            P::IndexGet => out.push(O::IndexGet),
+            P::IndexSet => out.push(O::IndexSet),
             P::Load(s) => out.push(O::Load(*s)),
             P::Store(s) => { out.push(O::Stash(*s)); out.push(O::Pop); }
             P::CallUser(idx, argc) => out.push(O::Call(*idx, *argc)),

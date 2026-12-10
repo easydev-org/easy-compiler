@@ -35,6 +35,14 @@ pub enum Instr {
     VecGet,
     /// stack [.., handle, idx, value] -> store element (no push)
     VecSet,
+    /// pop `n` values (in order) into a family-value list object, push its handle
+    List(u32),
+    /// pop `n` key,value pairs (in order) into a family-value dict, push its handle
+    Dict(u32),
+    /// stack [.., container, idx] -> push element (list/tuple/vec/str; dict by key)
+    IndexGet,
+    /// stack [.., container, idx, value] -> store element (no push); pushes value
+    IndexSet,
     /// pop bytes ptr? No — heap string from a string literal already on stack is a
     /// separate path; these operate on heap-string handles.
     /// pop a Box<str> source operand: we encode via StrLit(handle) at compile time.
@@ -57,8 +65,12 @@ pub enum Instr {
     Eq, Ne, Lt, Gt, Le, Ge,
     Neg,
     And, Or, Not,
+    /// duplicate top of stack
+    Dup,
     Jmp(u32),
     Jz(u32),
+    /// pop TOS; if it is non-zero (truthy) jump
+    Jnz(u32),
     Send(u32),
     Recv,
     /// call function `idx` with `argc` args (args on stack; result pushed on return)
@@ -197,9 +209,58 @@ impl Interp {
                 Instr::StoreIdx(slot, len) => { let v = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let i = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?.as_int()?; if i < 0 || i as usize >= len as usize { return Err(ExecError::Type("array index out of bounds".into())); } let base = self.execs[id].frames.last().unwrap().base; let idx = base + slot as usize + i as usize; if idx < self.execs[id].stack.len() { self.execs[id].stack[idx] = v; } }
                 Instr::VecNew => { let cap = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?.as_int()?; let dom = self.execs[id].dom; let h = self.rt.vec_new(dom, cap.max(0) as usize).ok_or_else(|| ExecError::Domain("vec_new".into()))?; self.execs[id].stack.push(V::Obj(h)); }
                 Instr::VecPush => { let v = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let hv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; match hv { V::Obj(h) => { let val = v.as_int()?; self.rt.vec_push(dom, h, val); self.execs[id].stack.push(V::Obj(h)); }, _ => self.execs[id].stack.push(hv) } }
-                Instr::VecLen => { let hv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; match hv { V::Obj(h) => { let n = if self.rt.obj_tag(dom, h) == Some(crate::nodule::STR_TAG) { self.rt.str_char_count(dom, h) } else { self.rt.vec_len(dom, h) }; self.execs[id].stack.push(V::Int(n)); }, _ => self.execs[id].stack.push(V::Int(0)) } }
+                Instr::VecLen => { let hv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; let n = match hv { V::Obj(h) => {
+                    match self.rt.obj_tag(dom, h) {
+                        Some(t) if t == crate::nodule::STR_TAG => self.rt.str_char_count(dom, h),
+                        Some(t) if t == crate::managed::tags::LIST || t == crate::managed::tags::TUPLE || t == crate::managed::tags::DICT => {
+                            let d = self.rt.obj_data(dom, h).map(|x| x.to_vec()).unwrap_or_default();
+                            if d.len() >= 4 { u32::from_le_bytes(d[0..4].try_into().unwrap()) as i64 / if t == crate::managed::tags::DICT { 2 } else { 1 } } else { 0 }
+                        }
+                        _ => self.rt.vec_len(dom, h),
+                    }
+                }, _ => 0 }; self.execs[id].stack.push(V::Int(n)); }
                 Instr::VecGet => { let iv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let hv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; let i = iv.as_int()?; match hv { V::Obj(h) => { let v = self.rt.vec_get(dom, h, i); self.execs[id].stack.push(V::Int(v)); }, _ => self.execs[id].stack.push(V::Int(0)) } }
                 Instr::VecSet => { let vv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let iv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let hv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; let v = vv.as_int()?; let i = iv.as_int()?; if let V::Obj(h) = hv { self.rt.vec_set(dom, h, i, v); } }
+                Instr::List(n) => {
+                    let dom = self.execs[id].dom;
+                    let mut items = Vec::with_capacity(n as usize);
+                    for _ in 0..n { items.push(self.execs[id].stack.pop().ok_or(ExecError::Underflow)?); }
+                    items.reverse();
+                    let data = crate::caps::encode_seq(&items.iter().map(v_to_wire).collect::<Vec<_>>());
+                    let kids: Vec<crate::managed::Handle> = items.iter().filter_map(|v| if let V::Obj(h) = v { Some(*h) } else { None }).collect();
+                    let h = self.rt.heap_alloc(dom, crate::managed::tags::LIST, kids).ok_or_else(|| ExecError::Domain("list alloc".into()))?;
+                    self.rt.set_obj(dom, h, data, items.iter().filter_map(|v| if let V::Obj(x) = v { Some(*x) } else { None }).collect());
+                    self.execs[id].stack.push(V::Obj(h));
+                }
+                Instr::Dict(n) => {
+                    let dom = self.execs[id].dom;
+                    let mut pairs: Vec<(V, V)> = Vec::with_capacity(n as usize);
+                    for _ in 0..n { let v = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let k = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; pairs.push((k, v)); }
+                    pairs.reverse();
+                    let wire: Vec<(crate::caps::WireVal, crate::caps::WireVal)> = pairs.iter().map(|(k, v)| (v_to_wire(k), v_to_wire(v))).collect();
+                    let data = crate::caps::encode_map(&wire);
+                    let kids: Vec<crate::managed::Handle> = pairs.iter().flat_map(|(k, v)| [k, v]).filter_map(|v| if let V::Obj(h) = v { Some(*h) } else { None }).collect();
+                    let h = self.rt.heap_alloc(dom, crate::managed::tags::DICT, kids.clone()).ok_or_else(|| ExecError::Domain("dict alloc".into()))?;
+                    self.rt.set_obj(dom, h, data, kids);
+                    self.execs[id].stack.push(V::Obj(h));
+                }
+                Instr::IndexGet => {
+                    let iv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?;
+                    let cv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?;
+                    let dom = self.execs[id].dom;
+                    let v = self.index_get(dom, &cv, &iv)?;
+                    self.execs[id].stack.push(v);
+                }
+                Instr::IndexSet => {
+                    let vv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?;
+                    let iv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?;
+                    let cv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?;
+                    let dom = self.execs[id].dom;
+                    self.index_set(dom, &cv, &iv, &vv)?;
+                    self.execs[id].stack.push(vv);
+                }
+                Instr::Dup => { let v = self.execs[id].stack.last().cloned().ok_or(ExecError::Underflow)?; self.execs[id].stack.push(v); }
+                Instr::Jnz(t) => { let c = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; if c.truthy() { self.execs[id].frames.last_mut().unwrap().pc = t as usize; } }
                 Instr::StrLen => { let hv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; let n = match hv { V::Obj(h) => self.rt.str_len(dom, h), V::Str(s) => s.len() as i64, _ => 0 }; self.execs[id].stack.push(V::Int(n)); }
                 Instr::StrCharCount => { let hv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; let n = match hv { V::Obj(h) => self.rt.str_char_count(dom, h), V::Str(s) => s.chars().count() as i64, _ => 0 }; self.execs[id].stack.push(V::Int(n)); }
                 Instr::StrConcat => { let bv = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let av = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; match (av, bv) { (V::Obj(a), V::Obj(b)) => { let h = self.rt.str_concat(dom, a, b).ok_or_else(|| ExecError::Domain("str_concat".into()))?; self.execs[id].stack.push(V::Obj(h)); }, (x, y) => self.execs[id].stack.push(V::Str(alloc::format!("{}{}", x.display(), y.display()))) } }
@@ -285,15 +346,130 @@ impl Interp {
                     self.execs[id].frames.push(Frame { func: fi, pc: 0, base });
                 }
                 Instr::Return => { let v = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; self.do_return(id, v); }
-                Instr::Print => { let v = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; let s = match &v { V::Obj(h) if self.rt.obj_tag(dom, *h) == Some(crate::nodule::STR_TAG) => { let bytes = self.rt.str_get(dom, *h); alloc::string::String::from_utf8_lossy(&bytes).into_owned() }, _ => v.display() }; self.rt.emit(dom, s); }
+                Instr::Print => { let v = self.execs[id].stack.pop().ok_or(ExecError::Underflow)?; let dom = self.execs[id].dom; let s = self.fmt_val(dom, &v); self.rt.emit(dom, s); }
                 Instr::Halt => { self.execs[id].state = DState::Done; return Ok(()); }
             }
             if slice >= 64 { return Ok(()); }
         }
     }
 
-    fn do_return(&mut self, id: usize, v: V) {
-        let fr = self.execs[id].frames.pop();
+    fn index_get(&mut self, dom: usize, cont: &V, idx: &V) -> Result<V, ExecError> {
+        let h = match cont { V::Obj(h) => *h, _ => return Err(ExecError::Type("index of non-object".into())) };
+        let tag = self.rt.obj_tag(dom, h).ok_or_else(|| ExecError::Type("dead object".into()))?;
+        if tag == crate::managed::tags::LIST || tag == crate::managed::tags::TUPLE {
+            let i = idx.as_int()?;
+            let vals = self.list_vals(dom, h);
+            let n = vals.len() as i64;
+            let k = if i < 0 { i + n } else { i };
+            if k < 0 || k >= n { return Err(ExecError::Type("list index out of range".into())); }
+            return Ok(vals[k as usize].clone());
+        }
+        if tag == crate::managed::tags::DICT {
+            let vals = self.list_vals(dom, h); // flat [k,v,k,v]
+            let mut p = 0;
+            while p + 1 < vals.len() {
+                if self.v_eq(dom, &vals[p], idx) { return Ok(vals[p + 1].clone()); }
+                p += 2;
+            }
+            return Err(ExecError::Type("key not found".into()));
+        }
+        if tag == crate::nodule::VEC_TAG {
+            let i = idx.as_int()?;
+            return Ok(V::Int(self.rt.vec_get(dom, h, i)));
+        }
+        if tag == crate::nodule::STR_TAG {
+            let i = idx.as_int()?;
+            let bytes = self.rt.str_get(dom, h);
+            let ch: Vec<char> = alloc::string::String::from_utf8_lossy(&bytes).chars().collect();
+            let n = ch.len() as i64;
+            let k = if i < 0 { i + n } else { i };
+            if k < 0 || k >= n { return Err(ExecError::Type("string index out of range".into())); }
+            let mut buf = [0u8; 4];
+            let one = ch[k as usize].encode_utf8(&mut buf).as_bytes().to_vec();
+            let nh = self.rt.str_new(dom, &one).ok_or_else(|| ExecError::Domain("str_new".into()))?;
+            return Ok(V::Obj(nh));
+        }
+        Err(ExecError::Type("cannot index this value".into()))
+    }
+
+    /// Materialize a family list/tuple/dict as `Vec<V>` (dicts as flat [k,v,...]).
+    fn list_vals(&self, dom: usize, h: crate::managed::Handle) -> Vec<V> {
+        let data = match self.rt.obj_data(dom, h) { Some(d) => d.to_vec(), None => return Vec::new() };
+        crate::caps::decode_seq(&data).into_iter().map(|w| wire_to_v(self, dom, w)).collect()
+    }
+
+    /// Content-aware equality (strings compare by bytes, heap handles by identity).
+    fn v_eq(&self, dom: usize, a: &V, b: &V) -> bool {
+        match (a, b) {
+            (V::Obj(x), V::Obj(y)) => {
+                let xs = self.rt.obj_tag(dom, *x) == Some(crate::nodule::STR_TAG);
+                let ys = self.rt.obj_tag(dom, *y) == Some(crate::nodule::STR_TAG);
+                if xs && ys { self.rt.str_eq(dom, *x, *y) } else { x == y }
+            }
+            (V::Obj(x), V::Str(s)) | (V::Str(s), V::Obj(x)) if self.rt.obj_tag(dom, *x) == Some(crate::nodule::STR_TAG) => {
+                self.rt.str_get(dom, *x) == s.as_bytes()
+            }
+            _ => v_equal(a, b),
+        }
+    }
+
+    /// Human-readable rendering of a value for `print` (lists/tuples/dicts expand).
+    fn fmt_val(&self, dom: usize, v: &V) -> alloc::string::String {
+        match v {
+            V::Obj(h) => {
+                match self.rt.obj_tag(dom, *h) {
+                    Some(t) if t == crate::nodule::STR_TAG => {
+                        let b = self.rt.str_get(dom, *h);
+                        alloc::string::String::from_utf8_lossy(&b).into_owned()
+                    }
+                    Some(t) if t == crate::managed::tags::LIST || t == crate::managed::tags::TUPLE => {
+                        let vals = self.list_vals(dom, *h);
+                        let parts: Vec<alloc::string::String> = vals.iter().map(|x| self.fmt_val(dom, x)).collect();
+                        alloc::format!("[{}]", parts.join(", "))
+                    }
+                    Some(t) if t == crate::managed::tags::DICT => {
+                        let vals = self.list_vals(dom, *h);
+                        let mut parts = Vec::new();
+                        let mut p = 0;
+                        while p + 1 < vals.len() { parts.push(alloc::format!("{}: {}", self.fmt_val(dom, &vals[p]), self.fmt_val(dom, &vals[p + 1]))); p += 2; }
+                        alloc::format!("{{{}}}", parts.join(", "))
+                    }
+                    _ => v.display(),
+                }
+            }
+            other => other.display(),
+        }
+    }
+
+    fn index_set(&mut self, dom: usize, cont: &V, idx: &V, val: &V) -> Result<(), ExecError> {
+        let h = match cont { V::Obj(h) => *h, _ => return Err(ExecError::Type("index of non-object".into())) };
+        let tag = self.rt.obj_tag(dom, h).ok_or_else(|| ExecError::Type("dead object".into()))?;
+        if tag == crate::managed::tags::LIST || tag == crate::managed::tags::DICT {
+            let mut vals = self.list_vals(dom, h);
+            if tag == crate::managed::tags::LIST {
+                let i = idx.as_int()?;
+                let n = vals.len() as i64;
+                let k = if i < 0 { i + n } else { i };
+                if k < 0 || k >= n { return Err(ExecError::Type("list index out of range".into())); }
+                vals[k as usize] = val.clone();
+            } else {
+                let mut p = 0; let mut found = false;
+                while p + 1 < vals.len() { if self.v_eq(dom, &vals[p], idx) { vals[p + 1] = val.clone(); found = true; break; } p += 2; }
+                if !found { vals.push(idx.clone()); vals.push(val.clone()); }
+            }
+            let data = crate::caps::encode_seq(&vals.iter().map(v_to_wire).collect::<Vec<_>>());
+            let kids: Vec<crate::managed::Handle> = vals.iter().filter_map(|v| if let V::Obj(x) = v { Some(*x) } else { None }).collect();
+            self.rt.set_obj(dom, h, data, kids);
+            return Ok(());
+        }
+        if tag == crate::nodule::VEC_TAG {
+            self.rt.vec_set(dom, h, idx.as_int()?, val.as_int()?);
+            return Ok(());
+        }
+        Err(ExecError::Type("cannot assign into this value".into()))
+    }
+
+    fn do_return(&mut self, id: usize, v: V) {        let fr = self.execs[id].frames.pop();
         match fr {
             Some(f) if self.execs[id].frames.len() >= 1 && !self.execs[id].frames.is_empty() => {
                 self.execs[id].stack.truncate(f.base);
@@ -310,9 +486,52 @@ impl Interp {
 impl V {
     fn truthy(&self) -> bool {
         match self { V::Int(i) => *i != 0, V::Bool(b) => *b, V::Str(s) => !s.is_empty(), V::Obj(_) | V::Ref(_) => true }
-    }
-    fn as_int(&self) -> Result<i64, ExecError> {
+    }    fn as_int(&self) -> Result<i64, ExecError> {
         match self { V::Int(i) => Ok(*i), V::Bool(b) => Ok(*b as i64), _ => Err(ExecError::Type("expected int".into())) }
+    }
+}
+
+/// Encode a runtime value into the family value wire format (heap objects as handles).
+fn v_to_wire(v: &V) -> crate::caps::WireVal {
+    use crate::caps::WireVal;
+    match v {
+        V::Int(i) => WireVal::Int(*i),
+        V::Bool(b) => WireVal::Bool(*b),
+        V::Str(s) => WireVal::Int(s.len() as i64), // scalars carried as Int (strings are heap Obj)
+        V::Obj(h) => WireVal::List(*h),
+        V::Ref(r) => WireVal::List(r.handle),
+    }
+}
+
+/// Decode a family wire value back into a runtime value in domain `dom`.
+fn wire_to_v(it: &Interp, dom: usize, w: crate::caps::WireVal) -> V {
+    use crate::caps::WireVal;
+    match w {
+        WireVal::Int(i) => V::Int(i),
+        WireVal::Bool(b) => V::Bool(b),
+        WireVal::Str(h) | WireVal::List(h) | WireVal::Dict(h) | WireVal::Tuple(h) => {
+            // a string handle decodes to Str(value); others to Obj(handle)
+            match it.rt.obj_tag(dom, h) {
+                Some(t) if t == crate::nodule::STR_TAG => {
+                    let b = it.rt.str_get(dom, h);
+                    V::Str(alloc::string::String::from_utf8_lossy(&b).into_owned())
+                }
+                _ => V::Obj(h),
+            }
+        }
+        WireVal::Result(_, v) => wire_to_v(it, dom, *v),
+        WireVal::Gen(t) => V::Int(t as i64),
+    }
+}
+
+fn v_equal(a: &V, b: &V) -> bool {
+    match (a, b) {
+        (V::Int(x), V::Int(y)) => x == y,
+        (V::Bool(x), V::Bool(y)) => x == y,
+        (V::Str(x), V::Str(y)) => x == y,
+        (V::Obj(x), V::Obj(y)) => x == y,
+        (V::Int(x), V::Bool(y)) | (V::Bool(y), V::Int(x)) => (*x != 0) == *y,
+        _ => false,
     }
 }
 

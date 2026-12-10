@@ -808,3 +808,21 @@ Everything else (lists/dicts/classes/generators/slicing/Result/async, and short-
 `and`/`or` which need `JzKeep`/`JnzKeep`) still falls back to the VM or the interpreter.
 Test: `main.rs::opal_runs_on_shared_ir` (loop JIT-native, `fact(5)=120` on Interp,
 string concat+len=5 on IR, `not` on IR).
+
+### Opal lists, dicts and short-circuit now on the shared IR
+
+`to_ir_program` gained the family-container and control-flow instructions so far more Opal
+runs on the shared `ir::Interp` instead of the private bytecode VM:
+
+* `List(n)` / `Dict(n)` build family-value container objects on the shared heap (payload via
+  `caps::{encode_seq,encode_map}`, traced children for GC).
+* `IndexGet` / `IndexSet` handle lists/tuples (negative indices), dicts (by key, content-aware
+  string keys), i64 vectors, and strings (char → new heap string).
+* `Dup` + `Jnz` let `JzKeep`/`JnzKeep` lower faithfully (keep the operand, short-circuit),
+  so `a and b` / `a or b` preserve Opal value semantics.
+* `VecLen` dispatches on tag: string → code-point count, list/tuple → element count,
+  dict → key count, else i64-vector length. `Print` renders lists/tuples/dicts structurally.
+
+Tests: `main.rs::opal_runs_on_shared_ir` (lists/dicts/short-circuit/mixed values on IR) and
+`opal_lists_bypass_private_vm` (asserts the lowered program contains `List`/`Dict`/`IndexGet`
+and runs on `ir::Interp` alone). CLI: `easyc --opal` prints `[ir]` for such programs.

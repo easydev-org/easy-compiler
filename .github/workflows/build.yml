@@ -1025,6 +1025,15 @@ jobs:
           cargo test --bin easyc opal_runs_on_shared_ir -- --exact
           echo "OK: Opal string concat/len and not lower to the shared IR (StrLit/VecLen/Not)"
 
+      - name: Opal->IR covers lists, dicts, short-circuit and/or (shared IR, no VM)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --bin easyc opal_runs_on_shared_ir -- --exact
+          cargo test --bin easyc opal_lists_bypass_private_vm -- --exact
+          printf 'let xs = [1, 2, 3]\nxs[0] = 10\nlet d = {"k": 5}\nlet b = 0\nif xs[0] > 3 and not b { print(xs[0] + d["k"]) }\nprint(len(xs))\n' > /tmp/op.op
+          ./target/debug/easyc --opal /tmp/op.op 2>&1 | grep -qx "\[ir\]"
+          echo "OK: Opal list/dict/short-circuit run on [ir] (shared interpreter), not the private VM"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

@@ -226,6 +226,11 @@ impl Nodule {
         self.domains.get(id).and_then(|d| d.heap.get(h)).map(|o| o.header.type_tag)
     }
 
+    /// Snapshot an object's traced children (used to update trace edges on mutation).
+    pub fn obj_children(&self, id: usize, h: Handle) -> Vec<Handle> {
+        self.domains.get(id).and_then(|d| d.heap.get(h)).map(|o| o.children.clone()).unwrap_or_default()
+    }
+
     pub fn obj_alive(&self, id: usize, h: Handle) -> bool {
         self.domains.get(id).map(|d| d.heap.is_alive(h)).unwrap_or(false)
     }

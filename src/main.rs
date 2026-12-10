@@ -1612,6 +1612,54 @@ mod integration_tests {
         let lid = it3.spawn_program("o", GcPolicy::RefcountCycle, lsrc);
         it3.run().unwrap();
         assert_eq!(it3.output(lid), vec!["7".to_string()], "Opal `not` lowers to shared IR");
+        // lists + indexing lower to the shared IR (List/IndexGet/IndexSet/VecLen).
+        let lst = to_ir_program("let xs = [1, 2, 3]\nxs[0] = 10\nprint(xs[0])\nprint(len(xs))").unwrap();
+        let mut it4 = Interp::new(1_000_000);
+        let l4 = it4.spawn_program("o", GcPolicy::RefcountCycle, lst);
+        it4.run().unwrap();
+        assert_eq!(it4.output(l4), vec!["10".to_string(), "3".to_string()],
+            "Opal lists + index/len lower to shared IR (no private VM)");
+        // dicts lower too (Dict/IndexGet by key/IndexSet).
+        let dic = to_ir_program("let d = {\"x\": 1, \"y\": 2}\nprint(d[\"x\"] + d[\"y\"])\nprint(len(d))").unwrap();
+        let mut it5 = Interp::new(1_000_000);
+        let d5 = it5.spawn_program("o", GcPolicy::RefcountCycle, dic);
+        it5.run().unwrap();
+        assert_eq!(it5.output(d5), vec!["3".to_string(), "2".to_string()],
+            "Opal dicts + key index lower to shared IR (no private VM)");
+        // short-circuit and/or lower to the shared IR (Dup/Jz/Jnz), preserving operand values.
+        let sc = to_ir_program("print(0 and 2)\nprint(0 or 5)\nprint(1 and 9)").unwrap();
+        let mut it6 = Interp::new(1_000_000);
+        let s6 = it6.spawn_program("o", GcPolicy::RefcountCycle, sc);
+        it6.run().unwrap();
+        assert_eq!(it6.output(s6), vec!["2".to_string(), "5".to_string(), "9".to_string()],
+            "Opal short-circuit and/or lower to shared IR");
+        // a list element can be a heap string (traced reference survives GC).
+        let mixed = to_ir_program("let xs = [\"a\", 2, \"c\"]\nprint(xs[0])\nprint(xs[1])\nprint(len(xs))").unwrap();
+        let mut it7 = Interp::new(1_000_000);
+        let m7 = it7.spawn_program("o", GcPolicy::RefcountCycle, mixed);
+        it7.run().unwrap();
+        assert_eq!(it7.output(m7), vec!["a".to_string(), "2".to_string(), "3".to_string()],
+            "Opal list of mixed values incl. strings on shared IR");
+    }
+
+    #[test]
+    fn opal_lists_bypass_private_vm() {
+        // Prove the list/dict/short-circuit programs are actually LOWERED (not just
+        // accepted), i.e. they don't touch the private Opal bytecode VM: `to_ir_program`
+        // alone runs them to completion on the shared ir::Interp.
+        use easy_compiler::opal::to_ir_program;
+        use easy_compiler::ir::{Interp, Instr};
+        use easy_compiler::managed::GcPolicy;
+        let prog = to_ir_program("let xs = [1, 2, 3]\nlet d = {\"k\": 9}\nlet r = xs[1] + d[\"k\"]\nprint(r)").unwrap();
+        // the lowered program really contains the family list/dict/index instructions.
+        let has = |pred: &dyn Fn(&Instr) -> bool| prog.funcs.iter().any(|f| f.code.iter().any(pred));
+        assert!(has(&|i| matches!(i, Instr::List(_))), "List instr present");
+        assert!(has(&|i| matches!(i, Instr::Dict(_))), "Dict instr present");
+        assert!(has(&|i| matches!(i, Instr::IndexGet)), "IndexGet instr present");
+        let mut it = Interp::new(1_000_000);
+        let id = it.spawn_program("o", GcPolicy::RefcountCycle, prog);
+        it.run().unwrap();
+        assert_eq!(it.output(id), vec!["11".to_string()], "list+dict index sum via shared IR");
     }
 
     #[test]
