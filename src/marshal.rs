@@ -81,7 +81,7 @@ pub fn encode(env: &TypeEnv, ty: &Type, v: &Value, out: &mut Vec<u8>) -> Result<
                     out.extend_from_slice(&tag.to_le_bytes());
                     Ok(())
                 }
-                (TypeDef::Interface { .. }, _) => Err(MarshalError::TypeMismatch),
+                (TypeDef::Interface { .. }, _) | (TypeDef::Library { .. }, _) => Err(MarshalError::TypeMismatch),
                 _ => Err(MarshalError::TypeMismatch),
             }
         }
@@ -143,7 +143,7 @@ pub fn decode(env: &TypeEnv, ty: &Type, buf: &[u8], pos: &mut usize) -> Result<V
                     if (tag as usize) >= variants.len() { return Err(MarshalError::BadTag); }
                     Ok(Value::Enum(tag))
                 }
-                TypeDef::Interface { .. } => Err(MarshalError::TypeMismatch),
+                TypeDef::Interface { .. } | TypeDef::Library { .. } => Err(MarshalError::TypeMismatch),
             }
         }
     }

@@ -23,7 +23,7 @@ use alloc::vec::Vec;
 #[derive(Clone, PartialEq, Debug)]
 enum Tok {
     Struct, Enum, Ident(String), Colon, Comma, LBrace, RBrace, LBracket, RBracket, Question,
-    I64, U64, Bool, Str, Interface, Arrow, Semi, LParen, RParen,
+    I64, U64, Bool, Str, Interface, Library, Arrow, Semi, LParen, RParen,
 }
 
 fn lex(src: &str) -> Result<Vec<Tok>, String> {
@@ -53,6 +53,7 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                     "struct" => out.push(Tok::Struct),
                     "enum" => out.push(Tok::Enum),
                     "interface" => out.push(Tok::Interface),
+                    "library" => out.push(Tok::Library),
                     "i64" => out.push(Tok::I64),
                     "u64" => out.push(Tok::U64),
                     "bool" => out.push(Tok::Bool),
@@ -171,7 +172,32 @@ pub fn parse_into(src: &str, env: &mut TypeEnv) -> Result<(), String> {
                 env.define(&name, TypeDef::Interface { methods })
                     .map_err(|e| alloc::format!("schema: {:?}", e))?;
             }
-            other => return Err(alloc::format!("schema: expected struct/enum/interface, got {:?}", other)),
+            Some(Tok::Library) => {
+                p.i += 1;
+                let name = p.ident()?;
+                p.eat(&Tok::LBrace)?;
+                let mut functions = Vec::new();
+                while p.peek() != Some(&Tok::RBrace) {
+                    let fname = p.ident()?;
+                    p.eat(&Tok::LParen)?;
+                    let mut params = Vec::new();
+                    while p.peek() != Some(&Tok::RParen) {
+                        let pn = p.ident()?;
+                        p.eat(&Tok::Colon)?;
+                        let pt = parse_type(&mut p)?;
+                        params.push((pn, pt));
+                        if let Some(Tok::Comma) = p.peek() { p.i += 1; }
+                    }
+                    p.eat(&Tok::RParen)?;
+                    let ret = if let Some(Tok::Arrow) = p.peek() { p.i += 1; Some(parse_type(&mut p)?) } else { None };
+                    if let Some(Tok::Semi) = p.peek() { p.i += 1; }
+                    functions.push(crate::types::ExternFn { name: fname, params, ret });
+                }
+                p.eat(&Tok::RBrace)?;
+                env.define(&name, TypeDef::Library { functions })
+                    .map_err(|e| alloc::format!("schema: {:?}", e))?;
+            }
+            other => return Err(alloc::format!("schema: expected struct/enum/interface/library, got {:?}", other)),
         }
     }
     Ok(())

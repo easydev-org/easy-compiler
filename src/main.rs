@@ -13,6 +13,35 @@ fn main() {
         eprintln!("usage: easyc <input.easy> [-o out.elf | --check-schema <schema>]");
         std::process::exit(2);
     }
+    // --layout <schema> <type>: print the schema-derived typed ABI layout.
+    if argv[0] == "--layout" {
+        let (sp, tn) = match (argv.get(1), argv.get(2)) {
+            (Some(a), Some(b)) => (a, b),
+            _ => { eprintln!("usage: easyc --layout <schema> <type>"); std::process::exit(2); }
+        };
+        let src = std::fs::read_to_string(sp).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1) });
+        let env = easy_compiler::schema::parse(&src).unwrap_or_else(|e| { eprintln!("schema: {}", e); std::process::exit(1) });
+        if let Some(easy_compiler::types::TypeDef::Struct { fields }) = env.get(tn) {
+            match easy_compiler::abi::struct_layout(&env, tn, &mut Vec::new()) {
+                Ok(sl) => {
+                    println!("struct {}  size={} align={}", tn, sl.layout.size, sl.layout.align);
+                    for (f, off, t) in &sl.fields {
+                        println!("  +{:<3} {}: {:?}", off, f, t);
+                    }
+                }
+                Err(e) => { eprintln!("layout error: {:?}", e); std::process::exit(1); }
+            }
+            let _ = fields;
+        } else {
+            // non-struct: just print size/align
+            match easy_compiler::abi::layout_of(&env, &easy_compiler::types::Type::Named(tn.to_string())) {
+                Ok(l) => println!("{tn}  size={} align={}", l.size, l.align),
+                Err(e) => { eprintln!("layout error: {:?}", e); std::process::exit(1); }
+            }
+        }
+        return;
+    }
+
     // --manifest <schema>: emit the language-neutral interface manifest (WIT-style).
     if argv[0] == "--manifest" {
         let sp = match argv.get(1) { Some(a) => a, None => { eprintln!("usage: easyc --manifest <schema>"); std::process::exit(2); } };

@@ -38,6 +38,17 @@ pub enum TypeDef {
     /// A cross-language interface: callable methods with typed params + return.
     /// The stub generator turns this into client/server marshalling stubs.
     Interface { methods: Vec<Method> },
+    /// A library of C-ABI family exports (a zig-like / no-runtime provider that any
+    /// language can FFI-call directly). Methods use only family-ABI-safe types.
+    Library { functions: Vec<ExternFn> },
+}
+
+/// A C-ABI family export (no GC objects: scalars, str, opaque pointers via u64).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternFn {
+    pub name: String,
+    pub params: Vec<(String, Type)>,
+    pub ret: Option<Type>,
 }
 
 /// One method in an interface.
@@ -117,6 +128,12 @@ impl TypeEnv {
                     for m in methods {
                         for (_, t) in &m.params { self.check_type(t)?; }
                         if let Some(t) = &m.ret { self.check_type(t)?; }
+                    }
+                }
+                TypeDef::Library { functions } => {
+                    for f in functions {
+                        for (_, t) in &f.params { self.check_type(t)?; }
+                        if let Some(t) = &f.ret { self.check_type(t)?; }
                     }
                 }
             }

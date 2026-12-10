@@ -96,6 +96,15 @@ jobs:
           ./target/debug/easyc examples/answer.easy -o /tmp/a_easyos.elf --target easyos
           readelf -h /tmp/a_easyos.elf | grep -q "0x800000"
           echo "OK: same compiler emits easyos ELF and a runnable Linux ELF"
+
+      - name: Schema-typed ABI layout demo
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --bin easyc
+          ./target/debug/easyc --layout examples/abi.schema User | tee /tmp/layout.txt
+          grep -q "struct User  size=56 align=8" /tmp/layout.txt
+          grep -q "id: I64" /tmp/layout.txt
+          echo "OK: canonical typed ABI layout derived from schema"
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

@@ -1,0 +1,7 @@
+struct User {
+  id: i64,
+  flag: bool,
+  email: str?,
+  roles: [Role],
+}
+enum Role { Admin, Member, Guest }
