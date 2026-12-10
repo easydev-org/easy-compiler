@@ -559,6 +559,15 @@ fn main() {
             Err(e) => { eprintln!("graphite error: {}", e); std::process::exit(1); }
         }
     }
+    // --quartz <file.qtz>: run Quartz with its real ARC (refcount + deinit + value types).
+    if argv[0] == "--quartz" {
+        let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --quartz <file.qtz>"); std::process::exit(2); } };
+        let src = std::fs::read_to_string(file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
+        match easy_compiler::quartz::run(&src) {
+            Ok(lines) => { for l in lines { println!("{}", l); } std::process::exit(0); }
+            Err(e) => { eprintln!("quartz error: {}", e); std::process::exit(1); }
+        }
+    }
     // --opal-bc <file.op>: print the Opal bytecode (disassembly).
     if argv[0] == "--opal-bc" {
         let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --opal-bc <file.op>"); std::process::exit(2); } };
@@ -2126,6 +2135,24 @@ mod integration_tests {
         let pb = easy_compiler::module::ModuleIr::parse(&b).unwrap();
         assert_eq!(pa.structs, pb.structs);
         assert_eq!(pa.funcs, pb.funcs);
+    }
+
+    #[test]
+    fn quartz_arc_semantics() {
+        // Quartz has REAL ARC: class instances are reference-counted and deinitialized at
+        // scope exit (observable via the trailing `live=N` marker); structs have value
+        // semantics; `weak` must target a class.
+        use easy_compiler::quartz;
+        // a class local is released at function exit -> live=0
+        assert_eq!(quartz::run("class Box { var v: Int\n}\nfunc main() { var a: Box = Box(); a.v = 5; print(a.v); }").unwrap(),
+            vec!["5".to_string(), "live=0".to_string()], "ARC deinit at scope exit");
+        // static typing: assigning Bool to an Int field is rejected
+        assert!(quartz::run("class Box { var v: Int\n}\nfunc main() { var a: Box = Box(); a.v = true; }").is_err(), "field type mismatch rejected");
+        // weak must be a class type
+        assert!(quartz::run("func main() { var x: Int = 0; weak var w: Int = x; }").is_err(), "weak non-class rejected");
+        // struct value semantics: copying a struct copies its fields
+        assert_eq!(quartz::run("struct P { var x: Int\n}\nfunc main() { var a: P = P(); a.x = 3; var b: P = a; b.x = 9; print(a.x); print(b.x); }").unwrap(),
+            vec!["3".to_string(), "9".to_string(), "live=0".to_string()], "struct copy is independent");
     }
 
     #[test]

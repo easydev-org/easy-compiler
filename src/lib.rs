@@ -58,6 +58,7 @@ pub mod typecheck;
 pub mod dialects;
 pub mod jade;
 pub mod graphite;
+pub mod quartz;
 pub mod backend;
 
 use alloc::string::String;
