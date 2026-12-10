@@ -541,6 +541,15 @@ fn main() {
             Err(e) => { eprintln!("opal error: {:?}", e); std::process::exit(1); }
         }
     }
+    // --jade <file.jad>: run Jade with its real static type checker + Result/? semantics.
+    if argv[0] == "--jade" {
+        let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --jade <file.jad>"); std::process::exit(2); } };
+        let src = std::fs::read_to_string(file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
+        match easy_compiler::jade::run(&src) {
+            Ok(lines) => { for l in lines { println!("{}", l); } std::process::exit(0); }
+            Err(e) => { eprintln!("jade error: {}", e); std::process::exit(1); }
+        }
+    }
     // --opal-bc <file.op>: print the Opal bytecode (disassembly).
     if argv[0] == "--opal-bc" {
         let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --opal-bc <file.op>"); std::process::exit(2); } };
@@ -2108,6 +2117,22 @@ mod integration_tests {
         let pb = easy_compiler::module::ModuleIr::parse(&b).unwrap();
         assert_eq!(pa.structs, pb.structs);
         assert_eq!(pa.funcs, pb.funcs);
+    }
+
+    #[test]
+    fn jade_typed_semantics() {
+        // Jade has a REAL static type checker: ill-typed programs are rejected before
+        // execution, and `Result` + `?` propagation is enforced.
+        use easy_compiler::jade;
+        assert_eq!(jade::run("fun main() { val x: i64 = 6 * 7\nprint(x) }").unwrap(), vec!["42".to_string()]);
+        assert!(jade::run("fun main() { val x: i64 = 1 + true\nprint(x) }").is_err(), "int+bool rejected");
+        assert!(jade::run("fun f(x: i64?) -> i64 { return x + 1 }\nfun main() { }").is_err(), "unchecked nullable rejected");
+        assert_eq!(jade::run("fun f(x: i64?) -> i64 { if x != null { return x + 1 }\nreturn 0 }\nfun main() { print(f(41)) }").unwrap(), vec!["42".to_string()], "null narrowing");
+        let ok = "fun parse(s: i64) -> Result<i64, str> { if s < 0 { return Err(\"neg\") }\nreturn Ok(s) }\nfun run2(s: i64) -> Result<i64, str> { val v: i64 = parse(s)?\nreturn Ok(v + 1) }\nfun main() { print(run2(41)) }";
+        assert_eq!(jade::run(ok).unwrap(), vec!["Ok(42)".to_string()], "? Ok path");
+        let err = "fun parse(s: i64) -> Result<i64, str> { if s < 0 { return Err(\"neg\") }\nreturn Ok(s) }\nfun run2(s: i64) -> Result<i64, str> { val v: i64 = parse(s)?\nreturn Ok(v + 1) }\nfun main() { print(run2(0 - 5)) }";
+        assert_eq!(jade::run(err).unwrap(), vec!["Err(neg)".to_string()], "? Err propagates");
+        assert!(jade::run("fun parse(s: i64) -> Result<i64, str> { return Ok(s) }\nfun bad() -> i64 { val v: i64 = parse(1)?\nreturn v }\nfun main() { }").is_err(), "? outside Result fn rejected");
     }
 
     #[test]
