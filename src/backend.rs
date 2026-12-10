@@ -837,8 +837,27 @@ impl<'a> BuildState<'a> {
                 let v = match op {
                     BinOp::Add => fb.ins().iadd(l, r), BinOp::Sub => fb.ins().isub(l, r),
                     BinOp::Mul => fb.ins().imul(l, r),
-                    BinOp::Div => if unsigned { fb.ins().udiv(l, r) } else { fb.ins().sdiv(l, r) },
-                    BinOp::Rem => if unsigned { fb.ins().urem(l, r) } else { fb.ins().srem(l, r) },
+                    BinOp::Div => {
+                        // guard div-by-zero: if r==0 result 0 (no SIGFPE)
+                        let z8 = fb.ins().icmp_imm(Equal, r, 0);
+                        let ze = fb.ins().uextend(types::I64, z8);
+                        let z = fb.ins().ineg(ze); // 0 or -1 mask
+                        let one = fb.ins().iconst(types::I64, 1);
+                        let sr = fb.ins().bitselect(z, one, r);
+                        let d = if unsigned { fb.ins().udiv(l, sr) } else { fb.ins().sdiv(l, sr) };
+                        let zero = fb.ins().iconst(types::I64, 0);
+                        fb.ins().bitselect(z, zero, d)
+                    }
+                    BinOp::Rem => {
+                        let z8 = fb.ins().icmp_imm(Equal, r, 0);
+                        let ze = fb.ins().uextend(types::I64, z8);
+                        let z = fb.ins().ineg(ze); // 0 or -1 mask
+                        let one = fb.ins().iconst(types::I64, 1);
+                        let sr = fb.ins().bitselect(z, one, r);
+                        let d = if unsigned { fb.ins().urem(l, sr) } else { fb.ins().srem(l, sr) };
+                        let zero = fb.ins().iconst(types::I64, 0);
+                        fb.ins().bitselect(z, zero, d)
+                    }
                     BinOp::Eq => { let c = fb.ins().icmp(Equal, l, r); return Ok((widen(fb, c), Ty::Bool)); }
                     BinOp::Ne => { let c = fb.ins().icmp(NotEqual, l, r); return Ok((widen(fb, c), Ty::Bool)); }
                     BinOp::Lt => { let cc = if unsigned { UnsignedLessThan } else { SignedLessThan }; let c = fb.ins().icmp(cc, l, r); return Ok((widen(fb, c), Ty::Bool)); }

@@ -821,6 +821,15 @@ mod integration_tests {
     }
 
     #[test]
+    fn flint_division_by_zero_safe() {
+        // The AOT backend (Flint path) must not SIGFPE on div/rem by zero.
+        let src = "fn main() -> i64 { let d = 10 / 0; let m = 10 % 0; return d + m; }";
+        assert_eq!(run_linux(src, &[]), 0, "Flint AOT: div/mod by zero -> 0, no crash");
+        // normal arithmetic still correct
+        assert_eq!(run_linux("fn main() -> i64 { return 20 / 4 + 17 % 5; }", &[]), 7);
+    }
+
+    #[test]
     fn flint_value_vec() {
         // Flint-tier value Vec (no-GC, mmap + manual free): sort/sum/contains.
         let m = include_str!("../std/vec.fl");
