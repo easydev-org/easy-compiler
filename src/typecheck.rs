@@ -389,8 +389,10 @@ fn assignable(want: &Ty, got: &Ty) -> bool {
         return true;
     }
     match (want, got) {
-        // raw-address -> pointer cast: `let p: ref [i64; N] = addr;` (pointer-as-array).
+        // raw-address <-> pointer: `let p: ref [i64; N] = addr;` and passing a
+        // `ref T` where a raw i64 address is expected (syscall buffers).
         (Ty::Ref(_), g) if g.is_int() => true,
+        (w, Ty::Ref(_)) if w.is_int() => true,
         // a struct value is passed as its address; `ref T` and `T` are interchangeable
         // at call boundaries in this backend (auto-ref), so accept ref<->value.
         (Ty::Ref(a), b) | (b, Ty::Ref(a)) => **a == *b,
