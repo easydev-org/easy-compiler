@@ -103,7 +103,7 @@ jobs:
           cargo build --bin easyc
           ./target/debug/easyc --layout examples/abi.schema User | tee /tmp/layout.txt
           grep -q "struct User  size=56 align=8" /tmp/layout.txt
-          grep -q "id: I64" /tmp/layout.txt
+          grep -q "id: i64" /tmp/layout.txt
           echo "OK: canonical typed ABI layout derived from schema"
 
       - name: DB-DDL and proto surfaces lower to the SAME typed ABI
