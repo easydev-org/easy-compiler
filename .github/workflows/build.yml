@@ -184,6 +184,19 @@ jobs:
           set +e; /tmp/df.elf; d=$?; set -e
           echo "defer demo exit=$d (expect 247)"; test "$d" = "247"
           echo "OK: defer runs at block exit and on early return, LIFO"
+
+      - name: Memory reclamation (defer + arena allocator, zero leak)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --bin easyc
+          ./target/debug/easyc examples/arena.fl       -o /tmp/a.elf --target linux
+          ./target/debug/easyc examples/arena_reuse.fl  -o /tmp/r.elf --target linux
+          ./target/debug/easyc examples/arena_leak.fl    -o /tmp/l.elf --target linux
+          chmod +x /tmp/a.elf /tmp/r.elf /tmp/l.elf
+          set +e; /tmp/a.elf; la=$?; /tmp/r.elf; lr=$?; /tmp/l.elf; ll=$?; set -e
+          echo "arena(no leak)=$la (0)  reuse=$lr (201)  leak(no defer)=$ll (2)"
+          test "$la" = "0" && test "$lr" = "201" && test "$ll" = "2"
+          echo "OK: defer frees deterministically (0 leak); without defer the leak shows (2)"
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

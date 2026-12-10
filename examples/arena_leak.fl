@@ -1,0 +1,8 @@
+struct Alloc { used: i64, free: i64, next: [i64; 64] }
+fn alloc_init(a: ref Alloc, n: i64) { a.used=0; a.free=0; let i=0; while i<n { a.next[i]=i+1; i=i+1; } a.next[n-1]=-1; }
+fn alloc(a: ref Alloc) -> i64 { let c=a.free; a.free=a.next[c]; a.used=a.used+1; return c; }
+fn main() -> i64 {
+  let a: Alloc; alloc_init(a, 64);
+  let c0 = alloc(a); let c1 = alloc(a);   // NOT freed -> leak
+  return a.used;   // expect 2 (leaked)
+}

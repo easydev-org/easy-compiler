@@ -1,0 +1,48 @@
+// A fixed-buffer arena/bump allocator with free-list reuse, in pure Flint.
+// HEAP units are 8-byte cells. Free list is a singly-linked list of cell indices.
+struct Alloc { used: i64, free: i64, next: [i64; 256] }
+fn alloc_init(a: ref Alloc, n: i64) {
+  a.used = 0; a.free = -1;
+  let i = 0;
+  while i < n { a.next[i] = i + 1; i = i + 1; }
+  a.next[n-1] = -1;
+  a.free = 0;
+}
+// return a cell index, or -1 if out of cells
+fn alloc(a: ref Alloc) -> i64 {
+  if a.free < 0 { return -1; }
+  let c = a.free;
+  a.free = a.next[c];
+  a.used = a.used + 1;
+  return c;
+}
+fn free(a: ref Alloc, c: i64) {
+  if c < 0 { return; }
+  a.next[c] = a.free;
+  a.free = c;
+  a.used = a.used - 1;
+}
+fn main() -> i64 {
+  let a: Alloc;
+  alloc_init(a, 32);
+  let leak_checks = 0;
+  let round = 0;
+  while round < 10 {
+    // allocate 5 cells, release them via defer at this block's exit
+    if 1 == 1 {
+      let c0 = alloc(a);
+      let c1 = alloc(a);
+      let c2 = alloc(a);
+      let c3 = alloc(a);
+      let c4 = alloc(a);
+      defer free(a, c0); defer free(a, c1); defer free(a, c2);
+      defer free(a, c3); defer free(a, c4);
+      // while alive, used should be 5 (per round, decremented by defers at exit)
+    }
+    // after defers run: used should be back to 0
+    if a.used != 0 { leak_checks = leak_checks + 1; }
+    round = round + 1;
+  }
+  // leak_checks should be 0 (no leak across 10 rounds)
+  return leak_checks;  // expect 0
+}

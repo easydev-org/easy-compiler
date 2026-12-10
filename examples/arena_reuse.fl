@@ -1,0 +1,19 @@
+struct Alloc { used: i64, free: i64, next: [i64; 64] }
+fn alloc_init(a: ref Alloc, n: i64) {
+  a.used = 0; a.free = 0;
+  let i = 0; while i < n { a.next[i] = i + 1; i = i + 1; } a.next[n-1] = -1;
+}
+fn alloc(a: ref Alloc) -> i64 { let c = a.free; a.free = a.next[c]; a.used = a.used + 1; return c; }
+fn free(a: ref Alloc, c: i64) { a.next[c] = a.free; a.free = c; a.used = a.used - 1; }
+fn main() -> i64 {
+  let a: Alloc; alloc_init(a, 64);
+  let x = alloc(a);   // 0
+  let y = alloc(a);   // 1
+  let before = a.used;          // 2
+  free(a, x); free(a, y);       // used back to 0, free-list rebuilt
+  let after = a.used;           // 0
+  let z = alloc(a);             // reuses (0 or 1)
+  let reuse_ok = 0;
+  if z == 0 { reuse_ok = 1; } else if z == 1 { reuse_ok = 1; }
+  return before * 100 + after * 10 + reuse_ok; // 2*100 + 0*10 + 1 = 201 -> &255=201
+}
