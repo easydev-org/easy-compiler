@@ -301,3 +301,9 @@ in while, range-for, and list-for.
 evaluates `a`; if falsey the result is `a` (b not evaluated), else `b`. Implemented with
 `JzKeep`/`JnzKeep` (peek-and-jump, keeping the operand) so `0 or 42 == 42`, `7 and 9 == 9`,
 and the right side is skipped when short-circuited.
+
+## Opal dict.get(key, default)
+
+`d.get(k)` indexes (raises if missing, like `d[k]`); `d.get(k, default)` returns the
+value if present else `default` (new `Instr::DictGet`, pops key+default+dict). Works on
+dicts; 1-arg `.get` also works on lists.

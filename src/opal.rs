@@ -193,6 +193,8 @@ pub enum Instr {
     Store(u16),
     IndexGet,
     IndexSet,
+    /// dict.get(key, default): pop key, default, dict; push value or default.
+    DictGet,
     Add, Sub, Mul, Div, Rem,
     Eq, Ne, Lt, Gt, Le, Ge,
     Neg, Not, And, Or,
@@ -698,7 +700,15 @@ fn unary(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
             "keys"   => { p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::DictKeys)); }
             "values" => { p.eat(&Tok::RParen)?; c.emit(Instr::Call(OpalBuiltin::DictValues)); }
             "contains" => { expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::Call2(OpalBuiltin::Contains)); }
-            "get"    => { expr(p, c)?; p.eat(&Tok::RParen)?; c.emit(Instr::IndexGet); }
+            "get"    => {
+                expr(p, c)?;
+                if matches!(p.peek(), Some(Tok::Comma)) {
+                    p.i += 1; expr(p, c)?; p.eat(&Tok::RParen)?;
+                    c.emit(Instr::DictGet);
+                } else {
+                    p.eat(&Tok::RParen)?; c.emit(Instr::IndexGet);
+                }
+            }
             other => return Err(OpalError::Parse(format!("unknown method '.{}'", other))),
         }
     }
@@ -848,6 +858,7 @@ impl<'h, 'n> Vm<'h, 'n> {
                 Instr::Store(s) => { let v = self.tpop(tid)?; let base = self.tasks[tid].frames.last().unwrap().base; let idx = base + s as usize; if idx < self.tasks[tid].stack.len() { self.tasks[tid].stack[idx] = v; } }
                 Instr::IndexGet => { let i = self.tpop(tid)?; let c = self.tpop(tid)?; let v = index_get(&mut self.nod, self.dom, &c, &i)?; self.tasks[tid].stack.push(v); }
                 Instr::IndexSet => { let v = self.tpop(tid)?; let i = self.tpop(tid)?; let c = self.tpop(tid)?; index_set(&mut self.nod, self.dom, &c, &i, v.clone())?; self.tasks[tid].stack.push(v); }
+                Instr::DictGet => { let dflt = self.tpop(tid)?; let k = self.tpop(tid)?; let c = self.tpop(tid)?; let heap = &self.nod.domains[self.dom].heap; let r = match &c { Val::Dict(hd) => opal_dict(heap, *hd).into_iter().find(|(kk, _)| kk.eq(&k, heap)).map(|(_, v)| v).unwrap_or(dflt), _ => dflt }; self.tasks[tid].stack.push(r); }
                 Instr::Add | Instr::Sub | Instr::Mul | Instr::Div | Instr::Rem | Instr::Eq | Instr::Ne | Instr::Lt | Instr::Gt | Instr::Le | Instr::Ge => { let b = self.tpop(tid)?; let a = self.tpop(tid)?; let v = arith(&mut self.nod, self.dom, &ins, a, b)?; self.tasks[tid].stack.push(v); }
                 Instr::Neg => { let a = self.tpop(tid)?; match a { Val::Int(v) => self.tasks[tid].stack.push(Val::Int(-v)), Val::Bool(b) => self.tasks[tid].stack.push(Val::Int(-(b as i64))), _ => return Err(OpalError::Runtime("unary - on non-number".into())) } }
                 Instr::Not => { let a = self.tpop(tid)?; let heap = &self.nod.domains[self.dom].heap; self.tasks[tid].stack.push(Val::Bool(!a.truthy(heap))); }
@@ -1433,6 +1444,14 @@ mod tests {
         assert_eq!(out("print(7 and 9)"), vec!["9"]);
         assert_eq!(out("print(5 or 99)"), vec!["5"]);
         assert_eq!(out("print(0 and 99)"), vec!["0"]);
+    }
+
+    #[test] fn dict_get_with_default() {
+        assert_eq!(out("let d = {\"a\": 1}\nprint(d.get(\"a\", 0))"), vec!["1"]);
+        assert_eq!(out("let d = {\"a\": 1}\nprint(d.get(\"z\", 99))"), vec!["99"]);
+        // 1-arg get (index) still works on dict and list
+        assert_eq!(out("let d = {\"a\": 5}\nprint(d.get(\"a\"))"), vec!["5"]);
+        assert_eq!(out("print([10,20].get(1))"), vec!["20"]);
     }
 
     #[test] fn string_repeat_and_dict_iter() {
