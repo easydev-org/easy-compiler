@@ -245,7 +245,7 @@ fn lex(src: &str) -> Result<Vec<T>, String> {
                         let mut depth = 1;
                         while i < b.len() && depth > 0 { if b[i] == b'{' { depth += 1; } else if b[i] == b'}' { depth -= 1; if depth == 0 { break; } } i += 1; }
                         let inner = core::str::from_utf8(&b[es..i]).unwrap_or("");
-                        let mut sub = P { t: lex(inner)?, i: 0, type_params: Vec::new(), type_bounds: BTreeMap::new(), no_is: false };
+                        let mut sub = P { t: lex(inner)?, i: 0, type_params: Vec::new(), type_bounds: BTreeMap::new(), no_is: false, imports: Vec::new() };
                         let e = sub.parse_expr()?;
                         parts.push(StrPart::Expr(Box::new(e)));
                         i += 1; // consume '}'
@@ -267,7 +267,7 @@ fn lex(src: &str) -> Result<Vec<T>, String> {
         if c.is_ascii_alphabetic() || c == b'_' {
             let s = i; while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
             let w = core::str::from_utf8(&b[s..i]).unwrap_or("").to_string();
-            let kw = matches!(w.as_str(), "fun" | "val" | "var" | "return" | "if" | "else" | "while" | "for" | "in" | "break" | "continue" | "until" | "downTo" | "step" | "when" | "struct" | "interface" | "enum" | "class" | "data" | "object" | "companion" | "is" | "sealed" | "where" | "null" | "true" | "false" | "Ok" | "Err");
+            let kw = matches!(w.as_str(), "fun" | "val" | "var" | "return" | "if" | "else" | "while" | "for" | "in" | "break" | "continue" | "until" | "downTo" | "step" | "when" | "struct" | "interface" | "enum" | "class" | "data" | "object" | "companion" | "is" | "sealed" | "where" | "import" | "null" | "true" | "false" | "Ok" | "Err");
             o.push(if kw { T::Kw(w) } else { T::Id(w) });
             continue;
         }
@@ -281,7 +281,7 @@ fn lex(src: &str) -> Result<Vec<T>, String> {
 
 // ---------------- Parser ----------------
 
-struct P { t: Vec<T>, i: usize, type_params: Vec<String>, type_bounds: BTreeMap<String, alloc::vec::Vec<String>>, no_is: bool }
+struct P { t: Vec<T>, i: usize, type_params: Vec<String>, type_bounds: BTreeMap<String, alloc::vec::Vec<String>>, no_is: bool, imports: alloc::vec::Vec<String> }
 impl P {
     fn peek(&self) -> Option<&T> { self.t.get(self.i) }
     /// `+=` `-=` `*=` `/=` `%=` -> the underlying binary op as a String.
@@ -471,6 +471,11 @@ impl P {
         let mut objects: Vec<ObjectDef> = Vec::new();
         while self.peek().is_some() {
             match self.bump() {
+                Some(T::Kw(k)) if k == "import" => {
+                    // `import std` / `import <module>` — record the module name.
+                    let n = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("import name, got {:?}", o)) };
+                    self.imports.push(n);
+                }
                 Some(T::Kw(k)) if k == "object" => {
                     let name = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("object name, got {:?}", o)) };
                     self.eat_sym("{")?;
@@ -2362,7 +2367,8 @@ fn normalize_calls_stmts(stmts: &mut Vec<Stmt>, defs: &BTreeMap<String, (Vec<Str
 /// Implicit std source, parsed ahead of every program. Collection/utility functions that CAN
 /// be written in Jade live here (industrial-grade: the std is language-level, not VM builtins).
 /// Only container primitives (len/index/get/set/append/slice) stay as compiler intrinsics.
-const PRELUDE: &str = r#"
+/// The `std` module source (type `import std` or the implicit default).
+const STD_SRC: &str = r#"
 fun [i64].total() -> i64 { return self.fold(0) { acc, x -> acc + x } }
 fun [i64].sum() -> i64 { var out = 0
   for x in self { out = out + x }
@@ -2398,6 +2404,31 @@ fun [i64].reversed() -> [i64] { var r: [i64] = []
     i = i - 1 }
   return r }
 "#;
+
+/// The available std modules (name -> Jade source). `std` is imported implicitly; others must
+/// be requested with `import <name>`. This is the language-level standard library: everything a
+/// module provides is ordinary Jade source (extension functions / helpers), not VM builtins.
+fn std_modules() -> alloc::vec::Vec<(&'static str, &'static str)> {
+    alloc::vec![("std", STD_SRC)]
+}
+
+/// Validate requested module names against the known modules.
+fn validate_imports(imports: &[String]) -> Result<(), String> {
+    let known: alloc::vec::Vec<&str> = std_modules().iter().map(|(n, _)| *n).collect();
+    for i in imports { if !known.iter().any(|k| k == i) { return Err(format!("unknown module `{}` (available: std)", i)); } }
+    Ok(())
+}
+
+/// Concatenate the requested module sources plus the always-on `std`.
+fn modules_source(imports: &[String]) -> alloc::string::String {
+    let mods = std_modules();
+    let mut wanted: alloc::vec::Vec<&str> = alloc::vec!["std"];
+    for i in imports { if !wanted.iter().any(|w| w == i) { wanted.push(i.as_str()); } }
+    let mut out = alloc::string::String::new();
+    for (name, src) in &mods { if wanted.iter().any(|w| w == name) { out.push_str(src); out.push('\n'); } }
+    out
+}
+
 
 
 /// Best-effort static type of a receiver expression, using a local env of known variable types.
@@ -2627,11 +2658,13 @@ fn own_methods_map(funcs: &[Func]) -> BTreeMap<String, alloc::vec::Vec<(String, 
 
 /// Type-check a Jade program. Returns `Err(TypeError)` if any rule is violated.
 pub fn check(src: &str) -> Result<(), TypeError> {
-    let mut p = P { t: lex(src).map_err(TypeError)?, i: 0, type_params: Vec::new(), type_bounds: BTreeMap::new(), no_is: false };
+    let mut p = P { t: lex(src).map_err(TypeError)?, i: 0, type_params: Vec::new(), type_bounds: BTreeMap::new(), no_is: false, imports: Vec::new() };
     let (enum_defs, interface_defs, struct_defs, object_defs, mut funcs) = p.parse_program().map_err(TypeError)?;
-    // Inject std prelude (parsed from Jade source).
+    validate_imports(&p.imports).map_err(TypeError)?;
+    // Inject the imported modules' source (std is always included).
     {
-        let mut pp = P { t: lex(PRELUDE).map_err(TypeError)?, i: 0, type_params: Vec::new(), type_bounds: BTreeMap::new(), no_is: false };
+        let modsrc = modules_source(&p.imports);
+        let mut pp = P { t: lex(&modsrc).map_err(TypeError)?, i: 0, type_params: Vec::new(), type_bounds: BTreeMap::new(), no_is: false, imports: Vec::new() };
         let (_e, _i, _s, _o, mut pfuncs) = pp.parse_program().map_err(TypeError)?;
         let user_names: alloc::vec::Vec<String> = funcs.iter().map(|f| f.name.clone()).collect();
         pfuncs.retain(|f| !user_names.contains(&f.name));
@@ -3459,11 +3492,13 @@ fn jssa_stmts(b: &mut Sb, stmts: &[Stmt], fns: &alloc::collections::BTreeMap<Str
 /// Lower a Jade program to the canonical SSA IR.
 pub fn lower_ssa(src: &str) -> Result<SP, String> {
     check(src).map_err(|e| format!("{}", e))?;
-    let mut p = P { t: lex(src)?, i: 0, type_params: Vec::new(), type_bounds: BTreeMap::new(), no_is: false };
+    let mut p = P { t: lex(src)?, i: 0, type_params: Vec::new(), type_bounds: BTreeMap::new(), no_is: false, imports: Vec::new() };
     let (enums, interfaces, structs, object_defs, mut funcs) = p.parse_program()?;
-    // Inject std prelude (parsed from Jade source), skipping names the user defines.
+    validate_imports(&p.imports)?;
+    // Inject the imported modules' source (std always included), skipping names the user defines.
     {
-        let mut pp = P { t: lex(PRELUDE)?, i: 0, type_params: Vec::new(), type_bounds: BTreeMap::new(), no_is: false };
+        let modsrc = modules_source(&p.imports);
+        let mut pp = P { t: lex(&modsrc)?, i: 0, type_params: Vec::new(), type_bounds: BTreeMap::new(), no_is: false, imports: Vec::new() };
         let (_e, _i, _s, _o, mut pfuncs) = pp.parse_program()?;
         let user_names: Vec<String> = funcs.iter().map(|f| f.name.clone()).collect();
         pfuncs.retain(|f| !user_names.contains(&f.name));
