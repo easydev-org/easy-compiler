@@ -751,6 +751,12 @@ impl Checker {
                 match t { Ty::List(_) | Ty::Str => {}, other => self.fail(format!("`len` needs a list or string, got `{}`", other.show())) }
                 Ty::Int
             }
+            Expr::Call(name, args) if name == "abs" || name == "min" || name == "max" => {
+                let want = if name == "abs" { 1 } else { 2 };
+                if args.len() != want { self.fail(format!("`{}` takes {} arg(s)", name, want)); }
+                for a in args { let t = self.check_expr(a); if t != Ty::Int { self.fail(format!("`{}` needs i64 args, got `{}`", name, t.show())); } }
+                Ty::Int
+            }
             Expr::Call(name, args) => {
                 // Calling a function-valued variable?  f(arg)
                 if let Some((Ty::Fn(pty, rty), _)) = self.vars.get(name).cloned() {
@@ -1276,6 +1282,12 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
         Expr::Call(name, args) if name == "len" => {
             let a = jssa_expr(b, &args[0], fns)?;
             b.coll_op(CollOp::Len, &[a])
+        }
+        Expr::Call(name, args) if name == "abs" || name == "min" || name == "max" => {
+            let mut regs = Vec::new();
+            for a in args { regs.push(jssa_expr(b, a, fns)?); }
+            let op = match name.as_str() { "abs" => B::Abs, "min" => B::Min, _ => B::Max };
+            b.builtin(op, &regs, STy::I64)
         }
         Expr::Call(name, args) => {
             let mut regs = Vec::new();
