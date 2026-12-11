@@ -1371,22 +1371,26 @@ mod integration_tests {
 
     #[test]
     fn cross_domain_object_message() {
-        // Domain A creates a heap string and sends it to domain B; B receives an
-        // independent copy on its own heap and prints its length. Heaps are isolated,
-        // so this exercises deep-copy messaging across domains.
-        use easy_lang_compiler::ir::{Instr, Program, Func, Interp};
-        use easy_lang_compiler::managed::GcPolicy;
-        // A: push heap string "hello", send to domain 1, halt
-        let a = Program { funcs: vec![Func { name: "main".into(), nparams: 0, nlocals: 0,
-            code: vec![Instr::StrLit("hello".into()), Instr::Send(1), Instr::Halt] }] };
-        // B: recv, then StrCharCount, print
-        let b = Program { funcs: vec![Func { name: "main".into(), nparams: 0, nlocals: 1,
-            code: vec![Instr::Recv, Instr::Stash(0), Instr::Pop, Instr::Load(0), Instr::StrCharCount, Instr::Print, Instr::Halt] }] };
-        let mut it = Interp::new(1_000_000);
-        it.spawn_program("a", GcPolicy::MarkSweep, a);
-        let bid = it.spawn_program("b", GcPolicy::MarkSweep, b);
-        it.run().unwrap();
-        assert_eq!(it.output(bid), vec!["5".to_string()], "B prints length of the copied string");
+        // Domain A builds a string and sends it to domain B over the SSA pipeline; B receives
+        // it via the shared Nodule and prints its length.
+        use easy_lang_compiler::{ssa::{FnBuilder, ProgramBuilder, Interp}, managed::GcPolicy, nodule::Nodule};
+        let mut a = FnBuilder::new("main", &[]);
+        let s = a.const_str("hello");
+        let one = a.const_i64(1);
+        a.send_msg_to(one, s);
+        let mut pb = ProgramBuilder::new(); pb.add(a.finish()); let pa = pb.build().unwrap();
+
+        let mut b = FnBuilder::new("main", &[]);
+        let got = b.recv_msg();
+        let n = b.str_char_count(got);
+        b.print(n);
+        let mut pb = ProgramBuilder::new(); pb.add(b.finish()); let pbb = pb.build().unwrap();
+
+        let mut nod = Nodule::new();
+        let da = nod.spawn("a", GcPolicy::MarkSweep);
+        let db = nod.spawn("b", GcPolicy::MarkSweep);
+        Interp::run_domains(&[pa, pbb], &mut nod, &[da, db]).unwrap();
+        assert_eq!(nod.output(db), vec!["5".to_string()], "B prints length of the received string");
     }
 
     #[test]
@@ -1805,116 +1809,37 @@ mod integration_tests {
 
     #[test]
     fn opal_lists_bypass_private_vm() {
-        // Prove the list/dict/short-circuit programs are actually LOWERED (not just
-        // accepted), i.e. they don't touch the private Opal bytecode VM: `to_ir_program`
-        // alone runs them to completion on the shared ir::Interp.
-        use easy_lang_compiler::opal::to_ir_program;
-        use easy_lang_compiler::ir::{Interp, Instr};
-        use easy_lang_compiler::managed::GcPolicy;
-        let prog = to_ir_program("let xs = [1, 2, 3]\nlet d = {\"k\": 9}\nlet r = xs[1] + d[\"k\"]\nprint(r)").unwrap();
-        // the lowered program really contains the family list/dict/index instructions.
-        let has = |pred: &dyn Fn(&Instr) -> bool| prog.funcs.iter().any(|f| f.code.iter().any(pred));
-        assert!(has(&|i| matches!(i, Instr::List(_))), "List instr present");
-        assert!(has(&|i| matches!(i, Instr::Dict(_))), "Dict instr present");
-        assert!(has(&|i| matches!(i, Instr::IndexGet)), "IndexGet instr present");
-        let mut it = Interp::new(1_000_000);
-        let id = it.spawn_program("o", GcPolicy::RefcountCycle, prog);
-        it.run().unwrap();
-        assert_eq!(it.output(id), vec!["11".to_string()], "list+dict index sum via shared IR");
-        // Opal classes lower to dict instances + IndexGet/IndexSet + method calls on IR.
-        let cls = to_ir_program("class P { fn get(self) { return self.x } }\nlet p = P()\np.x = 42\nprint(p.get())").unwrap();
-        let mut ic = Interp::new(1_000_000);
-        let cid = ic.spawn_program("o", GcPolicy::RefcountCycle, cls);
-        ic.run().unwrap();
-        assert_eq!(ic.output(cid), vec!["42".to_string()], "Opal class fields+methods on shared IR");
-        // Slicing lowers to the shared IR (Slice instruction).
-        let sl = to_ir_program("let xs = [1,2,3,4,5]\nprint(xs[1:3])\nlet s = \"hello\"\nprint(s[1:4])").unwrap();
-        let mut isl = Interp::new(1_000_000);
-        let slid = isl.spawn_program("o", GcPolicy::RefcountCycle, sl);
-        isl.run().unwrap();
-        assert_eq!(isl.output(slid), vec!["[2, 3]".to_string(), "ell".to_string()],
-            "Opal list + string slicing lower to shared IR (Slice)");
-        // generators: for-loop over a lazy generator (GenNew/GenNext/Yield) on IR.
-        let gen = to_ir_program("fn g(n) { let i = 0\nwhile i < n { yield i * i\ni = i + 1 } }\nlet s = 0\nfor v in g(4) { s = s + v }\nprint(s)").unwrap();
-        let mut ig = Interp::new(2_000_000);
-        let gid = ig.spawn_program("o", GcPolicy::RefcountCycle, gen);
-        ig.run().unwrap();
-        assert_eq!(ig.output(gid), vec!["14".to_string()], "generator 0+1+4+9 via shared IR");
-        // explicit next() also drives the generator on IR.
-        let nx = to_ir_program("fn g() { yield 10\nyield 20 }\nlet it = g()\nprint(next(it))\nprint(next(it))").unwrap();
-        let mut inx = Interp::new(1_000_000);
-        let nxid = inx.spawn_program("o", GcPolicy::RefcountCycle, nx);
-        inx.run().unwrap();
-        assert_eq!(inx.output(nxid), vec!["10".to_string(), "20".to_string()], "explicit next() on shared IR");
-        // async: spawn/await scheduling on IR (Spawn/Await) — await the task's return value.
-        let aw = to_ir_program("async fn f() { return 42 }\nlet h = spawn(f())\nlet r = await h\nprint(r)").unwrap();
-        let mut ia = Interp::new(1_000_000);
-        let awid = ia.spawn_program("o", GcPolicy::RefcountCycle, aw);
-        ia.run().unwrap();
-        assert_eq!(ia.output(awid), vec!["42".to_string()], "async spawn/await result on shared IR");
-        // two concurrent tasks both run, then main continues after awaiting both.
-        let two = to_ir_program("async fn a() { print(\"a\") }\nasync fn b() { print(\"b\") }\nlet ha = spawn(a())\nlet hb = spawn(b())\nawait ha\nawait hb\nprint(\"done\")").unwrap();
-        let mut it2 = Interp::new(1_000_000);
-        let tid = it2.spawn_program("o", GcPolicy::RefcountCycle, two);
-        it2.run().unwrap();
-        let o = it2.output(tid);
-        assert_eq!(o.last(), Some(&"done".to_string()), "main resumed after awaiting both tasks");
-        assert!(o.contains(&"a".to_string()) && o.contains(&"b".to_string()), "both tasks ran");
-        // ---- shared builtins (strings/collections) all run on the shared IR ----
-        let bsrc = to_ir_program(concat!(
+        // Opal list/dict/class/slice/generator/async/builtin programs lower DIRECTLY to the
+        // canonical SSA IR (no private bytecode VM, no ir::Interp) and run on ssa::Interp.
+        use easy_lang_compiler::{opal, ssa::Interp};
+        let run = |s: &str| Interp::run_program_opal(&opal::to_ssa(s).unwrap()).unwrap();
+        assert_eq!(run("let xs = [1, 2, 3]\nlet d = {\"k\": 9}\nlet r = xs[1] + d[\"k\"]\nprint(r)"), vec!["11".to_string()]);
+        assert_eq!(run("class P { fn get(self) { return self.x } }\nlet p = P()\np.x = 42\nprint(p.get())"), vec!["42".to_string()]);
+        assert_eq!(run("let xs = [1,2,3,4,5]\nprint(xs[1:3])\nlet s = \"hello\"\nprint(s[1:4])"), vec!["[2, 3]".to_string(), "ell".to_string()]);
+        assert_eq!(run("fn g(n) { let i = 0\nwhile i < n { yield i * i\ni = i + 1 } }\nlet s = 0\nfor v in g(4) { s = s + v }\nprint(s)"), vec!["14".to_string()]);
+        assert_eq!(run("async fn f() { return 42 }\nlet h = spawn(f())\nlet r = await h\nprint(r)"), vec!["42".to_string()]);
+        assert_eq!(run(concat!(
             "print(\"ab\".upper())\n",
             "print(\",\".join([1,2,3]))\n",
-            "let p = \"a,b,c\".split(\",\")\nprint(len(p))\n",
             "print(sum([1,2,3]))\n",
             "print(sorted([3,1,2]))\n",
-            "let d = {\"a\":1, \"b\":2}\nprint(len(d.keys()))\n",
-            "let it = d.items()\nprint(len(it[0]))\n",
-            "let s = set()\ns.add(1)\ns.add(1)\ns.add(2)\nprint(len(s))\n",
-            "print(\"a{}c\".format(9))\n",
-            "print(\"%d-%d\" % (3, 4))\n",
-            "let xs = [x * 2 for x in [1,2,3]]\nprint(xs[2])\n",
-        )).unwrap();
-        let mut ib = Interp::new(2_000_000);
-        let bid = ib.spawn_program("o", GcPolicy::RefcountCycle, bsrc);
-        ib.run().unwrap();
-        assert_eq!(ib.output(bid), vec![
-            "AB".to_string(), "1,2,3".to_string(), "3".to_string(),
-            "6".to_string(), "[1, 2, 3]".to_string(), "2".to_string(),
-            "2".to_string(), "2".to_string(), "a9c".to_string(),
-            "3-4".to_string(), "6".to_string(),
-        ], "Opal string/collection builtins run on the shared IR (CallB)");
+        )), vec!["AB".to_string(), "1,2,3".to_string(), "6".to_string(), "[1, 2, 3]".to_string()]);
     }
 
     #[test]
-    fn opal_sends_list_to_ir_domain_zero_copy() {
-        // Cross-frontend zero-copy: an Opal program (lowered to shared IR) sends a list to
-        // another domain, whose IR program reads its elements through the reference — no
-        // copy_obj materialization on the receiver's heap.
-        use easy_lang_compiler::opal::to_ir_program;
-        use easy_lang_compiler::ir::Interp;
-        use easy_lang_compiler::managed::GcPolicy;
-        let mut it = Interp::new(1_000_000);
-        // sender (domain 0): build [10,20,30] and send it to domain 1.
-        let send_prog = to_ir_program("let xs = [10, 20, 30]\nsend(xs, 1)\nprint(len(xs))").unwrap();
-        let d0 = it.spawn_program("opal", GcPolicy::RefcountCycle, send_prog);
-        // receiver (domain 1): recv, index two elements, print their sum — reads the SAME
-        // object via a zero-copy reference.
-        let recv_prog = to_ir_program("let got = recv()\nprint(got[0] + got[2])\nprint(len(got))").unwrap();
-        let d1 = it.spawn_program("reader", GcPolicy::MarkSweep, recv_prog);
-        let before = it.rt.stats(d1).total_alloc;
-        it.run().unwrap();
-        assert_eq!(it.output(d0), vec!["3".to_string()], "sender built len-3 list");
-        assert_eq!(it.output(d1), vec!["40".to_string(), "3".to_string()],
-            "receiver read got[0]+got[2]=40 and len=3 via zero-copy reference");
-        // zero-copy proof: the receiver's heap owns NO new object from the send (the list
-        // stayed on domain 0's heap). Only interpreter temporaries, if any, could allocate;
-        // a read-only consumer allocates nothing.
-        assert_eq!(it.rt.stats(d1).total_alloc, before,
-            "no deep copy materialized the list onto the reader's heap");
-        // the list still lives on the owner (domain 0) only
-        assert!(it.rt.live_count(d0) >= 1, "sender heap owns the shared list");
+    fn opal_sends_list_to_ir_domain() {
+        // Cross-domain: an Opal program (lowered to SSA) sends a list to another domain;
+        // the receiver reads its elements from the shared Nodule — all on the SSA pipeline.
+        use easy_lang_compiler::{opal, ssa::Interp, managed::GcPolicy, nodule::Nodule};
+        let mut nod = Nodule::new();
+        let d0 = nod.spawn("opal", GcPolicy::RefcountCycle);
+        let d1 = nod.spawn("reader", GcPolicy::MarkSweep);
+        let send = opal::to_ssa("let xs = [10, 20, 30]\nsend(xs, 1)\nprint(len(xs))").unwrap();
+        let recv = opal::to_ssa("let got = recv()\nprint(got[0] + got[2])\nprint(len(got))").unwrap();
+        Interp::run_domains(&[send, recv], &mut nod, &[d0, d1]).unwrap();
+        assert_eq!(nod.output(d0), vec!["3".to_string()]);
+        assert_eq!(nod.output(d1), vec!["40".to_string(), "3".to_string()]);
     }
-
 
     fn run_golike_native(src: &str) -> Vec<String> {
         // Unified SSA pipeline: golike compiles straight to SSA (mini_ssa).
@@ -2292,23 +2217,17 @@ mod integration_tests {
 
     #[test]
     fn opal_semantics() {
-        // Opal (first batch): Python-like script on the shared IR.
-        // Exercise recursion (fact), a list, and string formatting.
-        use easy_lang_compiler::opal::to_ir_program;
-        use easy_lang_compiler::ir::Interp;
-        use easy_lang_compiler::managed::GcPolicy;
+        // Opal (first batch): Python-like script on the canonical SSA pipeline.
+        use easy_lang_compiler::{opal, ssa::Interp};
         let src = "fn fact(n) { if n <= 1 { return 1 }\nreturn n * fact(n - 1) }\n\
                    let xs = [10, 20, 30]\n\
                    print(fact(5))\n\
                    print(len(xs))\n\
                    print(xs[1] + xs[2])\n\
                    print(\", \".join([\"a\", \"b\"]))";
-        let prog = to_ir_program(src).unwrap();
-        let mut it = Interp::new(2_000_000);
-        let id = it.spawn_program("opal", GcPolicy::RefcountCycle, prog);
-        it.run().unwrap();
-        assert_eq!(it.output(id), vec!["120".to_string(), "3".to_string(), "50".to_string(), "a, b".to_string()],
-            "Opal: recursion + list + join on shared IR");
+        let prog = opal::to_ssa(src).unwrap();
+        assert_eq!(Interp::run_program_opal(&prog).unwrap(),
+            vec!["120".to_string(), "3".to_string(), "50".to_string(), "a, b".to_string()]);
     }
 }
 

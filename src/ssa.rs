@@ -1073,18 +1073,18 @@ impl Interp {
                     crate::ir::B::NetConnect => {
                         let p = self.get(regs, args[0])?.as_int()?;
                         let res = match self.host.as_mut() { Some(h) => h.net_connect(p), None => -1 };
-                        return self.set(regs, *r, SVal::Int(res));
+                        return self.set(regs, *r, SVal::Res { ok: res >= 0, payload: alloc::boxed::Box::new(SVal::Int(res)) });
                     }
                     crate::ir::B::NetSend => {
                         let fd = self.get(regs, args[0])?.as_int()?;
                         let msg = self.get(regs, args[1])?.show();
                         let res = match self.host.as_mut() { Some(h) => h.net_send(fd, &msg), None => -1 };
-                        return self.set(regs, *r, SVal::Int(res));
+                        return self.set(regs, *r, SVal::Res { ok: res >= 0, payload: alloc::boxed::Box::new(SVal::Int(res)) });
                     }
                     crate::ir::B::NetRecvLine => {
                         let fd = self.get(regs, args[0])?.as_int()?;
                         let line = match self.host.as_mut() { Some(h) => h.net_recv_line(fd), None => String::new() };
-                        return self.set(regs, *r, SVal::Str(line));
+                        return self.set(regs, *r, SVal::Res { ok: true, payload: alloc::boxed::Box::new(SVal::Str(line)) });
                     }
                     crate::ir::B::NetClose => {
                         let fd = self.get(regs, args[0])?.as_int()?;
@@ -1149,13 +1149,13 @@ impl Interp {
             }
             Inst::SendMsgTo(to, val) => {
                 let t = self.get(regs, *to)?.as_int()? as usize;
-                let v = self.get(regs, *val)?.clone();
-                if let (Some(nod_ptr), Some(_me)) = (self.nodule, self.domain) {
+                let v = self.deep_resolve(self.get(regs, *val)?);
+                if let (Some(nod_ptr), Some(me)) = (self.nodule, self.domain) {
                     // SAFETY: the scheduler sets `nodule` to a live, exclusively-owned Nodule
                     // while this domain runs (no aliasing across a single-threaded run).
                     let nod = unsafe { &mut *nod_ptr };
-                    let nv = sval_to_v(v);
-                    nod.send_value(0, t, nv);
+                    let nv = sval_to_nodule(nod, me, &v);
+                    nod.send_value(me, t, nv);
                 }
                 Ok(())
             }
@@ -1163,7 +1163,8 @@ impl Interp {
                 let got = match (self.nodule, self.domain) {
                     (Some(nod_ptr), Some(me)) => {
                         let nod = unsafe { &mut *nod_ptr };
-                        nod.recv(me).map(v_to_sval)
+                        let v = nod.recv(me);
+                        v.map(|v| nodule_to_sval(nod, me, &v))
                     }
                     _ => None,
                 };
@@ -1794,7 +1795,8 @@ fn eval_builtin(b: crate::ir::B, args: &[SVal]) -> Result<SVal, SsaError> {
         IsErr => SVal::Bool(matches!(arg(0), SVal::Res { ok: false, .. })),
         OkVal | Unwrap => match arg(0) {
             SVal::Res { ok: true, payload } => (**payload).clone(),
-            _ => SVal::Unit,
+            SVal::Res { ok: false, .. } => SVal::Unit,
+            other => other.clone(), // Opal: unwrap(non-Result) passes the value through
         },
         ErrVal | UnwrapErr => match arg(0) {
             SVal::Res { ok: false, payload } => (**payload).clone(),
@@ -2052,14 +2054,14 @@ fn type_name(v: &SVal) -> String {
 
 fn as_list<'a>(v: &'a SVal) -> &'a [SVal] {
     match v {
-        SVal::List(items) => items.as_slice(),
+        SVal::List(items) | SVal::Tuple(items) => items.as_slice(),
         SVal::Cell(_) => &[],
         _ => core::slice::from_ref(v),
     }
 }
 fn as_list_owned(v: &SVal) -> alloc::vec::Vec<SVal> {
     match v {
-        SVal::List(items) => items.clone(),
+        SVal::List(items) | SVal::Tuple(items) => items.clone(),
         SVal::Dict(d) => d.iter().map(|(k, _)| k.clone()).collect(),
         _ => alloc::vec![v.clone()],
     }
@@ -2104,6 +2106,11 @@ fn eval_bin(op: BinOp, a: SVal, b: SVal) -> Result<SVal, SsaError> {
             };
             return Ok(SVal::Str(percent_format(fmt, &items)));
         }
+    }
+    // string repetition: "ab" * 3
+    if op == Mul {
+        if let SVal::Str(x) = &a { if let Ok(n) = b.as_int() { return Ok(SVal::Str(x.repeat(n.max(0) as usize))); } }
+        if let SVal::Str(y) = &b { if let Ok(n) = a.as_int() { return Ok(SVal::Str(y.repeat(n.max(0) as usize))); } }
     }
     // string concatenation
     if op == Add {
@@ -3041,6 +3048,137 @@ mod tests {
 
 /// Convert an SSA value to a Nodule cross-domain value (scalars by value; strings/objs as
 /// a simple int placeholder — the shared heap is materialised by the Nodule for objects).
+/// Marshal an `SVal` into a Nodule `V`, allocating list/dict objects on domain `dom`'s heap
+/// (with a self-describing byte encoding so the receiver can rebuild it).
+fn sval_to_nodule(nod: &mut crate::nodule::Nodule, dom: usize, v: &SVal) -> crate::nodule::V {
+    use crate::nodule::V;
+    match v {
+        SVal::Int(i) => V::Int(*i),
+        SVal::Bool(b) => V::Bool(*b),
+        SVal::Str(s) => {
+            let h = nod.str_new(dom, s.as_bytes());
+            match h { Some(h) => V::Obj(h), None => V::Int(0) }
+        }
+        SVal::List(items) | SVal::Tuple(items) => {
+            let (data, kids) = encode_container(nod, dom, items);
+            let tag = if matches!(v, SVal::Tuple(_)) { crate::managed::tags::TUPLE } else { crate::managed::tags::LIST };
+            match nod.heap_alloc(dom, tag, kids.clone()) {
+                Some(h) => { nod.set_obj(dom, h, data, kids); V::Obj(h) }
+                None => V::Int(0),
+            }
+        }
+        SVal::Dict(kv) => {
+            let mut flat: alloc::vec::Vec<SVal> = alloc::vec::Vec::new();
+            let mut kinds: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+            for (k, val) in kv { flat.push(k.clone()); flat.push(val.clone()); }
+            let (data, kids) = encode_container(nod, dom, &flat);
+            // Store pair count in a leading marker so the receiver knows it's a dict.
+            let mut d = alloc::vec::Vec::with_capacity(data.len() + 1);
+            d.push(b'D');
+            d.extend_from_slice(&data);
+            let _ = kinds;
+            match nod.heap_alloc(dom, crate::managed::tags::DICT, kids.clone()) {
+                Some(h) => { nod.set_obj(dom, h, d, kids); V::Obj(h) }
+                None => V::Int(0),
+            }
+        }
+        other => {
+            // Fallbacks: render as a string.
+            let h = nod.str_new(dom, other.show().as_bytes());
+            match h { Some(h) => V::Obj(h), None => V::Int(0) }
+        }
+    }
+}
+
+/// Encode a flat list of SVal into (payload bytes, heap child handles). Each element is stored
+/// as a tag byte + inline scalar or a child handle index. Nested containers become children.
+fn encode_container(nod: &mut crate::nodule::Nodule, dom: usize, items: &[SVal]) -> (alloc::vec::Vec<u8>, alloc::vec::Vec<crate::managed::Handle>) {
+    let mut kids: alloc::vec::Vec<crate::managed::Handle> = alloc::vec::Vec::new();
+    let mut out: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    out.extend_from_slice(&(items.len() as u32).to_le_bytes());
+    for it in items {
+        match it {
+            SVal::Int(i) => { out.push(0); out.extend_from_slice(&i.to_le_bytes()); }
+            SVal::Bool(b) => { out.push(1); out.push(if *b { 1 } else { 0 }); }
+            SVal::Str(s) => { out.push(2); let bh = nod.str_new(dom, s.as_bytes()); let h = bh.unwrap_or(crate::managed::Handle(0)); let idx = kids.len() as u32; kids.push(h); out.extend_from_slice(&idx.to_le_bytes()); }
+            SVal::List(xs) | SVal::Tuple(xs) => {
+                let (data, ck) = encode_container(nod, dom, xs);
+                let tag = if matches!(it, SVal::Tuple(_)) { crate::managed::tags::TUPLE } else { crate::managed::tags::LIST };
+                let h = nod.heap_alloc(dom, tag, ck.clone()).unwrap_or(crate::managed::Handle(0));
+                nod.set_obj(dom, h, data, ck);
+                let idx = kids.len() as u32; kids.push(h); out.push(3); out.extend_from_slice(&idx.to_le_bytes());
+            }
+            SVal::Dict(kv) => {
+                let mut flat: alloc::vec::Vec<SVal> = alloc::vec::Vec::new();
+                for (k, v) in kv { flat.push(k.clone()); flat.push(v.clone()); }
+                let (data, ck) = encode_container(nod, dom, &flat);
+                let mut d = alloc::vec::Vec::with_capacity(data.len() + 1); d.push(b'D'); d.extend_from_slice(&data);
+                let h = nod.heap_alloc(dom, crate::managed::tags::DICT, ck.clone()).unwrap_or(crate::managed::Handle(0));
+                nod.set_obj(dom, h, d, ck);
+                let idx = kids.len() as u32; kids.push(h); out.push(4); out.extend_from_slice(&idx.to_le_bytes());
+            }
+            other => { let s = other.show(); let h = nod.str_new(dom, s.as_bytes()).unwrap_or(crate::managed::Handle(0)); let idx = kids.len() as u32; kids.push(h); out.push(2); out.extend_from_slice(&idx.to_le_bytes()); }
+        }
+    }
+    (out, kids)
+}
+
+/// Decode a Nodule `V` back into an `SVal`, rebuilding containers from the heap encoding.
+fn nodule_to_sval(nod: &crate::nodule::Nodule, dom: usize, v: &crate::nodule::V) -> SVal {
+    use crate::nodule::V;
+    match v {
+        V::Int(i) => SVal::Int(*i),
+        V::Bool(b) => SVal::Bool(*b),
+        V::Str(s) => SVal::Str(s.clone()),
+        V::Obj(h) => decode_obj(nod, dom, *h),
+        V::Ref(r) => decode_obj(nod, r.dom, r.handle),
+        V::Result { ok, payload } => SVal::Res { ok: *ok, payload: alloc::boxed::Box::new(nodule_to_sval(nod, dom, payload)) },
+    }
+}
+
+fn decode_obj(nod: &crate::nodule::Nodule, dom: usize, h: crate::managed::Handle) -> SVal {
+    let tag = nod.obj_tag(dom, h);
+    match tag {
+        Some(t) if t == crate::nodule::STR_TAG => SVal::Str(String::from_utf8_lossy(&nod.str_get(dom, h)).into_owned()),
+        _ => {
+            let data = match nod.obj_data(dom, h) { Some(d) => d.to_vec(), None => return SVal::Unit };
+            if data.is_empty() { return SVal::List(alloc::vec::Vec::new()); }
+            let is_dict = data[0] == b'D';
+            let body = if is_dict { &data[1..] } else { &data[..] };
+            let items = decode_container(nod, dom, h, body);
+            if is_dict {
+                let mut kv = alloc::vec::Vec::new();
+                let mut i = 0; while i + 1 < items.len() { kv.push((items[i].clone(), items[i + 1].clone())); i += 2; }
+                SVal::Dict(kv)
+            } else if tag == Some(crate::managed::tags::TUPLE) { SVal::Tuple(items) } else { SVal::List(items) }
+        }
+    }
+}
+
+fn decode_container(nod: &crate::nodule::Nodule, dom: usize, parent: crate::managed::Handle, body: &[u8]) -> alloc::vec::Vec<SVal> {
+    if body.len() < 4 { return alloc::vec::Vec::new(); }
+    let n = u32::from_le_bytes(body[0..4].try_into().unwrap()) as usize;
+    let kids = nod.obj_children(dom, parent);
+    let mut out = alloc::vec::Vec::with_capacity(n);
+    let mut p = 4;
+    for _ in 0..n {
+        if p >= body.len() { break; }
+        let kind = body[p]; p += 1;
+        match kind {
+            0 => { if p + 8 <= body.len() { out.push(SVal::Int(i64::from_le_bytes(body[p..p+8].try_into().unwrap()))); p += 8; } }
+            1 => { if p < body.len() { out.push(SVal::Bool(body[p] != 0)); p += 1; } }
+            2 | 3 | 4 => {
+                if p + 4 <= body.len() {
+                    let idx = u32::from_le_bytes(body[p..p+4].try_into().unwrap()) as usize; p += 4;
+                    if let Some(&ch) = kids.get(idx) { out.push(decode_obj(nod, dom, ch)); } else { out.push(SVal::Unit); }
+                }
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
 fn sval_to_v(v: SVal) -> crate::nodule::V {
     match v {
         SVal::Int(i) => crate::nodule::V::Int(i),

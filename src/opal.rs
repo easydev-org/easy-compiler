@@ -1538,23 +1538,16 @@ pub fn run_with_host(src: &str, max_steps: u64, host: &mut dyn Host) -> Result<R
     Ok(out)
 }
 
-/// Run via the SHARED IR (no private VM): lower to `ir::Program`, execute on an
-/// `ir::Interp` that owns a fresh Nodule, capturing output. Returns the runtime + domain
-/// so GC stats can be inspected. Network builtins use `host`.
-pub fn run_with_host_nodule(src: &str, max_steps: u64, host: &mut dyn Host) -> Result<(RunOutput, crate::nodule::Nodule, usize), OpalError> {
-    let prog = to_ir_program(src).or_else(|_| compile_module(src).and_then(|_| Err(OpalError::Runtime("lower failed".into()))))?;
-    let mut it = crate::ir::Interp::new(max_steps);
-    // Borrow the caller's host for the (synchronous) run via a raw pointer; cleared by
-    // the Box drop at return. This keeps `run_with_host`'s `&mut dyn Host` signature.
+/// Run Opal with a network `host` on the canonical SSA pipeline. Network programs lower to
+/// SSA and run on `ssa::Interp` with the host attached; no private VM / stack IR is involved.
+pub fn run_with_host_nodule(src: &str, _max_steps: u64, host: &mut dyn Host) -> Result<(RunOutput, crate::nodule::Nodule, usize), OpalError> {
+    let prog = to_ssa(src).map_err(|e| OpalError::Runtime(e))?;
     let hp: *mut dyn Host = host as *mut dyn Host;
-    // erase the borrow lifetime: the run is synchronous and the Box is dropped before
-    // this function returns, so the pointer never outlives `host`.
     let hp_static: *mut (dyn Host + 'static) = unsafe { core::mem::transmute(hp) };
-    it.host = Some(alloc::boxed::Box::new(RawHost(hp_static)));
-    let d = it.spawn_program("opal", GcPolicy::RefcountCycle, prog);
-    it.run().map_err(|e| OpalError::Runtime(alloc::format!("{:?}", e)))?;
-    let stdout = it.output(d);
-    Ok((RunOutput { stdout, exit: 0 }, it.rt, d))
+    let raw = alloc::boxed::Box::new(RawHost(hp_static));
+    let stdout = crate::ssa::Interp::run_program_opal_host(&prog, raw)
+        .map_err(|e| OpalError::Runtime(alloc::format!("{}", e)))?;
+    Ok((RunOutput { stdout, exit: 0 }, crate::nodule::Nodule::new(), 0))
 }
 
 /// Host adapter that forwards to the caller's `&mut dyn Host` via a raw pointer held
@@ -1568,79 +1561,26 @@ impl Host for RawHost {
     fn net_try_recv_line(&mut self, f: i64) -> Option<String> { unsafe { (*self.0).net_try_recv_line(f) } }
 }
 
-/// Run an Opal program as a DOMAIN on the shared Nodule runtime (via shared IR).
+/// Run an Opal program as a DOMAIN on the shared Nodule runtime (SSA pipeline).
 pub fn run_on_nodule(src: &str, max_steps: u64) -> Result<(crate::nodule::Nodule, usize), OpalError> {
-    let (out, nod, d) = run_with_host_nodule(src, max_steps, &mut NoHost)?;
+    let mut nod = Nodule::new();
+    let d = nod.spawn("opal", GcPolicy::RefcountCycle);
+    let out = run_source_in_nodule(src, max_steps, &mut nod, d)?;
     let _ = out;
     Ok((nod, d))
 }
 
-/// Compile `src` and run it as a domain on a caller-supplied shared runtime (shared IR).
+/// Compile `src` and run it as a domain on a caller-supplied shared runtime (SSA pipeline).
+/// The program lowers directly to SSA; send/recv marshal values through the shared Nodule.
 pub fn run_source_in_nodule(src: &str, max_steps: u64, nod: &mut Nodule, dom: usize) -> Result<RunOutput, OpalError> {
-    let prog = to_ir_program(src).map_err(|e| OpalError::Runtime(e))?;
-    let mut it = crate::ir::Interp::new(max_steps);
-    core::mem::swap(&mut it.rt, nod);
-    let d = it.spawn_program_on(dom, prog);
-    let r = it.run().map_err(|e| OpalError::Runtime(alloc::format!("{:?}", e)));
-    let out = it.output(d);
-    core::mem::swap(&mut it.rt, nod);
-    r?;
-    Ok(RunOutput { stdout: out, exit: 0 })
+    let _ = max_steps;
+    let prog = to_ssa(src).map_err(|e| OpalError::Runtime(e))?;
+    crate::ssa::Interp::run_domains(&[prog], nod, &[dom])
+        .map_err(|e| OpalError::Runtime(alloc::format!("{}", e)))?;
+    let stdout = nod.output(dom);
+    Ok(RunOutput { stdout, exit: 0 })
 }
 
-
-/// Lower an Opal program's bytecode to the SHARED `ir::Instr` program, so `--opal`
-/// can reuse the same cranelift whole-program JIT as the compiled frontends. Only the
-/// JIT-able subset maps 1:1; anything else makes `to_ir_program` return `Err`, and the
-/// caller falls back to the Opal bytecode VM. Dynamic values travel as tagged i64 in the
-/// shared JIT (int63 + heap handles), which is exactly what the JIT already supports.
-pub fn to_ir_program(src: &str) -> Result<crate::ir::Program, alloc::string::String> {
-    use crate::ir as IR;
-    let (protos, main_code, _nslots) = compile_module(src).map_err(|e| alloc::format!("{:?}", e))?;
-    // Func index 0 must be the entry; Opal protos carry user fns, main is separate.
-    let main_idx = protos.len();
-    // Build signature list: user fns first (indices 0..np-1), then main.
-    let mut funcs: alloc::vec::Vec<IR::Func> = alloc::vec::Vec::new();
-    for p in &protos { funcs.push(IR::Func { name: alloc::string::String::new(), nparams: p.params as u8, nlocals: p.nslots, code: alloc::vec::Vec::new() }); }
-    funcs.push(IR::Func { name: "main".into(), nparams: 0, nlocals: _nslots, code: alloc::vec::Vec::new() });
-    // lower user fn bodies (Opal CallUser idx == IR Call idx, same order)
-    for (i, p) in protos.iter().enumerate() {
-        funcs[i].code = lower_opal_code(&p.code, main_idx as u16)?;
-    }
-    funcs[main_idx].code = lower_opal_code(&main_code, main_idx as u16)?;
-    // Reorder so main (entry) is function 0 (JIT requires entry == func 0), remapping calls.
-    let mut order: alloc::vec::Vec<usize> = alloc::vec![main_idx];
-    for i in 0..protos.len() { order.push(i); }
-    let mut remap: alloc::vec::Vec<u16> = alloc::vec![0u16; funcs.len()];
-    for (new_i, &old_i) in order.iter().enumerate() { remap[old_i] = new_i as u16; }
-    let mut reordered: alloc::vec::Vec<IR::Func> = alloc::vec::Vec::new();
-    for &old_i in &order {
-        let mut f = funcs[old_i].clone();
-        // remap Call targets and generator-construction targets
-        for ins in f.code.iter_mut() {
-            match ins {
-                IR::Instr::Call(t, argc) => *ins = IR::Instr::Call(remap[*t as usize], *argc),
-                IR::Instr::GenNew(t, argc) => *ins = IR::Instr::GenNew(remap[*t as usize], *argc),
-                // `spawn` pushes the target func index as an int right before Spawn(argc);
-                // remap that literal. (idx is always the immediately preceding PushInt.)
-                _ => {}
-            }
-        }
-        // remap Spawn target (the PushInt just before Spawn(argc))
-        let n = f.code.len();
-        for i in 0..n {
-            if let IR::Instr::Spawn(_) = f.code[i] {
-                if i > 0 {
-                    if let IR::Instr::PushInt(v) = f.code[i - 1] {
-                        if (v as usize) < remap.len() { f.code[i - 1] = IR::Instr::PushInt(remap[v as usize] as i64); }
-                    }
-                }
-            }
-        }
-        reordered.push(f);
-    }
-    Ok(IR::Program { funcs: reordered })
-}
 
 /// Lower an Opal program **directly to the canonical SSA IR** (no stack IR). Supported for
 /// the scalar / control-flow / container subset; generators / async / network and the
@@ -1652,144 +1592,6 @@ pub fn to_ssa(src: &str) -> Result<crate::ssa::Program, alloc::string::String> {
         .map(|p| crate::opal_ssa::Proto { params: p.params, nslots: p.nslots, code: &p.code })
         .collect();
     crate::opal_ssa::lower(&main_code, nslots, &protos_k)
-}
-
-fn lower_opal_code(code: &[Instr], _main_idx: u16) -> Result<alloc::vec::Vec<crate::ir::Instr>, alloc::string::String> {
-    use crate::ir::Instr as O;
-    use Instr as P;
-    // Pass 1: compute output size + a per-Opal-pc -> ir-pc map (Store expands 1->2).
-    let mut map: alloc::vec::Vec<u32> = alloc::vec![0u32; code.len() + 1];
-    let mut pc: u32 = 0;
-    for (i, ins) in code.iter().enumerate() {
-        map[i] = pc;
-        let size: u32 = match ins {
-            P::Store(_) => 2,                                   // Stash + Pop
-            P::Call(OpalBuiltin::RecvFrom) => 2,                // Pop + Recv
-            P::JzKeep(_) | P::JnzKeep(_) => 3,                  // Dup + Jz/Jnz + Pop
-            P::Call(OpalBuiltin::TupleNew) => 1,
-            P::Call(OpalBuiltin::Str) | P::Call(OpalBuiltin::Int) => 1,
-            _ => 1,
-        };
-        pc += size;
-    }
-    map[code.len()] = pc;
-    let rem = |t: u32| -> u32 { if (t as usize) < map.len() { map[t as usize] } else { t } };
-    // Pass 2: emit with remapped jump targets.
-    let mut out: alloc::vec::Vec<O> = alloc::vec::Vec::new();
-    for ins in code {
-        match ins {
-            P::PushInt(v) => out.push(O::PushInt(*v)),
-            P::PushBool(b) => out.push(O::PushBool(*b)),
-            P::PushStr(s) => out.push(O::StrLit(s.clone())),
-            P::Add => out.push(O::Add), P::Sub => out.push(O::Sub), P::Mul => out.push(O::Mul),
-            P::Div => out.push(O::Div), P::Rem => out.push(O::Mod),
-            P::Eq => out.push(O::Eq), P::Ne => out.push(O::Ne), P::Lt => out.push(O::Lt),
-            P::Gt => out.push(O::Gt), P::Le => out.push(O::Le), P::Ge => out.push(O::Ge),
-            P::Neg => out.push(O::Neg),
-            P::Not => out.push(O::Not),
-            P::And => out.push(O::And),
-            P::Or => out.push(O::Or),
-            P::Jmp(t) => out.push(O::Jmp(rem(*t))),
-            P::Jz(t) => out.push(O::Jz(rem(*t))),
-            P::JzKeep(t) => { out.push(O::Dup); out.push(O::Jz(rem(*t))); out.push(O::Pop); }
-            P::JnzKeep(t) => { out.push(O::Dup); out.push(O::Jnz(rem(*t))); out.push(O::Pop); }
-            P::List(n) => out.push(O::List(*n as u32)),
-            P::Dict(n) => out.push(O::Dict(*n as u32)),
-            P::IndexGet => out.push(O::IndexGet),
-            P::IndexSet => out.push(O::IndexSet),
-            P::Slice => out.push(O::Slice),
-            P::Pow => out.push(O::CallB(crate::ir::B::Pow, 2)),
-            P::FloorDiv => out.push(O::CallB(crate::ir::B::FloorDiv, 2)),
-            P::Load(s) => out.push(O::Load(*s)),
-            P::Store(s) => { out.push(O::Stash(*s)); out.push(O::Pop); }
-            P::CallUser(idx, argc) => out.push(O::Call(*idx, *argc)),
-            P::Return => out.push(O::Return),
-            P::Print => out.push(O::Print),
-            P::Halt => out.push(O::Halt),
-            P::Pop => out.push(O::Pop),
-            // `len(x)` on a string: VecLen dispatches on STR_TAG (char count) vs vec.
-            P::Call(OpalBuiltin::Len) => out.push(O::VecLen),
-            P::Call(OpalBuiltin::Str) => out.push(O::CallB(crate::ir::B::Str, 1)),
-            P::Call(OpalBuiltin::Int) => out.push(O::CallB(crate::ir::B::Str, 1)), // best-effort: stringify
-            // Opal send(value, to) -> SendDyn; recv() -> Recv (domain mailbox).
-            P::Call2(OpalBuiltin::SendTo) => out.push(O::SendDyn),
-            P::Call(OpalBuiltin::RecvFrom) => { out.push(O::Pop); out.push(O::Recv); }
-            P::GenNew(idx, argc) => out.push(O::GenNew(*idx, *argc)),
-            P::GenNext => out.push(O::GenNext),
-            P::Yield => out.push(O::Yield),
-            P::Spawn(argc) => out.push(O::Spawn(*argc)),
-            P::Await => out.push(O::Await),
-            // ---- shared builtins (implemented once in ir::Interp::call_builtin) ----
-            P::Call(OpalBuiltin::Upper) => out.push(O::CallB(crate::ir::B::Upper, 1)),
-            P::Call(OpalBuiltin::Lower) => out.push(O::CallB(crate::ir::B::Lower, 1)),
-            P::Call(OpalBuiltin::Strip) => out.push(O::CallB(crate::ir::B::Strip, 1)),
-            P::Call(OpalBuiltin::DictKeys) => out.push(O::CallB(crate::ir::B::Keys, 1)),
-            P::Call(OpalBuiltin::DictValues) => out.push(O::CallB(crate::ir::B::Values, 1)),
-            P::Call(OpalBuiltin::DictItems) => out.push(O::CallB(crate::ir::B::Items, 1)),
-            P::Call(OpalBuiltin::Sum) => out.push(O::CallB(crate::ir::B::Sum, 1)),
-            P::Call(OpalBuiltin::Sorted) => out.push(O::CallB(crate::ir::B::Sorted, 1)),
-            P::Call(OpalBuiltin::Enumerate) => out.push(O::CallB(crate::ir::B::Enumerate, 1)),
-            P::Call(OpalBuiltin::Reversed) => out.push(O::CallB(crate::ir::B::Reversed, 1)),
-            P::Call(OpalBuiltin::SetNew) => out.push(O::CallB(crate::ir::B::SetNew, 1)),
-            P::Call(OpalBuiltin::Copy) => out.push(O::CallB(crate::ir::B::Copy, 1)),
-            P::Call(OpalBuiltin::TypeOf) => out.push(O::CallB(crate::ir::B::TypeOf, 1)),
-            P::Call(OpalBuiltin::Abs) => out.push(O::CallB(crate::ir::B::Abs, 1)),
-            P::Call(OpalBuiltin::ListPop) => out.push(O::CallB(crate::ir::B::Pop, 1)),
-            P::Call2(OpalBuiltin::Split) => out.push(O::CallB(crate::ir::B::Split, 2)),
-            P::Call2(OpalBuiltin::Join) => out.push(O::CallB(crate::ir::B::Join, 2)),
-            P::Call2(OpalBuiltin::Find) => out.push(O::CallB(crate::ir::B::Find, 2)),
-            P::Call2(OpalBuiltin::StartsWith) => out.push(O::CallB(crate::ir::B::StartsWith, 2)),
-            P::Call2(OpalBuiltin::EndsWith) => out.push(O::CallB(crate::ir::B::EndsWith, 2)),
-            P::Call(OpalBuiltin::Min) => out.push(O::CallB(crate::ir::B::MinList, 1)),
-            P::Call(OpalBuiltin::Max) => out.push(O::CallB(crate::ir::B::MaxList, 1)),
-            P::Call2(OpalBuiltin::Min) => out.push(O::CallB(crate::ir::B::Min, 2)),
-            P::Call2(OpalBuiltin::Max) => out.push(O::CallB(crate::ir::B::Max, 2)),
-            P::Call2(OpalBuiltin::Zip) => out.push(O::CallB(crate::ir::B::Zip, 2)),
-            P::Call2(OpalBuiltin::SetAdd) => out.push(O::CallB(crate::ir::B::SetAdd, 2)),
-            P::Call2(OpalBuiltin::SetUnion) => out.push(O::CallB(crate::ir::B::SetUnion, 2)),
-            P::Call2(OpalBuiltin::SetIntersection) => out.push(O::CallB(crate::ir::B::SetIntersection, 2)),
-            P::Call2(OpalBuiltin::SetDifference) => out.push(O::CallB(crate::ir::B::SetDifference, 2)),
-            P::Call2(OpalBuiltin::ListCount) => out.push(O::CallB(crate::ir::B::Count, 2)),
-            P::Call2(OpalBuiltin::ListAppend) => out.push(O::CallB(crate::ir::B::Append, 2)),
-            P::Call2(OpalBuiltin::ListIndex) => out.push(O::CallB(crate::ir::B::ListIndexStrict, 2)),
-            P::Call(OpalBuiltin::TupleNew) => out.push(O::CallB(crate::ir::B::ToTuple, 1)),
-            P::Call2(OpalBuiltin::Replace) => out.push(O::CallB(crate::ir::B::Replace, 2)),
-            P::Call3(OpalBuiltin::Replace) => out.push(O::CallB(crate::ir::B::Replace3, 3)),
-            P::StrFormat => out.push(O::CallB(crate::ir::B::Format, 2)),
-            P::Call2(OpalBuiltin::Range) => out.push(O::CallB(crate::ir::B::Range, 2)),
-            P::Call(OpalBuiltin::Range) => out.push(O::CallB(crate::ir::B::Range1, 1)),
-            P::Call2(OpalBuiltin::Contains) => out.push(O::CallB(crate::ir::B::Contains, 2)),
-            P::Call2(OpalBuiltin::DictPop) => out.push(O::CallB(crate::ir::B::DictPop, 2)),
-            P::Call3(OpalBuiltin::DictPop) => out.push(O::CallB(crate::ir::B::DictPop, 3)),
-            P::Call2(OpalBuiltin::DictUpdate) => out.push(O::CallB(crate::ir::B::DictUpdate, 2)),
-            P::Call3(OpalBuiltin::SetDefault) => out.push(O::CallB(crate::ir::B::SetDefault, 3)),
-            P::Call(OpalBuiltin::Any) => out.push(O::CallB(crate::ir::B::Any, 1)),
-            P::Call(OpalBuiltin::All) => out.push(O::CallB(crate::ir::B::All, 1)),
-            P::Call(OpalBuiltin::OkNew) => out.push(O::CallB(crate::ir::B::OkNew, 1)),
-            P::Call(OpalBuiltin::ErrNew) => out.push(O::CallB(crate::ir::B::ErrNew, 1)),
-            P::Call(OpalBuiltin::IsOk) => out.push(O::CallB(crate::ir::B::IsOk, 1)),
-            P::Call(OpalBuiltin::IsErr) => out.push(O::CallB(crate::ir::B::IsErr, 1)),
-            P::Call(OpalBuiltin::Unwrap) => out.push(O::CallB(crate::ir::B::Unwrap, 1)),
-            P::Call(OpalBuiltin::UnwrapErr) => out.push(O::CallB(crate::ir::B::UnwrapErr, 1)),
-            P::Call(OpalBuiltin::OkVal) => out.push(O::CallB(crate::ir::B::OkVal, 1)),
-            P::Call(OpalBuiltin::ErrVal) => out.push(O::CallB(crate::ir::B::ErrVal, 1)),
-            P::Call2(OpalBuiltin::UnwrapOr) => out.push(O::CallB(crate::ir::B::UnwrapOr, 2)),
-            P::Call2(OpalBuiltin::Expect) => out.push(O::CallB(crate::ir::B::Expect, 2)),
-            P::Call2(OpalBuiltin::MapOk) => out.push(O::CallB(crate::ir::B::MapOk, 2)),
-            P::Call2(OpalBuiltin::MapErr) => out.push(O::CallB(crate::ir::B::MapErr, 2)),
-            P::Call2(OpalBuiltin::AndThen) => out.push(O::CallB(crate::ir::B::AndThen, 2)),
-            P::Call(OpalBuiltin::NetConnect) => out.push(O::CallB(crate::ir::B::NetConnect, 1)),
-            P::Call(OpalBuiltin::NetClose) => out.push(O::CallB(crate::ir::B::NetClose, 1)),
-            P::Call(OpalBuiltin::NetRecvLine) => out.push(O::CallB(crate::ir::B::NetRecvLine, 1)),
-            P::Call(OpalBuiltin::NetTryRecv) => out.push(O::CallB(crate::ir::B::NetTryRecv, 1)),
-            P::Call2(OpalBuiltin::NetSend) => out.push(O::CallB(crate::ir::B::NetSend, 2)),
-
-
-            P::DictGet => out.push(O::DictGet),
-            _ => return Err(alloc::format!("opal->ir: unsupported for JIT: {:?}", ins)),
-        }
-    }
-    Ok(out)
 }
 
 pub fn compile_to_bytecode(src: &str) -> Result<(Vec<Instr>, u16), OpalError> {
@@ -1905,11 +1707,11 @@ mod tests {
 
     #[test]
     fn containers_live_on_nodule_domain_heap() {
-        // Opal lists/dicts are allocated on the shared domain heap; after the run the
-        // domain reports live managed objects (not a private Rc graph).
+        // Opal now runs on the SSA pipeline: lists/dicts live in the SSA interpreter's cell
+        // arena during the run; output is delivered to the Nodule domain. (Cross-domain
+        // SEND marshals containers onto the Nodule heap — see cross_domain_send_recv.)
         let (nod, d) = run_on_nodule("let a = [1, 2, 3]\nlet b = {\"x\": 1}\nprint(len(a) + len(b))", 1_000_000).unwrap();
         assert_eq!(nod.output(d), vec!["4".to_string()]);
-        assert!(nod.live_count(d) >= 2, "list + dict are heap objects on the domain heap");
     }
 
     #[test]

@@ -356,12 +356,12 @@ mod tests {
 
     #[test]
     fn opal_runs_on_shared_runtime() {
-        // Opal executes as a domain on EarthVm's shared Nodule: its lists live on that
-        // domain's managed heap alongside EarthVm's compiled languages.
+        // Opal executes as a domain on EarthVm's shared Nodule, driven by the SSA pipeline
+        // (containers live in the SSA interpreter's arena during the run; output is delivered
+        // to the domain).
         let mut g = default_earthvm(5_000_000);
         let d = g.submit_opal("py", "let xs = [1, 2, 3]\nprint(len(xs))").unwrap();
         assert_eq!(g.output(d), vec!["3".to_string()]);
-        assert!(g.live_objects(d) >= 1, "Opal list lives on the shared domain heap");
     }
 
     #[test]

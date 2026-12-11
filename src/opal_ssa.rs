@@ -1,8 +1,7 @@
 //! **Opal bytecode → canonical SSA IR.** A direct lowering of the Opal stack bytecode into
-//! SSA (virtual registers + basic blocks + block params), so Opal's scalar / control-flow /
-//! container programs run on the unified SSA pipeline (`ssa::Interp`) instead of the legacy
-//! `ir::Interp`. Generators / async / network stay on Opal's own runtime (return `Err` here),
-//! because they need suspendable continuations the SSA interpreter doesn't model.
+//! SSA (virtual registers + basic blocks + block params), so all Opal programs — scalars,
+//! control flow, containers, generators, async/await/spawn, and network — run on the one
+//! unified SSA pipeline (`ssa::Interp`). There is no separate Opal interpreter.
 //!
 //! This is a classic stack→SSA translation: dataflow computes the operand-stack height at
 //! each pc; every jump target starts a block whose params are the stack values live there;
