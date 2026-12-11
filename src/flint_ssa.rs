@@ -31,11 +31,11 @@ fn sbin(op: &BinOp) -> SBin {
 enum Kind { Struct, Array, RawArr }
 
 /// Aggregates (struct/array) are identity values with a stable register; tracked here.
-struct Agg { kinds: BTreeMap<String, (Reg, Kind, Vec<String>)> }
+struct Agg { kinds: BTreeMap<String, (Reg, Kind, Vec<(String, i64)>)> }
 
 struct Cx<'a> {
     fns: &'a BTreeMap<String, u16>,
-    structs: &'a BTreeMap<String, Vec<String>>,
+    structs: &'a BTreeMap<String, Vec<(String, i64)>>,
     aggs: Agg,
     /// Active defers (outermost..innermost, in registration order). A block records its base
     /// length on entry, runs its own tail LIFO on exit; `return` unwinds the whole stack LIFO.
@@ -130,6 +130,18 @@ fn lower_expr(b: &mut Sb, e: &Expr, cx: &mut Cx) -> Result<Reg, String> {
                     _ => return Err("flint ssa: index on non-array".into()),
                 }
             }
+            // m.field[i] : a fixed-array struct field, indexed (0-based) -> MemLoad
+            Expr::Field { base: rbase, field } => {
+                let rn = match &**rbase { Expr::Var(n) => n.clone(), _ => return Err("index.mfield base must be var".into()) };
+                let (rb, k, fl) = cx.aggs.kinds.get(&rn).cloned().ok_or_else(|| format!("index on unknown `{}`", rn))?;
+                if k != Kind::Struct { return Err("index.mfield on non-struct".into()); }
+                let faddr = field_addr(b, rb, &fl, field).ok_or_else(|| format!("no field `{}`", field))?;
+                let ir = lower_expr(b, idx, cx)?;
+                let eight = b.const_i64(8);
+                let off = b.bin(SBin::Mul, ir, eight);
+                let addr = b.bin(SBin::Add, faddr, off);
+                b.mem_load(addr)
+            }
             _ => return Err("flint ssa: nested index base not in subset".into()),
         },
         Expr::Call { name, args } => {
@@ -205,13 +217,14 @@ fn lower_block(b: &mut Sb, blk: &Block, cx: &mut Cx) -> Result<(), String> {
     Ok(())
 }
 
-fn field_addr(b: &mut Sb, base: Reg, fields: &[String], name: &str) -> Option<Reg> {
-    let idx = fields.iter().position(|f| f == name)? as i64;
-    let off = b.const_i64(idx * 8);
+fn field_addr(b: &mut Sb, base: Reg, fields: &[(String, i64)], name: &str) -> Option<Reg> {
+    let off_bytes = fields.iter().find(|(f, _)| f == name)?.1;
+    if off_bytes == 0 { return Some(base); }
+    let off = b.const_i64(off_bytes);
     Some(b.bin(SBin::Add, base, off))
 }
 
-fn struct_fields_for_ty(ty: &str, cx: &Cx) -> Option<Vec<String>> {
+fn struct_fields_for_ty(ty: &str, cx: &Cx) -> Option<Vec<(String, i64)>> {
     cx.structs.get(ty.trim_start_matches("ref ").trim()).cloned()
 }
 
@@ -233,7 +246,14 @@ fn lower_stmt(b: &mut Sb, s: &Stmt, cx: &mut Cx) -> Result<(), String> {
         }
         Stmt::LetDecl { name, ty } => {
             if let Some(fields) = struct_fields_for_ty(ty, cx) {
-                let base = b.mem_alloc(fields.len() as u32);
+                // allocate total bytes (last offset + its size); use sum of slots
+                let total_bytes: i64 = { let mut t = 0i64; for (_, o) in &fields { t = t.max(*o); } t + 8 };
+                // over-allocate by one field-size window: compute proper end
+                let mut end = 0i64;
+                for (_f, o) in &fields { end = end.max(*o + 8); }
+                let _ = total_bytes;
+                let cells = ((end.max(8)) / 8) as u32;
+                let base = b.mem_alloc(cells);
                 cx.aggs.kinds.insert(name.clone(), (base, Kind::Struct, fields.clone()));
             } else if ty.trim().starts_with('[') {
                 let inner = ty.trim().trim_start_matches('[').trim_end_matches(']');
@@ -268,6 +288,20 @@ fn lower_stmt(b: &mut Sb, s: &Stmt, cx: &mut Cx) -> Result<(), String> {
             b.mem_store(addr, v);
         }
         Stmt::IndexAssign { base, idx, value } => {
+            // m.field[i] = v : fixed-array struct field indexed -> MemStore at field+idx*8
+            if let Expr::Field { base: rb2, field } = base {
+                let rn = match &**rb2 { Expr::Var(n) => n.clone(), _ => return Err("indexset.mfield base must be var".into()) };
+                let (rb, k, fl) = cx.aggs.kinds.get(&rn).cloned().ok_or_else(|| format!("indexset on unknown `{}`", rn))?;
+                if k != Kind::Struct { return Err("indexset.mfield on non-struct".into()); }
+                let faddr = field_addr(b, rb, &fl, field).ok_or_else(|| format!("no field `{}`", field))?;
+                let ir = lower_expr(b, idx, cx)?;
+                let v = lower_expr(b, value, cx)?;
+                let eight = b.const_i64(8);
+                let off = b.bin(SBin::Mul, ir, eight);
+                let addr = b.bin(SBin::Add, faddr, off);
+                b.mem_store(addr, v);
+                return Ok(());
+            }
             let n = match base { Expr::Var(n) => n.clone(), _ => return Err("flint ssa: indexset base not a var".into()) };
             let (r, k, _fl) = cx.aggs.kinds.get(&n).cloned().ok_or_else(|| format!("indexset on unknown `{}`", n))?;
             let ir = lower_expr(b, idx, cx)?;
@@ -284,7 +318,11 @@ fn lower_stmt(b: &mut Sb, s: &Stmt, cx: &mut Cx) -> Result<(), String> {
                     let ir1 = b.bin(SBin::Add, ir, one);
                     b.arr_set(&[r, ir1, v]);
                 }
-                _ => return Err("flint ssa: indexset on non-array".into()),
+                _ => {
+                    // m.field[i] = v : fixed-array struct field indexed -> MemStore
+                    // handled below via a re-check (base must be Field)
+                    return Err("flint ssa: indexset on non-array var".into());
+                }
             }
         }
         Stmt::If { cond, then, els } => {
@@ -456,8 +494,23 @@ fn qualify_expr(e: &mut Expr, module: &str) {
 }
 
 fn lower_program(prog: &Program) -> Result<SP, String> {
-    let structs: BTreeMap<String, Vec<String>> =
-        prog.structs.iter().map(|s| (s.name.clone(), s.fields.iter().map(|(f, _)| f.clone()).collect())).collect();
+    let structs: BTreeMap<String, Vec<(String, i64)>> =
+        prog.structs.iter().map(|s| {
+            let mut off = 0i64;
+            let mut layout = Vec::new();
+            for (f, ty) in &s.fields {
+                layout.push((f.clone(), off));
+                // field size: fixed array [T;N] -> N*8, else 8
+                let sz = if let Some(inner) = ty.trim().strip_prefix('[') {
+                    inner.trim_end_matches(']').split(';').nth(1).and_then(|n| n.trim().parse::<i64>().ok()).map(|n| (n.max(0) * 8)).unwrap_or(8)
+                } else if ty.trim().starts_with("ref [") {
+                    // ref array is a pointer field
+                    8
+                } else { 8 };
+                off += sz;
+            }
+            (s.name.clone(), layout)
+        }).collect();
     let mut order: Vec<&Func> = prog.funcs.iter().collect();
     if let Some(pos) = order.iter().position(|f| f.name == "main") { order.swap(0, pos); }
     let mut idx: BTreeMap<String, u16> = BTreeMap::new();
