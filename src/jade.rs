@@ -151,7 +151,7 @@ struct Func {
     ret: Ty,
     body: Vec<Stmt>,
     /// Upper bounds for generic params: `T : Number` -> {"T": "Number"}.
-    bounds: BTreeMap<String, String>,
+    bounds: BTreeMap<String, alloc::vec::Vec<String>>,
     /// Default expressions for params that declare them (`x: i64 = 0`), parallel to `params`.
     defaults: Vec<Option<Expr>>,
     /// If this is an extension function `fun Recv.name(...)`, the receiver type.
@@ -261,7 +261,7 @@ fn lex(src: &str) -> Result<Vec<T>, String> {
         if c.is_ascii_alphabetic() || c == b'_' {
             let s = i; while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
             let w = core::str::from_utf8(&b[s..i]).unwrap_or("").to_string();
-            let kw = matches!(w.as_str(), "fun" | "val" | "var" | "return" | "if" | "else" | "while" | "for" | "in" | "break" | "continue" | "until" | "downTo" | "step" | "when" | "struct" | "interface" | "enum" | "class" | "data" | "object" | "companion" | "is" | "sealed" | "null" | "true" | "false" | "Ok" | "Err");
+            let kw = matches!(w.as_str(), "fun" | "val" | "var" | "return" | "if" | "else" | "while" | "for" | "in" | "break" | "continue" | "until" | "downTo" | "step" | "when" | "struct" | "interface" | "enum" | "class" | "data" | "object" | "companion" | "is" | "sealed" | "where" | "null" | "true" | "false" | "Ok" | "Err");
             o.push(if kw { T::Kw(w) } else { T::Id(w) });
             continue;
         }
@@ -275,7 +275,7 @@ fn lex(src: &str) -> Result<Vec<T>, String> {
 
 // ---------------- Parser ----------------
 
-struct P { t: Vec<T>, i: usize, type_params: Vec<String>, type_bounds: BTreeMap<String, String>, no_is: bool }
+struct P { t: Vec<T>, i: usize, type_params: Vec<String>, type_bounds: BTreeMap<String, alloc::vec::Vec<String>>, no_is: bool }
 impl P {
     fn peek(&self) -> Option<&T> { self.t.get(self.i) }
     /// `+=` `-=` `*=` `/=` `%=` -> the underlying binary op as a String.
@@ -342,18 +342,45 @@ impl P {
         Ok(vals)
     }
 
-    fn parse_type_params(&mut self) -> Result<(alloc::vec::Vec<String>, BTreeMap<String, String>), String> {
+    /// Parse an optional `where T : A, B, U : C` clause (before the body `{`). Returns extra
+    /// bounds keyed by param name. Each clause starts `Name :`; commas within a clause are more
+    /// bounds; a comma followed by `Id :` starts the next clause.
+    fn parse_where_clause(&mut self) -> Result<BTreeMap<String, alloc::vec::Vec<String>>, String> {
+        let mut out: BTreeMap<String, alloc::vec::Vec<String>> = BTreeMap::new();
+        if !self.at_kw("where") { return Ok(out); }
+        self.bump();
+        loop {
+            let name = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("where: expected type param, got {:?}", o)) };
+            self.eat_sym(":")?;
+            let mut bs: alloc::vec::Vec<String> = alloc::vec::Vec::new();
+            loop {
+                let b = match self.bump() { Some(T::Id(x)) => x, o => return Err(format!("where: expected bound, got {:?}", o)) };
+                bs.push(b);
+                if self.at_sym(",") {
+                    // new clause if `Id :` follows; else another bound
+                    if matches!(self.t.get(self.i + 1), Some(T::Id(_))) && matches!(self.t.get(self.i + 2), Some(T::Sym(x)) if x == ":") { break; }
+                    self.bump(); continue;
+                } else { break; }
+            }
+            out.entry(name).or_default().extend(bs);
+            if self.at_sym(",") { self.bump(); continue; }
+            break;
+        }
+        Ok(out)
+    }
+
+    fn parse_type_params(&mut self) -> Result<(alloc::vec::Vec<String>, BTreeMap<String, alloc::vec::Vec<String>>), String> {
         let mut names = alloc::vec::Vec::new();
-        let mut bounds: BTreeMap<String, String> = BTreeMap::new();
+        let mut bounds: BTreeMap<String, alloc::vec::Vec<String>> = BTreeMap::new();
         if self.at_sym("<") {
             self.bump();
             while !self.at_sym(">") {
                 let n = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("type parameter, got {:?}", o)) };
-                // optional upper bound: `T : Number`
+                // optional single inline bound: `T : Number` (multi-bounds use a `where` clause)
                 if self.at_sym(":") {
                     self.bump();
                     let bnd = match self.bump() { Some(T::Id(b)) => b, o => return Err(format!("bound name, got {:?}", o)) };
-                    bounds.insert(n.clone(), bnd);
+                    bounds.insert(n.clone(), alloc::vec![bnd]);
                 }
                 names.push(n);
                 if self.at_sym(",") { self.bump(); }
@@ -725,6 +752,10 @@ impl P {
                     }
                     self.eat_sym(")")?;
                     let ret = if self.at_sym("->") { self.bump(); self.parse_type()? } else { Ty::Void };
+                    // optional `where T : A, B, ...` multi-bound clause
+                    let whereb = self.parse_where_clause()?;
+                    let mut tbounds = tbounds; for (k, v) in whereb { tbounds.entry(k).or_default().extend(v); }
+                    self.type_bounds = tbounds.clone();
                     self.eat_sym("{")?;
                     let body = self.parse_block()?;
                     self.type_params = saved;
@@ -1158,7 +1189,7 @@ impl core::fmt::Display for TypeError {
 
 struct Checker {
     sigs: BTreeMap<String, (Vec<Ty>, Ty)>,
-    bounds: BTreeMap<String, String>,
+    bounds: BTreeMap<String, alloc::vec::Vec<String>>,
     enums: BTreeMap<String, (alloc::vec::Vec<(String, Ty)>, alloc::vec::Vec<(String, alloc::vec::Vec<Expr>)>)>,
     data_classes: BTreeMap<String, alloc::vec::Vec<(String, Ty)>>,
     exts: BTreeMap<String, (Ty, Ty, String)>,
@@ -1178,13 +1209,20 @@ impl Checker {
     fn is_numeric(&self, t: &Ty) -> bool {
         match t {
             Ty::Int => true,
-            Ty::Param(n) => matches!(self.bounds.get(n).map(|s| s.as_str()), Some("Number") | Some("Int") | Some("Comparable")),
+            Ty::Param(n) => self.bounds.get(n).map(|bs| bs.iter().any(|b| matches!(b.as_str(), "Number" | "Int"))).unwrap_or(false),
             _ => false,
         }
     }
     /// Comparison-operand compat: equal types, or both numeric (bounded T vs i64 ok).
+    fn is_comparable(&self, t: &Ty) -> bool {
+        match t {
+            Ty::Int | Ty::Str => true,
+            Ty::Param(n) => self.bounds.get(n).map(|bs| bs.iter().any(|b| matches!(b.as_str(), "Number" | "Int" | "Comparable"))).unwrap_or(false),
+            _ => false,
+        }
+    }
     fn cmp_compat(&self, a: &Ty, b: &Ty) -> bool {
-        a == b || (self.is_numeric(a) && self.is_numeric(b))
+        a == b || (self.is_comparable(a) && self.is_comparable(b))
     }
 
     fn assignable(&self, from: &Ty, to: &Ty) -> bool {
