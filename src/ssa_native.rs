@@ -420,7 +420,31 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, i
             let c = fb.ins().call(fr, &[nr, addr, len, prot, flags, fd, off]);
             reg_val.insert(*r, fb.inst_results(c)[0]);
         }
-        Inst::AtomicOp(r, _, _) | Inst::VecOp(r, _, _) | Inst::StrLenBytes(r, _) | Inst::StrCharCount(r, _) | Inst::LocalAlloc(r, _) | Inst::LocalGet(r, _, _) => {
+        Inst::AtomicOp(r, op, args) => {
+            use crate::ssa::AtomicOp;
+            let addr = get(reg_val, args[0])?;
+            let x = match op {
+                AtomicOp::Load => { let v = fb.ins().atomic_load(types::I64, ir::MemFlags::new(), addr); reg_val.insert(*r, v); }
+                _ => {
+                    let val = get(reg_val, args[1])?;
+                    match op {
+                        AtomicOp::Store => { fb.ins().atomic_store(ir::MemFlags::new(), val, addr); let z0 = fb.ins().iconst(types::I64, 0); reg_val.insert(*r, z0); }
+                        AtomicOp::Add | AtomicOp::Sub | AtomicOp::Xchg => {
+                            let rmw = match op { AtomicOp::Add => ir::AtomicRmwOp::Add, AtomicOp::Sub => ir::AtomicRmwOp::Sub, _ => ir::AtomicRmwOp::Xchg };
+                            let old = fb.ins().atomic_rmw(types::I64, ir::MemFlags::new(), rmw, addr, val);
+                            reg_val.insert(*r, old);
+                        }
+                        AtomicOp::Cas => {
+                            let cmp = get(reg_val, args[2])?;
+                            let old = fb.ins().atomic_cas(ir::MemFlags::new(), addr, val, cmp);
+                            reg_val.insert(*r, old);
+                        }
+                        AtomicOp::Load => unreachable!(),
+                    }
+                }
+            };
+        }
+        Inst::VecOp(r, _, _) | Inst::StrLenBytes(r, _) | Inst::StrCharCount(r, _) | Inst::LocalAlloc(r, _) | Inst::LocalGet(r, _, _) => {
             let z = fb.ins().iconst(types::I64, 0);
             reg_val.insert(*r, z);
         }
