@@ -126,47 +126,54 @@ fn convert_func(name: &str, code: &[Instr], nparams: u8, nlocals: u16) -> Result
         r
     };
 
-    // Block params = the operand stack at entry only (locals live in memory).
-    let mut block_params: Vec<Vec<u32>> = Vec::with_capacity(starts.len());
-    for (bi, &s) in starts.iter().enumerate() {
-        if bi == 0 {
-            // entry params = the function's declared parameters
-            let mut ps = Vec::with_capacity(nparams as usize);
-            for _ in 0..nparams {
-                ps.push(fresh(&mut types, Ty::I64));
-            }
-            block_params.push(ps);
-        } else {
-            let stk = if h[s] < 0 { 0 } else { h[s] as usize };
-            let mut ps = Vec::with_capacity(stk);
-            for _ in 0..stk {
-                ps.push(fresh(&mut types, Ty::I64));
-            }
-            block_params.push(ps);
+    // A synthetic prologue block (index 0) carries the function parameters, sets up the
+    // locals array, then falls into the "pc 0" block (index 1). This keeps pc 0 a normal
+    // stack-threading block so it can also serve as a loop back-edge target (e.g. a function
+    // whose first statement is a `while`), whose incoming stack height may differ from args.
+    let mut block_params: Vec<Vec<u32>> = Vec::with_capacity(starts.len() + 1);
+    // prologue params = declared function parameters
+    let mut pro_params = Vec::with_capacity(nparams as usize);
+    for _ in 0..nparams {
+        pro_params.push(fresh(&mut types, Ty::I64));
+    }
+    block_params.push(pro_params);
+    for &s in starts.iter() {
+        let stk = if h[s] < 0 { 0 } else { h[s] as usize };
+        let mut ps = Vec::with_capacity(stk);
+        for _ in 0..stk {
+            ps.push(fresh(&mut types, Ty::I64));
         }
+        block_params.push(ps);
+    }
+    // shift every pc->block mapping by +1 (prologue occupies index 0)
+    for v in pc_to_block.values_mut() {
+        *v += 1;
     }
 
-    // The locals array base is a single register defined in the entry block; visible in all
+    // The locals array base is a single register defined in the prologue; visible in all
     // blocks because the SSA interpreter keeps registers function-wide.
     let locals_base = fresh(&mut types, Ty::I64);
 
-    let mut blocks: Vec<Block> = Vec::with_capacity(starts.len());
+    let mut blocks: Vec<Block> = Vec::with_capacity(starts.len() + 1);
+    // ---- prologue block ----
+    {
+        let pro = block_params[0].clone();
+        let mut insts: Vec<SInst> = Vec::new();
+        insts.push(SInst::LocalAlloc(locals_base, nlocals));
+        for k in 0..nparams as usize {
+            let idx = fresh(&mut types, Ty::I64);
+            insts.push(SInst::I64(idx, k as i64));
+            insts.push(SInst::LocalSet(locals_base, idx, pro[k]));
+        }
+        // fall into pc-0 block, whose entry stack = h[0] regs (usually 0)
+        let next_params = block_params[1].clone();
+        blocks.push(Block { params: pro, insts, term: Term::Jmp(1, next_params) });
+    }
     for (bi, &start) in starts.iter().enumerate() {
         let end = if bi + 1 < starts.len() { starts[bi + 1] } else { n };
-        let params = block_params[bi].clone();
+        let params = block_params[bi + 1].clone();
         let mut insts: Vec<SInst> = Vec::new();
-        let mut stack: Vec<u32> = if bi == 0 {
-            // allocate locals array, copy incoming params into slots 0..nparams
-            insts.push(SInst::LocalAlloc(locals_base, nlocals));
-            for k in 0..nparams as usize {
-                let idx = fresh(&mut types, Ty::I64);
-                insts.push(SInst::I64(idx, k as i64));
-                insts.push(SInst::LocalSet(locals_base, idx, params[k]));
-            }
-            Vec::new()
-        } else {
-            params.clone()
-        };
+        let mut stack: Vec<u32> = params.clone();
         let mut term: Option<Term> = None;
 
         // helper: slot-index register for a constant slot
@@ -381,7 +388,7 @@ fn convert_func(name: &str, code: &[Instr], nparams: u8, nlocals: u16) -> Result
             Some(t) => t,
             None => {
                 if bi + 1 < starts.len() {
-                    Term::Jmp((bi + 1) as u32, stack.clone())
+                    Term::Jmp((bi + 2) as u32, stack.clone())
                 } else {
                     Term::Halt
                 }
