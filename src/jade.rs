@@ -88,7 +88,7 @@ enum Expr {
 
 #[derive(Clone, Debug)]
 enum Stmt {
-    Val { name: String, ty: Ty, init: Expr, mutable: bool },
+    Val { name: String, ty: Option<Ty>, init: Expr, mutable: bool },
     Assign(String, Expr),
     /// `name[idx] = val` — in-place list element write (base must be a `var`).
     IndexSet(String, Expr, Expr),
@@ -96,6 +96,8 @@ enum Stmt {
     FieldSet(String, String, Expr),
     Return(Expr),
     Print(Expr),
+    Break,
+    Continue,
     If { cond: Expr, then: Vec<Stmt>, els: Vec<Stmt> },
     While { cond: Expr, body: Vec<Stmt> },
     /// `for x in list { body }` — iterate a list's elements in order.
@@ -141,12 +143,12 @@ fn lex(src: &str) -> Result<Vec<T>, String> {
         if c.is_ascii_alphabetic() || c == b'_' {
             let s = i; while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
             let w = core::str::from_utf8(&b[s..i]).unwrap_or("").to_string();
-            let kw = matches!(w.as_str(), "fun" | "val" | "var" | "return" | "if" | "else" | "while" | "for" | "in" | "when" | "struct" | "null" | "true" | "false" | "Ok" | "Err");
+            let kw = matches!(w.as_str(), "fun" | "val" | "var" | "return" | "if" | "else" | "while" | "for" | "in" | "break" | "continue" | "when" | "struct" | "null" | "true" | "false" | "Ok" | "Err");
             o.push(if kw { T::Kw(w) } else { T::Id(w) });
             continue;
         }
         let two = if i + 1 < b.len() { &src[i..i + 2] } else { "" };
-        if matches!(two, "->" | "==" | "!=" | "<=" | ">=" | "&&" | "||") { o.push(T::Sym(two.to_string())); i += 2; continue; }
+        if matches!(two, "->" | "==" | "!=" | "<=" | ">=" | "&&" | "||" | "+=" | "-=" | "*=" | "/=" | "%=") { o.push(T::Sym(two.to_string())); i += 2; continue; }
         o.push(T::Sym((c as char).to_string()));
         i += 1;
     }
@@ -158,6 +160,16 @@ fn lex(src: &str) -> Result<Vec<T>, String> {
 struct P { t: Vec<T>, i: usize }
 impl P {
     fn peek(&self) -> Option<&T> { self.t.get(self.i) }
+    /// `+=` `-=` `*=` `/=` `%=` -> the underlying binary op as a String.
+    fn peek_compound_op(&self) -> Option<String> {
+        match self.t.get(self.i) {
+            Some(T::Sym(s)) => match s.as_str() {
+                "+=" | "-=" | "*=" | "/=" | "%=" => Some(s.trim_end_matches('=').to_string()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
     fn bump(&mut self) -> Option<T> { let v = self.t.get(self.i).cloned(); self.i += 1; v }
     fn eat_sym(&mut self, s: &str) -> Result<(), String> {
         match self.bump() { Some(T::Sym(x)) if x == s => Ok(()), o => Err(format!("expected `{}`, got {:?}", s, o)) }
@@ -261,12 +273,13 @@ impl P {
                 self.bump();
                 let kw = if mutable { "var" } else { "val" };
                 let name = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("{} name, got {:?}", kw, o)) };
-                let ty = if self.at_sym(":") { self.bump(); self.parse_type()? }
-                    else { return Err(format!("{} `{}` must have an explicit type annotation", kw, name)); };
+                let ty = if self.at_sym(":") { self.bump(); Some(self.parse_type()?) } else { None };
                 self.eat_sym("=")?;
                 let init = self.parse_expr()?;
                 Ok(Some(Stmt::Val { name, ty, init, mutable }))
             }
+            Some(T::Kw(k)) if k == "break" => { self.bump(); Ok(Some(Stmt::Break)) }
+            Some(T::Kw(k)) if k == "continue" => { self.bump(); Ok(Some(Stmt::Continue)) }
             Some(T::Kw(k)) if k == "return" => {
                 self.bump();
                 let e = self.parse_expr()?;
@@ -277,7 +290,16 @@ impl P {
                 let cond = self.parse_expr()?;
                 self.eat_sym("{")?;
                 let then = self.parse_block()?;
-                let els = if self.at_kw("else") { self.bump(); self.eat_sym("{")?; self.parse_block()? } else { Vec::new() };
+                let els = if self.at_kw("else") {
+                    self.bump();
+                    if self.at_kw("if") {
+                        // else-if chain: parse the nested if as a single-statement else block
+                        let nested = self.parse_stmt()?.into_iter().collect::<Vec<_>>();
+                        nested
+                    } else {
+                        self.eat_sym("{")?; self.parse_block()?
+                    }
+                } else { Vec::new() };
                 Ok(Some(Stmt::If { cond, then, els }))
             }
             Some(T::Kw(k)) if k == "while" => {
@@ -324,6 +346,12 @@ impl P {
                     self.bump();
                     let e = self.parse_expr()?;
                     Ok(Some(Stmt::Assign(name, e)))
+                } else if let Some(op) = self.peek_compound_op() {
+                    self.bump();
+                    let rhs = self.parse_expr()?;
+                    let lhs = Expr::Var(name.clone());
+                    let combined = Expr::Bin(op, Box::new(lhs), Box::new(rhs));
+                    Ok(Some(Stmt::Assign(name, combined)))
                 } else {
                     Err(format!("unexpected identifier `{}` (expected `=` or a call)", name))
                 }
@@ -690,12 +718,16 @@ impl Checker {
         match s {
             Stmt::Val { name, ty, init, mutable } => {
                 let it = self.check_expr(init);
-                // `T?` accepts `null`; otherwise types must match exactly.
-                let ok = self.assignable(&it, ty) || (*ty == Ty::Nullable(Box::new(it.clone())) && matches!(init, Expr::Null));
-                if !ok {
-                    self.fail(format!("cannot assign `{}` to `{}` of type `{}`", it.show(), name, ty.show()));
-                }
-                self.vars.insert(name.clone(), (ty.clone(), *mutable));
+                let declared = match ty {
+                    Some(t) => {
+                        // `T?` accepts `null`; otherwise types must match exactly.
+                        let ok = self.assignable(&it, t) || (*t == Ty::Nullable(Box::new(it.clone())) && matches!(init, Expr::Null));
+                        if !ok { self.fail(format!("cannot assign `{}` to `{}` of type `{}`", it.show(), name, t.show())); }
+                        t.clone()
+                    }
+                    None => it.clone(), // type inference: the binding takes the initializer's type
+                };
+                self.vars.insert(name.clone(), (declared, *mutable));
             }
             Stmt::Assign(name, e) => {
                 let t = self.check_expr(e);
@@ -742,6 +774,7 @@ impl Checker {
                 }
             }
             Stmt::Print(e) => { self.check_expr(e); }
+            Stmt::Break | Stmt::Continue => {}
             Stmt::If { cond, then, els } => {
                 let ct = self.check_expr(cond);
                 if ct != Ty::Bool { self.fail(format!("`if` condition must be bool, got `{}`", ct.show())); }
@@ -996,6 +1029,8 @@ fn jssa_stmts(b: &mut Sb, stmts: &[Stmt], fns: &alloc::collections::BTreeMap<Str
                 let updated = b.field_set(recv, field, v);
                 b.define(n, updated); // value semantics: rebind the struct to its updated copy
             }
+            Stmt::Break => { b.break_loop()?; }
+            Stmt::Continue => { b.continue_loop()?; }
             Stmt::Print(e) => {
                 let r = jssa_expr(b, e, fns).map_err(crate::ssa::SsaError::Msg)?;
                 b.print(r);
@@ -1028,13 +1063,15 @@ fn jssa_stmts(b: &mut Sb, stmts: &[Stmt], fns: &alloc::collections::BTreeMap<Str
                 b.while_loop(
                     |bb| { let i = bb.ref_get(icell); Ok(bb.bin(BinOp::Lt, i, len)) },
                     |bb| {
+                        // Read the element and advance the index BEFORE the body, so `continue`
+                        // (which jumps to the loop head) cannot skip the increment.
                         let i = bb.ref_get(icell);
                         let elem = bb.coll_op(CollOp::ListGet, &[list_reg, i]);
                         bb.define(&var, elem);
-                        jssa_stmts(bb, &body, fns)?;
-                        let i2 = bb.ref_get(icell); let one = bb.const_i64(1);
-                        let ni = bb.bin(BinOp::Add, i2, one); bb.ref_set(icell, ni);
-                        Ok(())
+                        let one = bb.const_i64(1);
+                        let ni = bb.bin(BinOp::Add, i, one);
+                        bb.ref_set(icell, ni);
+                        jssa_stmts(bb, &body, fns)
                     })?;
             }
         }
