@@ -509,14 +509,23 @@ impl P {
                 while !self.at_sym("}") {
                     if self.at_kw("else") {
                         self.bump();
-                        self.eat_sym("{")?; let e = self.parse_expr()?; self.eat_sym("}")?;
+                        let e = if self.at_sym("->") { self.bump(); self.parse_expr()? }
+                                else { self.eat_sym("{")?; let x = self.parse_expr()?; self.eat_sym("}")?; x };
                         arms.push((None, e));
                         seen_else = true;
                     } else {
                         if seen_else { return Err("`else` must be the last arm of `when`".into()); }
-                        let c = self.parse_expr()?;
-                        self.eat_sym("{")?; let e = self.parse_expr()?; self.eat_sym("}")?;
-                        arms.push((Some(c), e));
+                        // one or more conditions: `a, b -> expr`  or  `c { expr }`
+                        let mut conds = alloc::vec![self.parse_expr()?];
+                        while self.at_sym(",") { self.bump(); conds.push(self.parse_expr()?); }
+                        if self.at_sym("->") {
+                            self.bump();
+                            let e = self.parse_expr()?;
+                            for c in conds { arms.push((Some(c), e.clone())); }
+                        } else {
+                            self.eat_sym("{")?; let e = self.parse_expr()?; self.eat_sym("}")?;
+                            for c in conds { arms.push((Some(c), e.clone())); }
+                        }
                     }
                 }
                 self.eat_sym("}")?;
