@@ -1823,7 +1823,16 @@ fn eval_builtin(b: crate::ir::B, args: &[SVal]) -> Result<SVal, SsaError> {
             _ => SVal::List(alloc::vec![arg(1).clone()]),
         },
         Count => { let target = arg(1); let n = as_list(arg(0)).iter().filter(|x| cmp_vals(x, target) == core::cmp::Ordering::Equal).count(); SVal::Int(n as i64) }
-        Contains => { let target = arg(1); SVal::Bool(as_list(arg(0)).iter().any(|x| cmp_vals(x, target) == core::cmp::Ordering::Equal)) }
+        Contains => {
+            // strings: substring test; otherwise list membership.
+            if let SVal::Str(hay) = arg(0) {
+                if let SVal::Str(needle) = arg(1) { SVal::Bool(hay.contains(needle.as_str())) }
+                else { SVal::Bool(false) }
+            } else {
+                let target = arg(1);
+                SVal::Bool(as_list(arg(0)).iter().any(|x| cmp_vals(x, target) == core::cmp::Ordering::Equal))
+            }
+        }
         IndexOf | ListIndexStrict => {
             let target = arg(1);
             match as_list(arg(0)).iter().position(|x| cmp_vals(x, target) == core::cmp::Ordering::Equal) {

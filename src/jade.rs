@@ -919,6 +919,11 @@ impl Checker {
                                 other => { self.fail(format!("`{}` needs a lambda, got `{}`", mname, other.show())); return Ty::Int; }
                             }
                         }
+                        "len" => { if !args.is_empty() { self.fail("`len()` takes no args".into()); } return Ty::Int; }
+                        "sum" => { if !args.is_empty() { self.fail("`sum()` takes no args".into()); } if elem != Ty::Int { self.fail("`sum()` needs a [i64]".into()); } return Ty::Int; }
+                        "sorted" | "reversed" => { if !args.is_empty() { self.fail(format!("`{}()` takes no args", mname)); } return Ty::List(Box::new(elem)); }
+                        "contains" => { if args.len() != 1 { self.fail("`contains(x)` takes 1 arg".into()); } let at = self.check_expr(&args[0]); if !self.assignable(&at, &elem) { self.fail(format!("`contains` arg `{}` vs [{}]", at.show(), elem.show())); } return Ty::Bool; }
+                        "join" => { if args.len() != 1 { self.fail("`join(sep)` takes 1 arg".into()); } let at = self.check_expr(&args[0]); if at != Ty::Str { self.fail("`join` needs a str separator".into()); } return Ty::Str; }
                         _ => { self.fail(format!("unknown list method `{}`", mname)); return Ty::Int; }
                     }
                 }
@@ -1290,7 +1295,18 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
         Expr::Method(recv, mname, args) => {
             let r = jssa_expr(b, recv, fns)?;
             // List higher-order methods: map/filter/forEach over a lambda.
-            if matches!(mname.as_str(), "map" | "filter" | "forEach") {
+            if matches!(mname.as_str(), "len" | "sum" | "sorted" | "reversed" | "contains" | "join") {
+                let out = match mname.as_str() {
+                    "len" => b.coll_op(CollOp::Len, &[r]),
+                    "sum" => b.builtin(B::Sum, &[r], STy::I64),
+                    "sorted" => b.builtin(B::Sorted, &[r], STy::Unit),
+                    "reversed" => b.builtin(B::Reversed, &[r], STy::Unit),
+                    "contains" => { let a = jssa_expr(b, &args[0], fns)?; b.builtin(B::Contains, &[r, a], STy::Bool) }
+                    "join" => { let a = jssa_expr(b, &args[0], fns)?; b.builtin(B::Join, &[a, r], STy::Str) }
+                    _ => unreachable!(),
+                };
+                out
+            } else if matches!(mname.as_str(), "map" | "filter" | "forEach") {
                 let fv = jssa_expr(b, &args[0], fns)?;
                 let len = b.coll_op(CollOp::Len, &[r]);
                 let zero = b.const_i64(0);
