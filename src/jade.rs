@@ -32,6 +32,7 @@ pub enum Ty {
     Int,
     Bool,
     Str,
+    List(Box<Ty>),
     Nullable(Box<Ty>),
     Result(Box<Ty>, Box<Ty>),
     Void,
@@ -43,6 +44,7 @@ impl Ty {
             Ty::Int => "i64".into(),
             Ty::Bool => "bool".into(),
             Ty::Str => "str".into(),
+            Ty::List(t) => format!("[{}]", t.show()),
             Ty::Nullable(t) => format!("{}?", t.show()),
             Ty::Result(a, b) => format!("Result<{}, {}>", a.show(), b.show()),
             Ty::Void => "void".into(),
@@ -61,6 +63,8 @@ enum Expr {
     Bin(String, Box<Expr>, Box<Expr>),
     Neg(Box<Expr>),
     Call(String, Vec<Expr>),
+    ListLit(Vec<Expr>),
+    Index(Box<Expr>, Box<Expr>),
     Ok(Box<Expr>),
     Err(Box<Expr>),
     Try(Box<Expr>),
@@ -134,7 +138,21 @@ impl P {
     fn at_kw(&self, s: &str) -> bool { matches!(self.peek(), Some(T::Kw(x)) if x == s) }
 
     fn parse_type(&mut self) -> Result<Ty, String> {
-        let mut base = match self.bump() {
+        let mut base = match self.peek().cloned() {
+            Some(T::Sym(s)) if s == "[" => {
+                self.bump();
+                let inner = self.parse_type()?;
+                self.eat_sym("]")?;
+                Ty::List(Box::new(inner))
+            }
+            _ => self.parse_scalar_type()?,
+        };
+        if self.at_sym("?") { self.bump(); base = Ty::Nullable(Box::new(base)); }
+        return Ok(base);
+    }
+
+    fn parse_scalar_type(&mut self) -> Result<Ty, String> {
+        Ok(match self.bump() {
             Some(T::Id(n)) if n == "i64" => Ty::Int,
             Some(T::Id(n)) if n == "bool" => Ty::Bool,
             Some(T::Id(n)) if n == "str" => Ty::Str,
@@ -147,9 +165,7 @@ impl P {
                 Ty::Result(Box::new(a), Box::new(b))
             }
             o => return Err(format!("expected type, got {:?}", o)),
-        };
-        if self.at_sym("?") { self.bump(); base = Ty::Nullable(Box::new(base)); }
-        Ok(base)
+        })
     }
 
     fn parse_program(&mut self) -> Result<Vec<Func>, String> {
@@ -292,8 +308,11 @@ impl P {
     fn parse_unary(&mut self) -> Result<Expr, String> {
         if self.at_sym("-") { self.bump(); return Ok(Expr::Neg(Box::new(self.parse_unary()?))); }
         let mut e = self.parse_primary()?;
-        // postfix `?`
-        while self.at_sym("?") { self.bump(); e = Expr::Try(Box::new(e)); }
+        loop {
+            if self.at_sym("?") { self.bump(); e = Expr::Try(Box::new(e)); }
+            else if self.at_sym("[") { self.bump(); let idx = self.parse_expr()?; self.eat_sym("]")?; e = Expr::Index(Box::new(e), Box::new(idx)); }
+            else { break; }
+        }
         Ok(e)
     }
     fn parse_primary(&mut self) -> Result<Expr, String> {
@@ -318,6 +337,15 @@ impl P {
                 } else { Ok(Expr::Var(n)) }
             }
             Some(T::Sym(s)) if s == "(" => { let e = self.parse_expr()?; self.eat_sym(")")?; Ok(e) }
+            Some(T::Sym(s)) if s == "[" => {
+                let mut items = Vec::new();
+                while !self.at_sym("]") {
+                    items.push(self.parse_expr()?);
+                    if self.at_sym(",") { self.bump(); }
+                }
+                self.eat_sym("]")?;
+                Ok(Expr::ListLit(items))
+            }
             o => Err(format!("unexpected in expression: {:?}", o)),
         }
     }
@@ -385,6 +413,28 @@ impl Checker {
                     }
                     _ => Ty::Void,
                 }
+            }
+            Expr::ListLit(items) => {
+                let elem = if let Some(first) = items.first() { self.check_expr(first) } else { Ty::Int };
+                for it in items.iter().skip(1) {
+                    let t = self.check_expr(it);
+                    if !self.assignable(&t, &elem) && !self.assignable(&elem, &t) {
+                        self.fail(format!("list elements must share a type: `{}` vs `{}`", elem.show(), t.show()));
+                    }
+                }
+                Ty::List(Box::new(elem))
+            }
+            Expr::Index(coll, idx) => {
+                let ct = self.check_expr(coll);
+                let it = self.check_expr(idx);
+                if it != Ty::Int { self.fail(format!("index must be i64, got `{}`", it.show())); }
+                match ct { Ty::List(elem) => *elem, other => { self.fail(format!("cannot index non-list `{}`", other.show())); Ty::Int } }
+            }
+            Expr::Call(name, args) if name == "len" => {
+                if args.len() != 1 { self.fail("`len` takes exactly 1 argument".into()); }
+                let t = self.check_expr(&args[0]);
+                match t { Ty::List(_) | Ty::Str => {}, other => self.fail(format!("`len` needs a list or string, got `{}`", other.show())) }
+                Ty::Int
             }
             Expr::Call(name, args) => {
                 let (ps, ret) = match self.sigs.get(name).cloned() {
@@ -552,7 +602,7 @@ pub fn plugin() -> alloc::boxed::Box<dyn crate::plugin::Language> { alloc::boxed
 // Result from the enclosing function (matching the evaluator's propagation), else unwraps.
 
 use crate::ir::B;
-use crate::ssa::{BinOp, FnBuilder as Sb, Program as SP, ProgramBuilder as SPB, Reg, Ty as STy};
+use crate::ssa::{BinOp, CollOp, FnBuilder as Sb, Program as SP, ProgramBuilder as SPB, Reg, Ty as STy};
 
 fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u16>) -> Result<Reg, String> {
     Ok(match e {
@@ -591,6 +641,20 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
                 o => return Err(format!("jade ssa: bad op {}", o)),
             };
             b.bin(o, a, c)
+        }
+        Expr::ListLit(items) => {
+            let mut regs = Vec::new();
+            for it in items { regs.push(jssa_expr(b, it, fns)?); }
+            b.coll_op(CollOp::NewList, &regs)
+        }
+        Expr::Index(coll, idx) => {
+            let c = jssa_expr(b, coll, fns)?;
+            let i = jssa_expr(b, idx, fns)?;
+            b.coll_op(CollOp::ListGet, &[c, i])
+        }
+        Expr::Call(name, args) if name == "len" => {
+            let a = jssa_expr(b, &args[0], fns)?;
+            b.coll_op(CollOp::Len, &[a])
         }
         Expr::Call(name, args) => {
             let mut regs = Vec::new();
