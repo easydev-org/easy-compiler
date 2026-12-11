@@ -85,6 +85,10 @@ enum Expr {
     Method(Box<Expr>, String, Vec<Expr>),
     /// An interpolated string `"a $x b ${e}"`; parts are literal / name / expr.
     Interp(Vec<StrPart>),
+    /// `a ?: b` — b when a is null, else a (elvis).
+    Elvis(Box<Expr>, Box<Expr>),
+    /// `a?.method(args)` — safe call: null if the receiver is null, else the method result.
+    SafeMethod(Box<Expr>, String, Vec<Expr>),
     Ok(Box<Expr>),
     Err(Box<Expr>),
     Try(Box<Expr>),
@@ -193,7 +197,7 @@ fn lex(src: &str) -> Result<Vec<T>, String> {
             continue;
         }
         let two = if i + 1 < b.len() { &src[i..i + 2] } else { "" };
-        if matches!(two, "->" | "==" | "!=" | "<=" | ">=" | "&&" | "||" | "+=" | "-=" | "*=" | "/=" | "%=" | "..") { o.push(T::Sym(two.to_string())); i += 2; continue; }
+        if matches!(two, "->" | "==" | "!=" | "<=" | ">=" | "&&" | "||" | "+=" | "-=" | "*=" | "/=" | "%=" | ".." | "?:" | "?.") { o.push(T::Sym(two.to_string())); i += 2; continue; }
         o.push(T::Sym((c as char).to_string()));
         i += 1;
     }
@@ -421,7 +425,11 @@ impl P {
         }
     }
 
-    fn parse_expr(&mut self) -> Result<Expr, String> { self.parse_or() }
+    fn parse_expr(&mut self) -> Result<Expr, String> {
+        let mut l = self.parse_or()?;
+        while self.at_sym("?:") { self.bump(); let r = self.parse_or()?; l = Expr::Elvis(Box::new(l), Box::new(r)); }
+        Ok(l)
+    }
     fn parse_or(&mut self) -> Result<Expr, String> {
         let mut l = self.parse_and()?;
         while self.at_sym("||") { self.bump(); let r = self.parse_and()?; l = Expr::Bin("||".into(), Box::new(l), Box::new(r)); }
@@ -466,7 +474,16 @@ impl P {
         if self.at_sym("-") { self.bump(); return Ok(Expr::Neg(Box::new(self.parse_unary()?))); }
         let mut e = self.parse_primary()?;
         loop {
-            if self.at_sym("?") { self.bump(); e = Expr::Try(Box::new(e)); }
+            if self.at_sym("?.") {
+                self.bump();
+                let f = match self.bump() { Some(T::Id(x)) => x, o => return Err(format!("safe-call name, got {:?}", o)) };
+                self.eat_sym("(")?;
+                let mut args = Vec::new();
+                while !self.at_sym(")") { args.push(self.parse_expr()?); if self.at_sym(",") { self.bump(); } }
+                self.eat_sym(")")?;
+                e = Expr::SafeMethod(Box::new(e), f, args);
+            }
+            else if self.at_sym("?") { self.bump(); e = Expr::Try(Box::new(e)); }
             else if self.at_sym("[") { self.bump(); let idx = self.parse_expr()?; self.eat_sym("]")?; e = Expr::Index(Box::new(e), Box::new(idx)); }
             else if self.at_sym(".") {
                 self.bump();
@@ -626,6 +643,28 @@ impl Checker {
         false
     }
 
+    /// Type-check a string method call; returns its result type.
+    fn check_string_method(&mut self, mname: &str, args: &[Expr]) -> Ty {
+        let want_str1 = |ck: &mut Checker, a: &Expr, m: &str| {
+            let t = ck.check_expr(a);
+            if t != Ty::Str { ck.fail(format!("`{}` expects a str argument, got `{}`", m, t.show())); }
+        };
+        match mname {
+            "len" => { if !args.is_empty() { self.fail("`len()` takes no args".into()); } Ty::Int }
+            "upper" | "lower" | "trim" => { if !args.is_empty() { self.fail(format!("`{}()` takes no args", mname)); } Ty::Str }
+            "contains" | "starts_with" | "ends_with" => { if args.len() != 1 { self.fail(format!("`{}` takes 1 arg", mname)); } want_str1(self, &args[0], mname); Ty::Bool }
+            "find" => { if args.len() != 1 { self.fail("`find` takes 1 arg".into()); } want_str1(self, &args[0], mname); Ty::Int }
+            "replace" => { if args.len() != 2 { self.fail("`replace` takes 2 args".into()); } want_str1(self, &args[0], mname); want_str1(self, &args[1], mname); Ty::Str }
+            "split" => { if args.len() != 1 { self.fail("`split` takes 1 arg".into()); } want_str1(self, &args[0], mname); Ty::List(Box::new(Ty::Str)) }
+            "substring" => {
+                if args.len() != 2 { self.fail("`substring` takes 2 args (start, end)".into()); }
+                for a in args { let t = self.check_expr(a); if t != Ty::Int { self.fail(format!("`substring` args must be i64, got `{}`", t.show())); } }
+                Ty::Str
+            }
+            other => { self.fail(format!("unknown string method `{}`", other)); Ty::Int }
+        }
+    }
+
     fn check_expr(&mut self, e: &Expr) -> Ty {
         match e {
             Expr::Int(_) => Ty::Int,
@@ -711,6 +750,25 @@ impl Checker {
                 else if self.assignable(&ta, &tb) { tb }
                 else { self.fail(format!("`if` branches have incompatible types `{}` vs `{}`", ta.show(), tb.show())); ta }
             }
+            Expr::Elvis(a, b) => {
+                let ta = self.check_expr(a);
+                let tb = self.check_expr(b);
+                let inner = match &ta { Ty::Nullable(i) => (**i).clone(), other => other.clone() };
+                if self.assignable(&tb, &inner) { inner }
+                else if self.assignable(&inner, &tb) { tb } // default is T? (chained elvis) -> T?
+                else { self.fail(format!("elvis `?:` default `{}` vs value `{}`", tb.show(), inner.show())); inner }
+            }
+            Expr::SafeMethod(recv, mname, args) => {
+                let rt = self.check_expr(recv);
+                // receiver may be T? of a str; unwrap one level for the method check
+                let base = match &rt { Ty::Nullable(i) => (**i).clone(), other => other.clone() };
+                if base != Ty::Str {
+                    self.fail(format!("safe-call `?.` method `{}` needs a str receiver, got `{}`", mname, rt.show()));
+                }
+                // reuse string-method checks by delegating through a synthetic check
+                let ret = self.check_string_method(mname, args);
+                Ty::Nullable(Box::new(ret))
+            }
             Expr::When(subj, arms) => {
                 let st = self.check_expr(subj);
                 let mut result: Option<Ty> = None;
@@ -771,28 +829,10 @@ impl Checker {
             }
         Expr::Method(recv, mname, args) => {
                 let rt = self.check_expr(recv);
-                // String methods (receiver must be str). Return types per method.
                 if rt != Ty::Str {
                     self.fail(format!("method `{}` is only defined on str, got `{}`", mname, rt.show()));
                 }
-                let want_str1 = |ck: &mut Checker, a: &Expr, m: &str| {
-                    let t = ck.check_expr(a);
-                    if t != Ty::Str { ck.fail(format!("`{}` expects a str argument, got `{}`", m, t.show())); }
-                };
-                match mname.as_str() {
-                    "len" => { if !args.is_empty() { self.fail("`len()` takes no args".into()); } Ty::Int }
-                    "upper" | "lower" | "trim" => { if !args.is_empty() { self.fail(format!("`{}()` takes no args", mname)); } Ty::Str }
-                    "contains" | "starts_with" | "ends_with" => { if args.len() != 1 { self.fail(format!("`{}` takes 1 arg", mname)); } want_str1(self, &args[0], mname); Ty::Bool }
-                    "find" => { if args.len() != 1 { self.fail("`find` takes 1 arg".into()); } want_str1(self, &args[0], mname); Ty::Int }
-                    "replace" => { if args.len() != 2 { self.fail("`replace` takes 2 args".into()); } want_str1(self, &args[0], mname); want_str1(self, &args[1], mname); Ty::Str }
-                    "split" => { if args.len() != 1 { self.fail("`split` takes 1 arg".into()); } want_str1(self, &args[0], mname); Ty::List(Box::new(Ty::Str)) }
-                    "substring" => {
-                        if args.len() != 2 { self.fail("`substring` takes 2 args (start, end)".into()); }
-                        for a in args { let t = self.check_expr(a); if t != Ty::Int { self.fail(format!("`substring` args must be i64, got `{}`", t.show())); } }
-                        Ty::Str
-                    }
-                    other => { self.fail(format!("unknown string method `{}`", other)); Ty::Int }
-                }
+                self.check_string_method(mname, args)
             }
             Expr::Interp(parts) => {
                 for part in parts {
@@ -850,7 +890,9 @@ impl Checker {
                 let declared = match ty {
                     Some(t) => {
                         // `T?` accepts `null`; otherwise types must match exactly.
-                        let ok = self.assignable(&it, t) || (*t == Ty::Nullable(Box::new(it.clone())) && matches!(init, Expr::Null));
+                        let ok = self.assignable(&it, t)
+                            || (matches!(init, Expr::Null) && matches!(t, Ty::Nullable(_)))
+                            || (*t == Ty::Nullable(Box::new(it.clone())) && matches!(init, Expr::Null));
                         if !ok { self.fail(format!("cannot assign `{}` to `{}` of type `{}`", it.show(), name, t.show())); }
                         t.clone()
                     }
@@ -1101,6 +1143,37 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
             let r = jssa_expr(b, recv, fns)?;
             b.field_get(r, fname)
         }
+        Expr::Elvis(a, dflt) => {
+            // null is the i64 sentinel 0: if a == 0 -> dflt else a.
+            let av = jssa_expr(b, a, fns)?;
+            let zero = b.const_i64(0);
+            let is_null = b.bin(BinOp::Eq, av, zero);
+            let z = b.const_i64(0);
+            let out = b.ref_new(z);
+            let dflt2 = (**dflt).clone();
+            b.if_else(is_null,
+                |br| { let r = jssa_expr(br, &dflt2, fns).map_err(crate::ssa::SsaError::Msg)?; br.ref_set(out, r); Ok(()) },
+                |br| { br.ref_set(out, av); Ok(()) },
+            ).map_err(|e| format!("{}", e))?;
+            b.ref_get(out)
+        }
+        Expr::SafeMethod(recv, mname, sargs) => {
+            let r = jssa_expr(b, recv, fns)?;
+            let zero = b.const_i64(0);
+            let is_null = b.bin(BinOp::Eq, r, zero);
+            let z = b.const_i64(0);
+            let out = b.ref_new(z);
+            let mname2 = mname.clone(); let sargs2 = sargs.clone();
+            b.if_else(is_null,
+                |br| { let nullv = br.const_i64(0); br.ref_set(out, nullv); Ok(()) },
+                |br| {
+                    // receiver non-null: compute the method normally
+                    let res = jssa_method(br, r, &mname2, &sargs2, fns).map_err(crate::ssa::SsaError::Msg)?;
+                    br.ref_set(out, res); Ok(())
+                },
+            ).map_err(|e| format!("{}", e))?;
+            b.ref_get(out)
+        }
         Expr::Method(recv, mname, args) => {
             let r = jssa_expr(b, recv, fns)?;
             match mname.as_str() {
@@ -1333,4 +1406,22 @@ fn jssa_whencond(
         |br| { let r = jssa_expr(br, &body2, fns).map_err(crate::ssa::SsaError::Msg)?; br.ref_set(out, r); Ok(()) },
         |br| jssa_whencond(br, &rest, &els2, next, out, fns).map_err(crate::ssa::SsaError::Msg),
     ).map_err(|e| format!("{}", e))
+}
+
+/// Apply a string method to an already-evaluated receiver register (used by safe-call).
+fn jssa_method(b: &mut Sb, r: Reg, mname: &str, args: &[Expr], fns: &alloc::collections::BTreeMap<String, u16>) -> Result<Reg, String> {
+    Ok(match mname {
+        "len" => b.coll_op(CollOp::Len, &[r]),
+        "upper" => b.builtin(B::Upper, &[r], STy::Str),
+        "lower" => b.builtin(B::Lower, &[r], STy::Str),
+        "trim" => b.builtin(B::Strip, &[r], STy::Str),
+        "find" => { let a = jssa_expr(b, &args[0], fns)?; b.builtin(B::Find, &[r, a], STy::I64) }
+        "replace" => { let a = jssa_expr(b, &args[0], fns)?; let c = jssa_expr(b, &args[1], fns)?; b.builtin(B::Replace, &[r, a, c], STy::Str) }
+        "split" => { let a = jssa_expr(b, &args[0], fns)?; b.builtin(B::Split, &[r, a], STy::Unit) }
+        "starts_with" => { let a = jssa_expr(b, &args[0], fns)?; b.builtin(B::StartsWith, &[r, a], STy::Bool) }
+        "ends_with" => { let a = jssa_expr(b, &args[0], fns)?; b.builtin(B::EndsWith, &[r, a], STy::Bool) }
+        "contains" => { let a = jssa_expr(b, &args[0], fns)?; let idx = b.builtin(B::Find, &[r, a], STy::I64); let zero = b.const_i64(0); b.bin(BinOp::Ge, idx, zero) }
+        "substring" => { let a = jssa_expr(b, &args[0], fns)?; let c = jssa_expr(b, &args[1], fns)?; b.coll_op(CollOp::Slice, &[r, a, c]) }
+        other => return Err(format!("jade ssa: unknown method {}", other)),
+    })
 }
