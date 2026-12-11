@@ -279,6 +279,26 @@ impl P {
                     self.eat_sym("{")?;
                     let mut fields = Vec::new();
                     while !self.at_sym("}") {
+                        if self.at_kw("fun") {
+                            // method: `fun m(a: T, ...) -> R { ... }`; lowered to `Name_m(self, a, ...)`.
+                            self.bump();
+                            let mname = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("method name, got {:?}", o)) };
+                            self.eat_sym("(")?;
+                            let mut mparams: Vec<(String, Ty)> = alloc::vec![("self".to_string(), Ty::Struct(name.clone()))];
+                            while !self.at_sym(")") {
+                                let pn = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("param name, got {:?}", o)) };
+                                self.eat_sym(":")?;
+                                let pt = self.parse_type()?;
+                                mparams.push((pn, pt));
+                                if self.at_sym(",") { self.bump(); }
+                            }
+                            self.eat_sym(")")?;
+                            let ret = if self.at_sym("->") { self.bump(); self.parse_type()? } else { Ty::Void };
+                            self.eat_sym("{")?;
+                            let body = self.parse_block()?;
+                            funcs.push(Func { name: alloc::format!("{}_{}", name, mname), params: mparams, ret, body });
+                            continue;
+                        }
                         let fname = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("field name, got {:?}", o)) };
                         self.eat_sym(":")?;
                         let ft = self.parse_type()?;
@@ -932,6 +952,20 @@ impl Checker {
                     if !args.is_empty() { self.fail(format!("`{}()` takes no args", mname)); }
                     return Ty::Str;
                 }
+                // Struct method: `S_m(self, ...)`.
+                if let Ty::Struct(sname) = &rt {
+                    let mangled = alloc::format!("{}_{}", sname, mname);
+                    if let Some((ps, ret)) = self.sigs.get(&mangled).cloned() {
+                        // ps[0] is `self`; the call args map to ps[1..].
+                        let want = ps.len() - 1;
+                        if args.len() != want { self.fail(format!("`.{}` expects {} arg(s)", mname, want)); }
+                        for (i, a) in args.iter().enumerate() {
+                            let at = self.check_expr(a);
+                            if let Some(pt) = ps.get(i + 1) { if !self.assignable(&at, pt) { self.fail(format!("arg {} of `{}`: expected `{}`, got `{}`", i + 1, mname, pt.show(), at.show())); } }
+                        }
+                        return ret;
+                    }
+                }
                 if rt != Ty::Str {
                     self.fail(format!("method `{}` is only defined on str or list, got `{}`", mname, rt.show()));
                 }
@@ -1522,6 +1556,19 @@ pub fn lower_ssa(src: &str) -> Result<SP, String> {
     let (_structs, funcs) = p.parse_program()?;
     // Own the funcs so we can rewrite lambda nodes in place.
     let mut funcs: Vec<Func> = funcs.into_iter().collect();
+    // Struct-method rewrite: `recv.m(args)` -> `Call(Struct_m, [recv, args...])`.
+    // Build short-name -> mangled-name from functions whose first param is `self`.
+    let mut method_map: alloc::collections::BTreeMap<String, String> = alloc::collections::BTreeMap::new();
+    for f in &funcs {
+        if let Some((first, Ty::Struct(_))) = f.params.first() {
+            if first == "self" {
+                if let Some((_, short)) = f.name.split_once('_') { method_map.insert(short.to_string(), f.name.clone()); }
+            }
+        }
+    }
+    if !method_map.is_empty() {
+        for f in funcs.iter_mut() { rewrite_struct_methods_stmts(&mut f.body, &method_map); }
+    }
     // Pre-lift: every Expr::Lambda becomes a synthesized 1-arg function + Expr::ClosureFn(idx).
     // A lifted lambda's final SSA index = (number of named funcs) + (its position in `lifted`).
     let base = funcs.len() as u16;
@@ -1704,6 +1751,50 @@ fn collect_vars_expr(e: &Expr, out: &mut Vec<String>) {
         Expr::StructLit(_, fields) => { for (_, v) in fields { collect_vars_expr(v, out); } }
         Expr::Method(a, _, args) | Expr::SafeMethod(a, _, args) => { collect_vars_expr(a, out); for x in args { collect_vars_expr(x, out); } }
         Expr::Interp(parts) => { for p in parts { if let StrPart::Expr(x) = p { collect_vars_expr(x, out); } if let StrPart::Name(n) = p { out.push(n.clone()); } } }
+        _ => {}
+    }
+}
+
+/// Rewrite `recv.m(args)` into `Call(Struct_m, [recv, args...])` for known struct methods.
+fn rewrite_struct_methods_stmts(stmts: &mut Vec<Stmt>, map: &alloc::collections::BTreeMap<String, String>) {
+    for st in stmts.iter_mut() { rewrite_struct_methods_stmt(st, map); }
+}
+fn rewrite_struct_methods_stmt(st: &mut Stmt, map: &alloc::collections::BTreeMap<String, String>) {
+    match st {
+        Stmt::Val { init, .. } => rewrite_struct_methods_expr(init, map),
+        Stmt::Assign(_, e) | Stmt::FieldSet(_, _, e) | Stmt::Return(e) | Stmt::Print(e) | Stmt::ExprStmt(e) => rewrite_struct_methods_expr(e, map),
+        Stmt::IndexSet(_, a, b) => { rewrite_struct_methods_expr(a, map); rewrite_struct_methods_expr(b, map); }
+        Stmt::If { cond, then, els } => { rewrite_struct_methods_expr(cond, map); rewrite_struct_methods_stmts(then, map); rewrite_struct_methods_stmts(els, map); }
+        Stmt::While { cond, body } => { rewrite_struct_methods_expr(cond, map); rewrite_struct_methods_stmts(body, map); }
+        Stmt::ForIn { list, body, .. } => { rewrite_struct_methods_expr(list, map); rewrite_struct_methods_stmts(body, map); }
+        Stmt::ForRange { lo, hi, body, .. } => { rewrite_struct_methods_expr(lo, map); rewrite_struct_methods_expr(hi, map); rewrite_struct_methods_stmts(body, map); }
+        Stmt::Break | Stmt::Continue => {}
+    }
+}
+fn rewrite_struct_methods_expr(e: &mut Expr, map: &alloc::collections::BTreeMap<String, String>) {
+    match e {
+        Expr::Method(recv, m, args) => {
+            rewrite_struct_methods_expr(recv, map);
+            for a in args.iter_mut() { rewrite_struct_methods_expr(a, map); }
+            if let Some(mangled) = map.get(m).cloned() {
+                let recv_e = (**recv).clone();
+                let mut callargs = alloc::vec![recv_e];
+                callargs.extend(args.iter().cloned());
+                *e = Expr::Call(mangled, callargs);
+            }
+        }
+        Expr::Bin(_, a, b) => { rewrite_struct_methods_expr(a, map); rewrite_struct_methods_expr(b, map); }
+        Expr::Neg(a) | Expr::Not(a) | Expr::Ok(a) | Expr::Err(a) | Expr::Try(a) | Expr::Field(a, _) => rewrite_struct_methods_expr(a, map),
+        Expr::Elvis(a, b) => { rewrite_struct_methods_expr(a, map); rewrite_struct_methods_expr(b, map); }
+        Expr::Call(_, args) => { for a in args { rewrite_struct_methods_expr(a, map); } }
+        Expr::ListLit(items) => { for a in items { rewrite_struct_methods_expr(a, map); } }
+        Expr::Index(a, b) => { rewrite_struct_methods_expr(a, map); rewrite_struct_methods_expr(b, map); }
+        Expr::If(c, a, b) => { rewrite_struct_methods_expr(c, map); rewrite_struct_methods_expr(a, map); rewrite_struct_methods_expr(b, map); }
+        Expr::When(subj, arms) => { rewrite_struct_methods_expr(subj, map); for (c, b) in arms { if let Some(c) = c { rewrite_struct_methods_expr(c, map); } rewrite_struct_methods_expr(b, map); } }
+        Expr::WhenCond(arms, els) => { for (c, b) in arms { rewrite_struct_methods_expr(c, map); rewrite_struct_methods_expr(b, map); } rewrite_struct_methods_expr(els, map); }
+        Expr::StructLit(_, fields) => { for (_, v) in fields { rewrite_struct_methods_expr(v, map); } }
+        Expr::SafeMethod(a, _, args) => { rewrite_struct_methods_expr(a, map); for x in args { rewrite_struct_methods_expr(x, map); } }
+        Expr::Interp(parts) => { for p in parts { if let StrPart::Expr(x) = p { rewrite_struct_methods_expr(x, map); } } }
         _ => {}
     }
 }
