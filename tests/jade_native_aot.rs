@@ -1,0 +1,38 @@
+// Jade -> native (AOT) ELF smoke test. Pure-integer Jade programs (functions, calls, while, if,
+// arithmetic) compile to a real Linux ELF via ssa_native and run to the expected exit code.
+// (List/closure/coroutine instructions are not yet in the native subset; those run on the
+// interpreter — this test pins the scalar subset that DOES lower natively.)
+use easy_lang_compiler::{jade, ssa_native};
+
+fn run_native(src: &str) -> i32 {
+    let p = jade::lower_ssa(src).expect("jade lower");
+    let elf = ssa_native::compile_program_elf_for(&p, easy_elf::Target::Linux).expect("elf");
+    let path = format!("/tmp/jade_aot_{}.elf", elf.len());
+    std::fs::write(&path, &elf).unwrap();
+    std::process::Command::new("chmod").arg("+x").arg(&path).status().unwrap();
+    let st = std::process::Command::new("timeout").arg("5").arg(&path).status().unwrap();
+    let code = st.code().unwrap_or(-1);
+    let _ = std::fs::remove_file(&path);
+    code
+}
+
+#[test]
+fn scalar_sum_loop() {
+    // sum 0..4 == 10
+    let src = "fun main() -> i64 { var s = 0\nvar i = 0\nwhile i < 5 { s = s + i\ni = i + 1 }\nreturn s }";
+    assert_eq!(run_native(src), 10);
+}
+
+#[test]
+fn function_calls() {
+    // add(add(1,2), add(3,4)) == 10
+    let src = "fun add(a: i64, b: i64) -> i64 { return a + b }\nfun main() -> i64 { return add(add(1,2), add(3,4)) }";
+    assert_eq!(run_native(src), 10);
+}
+
+#[test]
+fn if_else_arithmetic() {
+    // x=7 > 5 -> 7*2 == 14
+    let src = "fun main() -> i64 { var x = 7\nif x > 5 { return x * 2 } else { return 0 } }";
+    assert_eq!(run_native(src), 14);
+}
