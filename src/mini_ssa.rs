@@ -252,13 +252,17 @@ fn stmt(b: &mut FnBuilder, ci: &mut Ci, p: usize) -> Result<usize, String> {
             let mut cond_ci = Ci { toks: cond_toks, fns: fns.clone(), vars: vars_snap.clone(), print_kw: pk.clone() };
             let mut body_ci = Ci { toks: body_toks, fns: fns.clone(), vars: vars_snap.clone(), print_kw: pk.clone() };
             let mut post_ci = Ci { toks: post_toks, fns, vars: vars_snap, print_kw: pk };
-            b.while_loop(
+            // `for_loop` puts `post` in a dedicated latch block, so `continue` still runs it.
+            b.for_loop(
                 |bb| { let (c, _) = bool_expr(bb, &mut cond_ci, 0).map_err(crate::ssa::SsaError::Msg)?; Ok(c) },
                 |bb| {
                     let mut q = 0usize;
-                    while q < body_ci.toks.len() { q = stmt(bb, &mut body_ci, q).map_err(crate::ssa::SsaError::Msg)?; }
-                    let mut q = 0usize;
                     while q < post_ci.toks.len() { q = stmt(bb, &mut post_ci, q).map_err(crate::ssa::SsaError::Msg)?; }
+                    Ok(())
+                },
+                |bb| {
+                    let mut q = 0usize;
+                    while q < body_ci.toks.len() { q = stmt(bb, &mut body_ci, q).map_err(crate::ssa::SsaError::Msg)?; }
                     Ok(())
                 },
             ).map_err(|e| alloc::format!("{}", e))?;
@@ -380,29 +384,71 @@ fn match_brace(toks: &[Tk], open: usize) -> Result<usize, String> {
 
 fn bool_expr(b: &mut FnBuilder, ci: &mut Ci, p: usize) -> Result<(Reg, usize), String> { p_or(b, ci, p) }
 
-fn p_or(b: &mut FnBuilder, ci: &mut Ci, mut p: usize) -> Result<(Reg, usize), String> {
-    let (mut acc, mut np) = p_and(b, ci, p)?;
-    p = np;
+/// Scan a `p_not`-level operand starting at `p`, returning the index just past it. Stops at
+/// depth-0 `and`/`or` and at structural separators, so the RHS of a short-circuit operator
+/// can be sliced and lowered *inside* the conditional branch.
+fn scan_operand(toks: &[Tk], mut p: usize) -> usize {
+    let mut depth = 0i32;
+    while p < toks.len() {
+        match &toks[p] {
+            Tk::Op(o) => match o.as_str() {
+                "(" | "[" => { depth += 1; p += 1; }
+                ")" | "]" => { if depth == 0 { return p; } depth -= 1; p += 1; }
+                "{" | "}" | "," | ";" | ":" | "]" => { if depth == 0 { return p; } p += 1; }
+                _ => p += 1,
+            },
+            Tk::Id(w) => {
+                if depth == 0 && matches!(w.as_str(), "and" | "or" | "then" | "else" | "to" | "in") {
+                    return p;
+                }
+                p += 1;
+            }
+            _ => p += 1,
+        }
+    }
+    p
+}
+
+fn operand_ci(ci: &Ci, toks: Vec<Tk>) -> Ci {
+    Ci { toks, fns: ci.fns.clone(), vars: ci.vars.clone(), print_kw: ci.print_kw.clone() }
+}
+
+fn p_or(b: &mut FnBuilder, ci: &mut Ci, p: usize) -> Result<(Reg, usize), String> {
+    let (mut acc, mut p) = p_and(b, ci, p)?;
     while matches!(ci.peek(p), Some(Tk::Id(w)) if w == "or") {
         p += 1;
-        let (rhs, q) = p_and(b, ci, p)?;
-        p = q;
-        // bitor of truthiness (short-circuit is unobservable for pure bytecode here)
-        acc = b.bin(BinOp::Or, acc, rhs);
-        np = p; let _ = np;
+        let end = scan_operand(&ci.toks, p);
+        let rhs_toks = ci.toks[p..end].to_vec();
+        let mut else_ci = operand_ci(ci, rhs_toks);
+        let tmp = alloc::format!("__sc{}", p);
+        b.define(&tmp, acc);
+        let a = acc;
+        b.if_else(acc,
+            |bb| { bb.define(&tmp, a); Ok(()) },
+            |bb| { let (r, _) = p_not(bb, &mut else_ci, 0)?; bb.define(&tmp, r); Ok(()) },
+        ).map_err(|e| alloc::format!("{}", e))?;
+        acc = b.load(&tmp).map_err(|e| alloc::format!("{}", e))?;
+        p = end;
     }
     Ok((acc, p))
 }
 
-fn p_and(b: &mut FnBuilder, ci: &mut Ci, mut p: usize) -> Result<(Reg, usize), String> {
-    let (mut acc, mut np) = p_not(b, ci, p)?;
-    p = np;
+fn p_and(b: &mut FnBuilder, ci: &mut Ci, p: usize) -> Result<(Reg, usize), String> {
+    let (mut acc, mut p) = p_not(b, ci, p)?;
     while matches!(ci.peek(p), Some(Tk::Id(w)) if w == "and") {
         p += 1;
-        let (rhs, q) = p_not(b, ci, p)?;
-        p = q;
-        acc = b.bin(BinOp::And, acc, rhs);
-        np = p; let _ = np;
+        let end = scan_operand(&ci.toks, p);
+        let rhs_toks = ci.toks[p..end].to_vec();
+        let mut then_ci = operand_ci(ci, rhs_toks);
+        let tmp = alloc::format!("__sc{}", p);
+        b.define(&tmp, acc);
+        let a = acc;
+        b.if_else(acc,
+            |bb| { let (r, _) = p_not(bb, &mut then_ci, 0)?; bb.define(&tmp, r); Ok(()) },
+            |bb| { bb.define(&tmp, a); Ok(()) },
+        ).map_err(|e| alloc::format!("{}", e))?;
+        acc = b.load(&tmp).map_err(|e| alloc::format!("{}", e))?;
+        p = end;
     }
     Ok((acc, p))
 }

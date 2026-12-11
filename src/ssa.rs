@@ -2036,6 +2036,60 @@ impl FnBuilder {
         Ok(())
     }
 
+    /// C-style `for init; cond; post { body }` with correct `continue` semantics: a
+    /// `continue` jumps to a *latch* block that runs `post`, then re-tests at the head.
+    /// `break` jumps to the exit. Threads the whole env through head/latch/exit params.
+    pub fn for_loop<FC, FP, FB>(
+        &mut self,
+        mut cond_f: FC,
+        mut post_f: FP,
+        mut body_f: FB,
+    ) -> Result<(), SsaError>
+    where
+        FC: FnMut(&mut FnBuilder) -> Result<Reg, SsaError>,
+        FP: FnMut(&mut FnBuilder) -> Result<(), SsaError>,
+        FB: FnMut(&mut FnBuilder) -> Result<(), SsaError>,
+    {
+        let pre = self.snapshot_env();
+        let pre_regs: Vec<Reg> = pre.iter().map(|(_, _, r)| *r).collect();
+        let pre_names: Vec<(String, Ty)> = pre.iter().map(|(n, t, _)| (n.clone(), *t)).collect();
+
+        let (head_id, head_params) = self.new_block(&pre_names);
+        let (body_id, body_params) = self.new_block(&pre_names);
+        let (latch_id, latch_params) = self.new_block(&pre_names);
+        let (exit_id, exit_params) = self.new_block(&pre_names);
+
+        self.set_term(Term::Jmp(head_id, pre_regs));
+
+        self.enter_block(head_id, &pre_names, &head_params);
+        let cond = cond_f(self)?;
+        let head_env = self.snapshot_env();
+        let head_regs: Vec<Reg> = head_env.iter().map(|(_, _, r)| *r).collect();
+        self.set_term(Term::Br(cond, body_id, head_regs.clone(), exit_id, head_regs));
+
+        self.enter_block(body_id, &pre_names, &body_params);
+        self.loops.push((latch_id, exit_id, pre_names.clone()));
+        let r = body_f(self);
+        self.loops.pop();
+        r?;
+        if !self.terminated {
+            let body_env = self.snapshot_env();
+            let body_regs: Vec<Reg> = body_env.iter().map(|(_, _, r)| *r).collect();
+            self.set_term(Term::Jmp(latch_id, body_regs));
+        }
+
+        self.enter_block(latch_id, &pre_names, &latch_params);
+        post_f(self)?;
+        if !self.terminated {
+            let latch_env = self.snapshot_env();
+            let latch_regs: Vec<Reg> = latch_env.iter().map(|(_, _, r)| *r).collect();
+            self.set_term(Term::Jmp(head_id, latch_regs));
+        }
+
+        self.enter_block(exit_id, &pre_names, &exit_params);
+        Ok(())
+    }
+
     /// Emit a `return` of `reg`, finishing `cur` and marking it terminated.
     pub fn ret(&mut self, reg: Reg) {
         self.set_term(Term::Ret(reg));

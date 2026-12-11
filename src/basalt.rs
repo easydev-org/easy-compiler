@@ -974,12 +974,8 @@ mod tests {
     fn ir_subset_runs_on_shared_jit() {
         // A Basalt program in the IR subset lowers to the mini IR language and runs on
         // the shared int63 JIT/interpreter (not the Flint AOT path).
-        let ir_src = to_ir_src("func main() -> i64 { var s = 0 for i := 0; i < 5; i = i + 1 { s = s + i } print(s) return s }").unwrap();
-        // strip the `-> i64` return type: the IR language has untyped funcs.
-        let cleaned = ir_src.replace("-> i64", "").replace("->i64","");
-        let prog = crate::ir::compile_golike_program(&cleaned).unwrap();
-        // Unified SSA pipeline: stack IR -> SSA -> SSA interpreter.
-        let ssa = crate::stack_to_ssa::convert(&prog).unwrap();
+        // Basalt lowers straight to SSA (go-like text -> mini_ssa); no stack IR.
+        let ssa = to_ssa("func main() -> i64 { var s = 0 for i := 0; i < 5; i = i + 1 { s = s + i } print(s) return s }").unwrap();
         assert_eq!(crate::ssa::Interp::run_program(&ssa).unwrap(), alloc::vec!["10".to_string()]);
     }
 

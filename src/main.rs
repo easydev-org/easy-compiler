@@ -352,13 +352,7 @@ fn main() {
         // generator/async/network subset that has no SSA model.
         let ssa = match easy_lang_compiler::earthvm::lower_ssa_for(lang.as_str(), &src) {
             Some(Ok(p)) => p,
-            Some(Err(e)) => {
-                if lang == "opal" {
-                    if let Ok(p) = easy_lang_compiler::opal::to_ir_program(&src)
-                        .and_then(|st| easy_lang_compiler::stack_to_ssa::convert(&st)) { p }
-                    else { eprintln!("compile error: {}", e); std::process::exit(1); }
-                } else { eprintln!("compile error: {}", e); std::process::exit(1); }
-            }
+            Some(Err(e)) => { eprintln!("compile error: {}", e); std::process::exit(1); }
             None => { eprintln!("unknown language: {}", lang); std::process::exit(2); }
         };
         match easy_lang_compiler::ssa::Interp::run_program(&ssa) {
@@ -389,9 +383,7 @@ fn main() {
             // Basalt and Opal already lower to the stack IR; route them through the shared
             // stack->SSA converter so they run on the same SSA pipeline.
             "basalt" => easy_lang_compiler::basalt::to_ssa(&src),
-            "opal" => easy_lang_compiler::opal::to_ssa(&src)
-                .or_else(|_| easy_lang_compiler::opal::to_ir_program(&src)
-                    .and_then(|st| easy_lang_compiler::stack_to_ssa::convert(&st))),
+            "opal" => easy_lang_compiler::opal::to_ssa(&src),
             "golike" => easy_lang_compiler::mini_ssa::golike_with_std(&src),
             "kotlinlike" => easy_lang_compiler::mini_ssa::kotlinlike_with_std(&src),
             "dartlike" => easy_lang_compiler::mini_ssa::dartlike_with_std(&src),
@@ -435,7 +427,7 @@ fn main() {
         let src = std::fs::read_to_string(&file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
         let ssa: Result<easy_lang_compiler::ssa::Program, String> = match lang.as_str() {
             "basalt" => easy_lang_compiler::basalt::to_ssa(&src),
-            "opal" => easy_lang_compiler::opal::to_ssa(&src).or_else(|_| easy_lang_compiler::opal::to_ir_program(&src).and_then(|s| easy_lang_compiler::stack_to_ssa::convert(&s))),
+            "opal" => easy_lang_compiler::opal::to_ssa(&src),
             "flint" => easy_lang_compiler::flint_ssa::lower_ssa(&src),
             "jade" => easy_lang_compiler::jade::lower_ssa(&src),
             "mica" => easy_lang_compiler::mica::lower_ssa(&src),
@@ -563,13 +555,10 @@ fn main() {
                 Err(e) => { eprintln!("runtime: {}", e); std::process::exit(1); }
             }
         }
-        let prog = match plugin.lower(&src) { Ok(p) => p, Err(e) => { // typed-evaluator plugins: fall back to run_typed
-            match plugin.run_typed(&src) { Ok(lines) => { for l in lines { println!("{}", l); } std::process::exit(0); } Err(_) => { eprintln!("{}: {}", name, e); std::process::exit(1); } }
-        } };
-        let ssa = match easy_lang_compiler::stack_to_ssa::convert(&prog) { Ok(x) => x, Err(e) => { eprintln!("{}: {}", name, e); std::process::exit(1); } };
-        match easy_lang_compiler::ssa::Interp::run_program(&ssa) {
-            Ok(lines) => { eprintln!("[plugin {} -> ssa]", name); for l in lines { println!("{}", l); } std::process::exit(0); }
-            Err(e) => { eprintln!("runtime: {}", e); std::process::exit(1); }
+        // No SSA lowering: typed plugins fall back to their own evaluator.
+        match plugin.run_typed(&src) {
+            Ok(lines) => { for l in lines { println!("{}", l); } std::process::exit(0); }
+            Err(e) => { eprintln!("{}: {}", name, e); std::process::exit(1); }
         }
     }
 
@@ -1931,9 +1920,8 @@ mod integration_tests {
 
 
     fn run_golike_native(src: &str) -> Vec<String> {
-        // Unified SSA pipeline: golike -> stack IR -> SSA -> SSA interpreter.
-        let stack = easy_lang_compiler::ir::compile_golike_with_std(src).unwrap();
-        let ssa = easy_lang_compiler::stack_to_ssa::convert(&stack).unwrap();
+        // Unified SSA pipeline: golike compiles straight to SSA (mini_ssa).
+        let ssa = easy_lang_compiler::mini_ssa::golike_with_std(src).unwrap();
         easy_lang_compiler::ssa::Interp::run_program(&ssa).unwrap()
     }
 
