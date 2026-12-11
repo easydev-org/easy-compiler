@@ -263,6 +263,11 @@ fn emit_inst(out: &mut Vec<u8>, l: &Layout, f: &Func, ins: &Inst) -> Result<(), 
 
 fn emit_bin(out: &mut Vec<u8>, l: &Layout, r: Reg, op: BinOp, a: Reg, b: Reg) -> Result<(), String> {
     match op {
+        BinOp::DivU | BinOp::ModU => {
+            lget(out, lreg(l, a)); lget(out, lreg(l, b));
+            out.push(if matches!(op, BinOp::DivU) { 0x80 } else { 0x82 }); // i64.div_u / i64.rem_u
+            lset(out, lreg(l, r));
+        }
         BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
             lget(out, lreg(l, a));
             lget(out, lreg(l, b));
@@ -274,6 +279,11 @@ fn emit_bin(out: &mut Vec<u8>, l: &Layout, r: Reg, op: BinOp, a: Reg, b: Reg) ->
                 _ => OP_I64_REM_S,
             });
             lset(out, lreg(l, r));
+        }
+        BinOp::LtU | BinOp::GtU | BinOp::LeU | BinOp::GeU => {
+            lget(out, lreg(l, a)); lget(out, lreg(l, b));
+            out.push(match op { BinOp::LtU=>(0x54), BinOp::GtU=>(0x56), BinOp::LeU=>(0x58), _=>(0x5a) });
+            out.push(OP_I64_EXTEND_I32_U); lset(out, lreg(l, r));
         }
         BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge => {
             lget(out, lreg(l, a));

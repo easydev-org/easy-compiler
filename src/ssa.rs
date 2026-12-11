@@ -57,11 +57,18 @@ pub enum BinOp {
     Ge,
     And,
     Or,
+    // unsigned integer ops (for u8/u16/u32/u64 locals)
+    DivU,
+    ModU,
+    LtU,
+    GtU,
+    LeU,
+    GeU,
 }
 
 impl BinOp {
     pub fn is_compare(self) -> bool {
-        matches!(self, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge)
+        matches!(self, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge | BinOp::LtU | BinOp::GtU | BinOp::LeU | BinOp::GeU)
     }
 }
 
@@ -1177,6 +1184,11 @@ fn eval_bin(op: BinOp, a: SVal, b: SVal) -> Result<SVal, SsaError> {
         }
     }
     match op {
+        LtU | GtU | LeU | GeU => {
+            let x = a.as_int()? as u64; let y = b.as_int()? as u64;
+            let r = match op { LtU => x<y, GtU => x>y, LeU => x<=y, _ => x>=y };
+            Ok(SVal::Bool(r))
+        }
         Eq | Ne | Lt | Gt | Le | Ge => {
             let ord = match (&a, &b) {
                 (SVal::Str(x), SVal::Str(y)) => x.cmp(y) as i8,
@@ -1203,6 +1215,8 @@ fn eval_bin(op: BinOp, a: SVal, b: SVal) -> Result<SVal, SsaError> {
         }
         And => Ok(SVal::Bool(a.truthy() && b.truthy())),
         Or => Ok(SVal::Bool(a.truthy() || b.truthy())),
+        DivU => { let x = a.as_int()? as u64; let y = b.as_int()? as u64; if y==0 { return Ok(SVal::Int(0)); } Ok(SVal::Int((x/y) as i64)) }
+        ModU => { let x = a.as_int()? as u64; let y = b.as_int()? as u64; if y==0 { return Ok(SVal::Int(0)); } Ok(SVal::Int((x%y) as i64)) }
         Add | Sub | Mul | Div | Mod => {
             let x = a.as_int()?;
             let y = b.as_int()?;

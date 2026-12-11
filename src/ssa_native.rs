@@ -561,6 +561,12 @@ fn emit_bin(fb: &mut FunctionBuilder, op: BinOp, a: ir::Value, b: ir::Value) -> 
         }
         BinOp::And => fb.ins().band(a, b),
         BinOp::Or => fb.ins().bor(a, b),
+        BinOp::DivU => fb.ins().udiv(a, b),
+        BinOp::ModU => fb.ins().urem(a, b),
+        BinOp::LtU => { let c = fb.ins().icmp(IntCC::UnsignedLessThan, a, b); fb.ins().uextend(types::I64, c) }
+        BinOp::GtU => { let c = fb.ins().icmp(IntCC::UnsignedGreaterThan, a, b); fb.ins().uextend(types::I64, c) }
+        BinOp::LeU => { let c = fb.ins().icmp(IntCC::UnsignedLessThanOrEqual, a, b); fb.ins().uextend(types::I64, c) }
+        BinOp::GeU => { let c = fb.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, a, b); fb.ins().uextend(types::I64, c) }
     };
     Ok(v)
 }
