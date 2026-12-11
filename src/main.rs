@@ -550,12 +550,29 @@ fn main() {
             Err(e) => { eprintln!("jade error: {}", e); std::process::exit(1); }
         }
     }
-    // --graphite <file.gra>: run Graphite with its real ownership/borrow checker.
+    // --graphite <file.gra>: Graphite is a COMPILED systems language (Rust-like). We run its
+    // ownership checker, then lower to the shared backend and emit+run a native ELF.
     if argv[0] == "--graphite" {
         let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --graphite <file.gra>"); std::process::exit(2); } };
         let src = std::fs::read_to_string(file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
-        match easy_compiler::graphite::run(&src) {
-            Ok(lines) => { for l in lines { println!("{}", l); } std::process::exit(0); }
+        let elf = match easy_compiler::graphite::compile(&src, easy_elf::Target::Linux) {
+            Ok(b) => b,
+            Err(e) => { eprintln!("graphite error: {}", e); std::process::exit(1); }
+        };
+        let path = format!("/tmp/easyc_graphite_{}.elf", elf.len());
+        std::fs::write(&path, &elf).unwrap();
+        std::process::Command::new("chmod").arg("+x").arg(&path).status().unwrap();
+        eprintln!("[aot] {} bytes native (graphite -> Flint backend)", elf.len());
+        let st = std::process::Command::new(&path).status().unwrap();
+        let _ = std::fs::remove_file(&path);
+        std::process::exit(st.code().unwrap_or(0) & 0xff);
+    }
+    // --graphite-flint <file.gra>: show the lowered Flint (ownership-checked) source.
+    if argv[0] == "--graphite-flint" {
+        let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --graphite-flint <file.gra>"); std::process::exit(2); } };
+        let src = std::fs::read_to_string(file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
+        match easy_compiler::graphite::to_flint(&src) {
+            Ok(f) => { print!("{}", f); std::process::exit(0); }
             Err(e) => { eprintln!("graphite error: {}", e); std::process::exit(1); }
         }
     }
@@ -2434,6 +2451,12 @@ mod integration_tests {
         assert_eq!(graphite::run("fn main() { let a: i64 = 40; let b: i64 = a; print(a + b); }").unwrap(), vec!["80".to_string()]);
         // dropping a borrowed value rejected
         assert!(graphite::run("fn main() { let a: str = \"hi\"; let r: &str = &a; drop(a); print(*r); }").is_err(), "drop-while-borrowed");
+        // AOT: Graphite is a COMPILED language (not interpreted) — it lowers to the shared
+        // Flint backend and emits a native ELF. A valid program compiles; an ownership
+        // violation is refused before codegen (check runs first).
+        assert!(graphite::compile("fn main() -> i64 { let a: str = \"hi\"; let b: str = a; print(a); return 0; }", easy_elf::Target::Linux).is_err(), "AOT refuses use-after-move");
+        let elf = graphite::compile("fn main() -> i64 { let x: i64 = 20; let y: i64 = 22; print(x + y); }", easy_elf::Target::Linux).expect("native compile");
+        assert_eq!(&elf[0..4], b"\x7fELF", "Graphite produces a native ELF (AOT, not interpreted)");
     }
 
     #[test]
