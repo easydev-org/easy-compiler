@@ -1670,10 +1670,13 @@ impl FnBuilder {
         self.loops.pop();
         r?;
         if !self.terminated {
-            let body_env = self.snapshot_env();
-            let body_regs: Vec<Reg> = body_env.iter().map(|(_, _, r)| *r).collect();
+            // Only the pre-loop variables are block params; drop any vars introduced inside
+            // the body so the back-edge arity matches the head block.
+            let body_regs: Vec<Reg> = pre_names.iter().map(|(n, _)| *self.env.get(n).unwrap_or(&0)).collect();
             self.set_term(Term::Jmp(head_id, body_regs));
         }
+        // exit: restore env to just the pre-loop variables (drop body-introduced names)
+        self.env.retain(|k, _| pre_names.iter().any(|(n, _)| n == k));
 
         // exit
         self.enter_block(exit_id, &pre_names, &exit_params);
