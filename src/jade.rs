@@ -1684,6 +1684,23 @@ impl Checker {
             }
         Expr::Method(recv, mname, args) => {
                 let rt = self.check_expr(recv);
+                // Scope functions: `recv.let { x -> .. }` and `recv.also { x -> .. }`.
+                if mname == "let" || mname == "also" {
+                    if args.len() != 1 { self.fail(format!("`{}` takes 1 lambda", mname)); }
+                    // Bind the lambda parameter to the receiver's type, then check its body.
+                    if let Expr::Lambda(params, body) = &args[0] {
+                        let mut prevs = alloc::vec::Vec::new();
+                        for p in params.iter() { prevs.push((p.clone(), self.vars.insert(p.clone(), (rt.clone(), false)))); }
+                        let bt = self.check_expr(body);
+                        for (p, prev) in prevs.into_iter().rev() { match prev { Some(x) => { self.vars.insert(p, x); }, None => { self.vars.remove(&p); } } }
+                        return if mname == "let" { bt } else { rt.clone() };
+                    }
+                    let at = self.check_expr(&args[0]);
+                    match &at {
+                        Ty::Fn(a, r) => { if !self.assignable(&rt, a) && !self.assignable(a, &rt) { self.fail(format!("`{}` lambda arg must match receiver `{}`", mname, rt.show())); } return if mname == "let" { (**r).clone() } else { rt.clone() }; }
+                        other => { self.fail(format!("`{}` needs a lambda, got `{}`", mname, other.show())); return rt.clone(); }
+                    }
+                }
                 // List higher-order methods take a lambda argument.
                 if let Ty::List(elem) = &rt {
                     let elem = (**elem).clone();
@@ -3289,6 +3306,15 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
         }
         Expr::Method(recv, mname, args) => {
             let r = jssa_expr(b, recv, fns)?;
+            if mname == "let" {
+                let fv = jssa_expr(b, &args[0], fns)?;
+                return Ok(b.call_ind(fv, r));
+            }
+            if mname == "also" {
+                let fv = jssa_expr(b, &args[0], fns)?;
+                let _ = b.call_ind(fv, r);
+                return Ok(r);
+            }
             if mname == "toString" || mname == "to_string" { return Ok(b.builtin(B::Str, &[r], STy::Str)); }
             if mname == "to_int" { return Ok(b.builtin(B::StrToInt, &[r], STy::I64)); }
             // Result methods: isOk()/isErr()/okOr(default)/unwrapOr(default).
