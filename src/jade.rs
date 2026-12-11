@@ -752,6 +752,7 @@ impl core::fmt::Display for TypeError {
 struct Checker {
     sigs: BTreeMap<String, (Vec<Ty>, Ty)>,
     structs: BTreeMap<String, Vec<(String, Ty)>>,
+    parents: BTreeMap<String, String>,
     cur_ret: Ty,
     vars: BTreeMap<String, (Ty, bool)>, // (type, mutable?)
     err: Option<String>,
@@ -1014,9 +1015,14 @@ impl Checker {
                     if !args.is_empty() { self.fail(format!("`{}()` takes no args", mname)); }
                     return Ty::Str;
                 }
-                // Struct method: `S_m(self, ...)`.
+                // Struct method: `S_m(self, ...)`, including inherited methods (walk the chain).
                 if let Ty::Struct(sname) = &rt {
-                    let mangled = alloc::format!("{}_{}", sname, mname);
+                    let mut mangled: Option<String> = None;
+                    for t in struct_chain(sname, &self.parents) {
+                        let cand = alloc::format!("{}_{}", t, mname);
+                        if self.sigs.contains_key(&cand) { mangled = Some(cand); break; }
+                    }
+                    let mangled = mangled.unwrap_or_else(|| alloc::format!("{}_{}", sname, mname));
                     if let Some((ps, ret)) = self.sigs.get(&mangled).cloned() {
                         // ps[0] is `self`; the call args map to ps[1..].
                         let want = ps.len() - 1;
@@ -1238,40 +1244,120 @@ impl Checker {
     }
 }
 
+
+/// Split each struct's `: A, B, ...` bases into a single parent (a struct) + interface set.
+/// Returns parent map (child -> parent). Errors on multiple parents.
+fn classify_parents(struct_defs: &[StructDef], iface_names: &BTreeMap<String, ()>) -> Result<BTreeMap<String, String>, String> {
+    let struct_names: BTreeMap<String, ()> = struct_defs.iter().map(|s| (s.name.clone(), ())).collect();
+    let mut parents: BTreeMap<String, String> = BTreeMap::new();
+    for sd in struct_defs {
+        for b in &sd.implements {
+            if struct_names.contains_key(b) {
+                if parents.insert(sd.name.clone(), b.clone()).is_some() {
+                    return Err(format!("struct `{}` cannot extend more than one parent", sd.name));
+                }
+            } else if !iface_names.contains_key(b) {
+                return Err(format!("struct `{}` references unknown type `{}`", sd.name, b));
+            }
+        }
+    }
+    Ok(parents)
+}
+
+/// Ancestor chain of `name`, nearest first: [name, parent, grandparent, ...].
+fn struct_chain(name: &str, parents: &BTreeMap<String, String>) -> alloc::vec::Vec<String> {
+    let mut v = alloc::vec::Vec::new();
+    let mut cur = Some(name.to_string());
+    while let Some(c) = cur {
+        v.push(c.clone());
+        cur = parents.get(&c).cloned();
+    }
+    v
+}
+
+/// Effective fields of each struct: inherited parent fields first, then its own.
+/// Errors on duplicate fields across the chain and on inheritance cycles.
+fn effective_fields(struct_defs: &[StructDef], parents: &BTreeMap<String, String>) -> Result<BTreeMap<String, alloc::vec::Vec<(String, Ty)>>, String> {
+    fn own(sd: &[StructDef], n: &str) -> alloc::vec::Vec<(String, Ty)> {
+        sd.iter().find(|s| s.name == n).map(|s| s.fields.clone()).unwrap_or_default()
+    }
+    let mut out = BTreeMap::new();
+    for sd in struct_defs {
+        let chain = struct_chain(&sd.name, parents);
+        // cycle guard: a chain longer than the number of structs must repeat a name.
+        if chain.len() > struct_defs.len() + 1 { return Err(format!("inheritance cycle involving `{}`", sd.name)); }
+        let mut fields: alloc::vec::Vec<(String, Ty)> = alloc::vec::Vec::new();
+        for n in chain.iter().rev() {
+            for (fname, fty) in own(struct_defs, n) {
+                if fields.iter().any(|(x, _)| x == &fname) {
+                    return Err(format!("struct `{}` redeclares inherited field `{}`", sd.name, fname));
+                }
+                fields.push((fname, fty));
+            }
+        }
+        out.insert(sd.name.clone(), fields);
+    }
+    Ok(out)
+}
+
+/// For each struct, the methods it exposes (own or inherited), mapped to the mangled function
+/// that applies. Result: method short-name -> [(struct_name, mangled_fn)] (one per struct).
+fn resolve_method_map(struct_defs: &[StructDef], parents: &BTreeMap<String, String>, funcs: &[Func]) -> BTreeMap<String, alloc::vec::Vec<(String, String)>> {
+    // own methods per struct
+    let mut own: BTreeMap<String, alloc::vec::Vec<(String, String)>> = BTreeMap::new();
+    for f in funcs {
+        if let Some((first, Ty::Struct(sname))) = f.params.first() {
+            if first == "self" {
+                if let Some((_, short)) = f.name.split_once('_') {
+                    own.entry(sname.clone()).or_default().push((short.to_string(), f.name.clone()));
+                }
+            }
+        }
+    }
+    let _ = struct_defs;
+    let mut out: BTreeMap<String, alloc::vec::Vec<(String, String)>> = BTreeMap::new();
+    for sd in struct_defs {
+        let chain = struct_chain(&sd.name, parents);
+        let mut seen: alloc::vec::Vec<String> = alloc::vec::Vec::new();
+        for t in chain.iter() {
+            if let Some(ms) = own.get(t) {
+                for (m, mangled) in ms {
+                    if !seen.contains(m) { seen.push(m.clone()); out.entry(m.clone()).or_default().push((sd.name.clone(), mangled.clone())); }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Type-check a Jade program. Returns `Err(TypeError)` if any rule is violated.
 pub fn check(src: &str) -> Result<(), TypeError> {
     let mut p = P { t: lex(src).map_err(TypeError)?, i: 0 };
     let (interface_defs, struct_defs, funcs) = p.parse_program().map_err(TypeError)?;
-    let mut structs = BTreeMap::new();
-    for sd in &struct_defs { structs.insert(sd.name.clone(), sd.fields.clone()); }
-    // Interface conformance: every `struct X : I` must define each method of I.
+    let iface_names: BTreeMap<String, ()> = interface_defs.iter().map(|i| (i.name.clone(), ())).collect();
+    let parents = classify_parents(&struct_defs, &iface_names).map_err(TypeError)?;
+    let structs = effective_fields(&struct_defs, &parents).map_err(TypeError)?;
+    // Interface conformance: every `struct X : I` must expose each method of I
+    // (own or inherited from a parent).
     {
         let ifaces: BTreeMap<String, &InterfaceDef> = interface_defs.iter().map(|i| (i.name.clone(), i)).collect();
-        let defined: BTreeMap<String, &StructDef> = struct_defs.iter().map(|s| (s.name.clone(), s)).collect();
-        // collect method names per struct (mangled Struct_method -> Struct has method)
-        let mut struct_methods: BTreeMap<String, alloc::vec::Vec<String>> = BTreeMap::new();
-        for f in &funcs {
-            if let Some((first, Ty::Struct(sname))) = f.params.first() {
-                if first == "self" { if let Some((_, short)) = f.name.split_once('_') { struct_methods.entry(sname.clone()).or_default().push(short.to_string()); } }
-            }
-        }
+        let method_map = resolve_method_map(&struct_defs, &parents, &funcs);
         for sd in &struct_defs {
             for iname in &sd.implements {
-                let iface = match ifaces.get(iname) { Some(i) => i, None => return Err(TypeError(format!("struct `{}` implements unknown interface `{}`", sd.name, iname))) };
-                let have = struct_methods.get(&sd.name).cloned().unwrap_or_default();
+                let iface = match ifaces.get(iname) { Some(i) => i, None => continue };
                 for (m, _args, _ret) in &iface.methods {
-                    if !have.contains(m) { return Err(TypeError(format!("struct `{}` does not implement `{}::{}`", sd.name, iname, m))); }
+                    let have = method_map.get(m).map(|v| v.iter().any(|(s, _)| s == &sd.name)).unwrap_or(false);
+                    if !have { return Err(TypeError(format!("struct `{}` does not implement `{}::{}`", sd.name, iname, m))); }
                 }
             }
         }
-        let _ = defined;
     }
     let mut sigs = BTreeMap::new();
     for f in &funcs {
         if sigs.contains_key(&f.name) { return Err(TypeError(format!("duplicate function `{}`", f.name))); }
         sigs.insert(f.name.clone(), (f.params.iter().map(|(_, t)| t.clone()).collect(), f.ret.clone()));
     }
-    let mut ck = Checker { sigs, structs, cur_ret: Ty::Void, vars: BTreeMap::new(), err: None };
+    let mut ck = Checker { sigs, structs, parents, cur_ret: Ty::Void, vars: BTreeMap::new(), err: None };
     for f in &funcs {
         ck.vars.clear();
         for (n, t) in &f.params { ck.vars.insert(n.clone(), (t.clone(), false)); }
@@ -1742,21 +1828,14 @@ fn jssa_stmts(b: &mut Sb, stmts: &[Stmt], fns: &alloc::collections::BTreeMap<Str
 pub fn lower_ssa(src: &str) -> Result<SP, String> {
     check(src).map_err(|e| format!("{}", e))?;
     let mut p = P { t: lex(src)?, i: 0 };
-    let (_interfaces, _structs, funcs) = p.parse_program()?;
+    let (interfaces, structs, funcs) = p.parse_program()?;
     // Own the funcs so we can rewrite lambda nodes in place.
     let mut funcs: Vec<Func> = funcs.into_iter().collect();
-    // Struct-method rewrite: `recv.m(args)` -> `Call(Struct_m, [recv, args...])`.
-    // Build short-name -> mangled-name from functions whose first param is `self`.
-    let mut method_map: alloc::collections::BTreeMap<String, alloc::vec::Vec<(String, String)>> = alloc::collections::BTreeMap::new();
-    for f in &funcs {
-        if let Some((first, Ty::Struct(sname))) = f.params.first() {
-            if first == "self" {
-                if let Some((_, short)) = f.name.split_once('_') {
-                    method_map.entry(short.to_string()).or_default().push((sname.clone(), f.name.clone()));
-                }
-            }
-        }
-    }
+    // Struct-method rewrite with inheritance: `recv.m(args)` -> `Call(Struct_m, [recv, args...])`,
+    // resolving inherited methods through each struct's parent chain.
+    let iface_names: alloc::collections::BTreeMap<String, ()> = interfaces.iter().map(|i| (i.name.clone(), ())).collect();
+    let parents = classify_parents(&structs, &iface_names)?;
+    let method_map = resolve_method_map(&structs, &parents, &funcs);
     if !method_map.is_empty() {
         for f in funcs.iter_mut() { rewrite_struct_methods_stmts(&mut f.body, &method_map); }
     }
