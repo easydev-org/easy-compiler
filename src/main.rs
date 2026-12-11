@@ -20,7 +20,7 @@ fn main() {
         eprintln!("");
         eprintln!("Run / execute:");
         eprintln!("  easyc --run <basalt|golike|kotlinlike|dartlike> <file>   # AOT-first, interp fallback");
-        eprintln!("  easyc --ssa <lang> <file>   # run via the canonical SSA pipeline (spinel|mica|jade|obsidian|diamond|tourmaline)");
+        eprintln!("  easyc --ssa <lang> <file>   # run via the canonical SSA pipeline (spinel|mica|jade|obsidian|diamond|tourmaline|quartz)");
         eprintln!("  easyc --wasm <lang> <file> [-o out.wasm]   # compile to portable WebAssembly (pluggable backend)");
         eprintln!("  easyc --opal <file.op>              # Python-like script (host networking)");
         eprintln!("  easyc --opal-on-runtime <file.op>   # Opal as a Nodule domain");
@@ -412,7 +412,7 @@ fn main() {
     // ssa::Interp). This is the unified path every migrated language shares.
     if argv[0] == "--ssa" {
         let lang = argv.get(1).cloned().unwrap_or_default();
-        let file = match argv.get(2) { Some(f) => f.clone(), None => { eprintln!("usage: easyc --ssa <spinel|mica|jade|obsidian|diamond|tourmaline> <file>"); std::process::exit(2); } };
+        let file = match argv.get(2) { Some(f) => f.clone(), None => { eprintln!("usage: easyc --ssa <spinel|mica|jade|obsidian|diamond|tourmaline|quartz> <file>"); std::process::exit(2); } };
         let src = std::fs::read_to_string(&file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
         let prog = match lang.as_str() {
             "spinel" => easy_lang_compiler::spinel::lower_ssa(&src),
@@ -421,11 +421,17 @@ fn main() {
             "obsidian" => easy_lang_compiler::obsidian::lower_ssa(&src),
             "diamond" => easy_lang_compiler::diamond::lower_ssa(&src),
             "tourmaline" => easy_lang_compiler::tourmaline::lower_ssa(&src),
+            "quartz" => easy_lang_compiler::quartz::lower_ssa(&src),
             other => { eprintln!("--ssa: language `{}` not yet on the SSA pipeline", other); std::process::exit(2); }
         };
         let prog = match prog { Ok(p) => p, Err(e) => { eprintln!("{}: {}", lang, e); std::process::exit(1); } };
-        match easy_lang_compiler::ssa::Interp::run_program(&prog) {
-            Ok(lines) => { for l in lines { println!("{}", l); } std::process::exit(0); }
+        match easy_lang_compiler::ssa::Interp::run_program_full(&prog) {
+            Ok(it) => {
+                for l in &it.output { println!("{}", l); }
+                // ARC-style languages expose the live-object count (matches the evaluator).
+                if lang == "quartz" { println!("live={}", it.live_objects()); }
+                std::process::exit(0);
+            }
             Err(e) => { eprintln!("runtime: {}", e); std::process::exit(1); }
         }
     }

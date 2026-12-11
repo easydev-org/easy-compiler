@@ -241,13 +241,14 @@ fn emit_inst(out: &mut Vec<u8>, l: &Layout, f: &Func, ins: &Inst) -> Result<(), 
             out.push(OP_CALL);
             uleb(out, 0);
         }
-        Inst::RefSet(_, _) => { /* gated out of wasm subset */ }
+        Inst::RefSet(_, _) | Inst::ObjSet(_, _, _) | Inst::ObjRelease(_) => { /* gated out of wasm subset */ }
         Inst::Builtin(r, _, _) => { i64c(out, 0); lset(out, lreg(l, *r)); } // builtins not in subset
         Inst::NewAgg(r, _) | Inst::AggGet(r, _, _) | Inst::AggSet(r, _, _, _)
         | Inst::NewRec(r, _) | Inst::FieldGet(r, _, _) | Inst::FieldSet(r, _, _, _)
         | Inst::MakeClosure(r, _, _) | Inst::CallInd(r, _, _)
         | Inst::MakeThunk(r, _, _) | Inst::Force(r, _)
-        | Inst::RefNew(r, _) | Inst::RefGet(r, _) | Inst::ArrOp(r, _, _) => {
+        | Inst::RefNew(r, _) | Inst::RefGet(r, _) | Inst::ArrOp(r, _, _)
+        | Inst::NewObj(r, _) | Inst::ObjGet(r, _, _) => {
             i64c(out, 0); lset(out, lreg(l, *r)); // aggregates/closures are interpreter-only
         }
     }
@@ -322,7 +323,8 @@ fn ssa_wasm_supported(p: &Program) -> bool {
             | Inst::NewRec(..) | Inst::FieldGet(..) | Inst::FieldSet(..)
             | Inst::MakeClosure(..) | Inst::CallInd(..)
             | Inst::MakeThunk(..) | Inst::Force(..)
-            | Inst::RefNew(..) | Inst::RefGet(..) | Inst::RefSet(..) | Inst::ArrOp(..) | Inst::Builtin(..))))
+            | Inst::RefNew(..) | Inst::RefGet(..) | Inst::RefSet(..) | Inst::ArrOp(..)
+            | Inst::NewObj(..) | Inst::ObjGet(..) | Inst::ObjSet(..) | Inst::ObjRelease(..) | Inst::Builtin(..))))
     })
 }
 

@@ -549,3 +549,165 @@ pub fn run(src: &str) -> Result<Vec<String>, String> {
 
 // Language plugin (see src/plugin.rs).
 crate::plugin_typed_lang!(crate::quartz::check, crate::quartz::run, QuartzLang, "quartz", "qtz", crate::managed::GcPolicy::RefcountCycle);
+
+// ---------------- Unified lowering: Quartz -> canonical SSA IR ----------------
+//
+// Classes -> SSA identity objects (NewObj/ObjGet/ObjSet) that display as obj#N; structs ->
+// SSA records held in a **cell** (so `var b = a` copies and field-set mutates the copy);
+// object locals are released at function exit (ObjRelease) to reproduce ARC `live=`.
+// The evaluator appends `live=N`; the CLI/SSA runner derives it from live identity objects.
+
+use crate::ssa::{BinOp, FnBuilder as Sb, Program as SP, ProgramBuilder as SPB, Reg, Ty as STy};
+
+/// Static kind of a variable/expression, enough to pick object- vs value-field ops.
+#[derive(Clone, Copy, PartialEq)]
+enum K { Int, Class, Struct }
+
+fn kind_of(e: &Expr, classes: &[ClassDef], structs: &[StructDef]) -> K {
+    match e {
+        Expr::New(_) => K::Class,
+        Expr::StructNew(_) => K::Struct,
+        Expr::Int(_) => K::Int,
+        _ => K::Int,
+    }
+}
+
+struct QCtx<'a> {
+    fns: &'a alloc::collections::BTreeMap<String, u16>,
+    classes: &'a [ClassDef],
+    structs: &'a [StructDef],
+}
+
+fn q_expr(b: &mut Sb, e: &Expr, cx: &QCtx, vars: &alloc::collections::BTreeMap<String, (Reg, K)>) -> Result<(Reg, K), String> {
+    Ok(match e {
+        Expr::Int(i) => (b.const_i64(*i), K::Int),
+        Expr::Bool(v) => (b.const_bool(*v), K::Int),
+        Expr::Var(n) => *vars.get(n).ok_or_else(|| format!("quartz ssa: undefined `{}`", n))?,
+        Expr::New(cn) => {
+            let c = cx.classes.iter().find(|c| c.name == *cn).ok_or_else(|| format!("no class {}", cn))?;
+            let fs: alloc::vec::Vec<&str> = c.fields.iter().map(|(f, _)| f.as_str()).collect();
+            (b.new_obj(&fs), K::Class)
+        }
+        Expr::StructNew(sn) => {
+            let s = cx.structs.iter().find(|s| s.name == *sn).ok_or_else(|| format!("no struct {}", sn))?;
+            let mut regs: alloc::vec::Vec<(String, Reg)> = alloc::vec::Vec::new();
+            for (f, _) in &s.fields { let z = b.const_i64(0); regs.push((f.clone(), z)); }
+            let refs: alloc::vec::Vec<(&str, Reg)> = regs.iter().map(|(k, r)| (k.as_str(), *r)).collect();
+            let rec = b.new_rec(&refs);
+            // hold struct value in a mutable cell so field-set mutates the copy
+            (b.ref_new(rec), K::Struct)
+        }
+        Expr::Field(r, f) => {
+            let (rv, k) = q_expr(b, r, cx, vars)?;
+            match k {
+                K::Class => (b.obj_get(rv, f), K::Int),
+                K::Struct => { let rec = b.ref_get(rv); (b.field_get(rec, f), K::Int) }
+                K::Int => (b.obj_get(rv, f), K::Int),
+            }
+        }
+        Expr::Bin(op, x, y) => {
+            let (a, _) = q_expr(b, x, cx, vars)?;
+            let (c, _) = q_expr(b, y, cx, vars)?;
+            let o = match op.as_str() {
+                "+" => BinOp::Add, "-" => BinOp::Sub, "*" => BinOp::Mul, "/" => BinOp::Div,
+                "%" => BinOp::Mod, "==" => BinOp::Eq, "!=" => BinOp::Ne, "<" => BinOp::Lt,
+                ">" => BinOp::Gt, "<=" => BinOp::Le, ">=" => BinOp::Ge, "&&" => BinOp::And, "||" => BinOp::Or,
+                o => return Err(format!("quartz ssa: bad op {}", o)),
+            };
+            (b.bin(o, a, c), K::Int)
+        }
+        Expr::Call(name, args) => {
+            let mut regs = alloc::vec::Vec::new();
+            for a in args { regs.push(q_expr(b, a, cx, vars)?.0); }
+            let fi = *cx.fns.get(name).ok_or_else(|| format!("quartz ssa: unknown fn {}", name))?;
+            (b.call(fi, &regs, STy::I64), K::Int)
+        }
+    })
+}
+
+fn q_stmts(b: &mut Sb, stmts: &[Stmt], cx: &QCtx, vars: &mut alloc::collections::BTreeMap<String, (Reg, K)>) -> Result<(), crate::ssa::SsaError> {
+    macro_rules! qf { ($e:expr) => { q_expr(b, $e, cx, vars).map_err(crate::ssa::SsaError::Msg)? }; }
+    for s in stmts {
+        match s {
+            Stmt::Var { name, init, .. } => {
+                let (r, k) = qf!(init);
+                // A struct value is cell-backed; copying it into a new var must copy the
+                // record (value semantics), not share the cell.
+                if k == K::Struct {
+                    let rec = b.ref_get(r);
+                    let fresh = b.ref_new(rec);
+                    vars.insert(name.clone(), (fresh, K::Struct));
+                } else {
+                    vars.insert(name.clone(), (r, k));
+                }
+            }
+            Stmt::Assign(n, e) => {
+                let (r, k) = qf!(e);
+                // if assigning into an existing cell-backed struct, update the cell
+                if let Some((old, K::Struct)) = vars.get(n).cloned() {
+                    b.ref_set(old, r);
+                } else {
+                    vars.insert(n.clone(), (r, k));
+                }
+            }
+            Stmt::FieldSet(rbase, f, e) => {
+                let (rv, k) = qf!(rbase);
+                let (ev, _) = qf!(e);
+                match k {
+                    K::Struct => { let rec = b.ref_get(rv); let nr = b.field_set(rec, f, ev); b.ref_set(rv, nr); }
+                    _ => b.obj_set(rv, f, ev),
+                }
+            }
+            Stmt::Print(e) => { let (r, _) = qf!(e); b.print(r); }
+            Stmt::Return(e) => { let (r, _) = qf!(e); b.ret(r); }
+            Stmt::If { cond, then, els } => {
+                let (c, _) = qf!(cond);
+                let then2 = then.clone(); let els2 = els.clone();
+                let snap = vars.clone();
+                b.if_else(c,
+                    |bb| { let mut v = snap.clone(); q_stmts(bb, &then2, cx, &mut v) },
+                    |bb| { let mut v = snap.clone(); q_stmts(bb, &els2, cx, &mut v) },
+                )?;
+            }
+            Stmt::While { cond, body } => {
+                let cond2 = cond.clone(); let body2 = body.clone();
+                let snap = vars.clone();
+                b.while_loop(
+                    |bb| { let v = snap.clone(); Ok(q_expr(bb, &cond2, cx, &v).map_err(crate::ssa::SsaError::Msg)?.0) },
+                    |bb| { let mut v = snap.clone(); q_stmts(bb, &body2, cx, &mut v) },
+                )?;
+            }
+            Stmt::Scope(body) => { q_stmts(b, body, cx, vars)?; }
+            Stmt::Release(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// Lower a Quartz program to the canonical SSA IR.
+pub fn lower_ssa(src: &str) -> Result<SP, String> {
+    check(src).map_err(|e| format!("{}", e))?;
+    let (classes, structs, funcs) = parse(src)?;
+    let mut order: alloc::vec::Vec<&Func> = funcs.iter().collect();
+    if let Some(pos) = order.iter().position(|f| f.name == "main") { order.swap(0, pos); }
+    let mut idx: alloc::collections::BTreeMap<String, u16> = alloc::collections::BTreeMap::new();
+    for (i, f) in order.iter().enumerate() { idx.insert(f.name.clone(), i as u16); }
+    let cx = QCtx { fns: &idx, classes: &classes, structs: &structs };
+    let mut pb = SPB::new();
+    for f in &order {
+        let params: alloc::vec::Vec<(&str, STy)> = f.params.iter().map(|(n, _)| (n.as_str(), STy::I64)).collect();
+        let mut b = Sb::new(&f.name, &params);
+        let mut vars: alloc::collections::BTreeMap<String, (Reg, K)> = alloc::collections::BTreeMap::new();
+        for (i, (n, k)) in f.params.iter().enumerate() {
+            let kind = match k { Kind::Class(_) => K::Class, Kind::Struct(_) => K::Struct, _ => K::Int };
+            vars.insert(n.clone(), (i as Reg, kind));
+        }
+        q_stmts(&mut b, &f.body, &cx, &mut vars).map_err(|e| format!("{}", e))?;
+        // ARC: release object locals at function exit (reproduces live=0 at main exit)
+        for (_, (r, k)) in vars.iter() {
+            if *k == K::Class { b.obj_release(*r); }
+        }
+        pb.add(b.finish());
+    }
+    pb.build()
+}

@@ -27,3 +27,14 @@ conforms!(jade, easy_lang_compiler::jade::lower_ssa, "fun main() { val x: i64 = 
 conforms!(obsidian, easy_lang_compiler::obsidian::lower_ssa, "module M = struct let base = 40 end\nlet main u = print_int (M.base + 2)", vec!["42".to_string()]);
 conforms!(diamond, easy_lang_compiler::diamond::lower_ssa, "fn main() { print(2 + 3 * 4) }", vec!["14".to_string()]);
 conforms!(tourmaline, easy_lang_compiler::tourmaline::lower_ssa, "function main()\nlet a = zeros(3)\na[1] = 10\na[2] = 20\na[3] = 30\nlet b = a .+ 1\nprintln(b)\nend", vec!["[11 21 31]".to_string()]);
+// Quartz needs the live= marker from the interpreter; run via run_program_full.
+#[test]
+fn quartz_conforms() {
+    use easy_lang_compiler::ssa::Interp;
+    let src = "class Box { var v: Int\n}\nfunc main() { var a: Box = Box(); a.v = 5; print(a.v); }";
+    let p = easy_lang_compiler::quartz::lower_ssa(src).unwrap();
+    let it = Interp::run_program_full(&p).unwrap();
+    let mut out = it.output.clone();
+    out.push(format!("live={}", it.live_objects()));
+    assert_eq!(out, vec!["5".to_string(), "live=0".to_string()]);
+}

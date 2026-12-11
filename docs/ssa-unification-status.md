@@ -13,6 +13,7 @@ same three engines (interpreter / cranelift-native / wasm). This file is the sco
 | Obsidian | `obsidian::lower_ssa` | lambda-lifted closures, modules→records, functors, lambda application |
 | Diamond | `diamond::lower_ssa` | lazy `const`, type-class `show`/methods, lambdas, arith |
 | Tourmaline | `tourmaline::lower_ssa` | n-dim arrays (zeros/index/set/sum), `.op` broadcast, vars-as-cells, if/while/for |
+| Quartz | `quartz::lower_ssa` | identity objects + ARC (`live=`), struct value-copy, fields |
 
 SSA feature coverage: scalars, aggregates/arrays, named records, Result, first-class
 closures, thunks (MakeThunk/Force), mutable cells (RefNew/RefGet/RefSet).
@@ -31,7 +32,7 @@ uses a feature SSA must gain first — this is the concrete migration queue:
 |---|---|---|
 | Obsidian | ~~first-class closures~~ **DONE** | migrated to SSA via closure conversion |
 | Diamond | ~~lazy thunks~~ **DONE** | `const` skips arg 2 (SSA MakeThunk/Force added too) |
-| Quartz | **reference heap + RC** (deinit ordering) | classes have identity + refcount `deinit#N` log |
+| Quartz | ~~reference heap + RC~~ **DONE** | objects(NewObj/ObjGet/ObjSet/ObjRelease) + `live=` from live-object count |
 | Amber | **event loop + microtask queue** + generational GC | `scheduleMicrotask` runs after sync code |
 | Fluorite | **algebraic effects** (`perform`/`handle`/`resume`) | needs effect handlers + resumable continuations |
 | Onyx | **actors** (`spawn`/`send`/selective `recv`) + supervision | concurrency + mailboxes |

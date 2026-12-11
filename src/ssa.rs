@@ -116,6 +116,16 @@ pub enum Inst {
     RefSet(Reg, Reg),
     /// Numeric-array operation producing `dst`: see [`ArrOp`].
     ArrOp(Reg, ArrOp, Vec<Reg>),
+    /// `dst = new object` with named fields initialised to `0` (identity; mutable fields).
+    /// `id` is the object's stable display number.
+    NewObj(Reg, Vec<String>),
+    /// `dst = obj.name` (identity object field read; missing → 0).
+    ObjGet(Reg, Reg, String),
+    /// `obj.name = val` (in-place mutable field write; no result register).
+    ObjSet(Reg, String, Reg),
+    /// Release one strong reference to an identity object (ARC decrement). At zero the object
+    /// becomes non-live. Used to model scope-exit deinit / `live=` observability.
+    ObjRelease(Reg),
     /// `print a` (no result)
     Print(Reg),
 }
@@ -147,6 +157,9 @@ impl Inst {
             Inst::RefNew(r, _) | Inst::RefGet(r, _) => Some(*r),
             Inst::RefSet(_, _) => None,
             Inst::ArrOp(r, _, _) => Some(*r),
+            Inst::NewObj(r, _) | Inst::ObjGet(r, _, _) => Some(*r),
+            Inst::ObjSet(_, _, _) => None,
+            Inst::ObjRelease(_) => None,
             Inst::I64(r, _) | Inst::Bool(r, _) | Inst::Str(r, _)
             | Inst::Bin(r, _, _, _) | Inst::Neg(r, _) | Inst::Not(r, _)
             | Inst::Copy(r, _) | Inst::Builtin(r, _, _) | Inst::Call(r, _, _) => Some(*r),
@@ -230,6 +243,8 @@ pub enum SVal {
     /// An n-dimensional integer array: shape + flat row-major data. Prints `[a b c]` (1-D)
     /// or `[[..], [..]]` (2-D) — the numeric-array value type.
     Arr { shape: alloc::vec::Vec<usize>, data: alloc::vec::Vec<i64> },
+    /// An identity object (class instance): index into the interpreter's object arena.
+    Obj(usize),
     Unit,
 }
 
@@ -246,6 +261,7 @@ impl SVal {
             SVal::Thunk(..) => true,
             SVal::Cell(_) => true,
             SVal::Arr { data, .. } => !data.is_empty(),
+            SVal::Obj(_) => true,
             SVal::Unit => false,
         }
     }
@@ -306,6 +322,7 @@ impl SVal {
                     alloc::format!("[{}]", parts.join(" "))
                 }
             }
+            SVal::Obj(i) => alloc::format!("obj#{}", i),
             SVal::Unit => String::new(),
         }
     }
@@ -345,11 +362,17 @@ pub struct Interp {
     pub output: Vec<String>,
     budget: u64,
     cells: Vec<SVal>,
+    objs: Vec<alloc::vec::Vec<(String, SVal)>>,
+    obj_live: Vec<bool>,
 }
 
 impl Interp {
     pub fn new(budget: u64) -> Self {
-        Interp { output: Vec::new(), budget, cells: Vec::new() }
+        Interp { output: Vec::new(), budget, cells: Vec::new(), objs: Vec::new(), obj_live: Vec::new() }
+    }
+    /// Number of live identity objects (for ARC-style observability).
+    pub fn live_objects(&self) -> usize {
+        self.obj_live.iter().filter(|b| **b).count()
     }
 
     /// Run a whole program (entry = func 0, called with no args). Returns printed output.
@@ -357,6 +380,13 @@ impl Interp {
         let mut it = Interp::new(50_000_000);
         it.call(prog, 0, &[])?;
         Ok(it.output)
+    }
+
+    /// Run a program and return the interpreter (for runtime observability like live objects).
+    pub fn run_program_full(prog: &Program) -> Result<Interp, SsaError> {
+        let mut it = Interp::new(50_000_000);
+        it.call(prog, 0, &[])?;
+        Ok(it)
     }
 
     fn call(&mut self, prog: &Program, fidx: u16, args: &[SVal]) -> Result<SVal, SsaError> {
@@ -477,6 +507,7 @@ impl Interp {
                 let v = self.get(regs, *a)?.clone();
                 let s = match &v {
                     SVal::Cell(i) => self.cells.get(*i).cloned().map(|x| x.show()).unwrap_or_else(|| v.show()),
+                    SVal::Obj(i) => alloc::format!("obj#{}", i),
                     _ => v.show(),
                 };
                 self.output.push(s);
@@ -649,6 +680,37 @@ impl Interp {
                     }
                 };
                 self.set(regs, *r, out)
+            }
+            Inst::NewObj(r, fields) => {
+                let init: alloc::vec::Vec<(String, SVal)> = fields.iter().map(|f| (f.clone(), SVal::Int(0))).collect();
+                self.objs.push(init);
+                self.obj_live.push(true);
+                self.set(regs, *r, SVal::Obj(self.objs.len() - 1))
+            }
+            Inst::ObjGet(r, obj, name) => {
+                let ov = self.get(regs, *obj)?.clone();
+                let out = match ov {
+                    SVal::Obj(i) => self.objs.get(i).and_then(|m| m.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())).unwrap_or(SVal::Int(0)),
+                    _ => SVal::Int(0),
+                };
+                self.set(regs, *r, out)
+            }
+            Inst::ObjSet(obj, name, val) => {
+                let ov = self.get(regs, *obj)?.clone();
+                let v = self.get(regs, *val)?.clone();
+                if let SVal::Obj(i) = ov {
+                    if let Some(m) = self.objs.get_mut(i) {
+                        match m.iter_mut().find(|(k, _)| k == name) { Some(slot) => slot.1 = v, None => m.push((name.clone(), v)) }
+                    }
+                }
+                Ok(())
+            }
+            Inst::ObjRelease(obj) => {
+                let ov = self.get(regs, *obj)?.clone();
+                if let SVal::Obj(i) = ov {
+                    if let Some(slot) = self.obj_live.get_mut(i) { *slot = false; }
+                }
+                Ok(())
             }
             Inst::Force(r, t) => {
                 let tv = self.get(regs, *t)?.clone();
@@ -1001,6 +1063,26 @@ impl FnBuilder {
         let r = self.fresh(Ty::Unit);
         self.push(Inst::ArrOp(r, ArrOp::Bcast(op), alloc::vec![a, b]));
         r
+    }
+    /// `dst = new object {fields}`.
+    pub fn new_obj(&mut self, fields: &[&str]) -> Reg {
+        let r = self.fresh(Ty::Unit);
+        self.push(Inst::NewObj(r, fields.iter().map(|s| String::from(*s)).collect()));
+        r
+    }
+    /// `dst = obj.name`.
+    pub fn obj_get(&mut self, obj: Reg, name: &str) -> Reg {
+        let r = self.fresh(Ty::Unit);
+        self.push(Inst::ObjGet(r, obj, String::from(name)));
+        r
+    }
+    /// `obj.name = val`.
+    pub fn obj_set(&mut self, obj: Reg, name: &str, val: Reg) {
+        self.push(Inst::ObjSet(obj, String::from(name), val));
+    }
+    /// Release one strong ref to an identity object.
+    pub fn obj_release(&mut self, obj: Reg) {
+        self.push(Inst::ObjRelease(obj));
     }
 
     /// Define a named variable as `reg` (straight-line SSA rename).
