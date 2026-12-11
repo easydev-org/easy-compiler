@@ -1707,6 +1707,19 @@ impl Checker {
                     match mname.as_str() {
                         "map" | "filter" | "forEach" => {
                             if args.len() != 1 { self.fail(format!("`{}` takes 1 lambda argument", mname)); }
+                            // Bind the lambda parameter to the element type so method calls on it
+                            // (e.g. `xs.map { s -> s.uppercase() }`) resolve.
+                            if let Expr::Lambda(lparams, lbody) = &args[0] {
+                                let mut prevs = alloc::vec::Vec::new();
+                                for lp in lparams.iter() { prevs.push((lp.clone(), self.vars.insert(lp.clone(), (elem.clone(), false)))); }
+                                let bt = self.check_expr(lbody);
+                                for (lp, prev) in prevs.into_iter().rev() { match prev { Some(x) => { self.vars.insert(lp, x); }, None => { self.vars.remove(&lp); } } }
+                                return match mname.as_str() {
+                                    "map" => Ty::List(Box::new(bt)),
+                                    "filter" => { if bt != Ty::Bool { self.fail("`filter` lambda must return bool".into()); } Ty::List(Box::new(elem)) }
+                                    _ => Ty::Void,
+                                };
+                            }
                             let at = self.check_expr(&args[0]);
                             match &at {
                                 Ty::Fn(a, r) => {
@@ -2766,7 +2779,26 @@ fn rewrite_ext_typed_expr(e: &mut Expr, env: &mut BTreeMap<String, Ty>, exts: &B
     match e {
         Expr::Method(recv, mname, args) => {
             rewrite_ext_typed_expr(recv, env, exts, structs, gens);
-            for a in args.iter_mut() { rewrite_ext_typed_expr(a, env, exts, structs, gens); }
+            // For scope functions (let/also), bind the lambda parameter to the receiver's inferred
+            // type INSIDE the body so method calls on it (e.g. `xs.let { l -> l.sum() }`) resolve.
+            if (mname == "let" || mname == "also") && args.len() == 1 {
+                let rt = infer_recv_ty(recv, env, structs, gens);
+                if let Some(Expr::Lambda(params, body)) = args.first_mut() {
+                    let mut inner = env.clone();
+                    if let Some(t) = rt.clone() { for p in params.iter() { inner.insert(p.clone(), t.clone()); } }
+                    rewrite_ext_typed_expr(body, &mut inner, exts, structs, gens);
+                }
+            } else if matches!(mname.as_str(), "map" | "filter" | "forEach") && args.len() == 1 {
+                // Bind the lambda param to the list element type for the body rewrite.
+                let et = match infer_recv_ty(recv, env, structs, gens) { Some(Ty::List(t)) => Some(*t), _ => None };
+                if let Some(Expr::Lambda(params, body)) = args.first_mut() {
+                    let mut inner = env.clone();
+                    if let Some(t) = et.clone() { for p in params.iter() { inner.insert(p.clone(), t.clone()); } }
+                    rewrite_ext_typed_expr(body, &mut inner, exts, structs, gens);
+                }
+            } else {
+                for a in args.iter_mut() { rewrite_ext_typed_expr(a, env, exts, structs, gens); }
+            }
             if !is_builtin_method(mname) {
             if let Some((recv_ty, _, mangled)) = exts.get(mname).cloned() {
                 let rt = infer_recv_ty(recv, env, structs, gens);
