@@ -146,6 +146,8 @@ struct Func {
     bounds: BTreeMap<String, String>,
     /// Default expressions for params that declare them (`x: i64 = 0`), parallel to `params`.
     defaults: Vec<Option<Expr>>,
+    /// If this is an extension function `fun Recv.name(...)`, the receiver type.
+    ext_recv: Option<Ty>,
 }
 
 #[derive(Clone, Debug)]
@@ -323,9 +325,9 @@ impl P {
 
     fn parse_scalar_type(&mut self) -> Result<Ty, String> {
         Ok(match self.bump() {
-            Some(T::Id(n)) if n == "i64" => Ty::Int,
-            Some(T::Id(n)) if n == "bool" => Ty::Bool,
-            Some(T::Id(n)) if n == "str" => Ty::Str,
+            Some(T::Id(n)) if n == "i64" || n == "Int" => Ty::Int,
+            Some(T::Id(n)) if n == "bool" || n == "Bool" || n == "Boolean" => Ty::Bool,
+            Some(T::Id(n)) if n == "str" || n == "String" => Ty::Str,
             Some(T::Id(n)) if n == "Result" => {
                 self.eat_sym("<")?;
                 let a = self.parse_type()?;
@@ -425,7 +427,7 @@ impl P {
                                 let ret = if self.at_sym("->") { self.bump(); self.parse_type()? } else { Ty::Void };
                                 self.eat_sym("{")?;
                                 let body = self.parse_block()?;
-                                funcs.push(Func { name: alloc::format!("{}_{}", name, mname), params: mparams, ret, body, bounds: self.type_bounds.clone(), defaults: Vec::new() });
+                                funcs.push(Func { name: alloc::format!("{}_{}", name, mname), params: mparams, ret, body, bounds: self.type_bounds.clone(), defaults: Vec::new(), ext_recv: None });
                                 continue;
                             }
                             self.bump();
@@ -476,7 +478,7 @@ impl P {
                             let ret = if self.at_sym("->") { self.bump(); self.parse_type()? } else { Ty::Void };
                             self.eat_sym("{")?;
                             let body = self.parse_block()?;
-                            funcs.push(Func { name: alloc::format!("{}_{}", name, mname), params: mparams, ret, body, bounds: self.type_bounds.clone(), defaults: Vec::new() });
+                            funcs.push(Func { name: alloc::format!("{}_{}", name, mname), params: mparams, ret, body, bounds: self.type_bounds.clone(), defaults: Vec::new(), ext_recv: None });
                             continue;
                         }
                         let fname = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("field name, got {:?}", o)) };
@@ -492,13 +494,29 @@ impl P {
                     self.type_bounds = saved_bounds;
                 }
                 Some(T::Kw(k)) if k == "fun" => {
-                    let name = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("fun name, got {:?}", o)) };
+                    // Optional extension receiver: `fun Recv.name(...)`. We detect it by a
+                    // `Type .` prefix where the first token is a type keyword/identifier and the
+                    // next token is `.`. (`fun name(...)` has an `Id` then `(`.)
+                    let mut ext_recv: Option<Ty> = None;
+                    let mut name = String::new();
+                    // Peek: Id/Kw-type followed by `.`
+                    let is_ext = matches!(self.peek(), Some(T::Id(_))) && matches!(self.t.get(self.i + 1), Some(T::Sym(x)) if x == ".");
+                    if is_ext {
+                        let rt = self.parse_type()?;
+                        self.eat_sym(".")?;
+                        ext_recv = Some(rt);
+                        name = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("fun name, got {:?}", o)) };
+                    } else {
+                        name = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("fun name, got {:?}", o)) };
+                    }
                     let (tparams, tbounds) = self.parse_type_params()?;
                     let saved = core::mem::replace(&mut self.type_params, tparams);
                     let saved_bounds = core::mem::replace(&mut self.type_bounds, tbounds.clone());
                     self.eat_sym("(")?;
                     let mut params = Vec::new();
                     let mut defaults: Vec<Option<Expr>> = Vec::new();
+                    // extension receiver becomes the first `self` param
+                    if let Some(rt) = &ext_recv { params.push(("self".to_string(), rt.clone())); defaults.push(None); }
                     while !self.at_sym(")") {
                         let pn = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("param name, got {:?}", o)) };
                         self.eat_sym(":")?;
@@ -515,7 +533,9 @@ impl P {
                     let body = self.parse_block()?;
                     self.type_params = saved;
                     self.type_bounds = saved_bounds;
-                    funcs.push(Func { name, params, ret, body, bounds: tbounds, defaults });
+                    // Extension funcs are mangled `__ext_<name>` so `recv.name()` can dispatch to them.
+                    let fname = if ext_recv.is_some() { alloc::format!("__ext_{}", name) } else { name };
+                    funcs.push(Func { name: fname, params, ret, body, bounds: tbounds, defaults, ext_recv });
                 }
                 Some(T::Kw(k)) if k == "val" || k == "var" => {
                     // top-level script: wrap into main later (reject for simplicity)
@@ -911,6 +931,7 @@ struct Checker {
     bounds: BTreeMap<String, String>,
     enums: BTreeMap<String, alloc::vec::Vec<String>>,
     data_classes: BTreeMap<String, alloc::vec::Vec<(String, Ty)>>,
+    exts: BTreeMap<String, (Ty, Ty, String)>,
     structs: BTreeMap<String, Vec<(String, Ty)>>,
     parents: BTreeMap<String, String>,
     cur_ret: Ty,
@@ -1250,7 +1271,38 @@ impl Checker {
                         return ret;
                     }
                 }
+                // Extension function: `recv.name(args)` where `fun Recv.name(...)` exists.
+                // Extension for a String receiver: allow when the name isn't a builtin str method.
+                if rt == Ty::Str && self.exts.contains_key(mname) && !is_builtin_method(mname) {
+                    if let Some((recv_ty, ret_ty, mangled)) = self.exts.get(mname).cloned() {
+                        if self.assignable(&rt, &recv_ty) {
+                            if let Some((ps, _)) = self.sigs.get(&mangled).cloned() {
+                                let want = ps.len() - 1;
+                                if args.len() != want { self.fail(format!("`.{}` expects {} arg(s)", mname, want)); }
+                                for (i, a) in args.iter().enumerate() {
+                                    let at = self.check_expr(a);
+                                    if let Some(pt) = ps.get(i + 1) { if !self.assignable(&at, pt) { self.fail(format!("arg {} of `{}`: expected `{}`, got `{}`", i + 1, mname, pt.show(), at.show())); } }
+                                }
+                                return ret_ty;
+                            }
+                        }
+                    }
+                }
                 if rt != Ty::Str {
+                    if let Some((recv_ty, ret_ty, mangled)) = self.exts.get(mname).cloned() {
+                        if self.assignable(&rt, &recv_ty) {
+                            // arg types from the mangled fn signature: ps[0] is self.
+                            if let Some((ps, _)) = self.sigs.get(&mangled).cloned() {
+                                let want = ps.len() - 1;
+                                if args.len() != want { self.fail(format!("`.{}` expects {} arg(s)", mname, want)); }
+                                for (i, a) in args.iter().enumerate() {
+                                    let at = self.check_expr(a);
+                                    if let Some(pt) = ps.get(i + 1) { if !self.assignable(&at, pt) { self.fail(format!("arg {} of `{}`: expected `{}`, got `{}`", i + 1, mname, pt.show(), at.show())); } }
+                                }
+                                return ret_ty;
+                            }
+                        }
+                    }
                     self.fail(format!("method `{}` is only defined on str or list, got `{}`", mname, rt.show()));
                 }
                 self.check_string_method(mname, args)
@@ -1607,6 +1659,7 @@ fn data_to_string(name: &str, fields: &[(String, Ty)]) -> Func {
         body: alloc::vec![Stmt::Return(Expr::Interp(parts))],
         bounds: BTreeMap::new(),
         defaults: Vec::new(),
+        ext_recv: None,
     }
 }
 
@@ -1626,9 +1679,33 @@ fn data_copy(name: &str, fields: &[(String, Ty)]) -> Func {
         body: alloc::vec![Stmt::Return(Expr::StructLit(name.to_string(), lit_fields))],
         bounds: BTreeMap::new(),
         defaults: Vec::new(),
+        ext_recv: None,
     }
 }
 
+
+
+/// Set of names that resolve to builtin/struct methods and must take priority over extensions.
+fn is_builtin_method(name: &str) -> bool {
+    matches!(name,
+        "len" | "sum" | "sorted" | "reversed" | "contains" | "join" | "first" | "last"
+        | "isEmpty" | "is_empty" | "count" | "map" | "filter" | "forEach"
+        | "upper" | "lower" | "trim" | "uppercase" | "lowercase" | "find" | "replace"
+        | "split" | "starts_with" | "ends_with" | "substring" | "to_int" | "toString" | "to_string")
+}
+
+/// Extension functions: short-name -> (receiver type, return type, mangled fn name).
+fn build_ext_map(funcs: &[Func]) -> BTreeMap<String, (Ty, Ty, String)> {
+    let mut m = BTreeMap::new();
+    for f in funcs {
+        if let Some(recv_ty) = &f.ext_recv {
+            if let Some(short) = f.name.strip_prefix("__ext_") {
+                m.entry(short.to_string()).or_insert((recv_ty.clone(), f.ret.clone(), f.name.clone()));
+            }
+        }
+    }
+    m
+}
 
 /// Map of function name -> (param names, per-param defaults) for default/named-arg filling.
 fn build_defaults(funcs: &[Func]) -> BTreeMap<String, (Vec<String>, Vec<Option<Expr>>)> {
@@ -1750,8 +1827,13 @@ pub fn check(src: &str) -> Result<(), TypeError> {
             }
         }
     }
-    // Normalize default/named arguments into full positional calls (shared with lowering).
+    // Mirror the lowering rewrites so the checker sees the same Call forms: extension calls
+    // become `Call(__ext_name, ...)`, then defaults/named args are normalized into positional.
     let mut funcs = funcs;
+    {
+        let exts = build_ext_map(&funcs);
+        if !exts.is_empty() { for f in funcs.iter_mut() { rewrite_ext_calls_stmts(&mut f.body, &exts); } }
+    }
     let defs = build_defaults(&funcs);
     for f in funcs.iter_mut() {
         normalize_calls_stmts(&mut f.body, &defs).map_err(TypeError)?;
@@ -1763,7 +1845,8 @@ pub fn check(src: &str) -> Result<(), TypeError> {
     }
     let enums: BTreeMap<String, alloc::vec::Vec<String>> = enum_defs.iter().map(|e| (e.name.clone(), e.variants.clone())).collect();
     let data_classes: BTreeMap<String, alloc::vec::Vec<(String, Ty)>> = struct_defs.iter().filter(|s| s.is_data).map(|s| (s.name.clone(), s.fields.clone())).collect();
-    let mut ck = Checker { sigs, bounds: BTreeMap::new(), enums, data_classes, structs, parents, cur_ret: Ty::Void, vars: BTreeMap::new(), err: None };
+    let exts = build_ext_map(&funcs);
+    let mut ck = Checker { sigs, bounds: BTreeMap::new(), enums, data_classes, exts, structs, parents, cur_ret: Ty::Void, vars: BTreeMap::new(), err: None };
     for f in &funcs {
         ck.vars.clear();
         for (n, t) in &f.params { ck.vars.insert(n.clone(), (t.clone(), false)); }
@@ -2244,10 +2327,13 @@ pub fn lower_ssa(src: &str) -> Result<SP, String> {
     let (enums, interfaces, structs, funcs) = p.parse_program()?;
     // Own the funcs so we can rewrite lambda nodes in place.
     let mut funcs: Vec<Func> = funcs.into_iter().collect();
-    // Normalize default/named arguments into full positional calls (shared with check()).
+    // Extension rewrite: `recv.name(args)` -> `Call(__ext_name, [recv, args...])` for names
+    // declared as extension functions and not shadowed by a builtin/struct method.
     {
-        let defs = build_defaults(&funcs);
-        for f in funcs.iter_mut() { normalize_calls_stmts(&mut f.body, &defs)?; }
+        let exts = build_ext_map(&funcs);
+        if !exts.is_empty() {
+            for f in funcs.iter_mut() { rewrite_ext_calls_stmts(&mut f.body, &exts); }
+        }
     }
     // Data-class construction rewrite: `Point(1,2)` -> `Point { x: 1, y: 2 }`.
     let data_classes: alloc::collections::BTreeMap<String, alloc::vec::Vec<(String, Ty)>> = structs.iter().filter(|s| s.is_data).map(|s| (s.name.clone(), s.fields.clone())).collect();
@@ -2266,6 +2352,12 @@ pub fn lower_ssa(src: &str) -> Result<SP, String> {
     let method_map = resolve_method_map(&structs, &parents, &funcs);
     if !method_map.is_empty() {
         for f in funcs.iter_mut() { rewrite_struct_methods_stmts(&mut f.body, &method_map); }
+    }
+    // Normalize default/named arguments into full positional calls (shared with check()).
+    // Runs AFTER extension/struct rewrites so `recv.ext()` and method calls are already Calls.
+    {
+        let defs = build_defaults(&funcs);
+        for f in funcs.iter_mut() { normalize_calls_stmts(&mut f.body, &defs)?; }
     }
     // Pre-lift: every Expr::Lambda becomes a synthesized 1-arg function + Expr::ClosureFn(idx).
     // A lifted lambda's final SSA index = (number of named funcs) + (its position in `lifted`).
@@ -2415,7 +2507,7 @@ fn lift_expr(e: &mut Expr, base: u16, env: &mut Vec<String>, lifted: &mut Vec<Fu
             // synthesized params: captures first, then the lambda arg (CallInd appends it).
             let mut params: Vec<(String, Ty)> = caps.iter().map(|c| (c.clone(), Ty::Int)).collect();
             params.push((param.clone(), Ty::Int));
-            lifted.push(Func { name: alloc::format!("__lambda{}", id), params, ret: Ty::Int, body: alloc::vec![Stmt::Return(body_expr)], bounds: BTreeMap::new(), defaults: Vec::new() });
+            lifted.push(Func { name: alloc::format!("__lambda{}", id), params, ret: Ty::Int, body: alloc::vec![Stmt::Return(body_expr)], bounds: BTreeMap::new(), defaults: Vec::new(), ext_recv: None });
             *e = Expr::ClosureFn(id, caps);
         }
         Expr::Bin(_, a, b) => { lift_expr(a, base, env, lifted); lift_expr(b, base, env, lifted); }
@@ -2678,6 +2770,56 @@ fn rewrite_data_calls_expr(e: &mut Expr, dc: &alloc::collections::BTreeMap<Strin
         Expr::SafeMethod(a, _, args) => { rewrite_data_calls_expr(a, dc); for x in args { rewrite_data_calls_expr(x, dc); } }
         Expr::Interp(parts) => { for p in parts { if let StrPart::Expr(x) = p { rewrite_data_calls_expr(x, dc); } } }
         Expr::Lambda(_, body) => rewrite_data_calls_expr(body, dc),
+        _ => {}
+    }
+}
+
+/// Rewrite `recv.name(args)` for extension `name` into `Call(__ext_name, [recv, args...])`.
+fn rewrite_ext_calls_stmts(stmts: &mut Vec<Stmt>, exts: &BTreeMap<String, (Ty, Ty, String)>) {
+    for st in stmts.iter_mut() { rewrite_ext_calls_stmt(st, exts); }
+}
+fn rewrite_ext_calls_stmt(st: &mut Stmt, exts: &BTreeMap<String, (Ty, Ty, String)>) {
+    match st {
+        Stmt::Val { init, .. } => rewrite_ext_calls_expr(init, exts),
+        Stmt::Assign(_, e) | Stmt::FieldSet(_, _, e) | Stmt::Return(e) | Stmt::Print(e) | Stmt::ExprStmt(e) => rewrite_ext_calls_expr(e, exts),
+        Stmt::IndexSet(_, a, b) => { rewrite_ext_calls_expr(a, exts); rewrite_ext_calls_expr(b, exts); }
+        Stmt::If { cond, then, els } => { rewrite_ext_calls_expr(cond, exts); rewrite_ext_calls_stmts(then, exts); rewrite_ext_calls_stmts(els, exts); }
+        Stmt::While { cond, body } => { rewrite_ext_calls_expr(cond, exts); rewrite_ext_calls_stmts(body, exts); }
+        Stmt::Repeat { count, body } => { rewrite_ext_calls_expr(count, exts); rewrite_ext_calls_stmts(body, exts); }
+        Stmt::ForIn { list, body, .. } => { rewrite_ext_calls_expr(list, exts); rewrite_ext_calls_stmts(body, exts); }
+        Stmt::ForRange { lo, hi, step, body, .. } => { rewrite_ext_calls_expr(lo, exts); rewrite_ext_calls_expr(hi, exts); if let Some(s) = step { rewrite_ext_calls_expr(s, exts); } rewrite_ext_calls_stmts(body, exts); }
+        Stmt::Break | Stmt::Continue => {}
+    }
+}
+fn rewrite_ext_calls_expr(e: &mut Expr, exts: &BTreeMap<String, (Ty, Ty, String)>) {
+    match e {
+        Expr::Method(recv, mname, args) => {
+            rewrite_ext_calls_expr(recv, exts);
+            for a in args.iter_mut() { rewrite_ext_calls_expr(a, exts); }
+            if !is_builtin_method(mname) {
+                if let Some((_, _, mangled)) = exts.get(mname).cloned() {
+                    let recv_e = (**recv).clone();
+                    let mut callargs = alloc::vec![recv_e];
+                    callargs.extend(args.iter().cloned());
+                    *e = Expr::Call(mangled, callargs);
+                    return;
+                }
+            }
+        }
+        Expr::Bin(_, a, b) => { rewrite_ext_calls_expr(a, exts); rewrite_ext_calls_expr(b, exts); }
+        Expr::Neg(a) | Expr::Not(a) | Expr::Ok(a) | Expr::Err(a) | Expr::Try(a) | Expr::Field(a, _) => rewrite_ext_calls_expr(a, exts),
+        Expr::Elvis(a, b) => { rewrite_ext_calls_expr(a, exts); rewrite_ext_calls_expr(b, exts); }
+        Expr::Call(_, args) => { for a in args { rewrite_ext_calls_expr(a, exts); } }
+        Expr::ListLit(items) => { for a in items { rewrite_ext_calls_expr(a, exts); } }
+        Expr::Index(a, b) => { rewrite_ext_calls_expr(a, exts); rewrite_ext_calls_expr(b, exts); }
+        Expr::If(c, a, b) => { rewrite_ext_calls_expr(c, exts); rewrite_ext_calls_expr(a, exts); rewrite_ext_calls_expr(b, exts); }
+        Expr::When(subj, arms) => { rewrite_ext_calls_expr(subj, exts); for (c, b) in arms { if let Some(c) = c { rewrite_ext_calls_expr(c, exts); } rewrite_ext_calls_expr(b, exts); } }
+        Expr::WhenCond(arms, els) => { for (c, b) in arms { rewrite_ext_calls_expr(c, exts); rewrite_ext_calls_expr(b, exts); } rewrite_ext_calls_expr(els, exts); }
+        Expr::StructLit(_, fields) => { for (_, v) in fields { rewrite_ext_calls_expr(v, exts); } }
+        Expr::SafeMethod(a, _, args) => { rewrite_ext_calls_expr(a, exts); for x in args { rewrite_ext_calls_expr(x, exts); } }
+        Expr::Interp(parts) => { for p in parts { if let StrPart::Expr(x) = p { rewrite_ext_calls_expr(x, exts); } } }
+        Expr::Lambda(_, body) => rewrite_ext_calls_expr(body, exts),
+        Expr::NamedArg(_, inner) => rewrite_ext_calls_expr(inner, exts),
         _ => {}
     }
 }
