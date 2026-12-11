@@ -97,13 +97,8 @@ pub fn compile_source_for(source: &str, target: easy_elf::Target) -> Result<Vec<
     borrow::check(&program)?;
     // Unified SSA pipeline first: lower to SSA and compile via ssa_native. Fall back to the
     // legacy backend.rs only for programs still outside flint_ssa's coverage.
-    if let Ok(ssa) = flint_ssa::lower_ssa(source) {
-        if let Ok(elf) = crate::ssa_native::compile_program_elf_for(&ssa, target) {
-            return Ok(elf);
-        }
-    }
-    let (code, entry_off) = backend::compile_with_entry(&program, target)?;
-    Ok(easy_elf::build_for(target, &code, entry_off))
+    let ssa = flint_ssa::lower_ssa(source)?;
+    crate::ssa_native::compile_program_elf_for(&ssa, target)
 }
 
 /// Compile with imported modules visible: `module.func(...)` calls link to the
@@ -124,6 +119,12 @@ pub fn compile_source_with_modules(
     mono::monomorphize(&mut program)?;
     typecheck::check_with_modules(&program, Some(&set))?;
     borrow::check(&program)?;
+    // Prefer SSA for modules; fall back to backend.rs for Vec/String-heavy module programs.
+    if let Ok(ssa) = flint_ssa::lower_ssa_with_modules(source, sources) {
+        if let Ok(elf) = crate::ssa_native::compile_program_elf_for(&ssa, target) {
+            return Ok(elf);
+        }
+    }
     let (code, entry_off) = backend::compile_with_modules(&program, Some(&set), target)?;
     Ok(easy_elf::build_for(target, &code, entry_off))
 }
