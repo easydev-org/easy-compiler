@@ -95,10 +95,15 @@ pub fn compile_source_for(source: &str, target: easy_elf::Target) -> Result<Vec<
     // static type check, then escape checks, before codegen.
     typecheck::check(&program)?;
     borrow::check(&program)?;
-    // Unified SSA pipeline first: lower to SSA and compile via ssa_native. Fall back to the
-    // legacy backend.rs only for programs still outside flint_ssa's coverage.
-    let ssa = flint_ssa::lower_ssa(source)?;
-    crate::ssa_native::compile_program_elf_for(&ssa, target)
+    // Unified SSA pipeline first; fall back to backend.rs for programs still outside
+    // flint_ssa's coverage (e.g. nested/cross-var array indexing).
+    if let Ok(ssa) = flint_ssa::lower_ssa(source) {
+        if let Ok(elf) = crate::ssa_native::compile_program_elf_for(&ssa, target) {
+            return Ok(elf);
+        }
+    }
+    let (code, entry_off) = backend::compile_with_entry(&program, target)?;
+    Ok(easy_elf::build_for(target, &code, entry_off))
 }
 
 /// Compile with imported modules visible: `module.func(...)` calls link to the
