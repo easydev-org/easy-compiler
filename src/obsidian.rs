@@ -479,7 +479,7 @@ pub fn run(src: &str) -> Result<Vec<String>, String> {
 }
 
 // Language plugin (see src/plugin.rs).
-crate::plugin_typed_lang!(crate::obsidian::check, crate::obsidian::run, ObsidianLang, "obsidian", "obs", crate::managed::GcPolicy::RefcountCycle);
+crate::plugin_ssa_lang!(crate::obsidian::lower_ssa, crate::obsidian::check, crate::obsidian::run, ObsidianLang, "obsidian", "obs", crate::managed::GcPolicy::RefcountCycle);
 
 
 // ---------------- Unified lowering: Obsidian -> canonical SSA IR ----------------

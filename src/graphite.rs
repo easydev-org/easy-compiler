@@ -651,6 +651,9 @@ impl crate::plugin::Language for GraphiteLang {
     fn check(&self, src: &str) -> Result<(), crate::plugin::LangError> {
         check(src).map_err(|e| crate::plugin::LangError::new(crate::plugin::Phase::Ownership, alloc::format!("{}", e)))
     }
+    fn lower_ssa(&self, src: &str) -> Result<crate::ssa::Program, crate::plugin::LangError> {
+        lower_ssa(src).map_err(|e| crate::plugin::LangError::new(crate::plugin::Phase::Lower, e))
+    }
     fn lower(&self, src: &str) -> Result<crate::ir::Program, crate::plugin::LangError> {
         // AOT languages don't run on the shared IR; they go straight to native via compile_aot.
         let _ = src;

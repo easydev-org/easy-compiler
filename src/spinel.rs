@@ -637,6 +637,9 @@ impl crate::plugin::Language for SpinelLang {
     fn lower(&self, src: &str) -> Result<crate::ir::Program, crate::plugin::LangError> {
         lower(src).map_err(|e| crate::plugin::LangError::new(crate::plugin::Phase::Lower, e))
     }
+    fn lower_ssa(&self, src: &str) -> Result<crate::ssa::Program, crate::plugin::LangError> {
+        lower_ssa(src).map_err(|e| crate::plugin::LangError::new(crate::plugin::Phase::Lower, e))
+    }
     fn run_typed(&self, src: &str) -> Result<alloc::vec::Vec<alloc::string::String>, crate::plugin::LangError> {
         run(src).map_err(|e| crate::plugin::LangError::new(crate::plugin::Phase::Runtime, e))
     }

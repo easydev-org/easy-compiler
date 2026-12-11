@@ -73,6 +73,13 @@ pub trait Language {
     /// may additionally lower a supported subset; return `Err` when they don't.
     fn lower(&self, src: &str) -> Result<Program, LangError>;
 
+    /// Lower to the **canonical SSA IR** ([`crate::ssa::Program`]). This is the unified
+    /// pipeline target; languages implement it as they migrate off the legacy stack IR.
+    /// Default: not yet on SSA (callers fall back to [`lower`]).
+    fn lower_ssa(&self, _src: &str) -> Result<crate::ssa::Program, LangError> {
+        Err(LangError::new(Phase::Lower, "this language is not yet on the SSA IR"))
+    }
+
     /// Run on the language's typed evaluator (used by the dedicated CLI/tests). Returns
     /// the program's printed output. Default: not supported on the shared-IR path.
     fn run_typed(&self, _src: &str) -> Result<Vec<String>, LangError> {
@@ -155,6 +162,36 @@ macro_rules! plugin_typed_lang {
             }
             fn lower(&self, _src: &str) -> Result<$crate::ir::Program, $crate::plugin::LangError> {
                 Err($crate::plugin::LangError::new($crate::plugin::Phase::Lower, "typed-evaluator language; use run_typed"))
+            }
+            fn run_typed(&self, src: &str) -> Result<alloc::vec::Vec<alloc::string::String>, $crate::plugin::LangError> {
+                $run(src).map_err(|e| $crate::plugin::LangError::new($crate::plugin::Phase::Runtime, alloc::format!("{}", e)))
+            }
+        }
+        pub fn plugin() -> alloc::boxed::Box<dyn $crate::plugin::Language> { alloc::boxed::Box::new($struct) }
+    };
+}
+
+/// Like `plugin_typed_lang!`, but the language is on the **canonical SSA IR**: this also
+/// implements `lower_ssa` (delegating to `$module::lower_ssa`) and marks the runtime kind
+/// `SharedIr`, so `--plugin-run` uses the SSA pipeline.
+#[macro_export]
+macro_rules! plugin_ssa_lang {
+    ($lower_ssa:path, $check:path, $run:path, $struct:ident, $name:literal, $ext:literal, $gc:expr) => {
+        pub struct $struct;
+        impl $crate::plugin::Language for $struct {
+            fn name(&self) -> &'static str { $name }
+            fn ext(&self) -> &'static str { $ext }
+            fn runtime(&self) -> $crate::plugin::RuntimeSpec {
+                $crate::plugin::RuntimeSpec { gc: $gc, kind: $crate::plugin::ExecKind::SharedIr }
+            }
+            fn check(&self, src: &str) -> Result<(), $crate::plugin::LangError> {
+                $check(src).map_err(|e| $crate::plugin::LangError::new($crate::plugin::Phase::TypeCheck, alloc::format!("{}", e)))
+            }
+            fn lower(&self, _src: &str) -> Result<$crate::ir::Program, $crate::plugin::LangError> {
+                Err($crate::plugin::LangError::new($crate::plugin::Phase::Lower, "SSA language; use lower_ssa"))
+            }
+            fn lower_ssa(&self, src: &str) -> Result<$crate::ssa::Program, $crate::plugin::LangError> {
+                $lower_ssa(src).map_err(|e| $crate::plugin::LangError::new($crate::plugin::Phase::Lower, e))
             }
             fn run_typed(&self, src: &str) -> Result<alloc::vec::Vec<alloc::string::String>, $crate::plugin::LangError> {
                 $run(src).map_err(|e| $crate::plugin::LangError::new($crate::plugin::Phase::Runtime, alloc::format!("{}", e)))

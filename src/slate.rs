@@ -385,7 +385,7 @@ pub fn persistent_demo() -> (String, String) {
 }
 
 // Language plugin (see src/plugin.rs).
-crate::plugin_typed_lang!(crate::slate::check, crate::slate::run, SlateLang, "slate", "slt", crate::managed::GcPolicy::MarkSweep);
+crate::plugin_ssa_lang!(crate::slate::lower_ssa, crate::slate::check, crate::slate::run, SlateLang, "slate", "slt", crate::managed::GcPolicy::MarkSweep);
 
 // ---------------- Unified lowering: Slate -> canonical SSA IR ----------------
 //

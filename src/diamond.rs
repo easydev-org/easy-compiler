@@ -504,7 +504,7 @@ pub fn run_counting_forces(src: &str) -> Result<(Vec<String>, usize), String> {
 }
 
 // Language plugin (see src/plugin.rs).
-crate::plugin_typed_lang!(crate::diamond::check, crate::diamond::run, DiamondLang, "diamond", "dia", crate::managed::GcPolicy::MarkSweep);
+crate::plugin_ssa_lang!(crate::diamond::lower_ssa, crate::diamond::check, crate::diamond::run, DiamondLang, "diamond", "dia", crate::managed::GcPolicy::MarkSweep);
 
 // ---------------- Unified lowering: Diamond -> canonical SSA IR ----------------
 //

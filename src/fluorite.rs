@@ -468,7 +468,7 @@ pub fn run(src: &str) -> Result<Vec<String>, String> {
 }
 
 // Language plugin (see src/plugin.rs).
-crate::plugin_typed_lang!(crate::fluorite::check, crate::fluorite::run, FluoriteLang, "fluorite", "flu", crate::managed::GcPolicy::MarkSweep);
+crate::plugin_ssa_lang!(crate::fluorite::lower_ssa, crate::fluorite::check, crate::fluorite::run, FluoriteLang, "fluorite", "flu", crate::managed::GcPolicy::MarkSweep);
 
 // ---------------- Unified lowering: Fluorite -> canonical SSA IR ----------------
 //

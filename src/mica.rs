@@ -431,7 +431,7 @@ pub fn run(src: &str) -> Result<Vec<String>, String> {
 }
 
 // Language plugin (see src/plugin.rs).
-crate::plugin_typed_lang!(crate::mica::check, crate::mica::run, MicaLang, "mica", "mic", crate::managed::GcPolicy::MarkSweep);
+crate::plugin_ssa_lang!(crate::mica::lower_ssa, crate::mica::check, crate::mica::run, MicaLang, "mica", "mic", crate::managed::GcPolicy::MarkSweep);
 
 // ---------------- Unified lowering: Mica AST -> canonical SSA IR ----------------
 //

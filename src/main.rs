@@ -572,6 +572,13 @@ fn main() {
         if !loaded_from_disk { let g = easy_lang_compiler::earthvm::default_earthvm(1_000_000); for n in g.plugins.names() { if let Some(p) = easy_lang_compiler::plugin::builtin_by_name(&n) { reg.add(p); } } }
         let plugin = match reg.get(&name) { Some(p) => p, None => { eprintln!("no plugin `{}`", name); std::process::exit(2); } };
         if let Err(e) = plugin.check(&src) { eprintln!("{} rejected: {}", name, e); std::process::exit(1); }
+        // Prefer the canonical SSA pipeline; fall back to the legacy stack IR, then run_typed.
+        if let Ok(ssa) = plugin.lower_ssa(&src) {
+            match easy_lang_compiler::ssa::Interp::run_program(&ssa) {
+                Ok(lines) => { eprintln!("[plugin {} -> ssa]", name); for l in lines { println!("{}", l); } std::process::exit(0); }
+                Err(e) => { eprintln!("runtime: {}", e); std::process::exit(1); }
+            }
+        }
         let prog = match plugin.lower(&src) { Ok(p) => p, Err(e) => { // typed-evaluator plugins: fall back to run_typed
             match plugin.run_typed(&src) { Ok(lines) => { for l in lines { println!("{}", l); } std::process::exit(0); } Err(_) => { eprintln!("{}: {}", name, e); std::process::exit(1); } }
         } };

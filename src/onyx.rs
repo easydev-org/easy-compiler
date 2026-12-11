@@ -389,7 +389,7 @@ pub fn run(src: &str) -> Result<Vec<String>, String> {
 }
 
 // Language plugin (see src/plugin.rs).
-crate::plugin_typed_lang!(crate::onyx::check, crate::onyx::run, OnyxLang, "onyx", "onyx", crate::managed::GcPolicy::MarkSweep);
+crate::plugin_ssa_lang!(crate::onyx::lower_ssa, crate::onyx::check, crate::onyx::run, OnyxLang, "onyx", "onyx", crate::managed::GcPolicy::MarkSweep);
 
 // ---------------- Unified lowering: Onyx -> canonical SSA IR ----------------
 //

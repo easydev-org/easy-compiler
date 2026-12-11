@@ -548,7 +548,7 @@ pub fn run(src: &str) -> Result<Vec<String>, String> {
 }
 
 // Language plugin (see src/plugin.rs).
-crate::plugin_typed_lang!(crate::quartz::check, crate::quartz::run, QuartzLang, "quartz", "qtz", crate::managed::GcPolicy::RefcountCycle);
+crate::plugin_ssa_lang!(crate::quartz::lower_ssa, crate::quartz::check, crate::quartz::run, QuartzLang, "quartz", "qtz", crate::managed::GcPolicy::RefcountCycle);
 
 // ---------------- Unified lowering: Quartz -> canonical SSA IR ----------------
 //

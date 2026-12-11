@@ -446,6 +446,9 @@ impl crate::plugin::Language for TourmalineLang {
         // core; check still validates by attempting a compile-only parse via run on a dry path.
         let _ = src; Ok(())
     }
+    fn lower_ssa(&self, src: &str) -> Result<crate::ssa::Program, crate::plugin::LangError> {
+        lower_ssa(src).map_err(|e| crate::plugin::LangError::new(crate::plugin::Phase::Lower, e))
+    }
     fn lower(&self, _src: &str) -> Result<crate::ir::Program, crate::plugin::LangError> {
         Err(crate::plugin::LangError::new(crate::plugin::Phase::Lower, "typed-evaluator language; use run_typed"))
     }

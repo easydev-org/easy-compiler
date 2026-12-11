@@ -408,7 +408,7 @@ pub fn run(src: &str) -> Result<Vec<String>, String> {
 }
 
 // Language plugin (see src/plugin.rs).
-crate::plugin_typed_lang!(crate::amber::check, crate::amber::run, AmberLang, "amber", "amb", crate::managed::GcPolicy::Generational);
+crate::plugin_ssa_lang!(crate::amber::lower_ssa, crate::amber::check, crate::amber::run, AmberLang, "amber", "amb", crate::managed::GcPolicy::Generational);
 
 // ---------------- Unified lowering: Amber -> canonical SSA IR ----------------
 //
