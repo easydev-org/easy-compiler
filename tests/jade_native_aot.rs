@@ -89,3 +89,12 @@ fn capturing_closure_native() {
     let src = "fun main() -> i64 { val k = 10\nval f = { x -> x + k }\nreturn f(5) }";
     assert_eq!(run_native(src), 15);
 }
+
+#[test]
+fn coroutine_rejected_natively() {
+    // Generators/coroutines are outside the native subset; native compilation of reachable coroutine
+    // code must ERROR (so callers use the interpreter) instead of silently returning 0.
+    let src = "fun g(n: i64) -> i64 { var i = 0\nwhile i < n { yield(i)\ni = i + 1 }\nreturn 0 }\nfun main() -> i64 { var s = 0\nfor x in g(3) { s = s + x }\nreturn s }";
+    let e = compile_native(src).unwrap_err();
+    assert!(e.contains("coroutine") || e.contains("generator"), "got: {}", e);
+}

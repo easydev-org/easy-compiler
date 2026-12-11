@@ -684,10 +684,15 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, s
             reg_val.insert(*r, z);
         }
         Inst::CollOp(r, _, _) => { let z = fb.ins().iconst(types::I64, 0); reg_val.insert(*r, z); }
-        Inst::GenNew(r, _, _) | Inst::SpawnTask(r, _, _) | Inst::Await(r, _) => { let z = fb.ins().iconst(types::I64, 0); reg_val.insert(*r, z); }
-        Inst::GenStep(v, f, _) => { let z = fb.ins().iconst(types::I64, 0); reg_val.insert(*v, z); reg_val.insert(*f, z); }
+        Inst::GenNew(_, _, _) | Inst::SpawnTask(_, _, _) | Inst::Await(_, _)
+        | Inst::GenStep(_, _, _) | Inst::SpawnDyn(_, _, _) => {
+            return Err(String::from(
+                "native backend: generators/coroutines (GenNew/GenStep/SpawnTask/Await/Yield) are not yet in the native subset; use the interpreter"));
+        }
         Inst::SpawnDyn(r, _, _) => { let z = fb.ins().iconst(types::I64, 0); reg_val.insert(*r, z); }
-        Inst::Yield(_) => { }
+        Inst::Yield(_) => {
+            return Err(String::from("native backend: generators/coroutines (Yield) are not yet in the native subset; use the interpreter"));
+        }
         Inst::TyOf(r, _) => { let z = fb.ins().iconst(types::I64, 0); reg_val.insert(*r, z); }
         Inst::SendMsgTo(_, _) => { }
         Inst::RecvMsg(r) => { let z = fb.ins().iconst(types::I64, 0); reg_val.insert(*r, z); }
