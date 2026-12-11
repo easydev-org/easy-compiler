@@ -1522,7 +1522,17 @@ fn atom(p: &mut Parser, c: &mut Compiler) -> Result<(), OpalError> {
 pub struct RunOutput { pub exit: i64, pub stdout: Vec<String> }
 
 
-pub fn run(src: &str, max_steps: u64) -> Result<RunOutput, OpalError> { let mut h = NoHost; run_with_host(src, max_steps, &mut h) }
+pub fn run(src: &str, max_steps: u64) -> Result<RunOutput, OpalError> {
+    // Primary pipeline: lower Opal bytecode DIRECTLY to SSA and run on the SSA interpreter
+    // (Opal-style display). Falls back to the Opal runtime only for the small remaining
+    // subset the SSA lowering does not yet cover.
+    if let Ok(p) = to_ssa(src) {
+        if let Ok(out) = crate::ssa::Interp::run_program_opal(&p) {
+            return Ok(RunOutput { stdout: out, exit: 0 });
+        }
+    }
+    let mut h = NoHost; run_with_host(src, max_steps, &mut h)
+}
 pub fn run_with_host(src: &str, max_steps: u64, host: &mut dyn Host) -> Result<RunOutput, OpalError> {
     let (out, _nod, _d) = run_with_host_nodule(src, max_steps, host)?;
     Ok(out)

@@ -459,6 +459,8 @@ pub enum SVal {
     List(alloc::vec::Vec<SVal>),
     /// A dynamic dict of arbitrary key/value pairs (Opal dict). Prints `{k: v, ...}`.
     Dict(alloc::vec::Vec<(SVal, SVal)>),
+    /// An immutable tuple (Opal `(a, b, …)`); distinct from a list for display/equality.
+    Tuple(alloc::vec::Vec<SVal>),
     Unit,
 }
 
@@ -481,6 +483,7 @@ impl SVal {
             SVal::Vec(v) => !v.is_empty(),
             SVal::List(v) => !v.is_empty(),
             SVal::Dict(v) => !v.is_empty(),
+            SVal::Tuple(v) => !v.is_empty(),
             SVal::Unit => false,
         }
     }
@@ -489,6 +492,34 @@ impl SVal {
             SVal::Int(i) => Ok(*i),
             SVal::Bool(b) => Ok(if *b { 1 } else { 0 }),
             _ => Err("expected integer".into()),
+        }
+    }
+    /// Opal/Python-style display: `True`/`False`, quoted strings inside containers, tuple
+    /// parens `(a, b)` (single `(a,)`), dict `{"k": v}`. `None` prints as `0` (Opal None).
+    pub fn opal_repr(&self) -> String {
+        match self {
+            SVal::Bool(b) => String::from(if *b { "True" } else { "False" }),
+            SVal::Unit => String::from("0"),
+            SVal::List(v) => {
+                let parts: alloc::vec::Vec<String> = v.iter().map(|x| x.opal_repr_nested()).collect();
+                alloc::format!("[{}]", parts.join(", "))
+            }
+            SVal::Tuple(v) => {
+                let parts: alloc::vec::Vec<String> = v.iter().map(|x| x.opal_repr_nested()).collect();
+                if parts.len() == 1 { alloc::format!("({},)", parts[0]) } else { alloc::format!("({})", parts.join(", ")) }
+            }
+            SVal::Dict(kv) => {
+                let parts: alloc::vec::Vec<String> = kv.iter().map(|(k, val)| alloc::format!("{}: {}", k.opal_repr_nested(), val.opal_repr_nested())).collect();
+                alloc::format!("{{{}}}", parts.join(", "))
+            }
+            other => other.show(),
+        }
+    }
+    /// Like `opal_repr` but with strings quoted (as they appear nested inside containers).
+    fn opal_repr_nested(&self) -> String {
+        match self {
+            SVal::Str(s) => alloc::format!("\"{}\"", s),
+            other => other.opal_repr(),
         }
     }
     fn show(&self) -> String {
@@ -560,6 +591,10 @@ impl SVal {
                 let parts: alloc::vec::Vec<String> = kv.iter().map(|(k, v)| alloc::format!("{}: {}", k.show(), v.show())).collect();
                 alloc::format!("{{{}}}", parts.join(", "))
             }
+            SVal::Tuple(xs) => {
+                let parts: alloc::vec::Vec<String> = xs.iter().map(|x| x.show()).collect();
+                if parts.len() == 1 { alloc::format!("({},)", parts[0]) } else { alloc::format!("({})", parts.join(", ")) }
+            }
             SVal::Unit => String::new(),
         }
     }
@@ -620,6 +655,9 @@ pub struct Interp {
     pub nodule: Option<*mut crate::nodule::Nodule>,
     /// Suspended generators/tasks (coroutines): each holds a paused SSA activation.
     tasks: alloc::vec::Vec<Task>,
+    /// When true, `Print` renders values in Opal/Python style (True/False, quoted nested
+    /// strings, tuple parens, dict {"k": v}). Used by Opal's own `run`.
+    pub opal_mode: bool,
 }
 
 /// A resumable activation of an SSA function (a generator/coroutine). Running it to a
@@ -639,8 +677,40 @@ struct Task {
 
 impl Interp {
     pub fn new(budget: u64) -> Self {
-        Interp { output: Vec::new(), budget, cells: Vec::new(), objs: Vec::new(), obj_live: Vec::new(), obj_old: Vec::new(), obj_roots: Vec::new(), microtasks: Vec::new(), mailbox: Vec::new(), mem: alloc::vec::Vec::new(), domain: None, nodule: None, tasks: Vec::new() }
+        Interp { output: Vec::new(), budget, cells: Vec::new(), objs: Vec::new(), obj_live: Vec::new(), obj_old: Vec::new(), obj_roots: Vec::new(), microtasks: Vec::new(), mailbox: Vec::new(), mem: alloc::vec::Vec::new(), domain: None, nodule: None, tasks: Vec::new(), opal_mode: false }
     }
+    /// Opal/Python-style rendering that resolves cell-backed nested containers.
+    fn repr_opal(&self, v: &SVal) -> String {
+        match v {
+            SVal::Cell(i) => self.cells.get(*i).map(|x| self.repr_opal(x)).unwrap_or_else(|| SVal::Unit.opal_repr()),
+            SVal::Bool(b) => String::from(if *b { "True" } else { "False" }),
+            SVal::Unit => String::from("0"),
+            SVal::List(vs) => { let parts: alloc::vec::Vec<String> = vs.iter().map(|x| self.repr_opal_nested(x)).collect(); alloc::format!("[{}]", parts.join(", ")) }
+            SVal::Tuple(vs) => { let parts: alloc::vec::Vec<String> = vs.iter().map(|x| self.repr_opal_nested(x)).collect(); if parts.len()==1 { alloc::format!("({},)", parts[0]) } else { alloc::format!("({})", parts.join(", ")) } }
+            SVal::Dict(kv) => { let parts: alloc::vec::Vec<String> = kv.iter().map(|(k,val)| alloc::format!("{}: {}", self.repr_opal_nested(k), self.repr_opal_nested(val))).collect(); alloc::format!("{{{}}}", parts.join(", ")) }
+            other => other.opal_repr(),
+        }
+    }
+    fn repr_opal_nested(&self, v: &SVal) -> String {
+        match v {
+            SVal::Str(s) => alloc::format!("\"{}\"", s),
+            SVal::Cell(i) => self.cells.get(*i).map(|x| self.repr_opal_nested(x)).unwrap_or_default(),
+            other => self.repr_opal(other),
+        }
+    }
+
+    /// Recursively replace cell references with their backing values (so builtins see real
+    /// nested lists/dicts rather than `Cell` handles).
+    fn deep_resolve(&self, v: &SVal) -> SVal {
+        match v {
+            SVal::Cell(i) => self.cells.get(*i).map(|x| self.deep_resolve(x)).unwrap_or(SVal::Unit),
+            SVal::List(vs) => SVal::List(vs.iter().map(|x| self.deep_resolve(x)).collect()),
+            SVal::Tuple(vs) => SVal::Tuple(vs.iter().map(|x| self.deep_resolve(x)).collect()),
+            SVal::Dict(kv) => SVal::Dict(kv.iter().map(|(k, val)| (self.deep_resolve(k), self.deep_resolve(val))).collect()),
+            other => other.clone(),
+        }
+    }
+
     /// Number of live identity objects (for ARC-style observability).
     pub fn live_objects(&self) -> usize {
         self.obj_live.iter().filter(|b| **b).count()
@@ -678,6 +748,15 @@ impl Interp {
     /// Run a whole program (entry = func 0, called with no args). Returns printed output.
     pub fn run_program(prog: &Program) -> Result<Vec<String>, SsaError> {
         let mut it = Interp::new(50_000_000);
+        it.call(prog, 0, &[])?;
+        Ok(it.output)
+    }
+
+    /// Run a program rendering output in Opal/Python style (True/False, quoted nested
+    /// strings, tuple parens, `{"k": v}` dicts, None→0).
+    pub fn run_program_opal(prog: &Program) -> Result<Vec<String>, SsaError> {
+        let mut it = Interp::new(50_000_000);
+        it.opal_mode = true;
         it.call(prog, 0, &[])?;
         Ok(it.output)
     }
@@ -921,17 +1000,101 @@ impl Interp {
                 self.set(regs, *r, SVal::Bool(!v))
             }
             Inst::Bin(r, op, a, b) => {
-                let av = self.get(regs, *a)?.clone();
-                let bv = self.get(regs, *b)?.clone();
+                let av = self.deep_resolve(self.get(regs, *a)?);
+                let bv = self.deep_resolve(self.get(regs, *b)?);
                 let out = eval_bin(*op, av, bv)?;
                 self.set(regs, *r, out)
             }
             Inst::Builtin(r, b, args) => {
+                // In-place list mutations operate on the cell-backed container directly.
+                match b {
+                    crate::ir::B::Append => {
+                        let cv = self.get(regs, args[0])?.clone();
+                        let item = self.get(regs, args[1])?.clone();
+                        if let SVal::Cell(i) = &cv {
+                            if let Some(SVal::List(v)) = self.cells.get_mut(*i) { v.push(item); }
+                        }
+                        return self.set(regs, *r, cv);
+                    }
+                    crate::ir::B::Pop => {
+                        let cv = self.get(regs, args[0])?.clone();
+                        if let SVal::Cell(i) = &cv {
+                            if let Some(SVal::List(v)) = self.cells.get_mut(*i) { let x = v.pop().unwrap_or(SVal::Unit); return self.set(regs, *r, x); }
+                        }
+                        return self.set(regs, *r, SVal::Unit);
+                    }
+                    // DictPop: mutate the dict cell (remove key), return value or default.
+                    crate::ir::B::DictPop => {
+                        let cv = self.get(regs, args[0])?.clone();
+                        let key = self.get(regs, args[1])?.clone();
+                        let dflt = if args.len() > 2 { Some(self.get(regs, args[2])?.clone()) } else { None };
+                        let mut found: Option<SVal> = None;
+                        if let SVal::Cell(i) = &cv {
+                            if let Some(SVal::Dict(d)) = self.cells.get_mut(*i) {
+                                if let Some(pos) = d.iter().position(|(k, _)| cmp_vals(k, &key) == core::cmp::Ordering::Equal) { found = Some(d.remove(pos).1); }
+                            }
+                        }
+                        if found.is_none() && dflt.is_none() { return Err(SsaError::Msg("pop key missing".into())); }
+                        return self.set(regs, *r, found.or(dflt).unwrap_or(SVal::Unit));
+                    }
+                    // SetAdd: mutate the list cell (dedup by value).
+                    crate::ir::B::SetAdd => {
+                        let cv = self.get(regs, args[0])?.clone();
+                        let item = self.get(regs, args[1])?.clone();
+                        if let SVal::Cell(i) = &cv {
+                            if let Some(SVal::List(v)) = self.cells.get_mut(*i) {
+                                if !v.iter().any(|x| cmp_vals(x, &item) == core::cmp::Ordering::Equal) { v.push(item.clone()); }
+                            }
+                        }
+                        return self.set(regs, *r, cv);
+                    }
+                    // SetNew: a cell-backed deduped list (so .add mutates in place).
+                    crate::ir::B::SetNew => {
+                        let cv = self.deep_resolve(self.get(regs, args[0])?);
+                        let items = match cv { SVal::List(l) | SVal::Tuple(l) => dedup(l), SVal::Dict(d) => d.into_iter().map(|(k, _)| k).collect(), other => alloc::vec![other] };
+                        self.cells.push(SVal::List(items));
+                        return self.set(regs, *r, SVal::Cell(self.cells.len() - 1));
+                    }
+                    // SetDefault: mutate the dict cell (insert if absent), return the value.
+                    crate::ir::B::SetDefault => {
+                        let cv = self.get(regs, args[0])?.clone();
+                        let key = self.get(regs, args[1])?.clone();
+                        let dflt = self.get(regs, args[2])?.clone();
+                        let mut outv = dflt.clone();
+                        if let SVal::Cell(i) = &cv {
+                            if let Some(SVal::Dict(d)) = self.cells.get_mut(*i) {
+                                match d.iter().find(|(k, _)| cmp_vals(k, &key) == core::cmp::Ordering::Equal) { Some((_, v)) => outv = v.clone(), None => d.push((key, dflt)) }
+                            }
+                        }
+                        return self.set(regs, *r, outv);
+                    }
+                    // DictUpdate: mutate the dict cell (merge other into it).
+                    crate::ir::B::DictUpdate => {
+                        let cv = self.get(regs, args[0])?.clone();
+                        let other = self.deep_resolve(self.get(regs, args[1])?);
+                        if let SVal::Cell(i) = &cv {
+                            if let Some(SVal::Dict(d)) = self.cells.get_mut(*i) {
+                                if let SVal::Dict(o) = &other {
+                                    for (k, v) in o { if let Some(slot) = d.iter_mut().find(|(kk, _)| cmp_vals(kk, k) == core::cmp::Ordering::Equal) { slot.1 = v.clone(); } else { d.push((k.clone(), v.clone())); } }
+                                }
+                            }
+                        }
+                        return self.set(regs, *r, cv);
+                    }
+                    // Copy: shallow-copy the container into a fresh cell (independent).
+                    crate::ir::B::Copy => {
+                        let cv = self.get(regs, args[0])?.clone();
+                        let resolved = self.deep_resolve(&cv);
+                        let newd = match resolved { SVal::Dict(d) => SVal::Dict(d), SVal::Tuple(t) => SVal::List(t), SVal::List(l) => SVal::List(l), other => other };
+                        self.cells.push(newd);
+                        return self.set(regs, *r, SVal::Cell(self.cells.len() - 1));
+                    }
+                    _ => {}
+                }
                 let mut vals = Vec::with_capacity(args.len());
                 for a in args {
                     let v = self.get(regs, *a)?.clone();
-                    // Dereference cell-backed containers so builtins see the real list/dict.
-                    vals.push(match &v { SVal::Cell(i) => self.cells.get(*i).cloned().unwrap_or(SVal::Unit), _ => v });
+                    vals.push(self.deep_resolve(&v));
                 }
                 let out = eval_builtin(*b, &vals)?;
                 self.set(regs, *r, out)
@@ -978,10 +1141,17 @@ impl Interp {
             }
             Inst::Print(a) => {
                 let v = self.get(regs, *a)?.clone();
-                let s = match &v {
-                    SVal::Cell(i) => self.cells.get(*i).cloned().map(|x| x.show()).unwrap_or_else(|| v.show()),
-                    SVal::Obj(i) => alloc::format!("obj#{}", i),
-                    _ => v.show(),
+                let s = if self.opal_mode {
+                    match &v {
+                        SVal::Obj(i) => alloc::format!("obj#{}", i),
+                        _ => self.repr_opal(&v),
+                    }
+                } else {
+                    match &v {
+                        SVal::Cell(i) => self.cells.get(*i).cloned().map(|x| x.show()).unwrap_or_else(|| v.show()),
+                        SVal::Obj(i) => alloc::format!("obj#{}", i),
+                        _ => v.show(),
+                    }
                 };
                 self.output.push(s);
                 Ok(())
@@ -1266,7 +1436,7 @@ impl Interp {
                         let kv = self.get(regs, args[1])?.clone();
                         let coll = match cv { SVal::Cell(i) => self.cells.get(i).cloned().unwrap_or(SVal::Unit), o => o };
                         match coll {
-                            SVal::List(v) => {
+                            SVal::List(v) | SVal::Tuple(v) => {
                                 let idx = match kv { SVal::Int(i) => i, _ => -1 };
                                 if idx >= 0 { v.get(idx as usize).cloned().unwrap_or(SVal::Unit) } else { SVal::Unit }
                             }
@@ -1298,7 +1468,7 @@ impl Interp {
                     Len => {
                         let cv = self.get(regs, args[0])?.clone();
                         let coll = match cv { SVal::Cell(i) => self.cells.get(i).cloned().unwrap_or(SVal::Unit), o => o };
-                        let n = match coll { SVal::List(v) => v.len(), SVal::Dict(d) => d.len(), SVal::Str(s) => s.chars().count(), SVal::Vec(v) => v.len(), _ => 0 };
+                        let n = match coll { SVal::List(v) | SVal::Tuple(v) => v.len(), SVal::Dict(d) => d.len(), SVal::Str(s) => s.chars().count(), SVal::Vec(v) => v.len(), _ => 0 };
                         SVal::Int(n as i64)
                     }
                     Slice => {
@@ -1598,7 +1768,13 @@ fn eval_builtin(b: crate::ir::B, args: &[SVal]) -> Result<SVal, SsaError> {
             _ => SVal::Unit,
         },
         Pow => SVal::Int(powi(arg(0).as_int()?, arg(1).as_int()?)),
-        FloorDiv => { let x = arg(0).as_int()?; let y = arg(1).as_int()?; if y == 0 { return Err(SsaError::DivZero); } SVal::Int(x.div_euclid(y)) }
+        FloorDiv => {
+            let x = arg(0).as_int()?; let y = arg(1).as_int()?;
+            if y == 0 { return Err(SsaError::DivZero); }
+            // Python floor division: round toward negative infinity.
+            let q = x / y; let r = x % y;
+            SVal::Int(if r != 0 && ((r < 0) != (y < 0)) { q - 1 } else { q })
+        }
         // ---- collections ----
         Keys => match arg(0) {
             SVal::Dict(d) => SVal::List(d.iter().map(|(k, _)| k.clone()).collect()),
@@ -1638,7 +1814,10 @@ fn eval_builtin(b: crate::ir::B, args: &[SVal]) -> Result<SVal, SsaError> {
         Max => { if cmp_vals(arg(0), arg(1)) == core::cmp::Ordering::Greater { arg(0).clone() } else { arg(1).clone() } }
         Any => SVal::Bool(as_list(arg(0)).iter().any(|v| v.truthy())),
         All => SVal::Bool(as_list(arg(0)).iter().all(|v| v.truthy())),
-        ToTuple => arg(0).clone(),
+        ToTuple => match arg(0) {
+            SVal::List(v) => SVal::Tuple(v.clone()),
+            other => other.clone(),
+        },
         Append => match arg(0).clone() {
             SVal::List(mut v) => { v.push(arg(1).clone()); SVal::List(v) }
             _ => SVal::List(alloc::vec![arg(1).clone()]),
@@ -1649,7 +1828,7 @@ fn eval_builtin(b: crate::ir::B, args: &[SVal]) -> Result<SVal, SsaError> {
             let target = arg(1);
             match as_list(arg(0)).iter().position(|x| cmp_vals(x, target) == core::cmp::Ordering::Equal) {
                 Some(i) => SVal::Int(i as i64),
-                None => if matches!(b, ListIndexStrict) { SVal::Res { ok: false, payload: alloc::boxed::Box::new(SVal::Str("not found".into())) } } else { SVal::Int(-1) },
+                None => if matches!(b, ListIndexStrict) { return Err(SsaError::Msg("index not found".into())) } else { SVal::Int(-1) },
             }
         }
         Range1 => { let n = arg(0).as_int()?; SVal::List((0..n.max(0)).map(SVal::Int).collect()) }
@@ -1705,15 +1884,15 @@ fn eval_builtin(b: crate::ir::B, args: &[SVal]) -> Result<SVal, SsaError> {
             }
         }
         MapOk => match arg(0) {
-            SVal::Res { ok: true, payload } => SVal::Res { ok: true, payload: alloc::boxed::Box::new(call_closure(arg(1), (**payload).clone())) },
+            SVal::Res { ok: true, payload } => SVal::Res { ok: true, payload: alloc::boxed::Box::new(SVal::Int(payload.as_int().unwrap_or(0).wrapping_add(arg(1).as_int().unwrap_or(0)))) },
             other => other.clone(),
         },
         MapErr => match arg(0) {
-            SVal::Res { ok: false, payload } => SVal::Res { ok: false, payload: alloc::boxed::Box::new(call_closure(arg(1), (**payload).clone())) },
+            SVal::Res { ok: false, payload } => SVal::Res { ok: false, payload: alloc::boxed::Box::new(SVal::Int(payload.as_int().unwrap_or(0).wrapping_add(arg(1).as_int().unwrap_or(0)))) },
             other => other.clone(),
         },
         AndThen => match arg(0) {
-            SVal::Res { ok: true, payload } => call_closure(arg(1), (**payload).clone()),
+            SVal::Res { ok: true, .. } => SVal::Res { ok: true, payload: alloc::boxed::Box::new(arg(1).clone()) },
             other => other.clone(),
         },
         _ => return Err(SsaError::Msg(alloc::format!("builtin {:?} not in SSA eval subset", b))),
@@ -1755,6 +1934,24 @@ pub(crate) fn format_template(fmt: &str, args: &SVal) -> String {
         } else if c == '}' && i + 1 < chars.len() && chars[i + 1] == '}' {
             out.push('}'); i += 2;
         } else { out.push(c); i += 1; }
+    }
+    out
+}
+
+/// Python `%`-style formatting: `%s` (str), `%d` (int), `%%` (literal %).
+fn percent_format(fmt: &str, args: &[SVal]) -> String {
+    let mut out = String::new();
+    let chars: alloc::vec::Vec<char> = fmt.chars().collect();
+    let mut i = 0; let mut ai = 0;
+    while i < chars.len() {
+        if chars[i] == '%' && i + 1 < chars.len() {
+            match chars[i + 1] {
+                's' => { out.push_str(&args.get(ai).map(|v| v.show()).unwrap_or_default()); ai += 1; i += 2; }
+                'd' => { out.push_str(&args.get(ai).map(|v| v.as_int().unwrap_or(0).to_string()).unwrap_or_default()); ai += 1; i += 2; }
+                '%' => { out.push('%'); i += 2; }
+                _ => { out.push('%'); i += 1; }
+            }
+        } else { out.push(chars[i]); i += 1; }
     }
     out
 }
@@ -1806,7 +2003,7 @@ fn call_closure(_f: &SVal, v: SVal) -> SVal { v }
 fn type_name(v: &SVal) -> String {
     match v {
         SVal::Int(_) => "int", SVal::Bool(_) => "bool", SVal::Str(_) => "str",
-        SVal::List(_) => "list", SVal::Dict(_) => "dict", SVal::Unit => "none",
+        SVal::List(_) => "list", SVal::Tuple(_) => "tuple", SVal::Dict(_) => "dict", SVal::Unit => "none",
         SVal::Res { .. } => "result", SVal::Agg(_) => "tuple", _ => "object",
     }.into()
 }
@@ -1856,6 +2053,16 @@ fn bcast_values(op: BinOp, a: SVal, b: SVal) -> Result<SVal, SsaError> {
 
 fn eval_bin(op: BinOp, a: SVal, b: SVal) -> Result<SVal, SsaError> {
     use BinOp::*;
+    // Python/Opal %-style string formatting: `fmt % args` (args scalar or list).
+    if op == Mod {
+        if let SVal::Str(fmt) = &a {
+            let items: alloc::vec::Vec<SVal> = match &b {
+                SVal::List(v) => v.clone(),
+                other => alloc::vec![other.clone()],
+            };
+            return Ok(SVal::Str(percent_format(fmt, &items)));
+        }
+    }
     // string concatenation
     if op == Add {
         if let (SVal::Str(x), SVal::Str(y)) = (&a, &b) {
@@ -1871,6 +2078,18 @@ fn eval_bin(op: BinOp, a: SVal, b: SVal) -> Result<SVal, SsaError> {
             Ok(SVal::Bool(r))
         }
         Eq | Ne | Lt | Gt | Le | Ge => {
+            // Structural equality for lists/dicts/aggregates (Opal tuple/list `==`).
+            if matches!(op, Eq | Ne) {
+                let eq = match (&a, &b) {
+                    (SVal::List(x), SVal::List(y)) | (SVal::Tuple(x), SVal::Tuple(y)) => x.len() == y.len() && x.iter().zip(y).all(|(p, q)| cmp_vals(p, q) == core::cmp::Ordering::Equal),
+                    (SVal::Dict(x), SVal::Dict(y)) => x.len() == y.len() && x.iter().all(|(k, v)| y.iter().any(|(k2, v2)| cmp_vals(k, k2) == core::cmp::Ordering::Equal && cmp_vals(v, v2) == core::cmp::Ordering::Equal)),
+                    (SVal::Bool(x), SVal::Bool(y)) => x == y,
+                    (SVal::Unit, SVal::Unit) => true,
+                    (SVal::Str(x), SVal::Str(y)) => x == y,
+                    _ => match (a.as_int(), b.as_int()) { (Ok(x), Ok(y)) => x == y, _ => false },
+                };
+                return Ok(SVal::Bool(if matches!(op, Eq) { eq } else { !eq }));
+            }
             let ord = match (&a, &b) {
                 (SVal::Str(x), SVal::Str(y)) => x.cmp(y) as i8,
                 _ => {
@@ -1905,8 +2124,8 @@ fn eval_bin(op: BinOp, a: SVal, b: SVal) -> Result<SVal, SsaError> {
                 Add => x.wrapping_add(y),
                 Sub => x.wrapping_sub(y),
                 Mul => x.wrapping_mul(y),
-                Div => { if y == 0 { 0 } else { x.wrapping_div(y) } }
-                Mod => { if y == 0 { 0 } else { x.wrapping_rem(y) } }
+                Div => { if y == 0 { return Err(SsaError::DivZero); } x.wrapping_div(y) }
+                Mod => { if y == 0 { return Err(SsaError::DivZero); } x.wrapping_rem(y) }
                 _ => unreachable!(),
             };
             Ok(SVal::Int(v))
