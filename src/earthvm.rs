@@ -20,7 +20,7 @@
 //! JIT code cache, and service lifecycle. Those hang off this same registry/run core.
 
 use crate::managed::GcPolicy;
-use crate::ir::{compile_dartlike_with_std, compile_golike_with_std, compile_kotlinlike_with_std, Program, Interp};
+use crate::ir::{compile_dartlike_with_std, compile_golike_with_std, compile_kotlinlike_with_std, Program};
 #[allow(unused_imports)]
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -50,7 +50,7 @@ pub struct EarthVm {
     /// plugin registry (Language trait objects) — the plugin seam for self-contained langs
     pub plugins: crate::plugin::Registry,
     /// the running image (EarthVm's interpreter over Nodule runtime services)
-    pub vm: Interp,
+    pub rt: crate::nodule::Nodule,
     /// log of submitted jobs
     pub jobs: Vec<Job>,
     /// execution mode
@@ -73,7 +73,7 @@ pub struct Job {
 
 impl EarthVm {
     pub fn new(max_steps: u64) -> Self {
-        EarthVm { frontends: BTreeMap::new(), policies: BTreeMap::new(), plugins: crate::plugin::Registry::new(), vm: Interp::new(max_steps), jobs: Vec::new(), mode: Mode::Jit }
+        EarthVm { frontends: BTreeMap::new(), policies: BTreeMap::new(), plugins: crate::plugin::Registry::new(), rt: crate::nodule::Nodule::new(), jobs: Vec::new(), mode: Mode::Jit }
     }
     /// Select execution mode (Jit for dev, Aot for release).
     pub fn set_mode(&mut self, m: Mode) { self.mode = m; }
@@ -118,7 +118,7 @@ impl EarthVm {
             let fl = crate::basalt::to_flint(source)?;
             let elf = crate::compile_source_for(&fl, easy_elf::Target::Linux)?;
             // Bookkeeping-only domain (no program body needed).
-            let dom = self.vm.rt.spawn(name, policy);
+            let dom = self.rt.spawn(name, policy);
             self.jobs.push(Job { language: lang.to_string(), name: name.to_string(), native: true, native_bytes: elf.len(), dom, elf });
             return Ok(dom);
         }
@@ -128,8 +128,8 @@ impl EarthVm {
         let fe = *self.frontends.get(lang).ok_or_else(|| format!("unknown language `{}`", lang))?;
         let stack = fe(source)?;
         let prog = crate::stack_to_ssa::convert(&stack)?;
-        let dom = self.vm.rt.spawn(name, policy);
-        crate::ssa::Interp::run_program_into(&prog, &mut self.vm.rt, dom).map_err(|e| format!("ssa: {}", e))?;
+        let dom = self.rt.spawn(name, policy);
+        crate::ssa::Interp::run_program_into(&prog, &mut self.rt, dom).map_err(|e| format!("ssa: {}", e))?;
         self.jobs.push(Job { language: lang.to_string(), name: name.to_string(), native: true, native_bytes: 0, dom, elf: alloc::vec::Vec::new() });
         Ok(dom)
     }
@@ -140,15 +140,15 @@ impl EarthVm {
     /// Submit and run to completion in one call (single-tenant convenience).
     pub fn run_source(&mut self, lang: &str, name: &str, source: &str) -> Result<Vec<String>, String> {
         let id = self.submit(lang, name, source)?;
-        Ok(self.vm.rt.output(id))
+        Ok(self.rt.output(id))
     }
 
     /// Host a script VM language (Opal) on EarthVm's SHARED runtime: the program runs
     /// as a domain on the very same `Nodule` the compiled languages use, allocating
     /// its objects on that domain's managed heap. Returns the domain id.
     pub fn submit_opal(&mut self, name: &str, source: &str) -> Result<usize, String> {
-        let dom = self.vm.rt.spawn(name, GcPolicy::RefcountCycle);
-        crate::opal::run_source_in_nodule(source, 50_000_000, &mut self.vm.rt, dom)
+        let dom = self.rt.spawn(name, GcPolicy::RefcountCycle);
+        crate::opal::run_source_in_nodule(source, 50_000_000, &mut self.rt, dom)
             .map_err(|e| format!("opal: {:?}", e))?;
         self.jobs.push(Job { language: "opal".to_string(), name: name.to_string(), native: false, native_bytes: 0, dom, elf: alloc::vec::Vec::new() });
         Ok(dom)
@@ -156,10 +156,10 @@ impl EarthVm {
 
     /// Output of a domain hosted on EarthVm's shared runtime (works for both compiled
     /// languages and Opal, since they share the same Nodule).
-    pub fn output(&self, dom: usize) -> Vec<String> { self.vm.rt.output(dom) }
+    pub fn output(&self, dom: usize) -> Vec<String> { self.rt.output(dom) }
 
     /// Live heap-object count on a domain (shared managed heap introspection).
-    pub fn live_objects(&self, dom: usize) -> usize { self.vm.rt.live_count(dom) }
+    pub fn live_objects(&self, dom: usize) -> usize { self.rt.live_count(dom) }
 
     /// Run all pending domains. In `Mode::Jit`, whole-jittable jobs execute as NATIVE
     /// code (Linux) against this EarthVm's shared Nodule; others use the shared interpreter.
@@ -178,11 +178,11 @@ impl EarthVm {
             let policy = *self.policies.get(*lang).unwrap_or(&GcPolicy::MarkSweep);
             let lowering = lower_ssa_for(lang, src).ok_or_else(|| format!("no SSA lowering for `{}`", lang))?;
             let prog = lowering?;
-            let dom = self.vm.rt.spawn(name, policy);
+            let dom = self.rt.spawn(name, policy);
             progs.push(prog);
             doms.push(dom);
         }
-        crate::ssa::Interp::run_domains(&progs, &mut self.vm.rt, &doms).map_err(|e| format!("ssa: {}", e))?;
+        crate::ssa::Interp::run_domains(&progs, &mut self.rt, &doms).map_err(|e| format!("ssa: {}", e))?;
         for (i, d) in doms.iter().enumerate() {
             self.jobs.push(Job { language: jobs[i].0.to_string(), name: jobs[i].1.to_string(), native: true, native_bytes: 0, dom: *d, elf: alloc::vec::Vec::new() });
         }
@@ -193,10 +193,10 @@ impl EarthVm {
     /// programs with user functions / recursion, beyond the single-func Frontend ABI).
     pub fn submit_program(&mut self, lang: &str, name: &str, prog: crate::ir::Program) -> usize {
         let policy = *self.policies.get(lang).unwrap_or(&GcPolicy::MarkSweep);
-        let dom = self.vm.rt.spawn(name, policy);
+        let dom = self.rt.spawn(name, policy);
         // Unify onto SSA: convert the stack program to SSA and run it on the SSA interpreter.
         if let Ok(ssa) = crate::stack_to_ssa::convert(&prog) {
-            let _ = crate::ssa::Interp::run_program_into(&ssa, &mut self.vm.rt, dom);
+            let _ = crate::ssa::Interp::run_program_into(&ssa, &mut self.rt, dom);
         }
         self.jobs.push(Job { language: lang.to_string(), name: name.to_string(), native: true, native_bytes: 0, dom, elf: alloc::vec::Vec::new() });
         dom
@@ -371,9 +371,9 @@ mod tests {
         assert_eq!(g.output(kd), vec!["99".to_string()]);
         assert_eq!(g.output(od), vec!["1".to_string()]);
         // one shared runtime, three domains
-        assert_eq!(g.vm.rt.count(), 3);
-        assert_eq!(g.vm.rt.policy(gd), Some(GcPolicy::MarkSweep));
-        assert_eq!(g.vm.rt.policy(od), Some(GcPolicy::RefcountCycle));
+        assert_eq!(g.rt.count(), 3);
+        assert_eq!(g.rt.policy(gd), Some(GcPolicy::MarkSweep));
+        assert_eq!(g.rt.policy(od), Some(GcPolicy::RefcountCycle));
     }
 
     #[test]
@@ -383,9 +383,9 @@ mod tests {
         g.submit("kotlinlike", "k", "println(2)").unwrap();
         g.submit("dartlike", "d", "write(3)").unwrap();
         // each domain got its language's default policy
-        assert_eq!(g.vm.rt.policy(0), Some(GcPolicy::MarkSweep));
-        assert_eq!(g.vm.rt.policy(1), Some(GcPolicy::RefcountCycle));
-        assert_eq!(g.vm.rt.policy(2), Some(GcPolicy::Generational));
+        assert_eq!(g.rt.policy(0), Some(GcPolicy::MarkSweep));
+        assert_eq!(g.rt.policy(1), Some(GcPolicy::RefcountCycle));
+        assert_eq!(g.rt.policy(2), Some(GcPolicy::Generational));
     }
 
     #[test]

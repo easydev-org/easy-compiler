@@ -270,10 +270,8 @@ fn main() {
                 std::process::exit(0);
             }
         }
-        let mut it = easy_lang_compiler::ir::Interp::new(10_000_000);
-        let id = it.spawn_program("basalt", easy_lang_compiler::managed::GcPolicy::MarkSweep, prog);
-        match it.run() { Ok(()) => { eprintln!("[interp]"); for line in it.output(id) { println!("{}", line); } maybe_print_gc_stats(&it.rt); } Err(e) => eprintln!("runtime error: {:?}", e) }
-        return;
+        eprintln!("--basalt-jit: program is outside the SSA subset");
+        std::process::exit(1);
     }
 
     // --basalt-flint <file.bas>: print the lowered Flint (inspect the lowering).
@@ -483,8 +481,8 @@ fn main() {
         let od = g.submit_opal("py", "let xs = [1,2,3,4,5]\nlet i = 0\nwhile i < 50 { let t = [i]\ni = i + 1 }\nprint(len(xs))").unwrap();
         g.run().unwrap();
         let _ = (gd, od);
-        println!("GC stats (one runtime, {} domains):", g.vm.rt.count());
-        for (name, st) in g.vm.rt.all_stats() { println!("  {:6} {}", name, st.line()); }
+        println!("GC stats (one runtime, {} domains):", g.rt.count());
+        for (name, st) in g.rt.all_stats() { println!("  {:6} {}", name, st.line()); }
         return;
     }
 
@@ -572,9 +570,11 @@ fn main() {
         let prog = match plugin.lower(&src) { Ok(p) => p, Err(e) => { // typed-evaluator plugins: fall back to run_typed
             match plugin.run_typed(&src) { Ok(lines) => { for l in lines { println!("{}", l); } std::process::exit(0); } Err(_) => { eprintln!("{}: {}", name, e); std::process::exit(1); } }
         } };
-        let mut it = easy_lang_compiler::ir::Interp::new(10_000_000);
-        let id = it.spawn_program(&name, easy_lang_compiler::managed::GcPolicy::MarkSweep, prog);
-        match it.run() { Ok(()) => { eprintln!("[plugin {} -> ir]", name); for l in it.output(id) { println!("{}", l); } std::process::exit(0); } Err(e) => { eprintln!("runtime: {:?}", e); std::process::exit(1); } }
+        let ssa = match easy_lang_compiler::stack_to_ssa::convert(&prog) { Ok(x) => x, Err(e) => { eprintln!("{}: {}", name, e); std::process::exit(1); } };
+        match easy_lang_compiler::ssa::Interp::run_program(&ssa) {
+            Ok(lines) => { eprintln!("[plugin {} -> ssa]", name); for l in lines { println!("{}", l); } std::process::exit(0); }
+            Err(e) => { eprintln!("runtime: {}", e); std::process::exit(1); }
+        }
     }
 
     // --plugin-new <name>: scaffold a new WASM language plugin (SDK template + manifest) under
@@ -603,7 +603,7 @@ fn main() {
             ("dartlike", "dart", "write(2 + 3)"),
         ]).unwrap();
         let od = g.submit_opal("py", "let xs = [1, 2, 3]\nxs[0] = 10\nprint(len(xs) + xs[0])").unwrap();
-        println!("EarthVm: one runtime, {} domains across {} languages", g.vm.rt.count(),
+        println!("EarthVm: one runtime, {} domains across {} languages", g.rt.count(),
             g.languages().len() + 1);
         println!("  basalt  6*7      = {:?}", g.output(doms[0]));
         println!("  kotlin  (1+2)*(3+4) = {:?}", g.output(doms[1]));
@@ -639,7 +639,7 @@ fn main() {
             ("dartlike", "dartlike", "write(6 * 7)"),
         ]).unwrap();
         for d in doms {
-            let name = g.vm.rt.domains.get(d).map(|x| x.name.clone()).unwrap_or_default();
+            let name = g.rt.domains.get(d).map(|x| x.name.clone()).unwrap_or_default();
             for line in g.output(d) { println!("{}: {}", name, line); }
         }
         return;
@@ -679,21 +679,8 @@ fn main() {
                 }
             }
         }
-        // Shared-IR fallback: run the lowered program on the shared ir::Interp (same
-        // engine as the compiled frontends), before falling back to the Opal bytecode VM.
-        // Shared-IR fallback: run the lowered program on the shared ir::Interp with the
-        // TCP host attached (so network builtins work).
-        if let Ok(prog) = easy_lang_compiler::opal::to_ir_program(&src) {
-            let mut it = easy_lang_compiler::ir::Interp::new(50_000_000);
-            it.host = Some(Box::new(TcpHost));
-            let id = it.spawn_program("opal", easy_lang_compiler::managed::GcPolicy::RefcountCycle, prog);
-            if it.run().is_ok() {
-                eprintln!("[ir]");
-                for line in it.output(id) { println!("{}", line); }
-                maybe_print_gc_stats(&it.rt);
-                std::process::exit(0);
-            }
-        }
+        // Container/network programs: Opal runs them on its own runtime (shared Nodule heap
+        // + TCP host). Non-network programs already ran on the SSA pipeline above.
         let mut host = TcpHost;
         match easy_lang_compiler::opal::run_with_host_nodule(&src, 50_000_000, &mut host) {
             Ok((o, nod, _d)) => { for line in &o.stdout { println!("{}", line); } maybe_print_gc_stats(&nod); std::process::exit((o.exit & 0xff) as i32); }
@@ -2289,12 +2276,9 @@ mod integration_tests {
             g.run().unwrap_or_else(|e| panic!("{} failed to run: {:?}", lang, e));
             assert_eq!(g.output(id), vec![want.to_string()], "language `{}` produced wrong output", lang);
         }
-        // opal (separate frontend) — prove it also runs on the shared IR.
-        let prog = easy_lang_compiler::opal::to_ir_program("print(6*7)").unwrap();
-        let mut it = easy_lang_compiler::ir::Interp::new(100_000);
-        let id = it.spawn_program("opal", easy_lang_compiler::managed::GcPolicy::RefcountCycle, prog);
-        it.run().unwrap();
-        assert_eq!(it.output(id), vec!["42".to_string()]);
+        // opal (separate script language) — runs on Opal's own runtime.
+        let o = easy_lang_compiler::opal::run("print(6*7)", 1_000_000).unwrap();
+        assert_eq!(o.stdout, vec!["42".to_string()]);
     }
 
     #[test]
