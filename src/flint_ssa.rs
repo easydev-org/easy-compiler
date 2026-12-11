@@ -31,11 +31,11 @@ fn sbin(op: &BinOp) -> SBin {
 enum Kind { Struct, Array, RawArr }
 
 /// Aggregates (struct/array) are identity values with a stable register; tracked here.
-struct Agg { kinds: BTreeMap<String, (Reg, Kind, Vec<(String, i64)>)> }
+struct Agg { kinds: BTreeMap<String, (Reg, Kind, Vec<(String, i64, String)>)> }
 
 struct Cx<'a> {
     fns: &'a BTreeMap<String, u16>,
-    structs: &'a BTreeMap<String, Vec<(String, i64)>>,
+    structs: &'a BTreeMap<String, Vec<(String, i64, String)>>,
     aggs: Agg,
     /// Active defers (outermost..innermost, in registration order). A block records its base
     /// length on entry, runs its own tail LIFO on exit; `return` unwinds the whole stack LIFO.
@@ -101,15 +101,12 @@ fn lower_expr(b: &mut Sb, e: &Expr, cx: &mut Cx) -> Result<Reg, String> {
             },
             _ => lower_expr(b, inner, cx)?,
         },
-        Expr::Field { base, field } => match &**base {
-            Expr::Var(n) => {
-                let (r, k, fl) = cx.aggs.kinds.get(n).cloned().ok_or_else(|| format!("field on unknown `{}`", n))?;
-                if k != Kind::Struct { return Err("flint ssa: field on non-struct".into()); }
-                let addr = field_addr(b, r, &fl, field).ok_or_else(|| format!("no field `{}`", field))?;
-                b.mem_load(addr)
-            }
-            _ => return Err("flint ssa: nested field base not in subset".into()),
-        },
+        Expr::Field { base, field } => {
+            // nested-safe: struct_lvalue_addr walks Var / nested Field chains
+            let (r, fl) = struct_lvalue_addr(b, base, cx)?;
+            let addr = field_addr(b, r, &fl, field).ok_or_else(|| format!("no field `{}`", field))?;
+            b.mem_load(addr)
+        }
         Expr::Index { base, idx } => match &**base {
             Expr::Var(n) => {
                 let (r, k, _fl) = cx.aggs.kinds.get(n).cloned().ok_or_else(|| format!("index on unknown `{}`", n))?;
@@ -217,15 +214,37 @@ fn lower_block(b: &mut Sb, blk: &Block, cx: &mut Cx) -> Result<(), String> {
     Ok(())
 }
 
-fn field_addr(b: &mut Sb, base: Reg, fields: &[(String, i64)], name: &str) -> Option<Reg> {
-    let off_bytes = fields.iter().find(|(f, _)| f == name)?.1;
+fn field_addr(b: &mut Sb, base: Reg, fields: &[(String, i64, String)], name: &str) -> Option<Reg> {
+    let off_bytes = fields.iter().find(|(f, _, _)| f == name)?.1;
     if off_bytes == 0 { return Some(base); }
     let off = b.const_i64(off_bytes);
     Some(b.bin(SBin::Add, base, off))
 }
 
-fn struct_fields_for_ty(ty: &str, cx: &Cx) -> Option<Vec<(String, i64)>> {
+fn struct_fields_for_ty(ty: &str, cx: &Cx) -> Option<Vec<(String, i64, String)>> {
     cx.structs.get(ty.trim_start_matches("ref ").trim()).cloned()
+}
+
+/// Address of a struct lvalue expression: `Var` (struct base) or `Field { base, field }`
+/// (address of a nested struct field). Returns (address reg, that struct's field layout).
+fn struct_lvalue_addr(b: &mut Sb, e: &Expr, cx: &mut Cx) -> Result<(Reg, Vec<(String, i64, String)>), String> {
+    match e {
+        Expr::Var(n) => {
+            let (r, k, fl) = cx.aggs.kinds.get(n).cloned().ok_or_else(|| format!("addr of unknown `{}`", n))?;
+            if k != Kind::Struct { return Err("addr: not a struct".into()); }
+            Ok((r, fl))
+        }
+        Expr::Field { base, field } => {
+            let (base_addr, base_fl) = struct_lvalue_addr(b, base, cx)?;
+            let faddr = field_addr(b, base_addr, &base_fl, field).ok_or_else(|| format!("no field `{}`", field))?;
+            // nested struct type from the field's declared type
+            let fty = base_fl.iter().find(|(f, _, _)| f == field).map(|(_, _, t)| t.clone()).unwrap_or_default();
+            let base_ty = alloc::string::String::from(fty.trim_start_matches("ref ").trim());
+            let fl = cx.structs.get(&base_ty).cloned().unwrap_or_default();
+            Ok((faddr, fl))
+        }
+        _ => Err("addr: unsupported lvalue".into()),
+    }
 }
 
 fn lower_stmt(b: &mut Sb, s: &Stmt, cx: &mut Cx) -> Result<(), String> {
@@ -247,10 +266,10 @@ fn lower_stmt(b: &mut Sb, s: &Stmt, cx: &mut Cx) -> Result<(), String> {
         Stmt::LetDecl { name, ty } => {
             if let Some(fields) = struct_fields_for_ty(ty, cx) {
                 // allocate total bytes (last offset + its size); use sum of slots
-                let total_bytes: i64 = { let mut t = 0i64; for (_, o) in &fields { t = t.max(*o); } t + 8 };
+                let total_bytes: i64 = { let mut t = 0i64; for (_, o, _) in &fields { t = t.max(*o); } t + 8 };
                 // over-allocate by one field-size window: compute proper end
                 let mut end = 0i64;
-                for (_f, o) in &fields { end = end.max(*o + 8); }
+                for (_f, o, _t) in &fields { end = end.max(*o + 8); }
                 let _ = total_bytes;
                 let cells = ((end.max(8)) / 8) as u32;
                 let base = b.mem_alloc(cells);
@@ -280,9 +299,7 @@ fn lower_stmt(b: &mut Sb, s: &Stmt, cx: &mut Cx) -> Result<(), String> {
             else { b.define(name, r); }
         }
         Stmt::FieldAssign { base, field, value } => {
-            let n = match base { Expr::Var(n) => n.clone(), _ => return Err("flint ssa: fieldset base not a var".into()) };
-            let (r, k, fl) = cx.aggs.kinds.get(&n).cloned().ok_or_else(|| format!("fieldset on unknown `{}`", n))?;
-            if k != Kind::Struct { return Err("flint ssa: fieldset on non-struct".into()); }
+            let (r, fl) = struct_lvalue_addr(b, base, cx)?;
             let v = lower_expr(b, value, cx)?;
             let addr = field_addr(b, r, &fl, field).ok_or_else(|| format!("no field `{}`", field))?;
             b.mem_store(addr, v);
@@ -507,12 +524,12 @@ fn qualify_expr(e: &mut Expr, module: &str) {
 }
 
 pub fn lower_program(prog: &Program) -> Result<SP, String> {
-    let structs: BTreeMap<String, Vec<(String, i64)>> =
+    let structs: BTreeMap<String, Vec<(String, i64, String)>> =
         prog.structs.iter().map(|s| {
             let mut off = 0i64;
             let mut layout = Vec::new();
             for (f, ty) in &s.fields {
-                layout.push((f.clone(), off));
+                layout.push((f.clone(), off, ty.clone()));
                 // field size: fixed array [T;N] -> N*8, else 8
                 let sz = if let Some(inner) = ty.trim().strip_prefix('[') {
                     inner.trim_end_matches(']').split(';').nth(1).and_then(|n| n.trim().parse::<i64>().ok()).map(|n| (n.max(0) * 8)).unwrap_or(8)
