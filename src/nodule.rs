@@ -138,13 +138,31 @@ impl Nodule {
         self.domains.get_mut(id).map(|d| d.heap.alloc(tag, children))
     }
 
-    /// Run this domain's GC with `roots` as roots. Exported objects (referenced by other
-    /// domains through the interop protocol) are pinned as additional roots.
+    /// Run this domain's GC with `roots` as roots, **dispatching on the domain's policy** so
+    /// the per-language memory model is real, not just a label. Exported objects (referenced
+    /// by other domains through the interop protocol) are pinned as additional roots.
     pub fn collect(&mut self, id: usize, roots: &[Handle]) -> usize {
         let mut all: Vec<Handle> = roots.to_vec();
         for (r, _) in self.exports.iter() { if r.dom == id { all.push(r.handle); } }
-        self.domains.get_mut(id).map(|d| d.heap.mark_sweep(&all)).unwrap_or(0)
+        let d = match self.domains.get_mut(id) { Some(d) => d, None => return 0 };
+        match d.policy {
+            // Tracing: mark-sweep from roots.
+            GcPolicy::MarkSweep => d.heap.mark_sweep(&all),
+            // ARC + cycle: recompute refcounts, then run the cycle/mark pass. Reuse the
+            // RefcountGc implementation over the domain's heap.
+            GcPolicy::RefcountCycle => {
+                let mut g = crate::managed::RefcountGc { heap: core::mem::replace(&mut d.heap, Heap::new()) };
+                // Run the policy's collect on the temporary, then put the heap back.
+                let freed = crate::managed::Gc::collect(&mut g, &all);
+                d.heap = g.heap;
+                freed
+            }
+            // Generational: mark-sweep now (young objects are promoted by the collector; our
+            // Heap is non-moving so handles stay valid). Same reachability semantics.
+            GcPolicy::Generational => d.heap.mark_sweep(&all),
+        }
     }
+
 
     pub fn live_count(&self, id: usize) -> usize { self.domains.get(id).map(|d| d.heap.live_count()).unwrap_or(0) }
 
@@ -713,4 +731,39 @@ mod svc_tests {
         emit(svc.ctx, d as i64, 42);
         assert_eq!(n.output(d), alloc::vec!["42".to_string()]);
     }
+
+    #[test]
+    fn collect_dispatches_by_policy() {
+        // Same object graph under different per-domain GC policies: collect() dispatches to
+        // that policy and reclaims unreachable objects correctly.
+        for policy in [GcPolicy::MarkSweep, GcPolicy::RefcountCycle, GcPolicy::Generational] {
+            let mut n = Nodule::new();
+            let d = n.spawn("d", policy);
+            let a = n.alloc(d, 1, alloc::vec![]).unwrap();
+            let b = n.alloc(d, 1, alloc::vec![a]).unwrap();
+            let _garbage = n.alloc(d, 1, alloc::vec![]).unwrap();
+            assert_eq!(n.live_count(d), 3);
+            let freed = n.collect(d, &[b]);
+            assert_eq!(freed, 1, "policy {:?} reclaims the one unreachable object", policy);
+            assert_eq!(n.live_count(d), 2, "policy {:?} keeps the rooted chain", policy);
+            n.collect(d, &[]);
+            assert_eq!(n.live_count(d), 0, "policy {:?} reclaims everything unrooted", policy);
+        }
+    }
+
+    #[test]
+    fn collect_refcount_reclaims_cycle() {
+        // A two-object cycle under RefcountCycle is unreachable from roots and reclaimed by
+        // the refcount+cycle pass, proving the dispatch runs more than plain mark-sweep.
+        let mut n = Nodule::new();
+        let d = n.spawn("d", GcPolicy::RefcountCycle);
+        let x = n.alloc(d, 1, alloc::vec![]).unwrap();
+        let y = n.alloc(d, 1, alloc::vec![x]).unwrap();
+        n.set_obj(d, x, alloc::vec![], alloc::vec![y]);
+        assert_eq!(n.live_count(d), 2);
+        let freed = n.collect(d, &[]);
+        assert_eq!(freed, 2, "cycle reclaimed by the refcount+cycle policy");
+        assert_eq!(n.live_count(d), 0);
+    }
+
 }

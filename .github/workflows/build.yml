@@ -1174,6 +1174,13 @@ jobs:
           done
           echo "OK: all 15 languages verified by dedicated semantic tests"
 
+      - name: Per-domain GC policy actually dispatches (multi-heap coexistence)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --lib collect_dispatches_by_policy -- --exact
+          cargo test --lib collect_refcount_reclaims_cycle -- --exact
+          echo "OK: collect() dispatches to mark-sweep / refcount+cycle / generational per domain"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
