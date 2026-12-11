@@ -406,3 +406,6 @@ pub fn run(src: &str) -> Result<Vec<String>, String> {
     out.push(format!("young={} old={}", y, o));
     Ok(out)
 }
+
+// Language plugin (see src/plugin.rs).
+crate::plugin_typed_lang!(crate::amber::check, crate::amber::run, AmberLang, "amber", "amb", crate::managed::GcPolicy::Generational);

@@ -135,3 +135,155 @@ mod tests {
         assert_eq!(&elf[0..4], b"\x7fELF", "graphite compiles to native ELF via the plugin ABI");
     }
 }
+
+/// Generate a `Language` impl for a typed-evaluator language module that exposes
+/// `pub fn check(&str) -> Result<(), E>` and `pub fn run(&str) -> Result<Vec<String>, E>`
+/// (both `E: Display`). This keeps each language a self-contained plugin with a one-line
+/// registration while giving the core only the `Language` surface.
+#[macro_export]
+macro_rules! plugin_typed_lang {
+    ($check:path, $run:path, $struct:ident, $name:literal, $ext:literal, $gc:expr) => {
+        pub struct $struct;
+        impl $crate::plugin::Language for $struct {
+            fn name(&self) -> &'static str { $name }
+            fn ext(&self) -> &'static str { $ext }
+            fn runtime(&self) -> $crate::plugin::RuntimeSpec {
+                $crate::plugin::RuntimeSpec { gc: $gc, kind: $crate::plugin::ExecKind::TypedEvaluator }
+            }
+            fn check(&self, src: &str) -> Result<(), $crate::plugin::LangError> {
+                $check(src).map_err(|e| $crate::plugin::LangError::new($crate::plugin::Phase::TypeCheck, alloc::format!("{}", e)))
+            }
+            fn lower(&self, _src: &str) -> Result<$crate::ir::Program, $crate::plugin::LangError> {
+                Err($crate::plugin::LangError::new($crate::plugin::Phase::Lower, "typed-evaluator language; use run_typed"))
+            }
+            fn run_typed(&self, src: &str) -> Result<alloc::vec::Vec<alloc::string::String>, $crate::plugin::LangError> {
+                $run(src).map_err(|e| $crate::plugin::LangError::new($crate::plugin::Phase::Runtime, alloc::format!("{}", e)))
+            }
+        }
+        pub fn plugin() -> alloc::boxed::Box<dyn $crate::plugin::Language> { alloc::boxed::Box::new($struct) }
+    };
+}
+
+// ---------------- On-disk plugin manifest (plugin.toml) ----------------
+//
+// Each language plugin is described by a small manifest so it can be discovered,
+// versioned and installed independently. In-tree plugins are all `builtin`; a future
+// `cdylib`/WASM plugin points `entry` at its shared object. The core reads the manifest
+// (name/ext/gc/kind/abi) and binds the registry entry — no recompilation of easyc.
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PluginManifest {
+    pub name: String,
+    pub ext: String,
+    pub version: String,
+    pub abi: u32,
+    pub gc: GcPolicy,
+    pub kind: ExecKind,
+    /// "builtin" = compiled into easyc; otherwise a path to a .so/.wasm (future).
+    pub entry: String,
+}
+
+/// The ABI version a plugin must declare to be loadable by this core.
+pub const PLUGIN_ABI: u32 = 1;
+
+/// A tiny `key = value` TOML-subset parser (line-oriented; no nesting needed for manifests).
+pub fn parse_manifest(text: &str) -> Result<PluginManifest, LangError> {
+    let mut name = String::new(); let mut ext = String::new(); let mut version = String::from("0.0.0");
+    let mut abi = PLUGIN_ABI; let mut gc = GcPolicy::MarkSweep; let mut kind = ExecKind::TypedEvaluator;
+    let mut entry = String::from("builtin");
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('[') { continue; }
+        let (k, v) = match line.split_once('=') { Some((k, v)) => (k.trim(), v.trim().trim_matches('"')), None => continue };
+        match k {
+            "name" => name = String::from(v),
+            "ext" => ext = String::from(v),
+            "version" => version = String::from(v),
+            "abi" => abi = v.parse().unwrap_or(0),
+            "gc" => gc = match v { "refcount" | "refcount+cycle" => GcPolicy::RefcountCycle, "generational" => GcPolicy::Generational, _ => GcPolicy::MarkSweep },
+            "kind" => kind = match v { "shared-ir" => ExecKind::SharedIr, "native-aot" => ExecKind::NativeAot, _ => ExecKind::TypedEvaluator },
+            "entry" => entry = String::from(v),
+            _ => {}
+        }
+    }
+    if name.is_empty() || ext.is_empty() {
+        return Err(LangError::new(Phase::Parse, "plugin manifest needs `name` and `ext`"));
+    }
+    Ok(PluginManifest { name, ext, version, abi, gc, kind, entry })
+}
+
+/// The plugin host: discovers manifests and registers the matching builtin plugins.
+/// (Dynamic loading of `entry != "builtin"` is a later step; here we validate ABI and bind
+/// builtins by name so "install = drop a manifest in the dir" already works for in-tree langs.)
+pub struct PluginHost { pub manifests: Vec<PluginManifest> }
+
+impl PluginHost {
+    /// Parse all manifests in a directory given as `(path, contents)` pairs (so this works in
+    /// `no_std` — the caller supplies file contents). Rejects ABI mismatches.
+    pub fn from_manifests(files: &[(String, String)]) -> Result<PluginHost, LangError> {
+        let mut manifests = Vec::new();
+        for (_path, text) in files {
+            let m = parse_manifest(text)?;
+            if m.abi != PLUGIN_ABI { return Err(LangError::new(Phase::Parse, alloc::format!("plugin `{}` abi {} != core {}", m.name, m.abi, PLUGIN_ABI))); }
+            manifests.push(m);
+        }
+        Ok(PluginHost { manifests })
+    }
+
+    /// The manifest for a language name.
+    pub fn find(&self, name: &str) -> Option<&PluginManifest> { self.manifests.iter().find(|m| m.name == name) }
+
+    /// Register every builtin manifest's plugin into a registry (dynamic `entry` skipped/future).
+    pub fn register_builtins(&self, reg: &mut Registry) {
+        for m in &self.manifests {
+            if m.entry != "builtin" { continue; }
+            if let Some(lang) = builtin_by_name(&m.name) { reg.add(lang); }
+        }
+    }
+}
+
+/// Map a manifest name to the in-tree plugin factory (the builtin plugin catalogue).
+pub fn builtin_by_name(name: &str) -> Option<alloc::boxed::Box<dyn Language>> {
+    Some(match name {
+        "jade" => crate::jade::plugin(),
+        "graphite" => crate::graphite::plugin(),
+        "quartz" => crate::quartz::plugin(),
+        "diamond" => crate::diamond::plugin(),
+        "amber" => crate::amber::plugin(),
+        "fluorite" => crate::fluorite::plugin(),
+        "onyx" => crate::onyx::plugin(),
+        "slate" => crate::slate::plugin(),
+        "mica" => crate::mica::plugin(),
+        "spinel" => crate::spinel::plugin(),
+        "obsidian" => crate::obsidian::plugin(),
+        "tourmaline" => crate::tourmaline::plugin(),
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod manifest_tests {
+    use super::*;
+    use alloc::vec;
+    use alloc::string::ToString;
+
+    #[test]
+    fn parses_and_loads_plugin_manifests() {
+        let files = vec![
+            ("plugins/jade/plugin.toml".to_string(), "name = jade\next = jad\nabi = 1\ngc = mark-sweep\nkind = typed-eval\nentry = builtin".to_string()),
+            ("plugins/graphite/plugin.toml".to_string(), "name = graphite\next = gra\nabi = 1\ngc = mark-sweep\nkind = native-aot\nentry = builtin".to_string()),
+        ];
+        let host = PluginHost::from_manifests(&files).unwrap();
+        assert_eq!(host.manifests.len(), 2);
+        assert_eq!(host.find("graphite").unwrap().kind, ExecKind::NativeAot);
+        let mut reg = Registry::new();
+        host.register_builtins(&mut reg);
+        assert!(reg.get("jade").is_some() && reg.get("graphite").is_some());
+    }
+
+    #[test]
+    fn rejects_abi_mismatch() {
+        let files = vec![("p.toml".to_string(), "name = x\next = y\nabi = 999".to_string())];
+        assert!(PluginHost::from_manifests(&files).is_err(), "ABI mismatch must be rejected");
+    }
+}

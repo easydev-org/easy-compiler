@@ -383,3 +383,6 @@ pub fn persistent_demo() -> (String, String) {
     let m2 = assoc(&m1, 2, 20);
     (val_show(&Val::Map(m1)), val_show(&Val::Map(m2)))
 }
+
+// Language plugin (see src/plugin.rs).
+crate::plugin_typed_lang!(crate::slate::check, crate::slate::run, SlateLang, "slate", "slt", crate::managed::GcPolicy::MarkSweep);

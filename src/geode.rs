@@ -253,6 +253,16 @@ pub fn default_geode(max_steps: u64) -> Geode {
     // knowledge here.
     g.register_plugin(crate::jade::plugin());
     g.register_plugin(crate::graphite::plugin());
+    g.register_plugin(crate::quartz::plugin());
+    g.register_plugin(crate::diamond::plugin());
+    g.register_plugin(crate::amber::plugin());
+    g.register_plugin(crate::fluorite::plugin());
+    g.register_plugin(crate::onyx::plugin());
+    g.register_plugin(crate::slate::plugin());
+    g.register_plugin(crate::mica::plugin());
+    g.register_plugin(crate::spinel::plugin());
+    g.register_plugin(crate::obsidian::plugin());
+    g.register_plugin(crate::tourmaline::plugin());
     g
 }
 

@@ -1,0 +1,8 @@
+# easy compiler language plugin
+name = fluorite
+ext = flu
+version = "0.1.0"
+abi = 1
+gc = mark-sweep
+kind = typed-eval
+entry = builtin

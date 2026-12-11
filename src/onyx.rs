@@ -387,3 +387,6 @@ pub fn run(src: &str) -> Result<Vec<String>, String> {
     let _ = mpid;
     Ok(out)
 }
+
+// Language plugin (see src/plugin.rs).
+crate::plugin_typed_lang!(crate::onyx::check, crate::onyx::run, OnyxLang, "onyx", "onyx", crate::managed::GcPolicy::MarkSweep);

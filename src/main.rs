@@ -427,17 +427,37 @@ fn main() {
     // --plugins: list the loaded language plugins (the Language-trait registry) with their
     // runtime profile, proving each language is a self-contained unit the core drives.
     if argv[0] == "--plugins" {
-        let g = easy_compiler::geode::default_geode(1_000_000);
-        println!("language plugins ({}):", g.plugins.count());
-        for n in g.plugins.names() {
-            let l = g.plugins.get(&n).unwrap();
-            let r = l.runtime();
-            let kind = match r.kind {
-                easy_compiler::plugin::ExecKind::SharedIr => "shared-ir",
-                easy_compiler::plugin::ExecKind::NativeAot => "native-aot",
-                easy_compiler::plugin::ExecKind::TypedEvaluator => "typed-eval",
-            };
-            println!("  {:<10} .{}  gc={}  kind={}", l.name(), l.ext(), r.gc.name(), kind);
+        // Build the registry from the on-disk manifests if present (proves "install = drop a
+        // manifest in plugins/"), else fall back to the built-in registry.
+        let mut host = None;
+        if let Ok(rd) = std::fs::read_dir("plugins") {
+            let mut files: Vec<(String, String)> = Vec::new();
+            for ent in rd.flatten() {
+                let p = ent.path().join("plugin.toml");
+                if let Ok(text) = std::fs::read_to_string(&p) { files.push((p.to_string_lossy().into_owned(), text)); }
+            }
+            if !files.is_empty() {
+                match easy_compiler::plugin::PluginHost::from_manifests(&files) {
+                    Ok(h) => host = Some(h),
+                    Err(e) => eprintln!("manifest error: {}", e),
+                }
+            }
+        }
+        match host {
+            Some(h) => {
+                let mut reg = easy_compiler::plugin::Registry::new();
+                h.register_builtins(&mut reg);
+                println!("language plugins from plugins/ ({}):", reg.count());
+                for n in reg.names() {
+                    let l = reg.get(&n).unwrap(); let r = l.runtime();
+                    println!("  {:<10} .{}  gc={}  kind={:?}", l.name(), l.ext(), r.gc.name(), r.kind);
+                }
+            }
+            None => {
+                let g = easy_compiler::geode::default_geode(1_000_000);
+                println!("language plugins builtin ({}):", g.plugins.count());
+                for n in g.plugins.names() { let l = g.plugins.get(&n).unwrap(); let r = l.runtime(); println!("  {:<10} .{}  gc={}  kind={:?}", l.name(), l.ext(), r.gc.name(), r.kind); }
+            }
         }
         return;
     }

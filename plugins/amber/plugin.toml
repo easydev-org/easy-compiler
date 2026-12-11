@@ -1,0 +1,8 @@
+# easy compiler language plugin
+name = amber
+ext = amb
+version = "0.1.0"
+abi = 1
+gc = generational
+kind = typed-eval
+entry = builtin

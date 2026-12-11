@@ -1,0 +1,8 @@
+# easy compiler language plugin
+name = graphite
+ext = gra
+version = "0.1.0"
+abi = 1
+gc = mark-sweep
+kind = native-aot
+entry = builtin

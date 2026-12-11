@@ -1,0 +1,8 @@
+# easy compiler language plugin
+name = obsidian
+ext = obs
+version = "0.1.0"
+abi = 1
+gc = refcount
+kind = typed-eval
+entry = builtin

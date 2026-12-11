@@ -375,3 +375,6 @@ pub fn run(src: &str) -> Result<Vec<String>, String> {
     ev.run(&main.body, &mut env)?;
     Ok(ev.out)
 }
+
+// Language plugin (see src/plugin.rs).
+crate::plugin_typed_lang!(crate::spinel::check, crate::spinel::run, SpinelLang, "spinel", "spn", crate::managed::GcPolicy::MarkSweep);

@@ -502,3 +502,6 @@ pub fn run_counting_forces(src: &str) -> Result<(Vec<String>, usize), String> {
     if let Some(main) = map.get("main").cloned() { let env = BTreeMap::new(); let _ = ev.eval(&main.body, &env)?; }
     Ok((ev.out, ev.force_count))
 }
+
+// Language plugin (see src/plugin.rs).
+crate::plugin_typed_lang!(crate::diamond::check, crate::diamond::run, DiamondLang, "diamond", "dia", crate::managed::GcPolicy::MarkSweep);

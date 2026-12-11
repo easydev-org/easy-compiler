@@ -429,3 +429,6 @@ pub fn run(src: &str) -> Result<Vec<String>, String> {
     ev.run(&main.body, &mut env)?;
     Ok(ev.out)
 }
+
+// Language plugin (see src/plugin.rs).
+crate::plugin_typed_lang!(crate::mica::check, crate::mica::run, MicaLang, "mica", "mic", crate::managed::GcPolicy::MarkSweep);
