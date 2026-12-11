@@ -1331,6 +1331,13 @@ impl Checker {
                     "+" | "-" | "*" | "/" | "%" => {
                         // allow string concatenation with `+`
                         if op == "+" && ta == Ty::Str && tb == Ty::Str { return Ty::Str; }
+                        // list concatenation: [T] + [T] -> [T]
+                        if op == "+" {
+                            if let (Ty::List(a), Ty::List(b)) = (&ta, &tb) {
+                                if self.assignable(a, b) || self.assignable(b, a) { return Ty::List(a.clone()); }
+                                self.fail(format!("cannot concat `{}` and `{}`", ta.show(), tb.show()));
+                            }
+                        }
                         if !(self.is_numeric(&ta) && self.is_numeric(&tb)) {
                             self.fail(format!("cannot apply `{}` to `{}` and `{}`", op, ta.show(), tb.show()));
                         }
@@ -1585,7 +1592,7 @@ impl Checker {
                         }
                         "len" => { if !args.is_empty() { self.fail("`len()` takes no args".into()); } return Ty::Int; }
                         "sum" => { if !args.is_empty() { self.fail("`sum()` takes no args".into()); } if elem != Ty::Int { self.fail("`sum()` needs a [i64]".into()); } return Ty::Int; }
-                        "sorted" | "reversed" => { if !args.is_empty() { self.fail(format!("`{}()` takes no args", mname)); } return Ty::List(Box::new(elem)); }
+                        "sorted" => { if !args.is_empty() { self.fail("`sorted()` takes no args".into()); } return Ty::List(Box::new(elem)); }
                         "contains" => { if args.len() != 1 { self.fail("`contains(x)` takes 1 arg".into()); } let at = self.check_expr(&args[0]); if !self.assignable(&at, &elem) { self.fail(format!("`contains` arg `{}` vs [{}]", at.show(), elem.show())); } return Ty::Bool; }
                         "join" => { if args.len() != 1 { self.fail("`join(sep)` takes 1 arg".into()); } let at = self.check_expr(&args[0]); if at != Ty::Str { self.fail("`join` needs a str separator".into()); } return Ty::Str; }
                         "first" | "last" => { if !args.is_empty() { self.fail(format!("`{}()` takes no args", mname)); } return Ty::Nullable(Box::new(elem)); }
@@ -2153,7 +2160,7 @@ fn data_copy(name: &str, fields: &[(String, Ty)]) -> Func {
 /// Set of names that resolve to builtin/struct methods and must take priority over extensions.
 fn is_builtin_method(name: &str) -> bool {
     matches!(name,
-        "len" | "sum" | "sorted" | "reversed" | "contains" | "join" | "first" | "last"
+        "len" | "sum" | "sorted" | "contains" | "join" | "first" | "last"
         | "isEmpty" | "is_empty" | "count" | "map" | "filter" | "forEach"
         | "upper" | "lower" | "trim" | "uppercase" | "lowercase" | "find" | "replace"
         | "split" | "starts_with" | "ends_with" | "substring" | "to_int" | "toString" | "to_string")
@@ -2359,6 +2366,11 @@ fun [i64].has(v: i64) -> bool { for x in self { if x == v { return true } }
 fun [i64].sumBy(fn1: (i64) -> i64) -> i64 { return self.fold(0) { acc, x -> acc + fn1(x) } }
 fun [i64].anyMatch(pred: (i64) -> bool) -> bool { for x in self { if pred(x) { return true } }
   return false }
+fun [i64].reversed() -> [i64] { var r: [i64] = []
+  var i = self.len() - 1
+  while i >= 0 { r = r + [self[i]]
+    i = i - 1 }
+  return r }
 "#;
 
 /// Type-check a Jade program. Returns `Err(TypeError)` if any rule is violated.
@@ -2700,12 +2712,11 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
                         }).map_err(|e| format!("{}", e))?;
                     b.ref_get(cnt)
                 }
-            } else if matches!(mname.as_str(), "len" | "sum" | "sorted" | "reversed" | "contains" | "join") {
+            } else if matches!(mname.as_str(), "len" | "sum" | "sorted" | "contains" | "join") {
                 let out = match mname.as_str() {
                     "len" => b.coll_op(CollOp::Len, &[r]),
                     "sum" => b.builtin(B::Sum, &[r], STy::I64),
                     "sorted" => b.builtin(B::Sorted, &[r], STy::Unit),
-                    "reversed" => b.builtin(B::Reversed, &[r], STy::Unit),
                     "contains" => { let a = jssa_expr(b, &args[0], fns)?; b.builtin(B::Contains, &[r, a], STy::Bool) }
                     "join" => { let a = jssa_expr(b, &args[0], fns)?; b.builtin(B::Join, &[a, r], STy::Str) }
                     _ => unreachable!(),

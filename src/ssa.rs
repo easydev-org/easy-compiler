@@ -2116,6 +2116,12 @@ fn eval_bin(op: BinOp, a: SVal, b: SVal) -> Result<SVal, SsaError> {
         if let SVal::Str(x) = &a { if let Ok(n) = b.as_int() { return Ok(SVal::Str(x.repeat(n.max(0) as usize))); } }
         if let SVal::Str(y) = &b { if let Ok(n) = a.as_int() { return Ok(SVal::Str(y.repeat(n.max(0) as usize))); } }
     }
+    // list concatenation: [a,b] + [c,d] -> [a,b,c,d]
+    if op == Add {
+        if let (SVal::List(x), SVal::List(y)) = (&a, &b) {
+            let mut v = x.clone(); v.extend(y.iter().cloned()); return Ok(SVal::List(v));
+        }
+    }
     // string concatenation
     if op == Add {
         if let (SVal::Str(x), SVal::Str(y)) = (&a, &b) {
