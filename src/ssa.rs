@@ -160,6 +160,16 @@ pub enum Inst {
     CtxSwitch(Reg, Reg),
     /// Growable i64 vector ops (stack-IR Vec*): see [`VecOp`].
     VecOp(Reg, VecOp, Vec<Reg>),
+    /// `dst = byte_len(s)` (stack-ir StrLen).
+    StrLenBytes(Reg, Reg),
+    /// `dst = char_count(s)` (stack-ir StrCharCount).
+    StrCharCount(Reg, Reg),
+    /// Allocate a locals array of `n` value cells; `dst = base index` (into the cell arena).
+    LocalAlloc(Reg, u16),
+    /// `dst = locals[base + idx]` (any SVal; idx is a register).
+    LocalGet(Reg, Reg, Reg),
+    /// `locals[base + idx] = val` (any SVal; no result).
+    LocalSet(Reg, Reg, Reg),
     /// `print a` (no result)
     Print(Reg),
 }
@@ -245,7 +255,8 @@ impl Inst {
             Inst::RecvTag(r, _) => Some(*r),
             Inst::RecvAny(r) => Some(*r),
             Inst::MapOp(r, _, _) => Some(*r),
-            Inst::Syscall(r, _) | Inst::MemLoad(r, _) | Inst::MemAlloc(r, _) | Inst::AtomicOp(r, _, _) | Inst::FnAddr(r, _) | Inst::VecOp(r, _, _) => Some(*r),
+            Inst::Syscall(r, _) | Inst::MemLoad(r, _) | Inst::MemAlloc(r, _) | Inst::AtomicOp(r, _, _) | Inst::FnAddr(r, _) | Inst::VecOp(r, _, _) | Inst::StrLenBytes(r, _) | Inst::StrCharCount(r, _) | Inst::LocalAlloc(r, _) | Inst::LocalGet(r, _, _) => Some(*r),
+            Inst::LocalSet(_, _, _) => None,
             Inst::MemStore(_, _) | Inst::CtxSwitch(_, _) => None,
             Inst::I64(r, _) | Inst::Bool(r, _) | Inst::Str(r, _)
             | Inst::Bin(r, _, _, _) | Inst::Neg(r, _) | Inst::Not(r, _)
@@ -1013,6 +1024,34 @@ impl Interp {
             }
             Inst::FnAddr(r, _) => { self.set(regs, *r, SVal::Int(0)) }
             Inst::CtxSwitch(_, _) => { /* fibers are native-only; interpreter no-ops */ Ok(()) }
+            Inst::LocalAlloc(r, n) => {
+                let base = self.cells.len();
+                for _ in 0..*n { self.cells.push(SVal::Unit); }
+                self.set(regs, *r, SVal::Int(base as i64))
+            }
+            Inst::LocalGet(r, base, idx) => {
+                let b = self.get(regs, *base)?.as_int()? as usize;
+                let i = self.get(regs, *idx)?.as_int()? as usize;
+                let v = self.cells.get(b + i).cloned().unwrap_or(SVal::Unit);
+                self.set(regs, *r, v)
+            }
+            Inst::LocalSet(base, idx, val) => {
+                let b = self.get(regs, *base)?.as_int()? as usize;
+                let i = self.get(regs, *idx)?.as_int()? as usize;
+                let v = self.get(regs, *val)?.clone();
+                if b + i < self.cells.len() { self.cells[b + i] = v; }
+                Ok(())
+            }
+            Inst::StrLenBytes(r, a) => {
+                let v = self.get(regs, *a)?.clone();
+                let n = match v { SVal::Str(s) => s.len() as i64, _ => 0 };
+                self.set(regs, *r, SVal::Int(n))
+            }
+            Inst::StrCharCount(r, a) => {
+                let v = self.get(regs, *a)?.clone();
+                let n = match v { SVal::Str(s) => s.chars().count() as i64, _ => 0 };
+                self.set(regs, *r, SVal::Int(n))
+            }
             Inst::VecOp(r, op, args) => {
                 use crate::ssa::VecOp::*;
                 // vectors live in the cell arena as SVal::Vec (mutable, by identity)
@@ -1028,7 +1067,11 @@ impl Interp {
                     }
                     Len => {
                         let h = self.get(regs, args[0])?.clone();
-                        let n = if let SVal::Cell(i) = h { match self.cells.get(i) { Some(SVal::Vec(vs)) => vs.len() as i64, _ => 0 } } else { 0 };
+                        let n = match &h {
+                            SVal::Str(s) => s.chars().count() as i64,
+                            SVal::Cell(i) => match self.cells.get(*i) { Some(SVal::Vec(vs)) => vs.len() as i64, _ => 0 },
+                            _ => 0,
+                        };
                         SVal::Int(n)
                     }
                     Get => {
@@ -1496,6 +1539,34 @@ impl FnBuilder {
         let r = self.fresh(Ty::I64);
         self.push(Inst::VecOp(r, op, args.to_vec()));
         r
+    }
+    /// `dst = byte_len(s)`.
+    pub fn str_len_bytes(&mut self, a: Reg) -> Reg {
+        let r = self.fresh(Ty::I64);
+        self.push(Inst::StrLenBytes(r, a));
+        r
+    }
+    /// `dst = char_count(s)`.
+    pub fn str_char_count(&mut self, a: Reg) -> Reg {
+        let r = self.fresh(Ty::I64);
+        self.push(Inst::StrCharCount(r, a));
+        r
+    }
+    /// allocate a locals array of `n` cells; returns base index reg.
+    pub fn local_alloc(&mut self, n: u16) -> Reg {
+        let r = self.fresh(Ty::I64);
+        self.push(Inst::LocalAlloc(r, n));
+        r
+    }
+    /// `dst = locals[base+idx]`.
+    pub fn local_get(&mut self, base: Reg, idx: Reg) -> Reg {
+        let r = self.fresh(Ty::Unit);
+        self.push(Inst::LocalGet(r, base, idx));
+        r
+    }
+    /// `locals[base+idx] = val`.
+    pub fn local_set(&mut self, base: Reg, idx: Reg, val: Reg) {
+        self.push(Inst::LocalSet(base, idx, val));
     }
 
     /// Define a named variable as `reg` (straight-line SSA rename).

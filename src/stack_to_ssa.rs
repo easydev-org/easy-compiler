@@ -157,13 +157,11 @@ fn convert_func(name: &str, code: &[Instr], nparams: u8, nlocals: u16) -> Result
         let mut insts: Vec<SInst> = Vec::new();
         let mut stack: Vec<u32> = if bi == 0 {
             // allocate locals array, copy incoming params into slots 0..nparams
-            insts.push(SInst::MemAlloc(locals_base, nlocals as u32));
+            insts.push(SInst::LocalAlloc(locals_base, nlocals));
             for k in 0..nparams as usize {
-                let off = fresh(&mut types, Ty::I64);
-                insts.push(SInst::I64(off, (k as i64) * 8));
-                let addr = fresh(&mut types, Ty::I64);
-                insts.push(SInst::Bin(addr, crate::ssa::BinOp::Add, locals_base, off));
-                insts.push(SInst::MemStore(addr, params[k]));
+                let idx = fresh(&mut types, Ty::I64);
+                insts.push(SInst::I64(idx, k as i64));
+                insts.push(SInst::LocalSet(locals_base, idx, params[k]));
             }
             Vec::new()
         } else {
@@ -171,14 +169,12 @@ fn convert_func(name: &str, code: &[Instr], nparams: u8, nlocals: u16) -> Result
         };
         let mut term: Option<Term> = None;
 
-        // helper: local slot address = locals_base + slot*8
-        macro_rules! slot_addr {
+        // helper: slot-index register for a constant slot
+        macro_rules! slot_idx {
             ($slot:expr) => {{
-                let off = fresh(&mut types, Ty::I64);
-                insts.push(SInst::I64(off, ($slot as i64) * 8));
-                let addr = fresh(&mut types, Ty::I64);
-                insts.push(SInst::Bin(addr, crate::ssa::BinOp::Add, locals_base, off));
-                addr
+                let idx = fresh(&mut types, Ty::I64);
+                insts.push(SInst::I64(idx, $slot as i64));
+                idx
             }};
         }
 
@@ -201,29 +197,28 @@ fn convert_func(name: &str, code: &[Instr], nparams: u8, nlocals: u16) -> Result
                     stack.push(r);
                 }
                 Instr::Load(slot) => {
-                    let addr = slot_addr!(*slot);
+                    let idx = slot_idx!(*slot);
                     let r = fresh(&mut types, Ty::I64);
-                    insts.push(SInst::MemLoad(r, addr));
+                    insts.push(SInst::LocalGet(r, locals_base, idx));
                     stack.push(r);
                 }
                 Instr::Stash(slot) => {
                     let v = *stack.last().ok_or("stash underflow")?;
-                    let addr = slot_addr!(*slot);
-                    insts.push(SInst::MemStore(addr, v));
+                    let idx = slot_idx!(*slot);
+                    insts.push(SInst::LocalSet(locals_base, idx, v));
                 }
                 Instr::LoadIdx(base, len) => {
-                    // pop idx; push local[base+idx]  (bounds -> 0 if out of range)
                     let idx = stack.pop().ok_or("loadidx underflow")?;
                     let addr = local_indexed_addr(&mut insts, &mut types, &mut fresh, locals_base, *base, *len, idx);
                     let r = fresh(&mut types, Ty::I64);
-                    insts.push(SInst::MemLoad(r, addr));
+                    insts.push(SInst::LocalGet(r, locals_base, addr));
                     stack.push(r);
                 }
                 Instr::StoreIdx(base, len) => {
                     let v = stack.pop().ok_or("storeidx val underflow")?;
                     let idx = stack.pop().ok_or("storeidx idx underflow")?;
-                    let addr = local_indexed_addr(&mut insts, &mut types, &mut fresh, locals_base, *base, *len, idx);
-                    insts.push(SInst::MemStore(addr, v));
+                    let slot = local_indexed_addr(&mut insts, &mut types, &mut fresh, locals_base, *base, *len, idx);
+                    insts.push(SInst::LocalSet(locals_base, slot, v));
                 }
                 Instr::Pop => {
                     stack.pop();
@@ -289,7 +284,11 @@ fn convert_func(name: &str, code: &[Instr], nparams: u8, nlocals: u16) -> Result
                 Instr::StrLen | Instr::StrCharCount => {
                     let a = stack.pop().ok_or("strlen underflow")?;
                     let r = fresh(&mut types, Ty::I64);
-                    insts.push(SInst::Builtin(r, crate::ir::B::Str, alloc::vec![a]));
+                    if matches!(&code[i], Instr::StrCharCount) {
+                        insts.push(SInst::StrCharCount(r, a));
+                    } else {
+                        insts.push(SInst::StrLenBytes(r, a));
+                    }
                     stack.push(r);
                 }
                 Instr::VecNew => {
@@ -405,18 +404,12 @@ fn local_indexed_addr(
     _len: u16,
     idx: u32,
 ) -> u32 {
-    // addr = locals_base + (base + idx) * 8
+    // slot index = base + idx
     let bconst = fresh(types, Ty::I64);
     insts.push(SInst::I64(bconst, base as i64));
-    let bidx = fresh(types, Ty::I64);
-    insts.push(SInst::Bin(bidx, crate::ssa::BinOp::Add, bconst, idx));
-    let eight = fresh(types, Ty::I64);
-    insts.push(SInst::I64(eight, 8));
-    let off = fresh(types, Ty::I64);
-    insts.push(SInst::Bin(off, crate::ssa::BinOp::Mul, bidx, eight));
-    let addr = fresh(types, Ty::I64);
-    insts.push(SInst::Bin(addr, crate::ssa::BinOp::Add, locals_base, off));
-    addr
+    let slot = fresh(types, Ty::I64);
+    insts.push(SInst::Bin(slot, crate::ssa::BinOp::Add, bconst, idx));
+    slot
 }
 
 /// Convert a whole stack `ir::Program` into an SSA `ssa::Program`. Entry must be func 0.

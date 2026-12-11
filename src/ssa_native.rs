@@ -359,7 +359,7 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, i
             reg_val.insert(*r, v);
         }
         Inst::RefSet(_, _) | Inst::ObjSet(_, _, _) | Inst::ObjRelease(_)
-        | Inst::ObjRoot(_) | Inst::Schedule(_) | Inst::SendMsg(_, _) => { /* gated out of native subset */ }
+        | Inst::ObjRoot(_) | Inst::Schedule(_) | Inst::SendMsg(_, _) | Inst::LocalSet(_, _, _) => { /* gated out of native subset */ }
         Inst::FnAddr(r, fi) => {
             // Emit a sentinel constant encoding the target func index; compile_program*
             // scans the machine code for the 8-byte sentinel and replaces it with the real
@@ -405,7 +405,7 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, i
             let v = get(reg_val, *val)?;
             fb.ins().store(ir::MemFlags::new(), v, a, 0);
         }
-        Inst::MemAlloc(r, _) | Inst::AtomicOp(r, _, _) | Inst::VecOp(r, _, _) => {
+        Inst::MemAlloc(r, _) | Inst::AtomicOp(r, _, _) | Inst::VecOp(r, _, _) | Inst::StrLenBytes(r, _) | Inst::StrCharCount(r, _) | Inst::LocalAlloc(r, _) | Inst::LocalGet(r, _, _) => {
             // memory alloc / atomics in the native SSA subset: return 0 placeholder
             let z = fb.ins().iconst(types::I64, 0);
             reg_val.insert(*r, z);
