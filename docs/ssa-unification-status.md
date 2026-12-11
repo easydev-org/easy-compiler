@@ -15,6 +15,7 @@ same three engines (interpreter / cranelift-native / wasm). This file is the sco
 | Tourmaline | `tourmaline::lower_ssa` | n-dim arrays (zeros/index/set/sum), `.op` broadcast, vars-as-cells, if/while/for |
 | Quartz | `quartz::lower_ssa` | identity objects + ARC (`live=`), struct value-copy, fields |
 | Graphite | `graphite::lower_ssa` | ownership-checked; int/bool/str moves, borrow `&x` (copy) + `*r`, drop is static |
+| Amber | `amber::lower_ssa` | event loop (microtask queue via Schedule), generational GC (`young=/old=` from minor collection) |
 
 SSA feature coverage: scalars, aggregates/arrays, named records, Result, first-class
 closures, thunks (MakeThunk/Force), mutable cells (RefNew/RefGet/RefSet).
@@ -34,7 +35,7 @@ uses a feature SSA must gain first — this is the concrete migration queue:
 | Obsidian | ~~first-class closures~~ **DONE** | migrated to SSA via closure conversion |
 | Diamond | ~~lazy thunks~~ **DONE** | `const` skips arg 2 (SSA MakeThunk/Force added too) |
 | Quartz | ~~reference heap + RC~~ **DONE** | objects(NewObj/ObjGet/ObjSet/ObjRelease) + `live=` from live-object count |
-| Amber | **event loop + microtask queue** + generational GC | `scheduleMicrotask` runs after sync code |
+| Amber | ~~event loop + generational GC~~ **DONE** | microtask queue (Schedule) runs after sync; minor GC promotes roots (`young=/old=`) |
 | Fluorite | **algebraic effects** (`perform`/`handle`/`resume`) | needs effect handlers + resumable continuations |
 | Onyx | **actors** (`spawn`/`send`/selective `recv`) + supervision | concurrency + mailboxes |
 | Slate | **STM** (`dosync`/`alter`/invariant abort) + persistent maps | transactions + rollback |

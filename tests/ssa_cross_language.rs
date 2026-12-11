@@ -9,7 +9,7 @@ fn run(p: Program) -> Vec<String> {
 }
 
 #[test]
-fn eight_languages_one_ssa_pipeline() {
+fn nine_languages_one_ssa_pipeline() {
     // Spinel (given language): scalar arithmetic + given resolution.
     let spinel = easy_lang_compiler::spinel::lower_ssa("fn main() {\nval x = 6 * 7\nprintln(x)\n}").unwrap();
     assert_eq!(run(spinel), vec!["42".to_string()]);
@@ -44,11 +44,16 @@ fn eight_languages_one_ssa_pipeline() {
     let graph = easy_lang_compiler::graphite::lower_ssa("fn main() { let a: i64 = 40; let b: i64 = a; print(a + b); }").unwrap();
     assert_eq!(run(graph), vec!["80".to_string()]);
 
-    // All eight produced programs of the SAME IR type and ran on the SAME interpreter.
+    // Amber (event loop + generational GC): microtask runs after sync code.
+    let ap = easy_lang_compiler::amber::lower_ssa("func main() { print(1); scheduleMicrotask { print(2) }; print(3); }").unwrap();
+    let ait = easy_lang_compiler::ssa::Interp::run_event_loop(&ap).unwrap();
+    assert_eq!(ait.output, vec!["1".to_string(), "3".to_string(), "2".to_string()]);
+
+    // All nine produced programs of the SAME IR type and ran on the SAME interpreter.
 }
 
 #[test]
-fn eight_languages_compile_to_native_and_wasm() {
+fn nine_languages_compile_to_native_and_wasm() {
     // The plain-scalar programs also compile through the shared native + wasm backends.
     let p = easy_lang_compiler::spinel::lower_ssa("fn main() {\nval x = 6 * 7\nprintln(x)\n}").unwrap();
     // (wasm/native subsets reject records/closures; scalar spinel is in-subset for wasm)

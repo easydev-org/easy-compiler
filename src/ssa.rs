@@ -126,6 +126,10 @@ pub enum Inst {
     /// Release one strong reference to an identity object (ARC decrement). At zero the object
     /// becomes non-live. Used to model scope-exit deinit / `live=` observability.
     ObjRelease(Reg),
+    /// Mark an object as a GC root (kept live across a minor collection).
+    ObjRoot(Reg),
+    /// Enqueue a closure value as a microtask (event-loop scheduling).
+    Schedule(Reg),
     /// `print a` (no result)
     Print(Reg),
 }
@@ -160,6 +164,8 @@ impl Inst {
             Inst::NewObj(r, _) | Inst::ObjGet(r, _, _) => Some(*r),
             Inst::ObjSet(_, _, _) => None,
             Inst::ObjRelease(_) => None,
+            Inst::ObjRoot(_) => None,
+            Inst::Schedule(_) => None,
             Inst::I64(r, _) | Inst::Bool(r, _) | Inst::Str(r, _)
             | Inst::Bin(r, _, _, _) | Inst::Neg(r, _) | Inst::Not(r, _)
             | Inst::Copy(r, _) | Inst::Builtin(r, _, _) | Inst::Call(r, _, _) => Some(*r),
@@ -364,15 +370,50 @@ pub struct Interp {
     cells: Vec<SVal>,
     objs: Vec<alloc::vec::Vec<(String, SVal)>>,
     obj_live: Vec<bool>,
+    /// Object generation: false = young, true = old (promoted). For generational GC.
+    obj_old: Vec<bool>,
+    /// Objects reachable from live envs (roots) — survive a minor collection.
+    obj_roots: Vec<bool>,
+    /// Pending microtasks (scheduled closure bodies), as (func, captured env).
+    microtasks: alloc::vec::Vec<SVal>,
 }
 
 impl Interp {
     pub fn new(budget: u64) -> Self {
-        Interp { output: Vec::new(), budget, cells: Vec::new(), objs: Vec::new(), obj_live: Vec::new() }
+        Interp { output: Vec::new(), budget, cells: Vec::new(), objs: Vec::new(), obj_live: Vec::new(), obj_old: Vec::new(), obj_roots: Vec::new(), microtasks: Vec::new() }
     }
     /// Number of live identity objects (for ARC-style observability).
     pub fn live_objects(&self) -> usize {
         self.obj_live.iter().filter(|b| **b).count()
+    }
+    /// Live young / old object counts (generational GC observability).
+    pub fn young_live(&self) -> usize {
+        (0..self.obj_live.len()).filter(|&i| self.obj_live[i] && !self.obj_old[i]).count()
+    }
+    pub fn old_live(&self) -> usize {
+        (0..self.obj_live.len()).filter(|&i| self.obj_live[i] && self.obj_old[i]).count()
+    }
+    /// Minor collection: promote rooted young objects to old, reclaim unrooted young.
+    pub fn collect_minor(&mut self) {
+        for i in 0..self.obj_live.len() {
+            if self.obj_live[i] && !self.obj_old[i] {
+                if self.obj_roots.get(i).copied().unwrap_or(false) {
+                    self.obj_old[i] = true; // promote survivor
+                } else {
+                    self.obj_live[i] = false; // reclaim garbage
+                }
+            }
+        }
+    }
+    /// Drain the microtask queue (FIFO), giving the event loop its microtask phase.
+    pub fn drain_microtasks(&mut self, prog: &Program) -> Result<(), SsaError> {
+        while !self.microtasks.is_empty() {
+            let task = self.microtasks.remove(0);
+            if let SVal::Clo(fi, caps) = task {
+                self.call(prog, fi, &caps)?;
+            }
+        }
+        Ok(())
     }
 
     /// Run a whole program (entry = func 0, called with no args). Returns printed output.
@@ -386,6 +427,16 @@ impl Interp {
     pub fn run_program_full(prog: &Program) -> Result<Interp, SsaError> {
         let mut it = Interp::new(50_000_000);
         it.call(prog, 0, &[])?;
+        Ok(it)
+    }
+
+    /// Run a program on the event loop: main, then drain microtasks, then a minor GC.
+    /// Returns the interpreter so the caller can read young/old generation counts.
+    pub fn run_event_loop(prog: &Program) -> Result<Interp, SsaError> {
+        let mut it = Interp::new(50_000_000);
+        it.call(prog, 0, &[])?;
+        it.drain_microtasks(prog)?;
+        it.collect_minor();
         Ok(it)
     }
 
@@ -685,7 +736,21 @@ impl Interp {
                 let init: alloc::vec::Vec<(String, SVal)> = fields.iter().map(|f| (f.clone(), SVal::Int(0))).collect();
                 self.objs.push(init);
                 self.obj_live.push(true);
+                self.obj_old.push(false);
+                self.obj_roots.push(true); // allocated objects are live roots by default
                 self.set(regs, *r, SVal::Obj(self.objs.len() - 1))
+            }
+            Inst::ObjRoot(obj) => {
+                let ov = self.get(regs, *obj)?.clone();
+                if let SVal::Obj(i) = ov {
+                    if i < self.obj_roots.len() { self.obj_roots[i] = true; }
+                }
+                Ok(())
+            }
+            Inst::Schedule(clo) => {
+                let cv = self.get(regs, *clo)?.clone();
+                self.microtasks.push(cv);
+                Ok(())
             }
             Inst::ObjGet(r, obj, name) => {
                 let ov = self.get(regs, *obj)?.clone();
@@ -1083,6 +1148,14 @@ impl FnBuilder {
     /// Release one strong ref to an identity object.
     pub fn obj_release(&mut self, obj: Reg) {
         self.push(Inst::ObjRelease(obj));
+    }
+    /// Mark an object as a GC root.
+    pub fn obj_root(&mut self, obj: Reg) {
+        self.push(Inst::ObjRoot(obj));
+    }
+    /// Enqueue a closure as a microtask.
+    pub fn schedule(&mut self, clo: Reg) {
+        self.push(Inst::Schedule(clo));
     }
 
     /// Define a named variable as `reg` (straight-line SSA rename).

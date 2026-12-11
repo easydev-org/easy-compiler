@@ -39,3 +39,14 @@ fn quartz_conforms() {
     assert_eq!(out, vec!["5".to_string(), "live=0".to_string()]);
 }
 conforms!(graphite, easy_lang_compiler::graphite::lower_ssa, "fn main() { let a: i64 = 40; let b: i64 = a; print(a + b); }", vec!["80".to_string()]);
+// Amber needs the event loop (drain microtasks + minor GC) for its markers.
+#[test]
+fn amber_conforms() {
+    use easy_lang_compiler::ssa::Interp;
+    let src = "func main() { var a = new Obj(); var b = new Obj(); print(0); }";
+    let p = easy_lang_compiler::amber::lower_ssa(src).unwrap();
+    let it = Interp::run_event_loop(&p).unwrap();
+    let mut out = it.output.clone();
+    out.push(format!("young={} old={}", it.young_live(), it.old_live()));
+    assert_eq!(out, vec!["0".to_string(), "young=0 old=2".to_string()]);
+}

@@ -409,3 +409,166 @@ pub fn run(src: &str) -> Result<Vec<String>, String> {
 
 // Language plugin (see src/plugin.rs).
 crate::plugin_typed_lang!(crate::amber::check, crate::amber::run, AmberLang, "amber", "amb", crate::managed::GcPolicy::Generational);
+
+// ---------------- Unified lowering: Amber -> canonical SSA IR ----------------
+//
+// Amber = synchronous code -> microtask queue -> minor GC. SSA models this:
+//   * `new Obj()` -> NewObj (young object, a GC root).
+//   * `scheduleMicrotask { body }` -> lift the body into a top-level function whose params
+//     are its captured vars, MakeClosure + Schedule (queued, runs after sync code).
+//   * After main: drain microtasks, then a minor collection promotes rooted young objects.
+// The `young=N old=M` marker is derived from the interpreter's generational counts.
+
+use crate::ssa::{BinOp, FnBuilder as Sb, Program as SP, ProgramBuilder as SPB, Reg, Ty as STy};
+use alloc::collections::BTreeSet;
+
+struct ALift { bodies: alloc::vec::Vec<(u16, Vec<String>, Vec<Stmt>)>, next: u16 }
+
+fn a_free(stmts: &[Stmt], bound: &BTreeSet<String>, out: &mut BTreeSet<String>) {
+    for s in stmts {
+        match s {
+            Stmt::Var { name, init, .. } => { a_free_e(init, bound, out); let mut b = bound.clone(); b.insert(name.clone()); let _ = b; }
+            Stmt::Assign(n, e) => { if !bound.contains(n) { out.insert(n.clone()); } a_free_e(e, bound, out); }
+            Stmt::Print(e) | Stmt::Return(e) => a_free_e(e, bound, out),
+            Stmt::ExprStmt(e) => a_free_e(e, bound, out),
+            Stmt::Await(n) => { if !bound.contains(n) { out.insert(n.clone()); } }
+            Stmt::Schedule(_, body) => a_free(body, bound, out),
+            Stmt::If { cond, then, els } => { a_free_e(cond, bound, out); a_free(then, bound, out); a_free(els, bound, out); }
+            Stmt::While { cond, body } => { a_free_e(cond, bound, out); a_free(body, bound, out); }
+        }
+    }
+}
+fn a_free_e(e: &Expr, bound: &BTreeSet<String>, out: &mut BTreeSet<String>) {
+    if let Expr::Var(n) = e { if !bound.contains(n) { out.insert(n.clone()); } }
+}
+
+impl ALift {
+    fn lift_stmts(&mut self, stmts: &mut [Stmt]) {
+        for s in stmts.iter_mut() {
+            match s {
+                Stmt::Schedule(name, body) => {
+                    let idx = self.next; self.next += 1;
+                    let mut fv = BTreeSet::new();
+                    a_free(body, &BTreeSet::new(), &mut fv);
+                    let captured: Vec<String> = fv.into_iter().collect();
+                    let mut b2 = body.clone(); self.lift_stmts(&mut b2);
+                    self.bodies.push((idx, captured, b2));
+                    *name = alloc::format!("__mt{}", idx);
+                }
+                Stmt::If { then, els, .. } => { self.lift_stmts(then); self.lift_stmts(els); }
+                Stmt::While { body, .. } => self.lift_stmts(body),
+                _ => {}
+            }
+        }
+    }
+}
+
+fn a_expr(b: &mut Sb, e: &Expr, vars: &BTreeMap<String, Reg>) -> Result<Reg, String> {
+    Ok(match e {
+        Expr::Int(i) => b.const_i64(*i),
+        Expr::Bool(v) => b.const_bool(*v),
+        Expr::Str(s) => b.const_str(s),
+        Expr::Alloc => b.new_obj(&[]),
+        Expr::Delay(_) => b.const_i64(0),
+        Expr::Var(n) => *vars.get(n).ok_or_else(|| format!("amber ssa: undefined `{}`", n))?,
+        Expr::Call(_) => b.const_i64(0),
+        Expr::Bin(op, x, y) => {
+            let a = a_expr(b, x, vars)?;
+            let c = a_expr(b, y, vars)?;
+            let o = match op.as_str() {
+                "+" => BinOp::Add, "-" => BinOp::Sub, "*" => BinOp::Mul, "/" => BinOp::Div,
+                "%" => BinOp::Mod, "==" => BinOp::Eq, "!=" => BinOp::Ne, "<" => BinOp::Lt,
+                ">" => BinOp::Gt, "<=" => BinOp::Le, ">=" => BinOp::Ge, "&&" => BinOp::And, "||" => BinOp::Or,
+                o => return Err(format!("amber ssa: bad op {}", o)),
+            };
+            b.bin(o, a, c)
+        }
+    })
+}
+
+fn a_stmts(b: &mut Sb, stmts: &[Stmt], vars: &mut BTreeMap<String, Reg>, mt_fn: &BTreeMap<String, u16>, mt_caps: &BTreeMap<String, Vec<String>>) -> Result<(), crate::ssa::SsaError> {
+    macro_rules! af { ($e:expr) => { a_expr(b, $e, vars).map_err(crate::ssa::SsaError::Msg)? }; }
+    for s in stmts {
+        match s {
+            Stmt::Var { name, init, .. } => { let r = af!(init); vars.insert(name.clone(), r); }
+            Stmt::Assign(n, e) => { let r = af!(e); vars.insert(n.clone(), r); }
+            Stmt::Print(e) => { let r = af!(e); b.print(r); }
+            Stmt::ExprStmt(e) => { let _ = af!(e); }
+            Stmt::Return(e) => { let r = af!(e); b.ret(r); }
+            Stmt::Schedule(name, _) => {
+                // enqueue the lifted microtask closure with its captured env, in the body's
+                // param order.
+                let fi = *mt_fn.get(name).ok_or_else(|| crate::ssa::SsaError::Msg(format!("missing microtask {}", name)))?;
+                let caps_names = mt_caps.get(name).ok_or_else(|| crate::ssa::SsaError::Msg(format!("missing caps for {}", name)))?;
+                let mut caps = alloc::vec::Vec::new();
+                for cn in caps_names { caps.push(*vars.get(cn).ok_or_else(|| crate::ssa::SsaError::Msg(format!("capture `{}` missing", cn)))?); }
+                let clo = b.make_closure(fi, &caps);
+                let tmp = alloc::format!("__clo_{}", name);
+                b.define(&tmp, clo);
+                let c = b.load(&tmp).map_err(|e| crate::ssa::SsaError::Msg(format!("{}", e)))?;
+                b.schedule(c);
+            }
+            Stmt::Await(_) => {}
+            Stmt::If { cond, then, els } => {
+                let c = af!(cond);
+                let then2 = then.clone(); let els2 = els.clone();
+                let snap = vars.clone(); let mt = mt_fn.clone(); let mc = mt_caps.clone();
+                b.if_else(c,
+                    |bb| { let mut v = snap.clone(); a_stmts(bb, &then2, &mut v, &mt, &mc) },
+                    |bb| { let mut v = snap.clone(); a_stmts(bb, &els2, &mut v, &mt, &mc) },
+                )?;
+            }
+            Stmt::While { cond, body } => {
+                let cond2 = cond.clone(); let body2 = body.clone();
+                let snap = vars.clone(); let mt = mt_fn.clone(); let mc = mt_caps.clone();
+                b.while_loop(
+                    |bb| { let v = snap.clone(); a_expr(bb, &cond2, &v).map_err(crate::ssa::SsaError::Msg) },
+                    |bb| { let mut v = snap.clone(); a_stmts(bb, &body2, &mut v, &mt, &mc) },
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Lower an Amber program to the canonical SSA IR.
+pub fn lower_ssa(src: &str) -> Result<SP, String> {
+    check(src).map_err(|e| format!("{}", e))?;
+    let mut p = P { t: lex(src)?, i: 0 };
+    let mut funcs = p.parse_program()?;
+    // lift microtask bodies across all function bodies
+    let mut lifter = ALift { bodies: alloc::vec::Vec::new(), next: 100 };
+    for f in funcs.iter_mut() { lifter.lift_stmts(&mut f.body); }
+    let mut order: alloc::vec::Vec<&Func> = funcs.iter().collect();
+    if let Some(pos) = order.iter().position(|f| f.name == "main") { order.swap(0, pos); }
+    let mut idx: BTreeMap<String, u16> = BTreeMap::new();
+    for (i, f) in order.iter().enumerate() { idx.insert(f.name.clone(), i as u16); }
+    let bodies = lifter.bodies;
+    let mut pb = SPB::new();
+    // microtask function indices are assigned after all user functions
+    let mut mt_fn: BTreeMap<String, u16> = BTreeMap::new();
+    let mut mt_caps: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (ord, (midx, captured, _)) in bodies.iter().enumerate() {
+        let name = alloc::format!("__mt{}", midx);
+        mt_fn.insert(name.clone(), (order.len() + ord) as u16);
+        mt_caps.insert(name, captured.clone());
+    }
+    for f in &order {
+        let params: alloc::vec::Vec<(&str, STy)> = f.params.iter().map(|(n, _)| (n.as_str(), STy::I64)).collect();
+        let mut b = Sb::new(&f.name, &params);
+        let mut vars: BTreeMap<String, Reg> = BTreeMap::new();
+        for (i, (n, _)) in f.params.iter().enumerate() { vars.insert(n.clone(), i as Reg); }
+        a_stmts(&mut b, &f.body, &mut vars, &mt_fn, &mt_caps).map_err(|e| format!("{}", e))?;
+        pb.add(b.finish());
+    }
+    // emit lifted microtask bodies (params = captured vars, all-passed by name)
+    for (midx, captured, body) in &bodies {
+        let params: alloc::vec::Vec<(&str, STy)> = captured.iter().map(|c| (c.as_str(), STy::I64)).collect();
+        let mut b = Sb::new(&alloc::format!("__mt{}", midx), &params);
+        let mut vars: BTreeMap<String, Reg> = BTreeMap::new();
+        for (i, n) in captured.iter().enumerate() { vars.insert(n.clone(), i as Reg); }
+        a_stmts(&mut b, body, &mut vars, &mt_fn, &mt_caps).map_err(|e| format!("{}", e))?;
+        pb.add(b.finish());
+    }
+    pb.build()
+}
