@@ -120,6 +120,8 @@ enum Expr {
     Try(Box<Expr>),
     /// `{ x -> expr }` — a single-argument lambda.
     Lambda(alloc::vec::Vec<String>, Box<Expr>),
+    /// `{ stmt; ..; tail }` as an expression: run statements, value is `tail`.
+    StmtBlock(alloc::vec::Vec<Stmt>, Box<Expr>),
     /// Internal (post-lift): a lambda already lifted to SSA function `fidx` (no captures).
     ClosureFn(u16, Vec<String>),
     /// Internal: an enum variant literal `Color.RED` (enum, variant, ordinal).
@@ -1084,6 +1086,36 @@ impl P {
         self.parse_expr()
     }
 
+
+    /// Parse a lambda body: either a single expression, or a statement sequence ending in a tail
+    /// expression. Returns an Expr (a StmtBlock when there are statements + a tail).
+    fn parse_lambda_body(&mut self) -> Result<Expr, String> {
+        let mut stmts: alloc::vec::Vec<Stmt> = alloc::vec::Vec::new();
+        loop {
+            // Closing brace with no tail: allow it when there were statements (a void-style body,
+            // e.g. `also { x -> c = x }`); the value is 0 (ignored by `also`).
+            if self.at_sym("}") {
+                if !stmts.is_empty() { return Ok(Expr::StmtBlock(stmts, Box::new(Expr::Int(0)))); }
+                return Err("lambda body needs a tail expression".into());
+            }
+            // A statement like `val x = ..` / `name = ..` / `name[i] = ..` is a precursor; the final
+            // expression (not followed by a statement boundary) is the tail.
+            // Simple heuristic: if the upcoming tokens form `Id =` or `Id [..] =` or `val`, parse a
+            // statement; else parse the tail expression and stop.
+            let starts_stmt = self.at_kw("val") || self.at_kw("var")
+                || (matches!(self.peek(), Some(T::Id(_))) && matches!(self.t.get(self.i+1), Some(T::Sym(x)) if x=="="))
+                || (matches!(self.peek(), Some(T::Id(_))) && matches!(self.t.get(self.i+1), Some(T::Sym(x)) if x=="["));
+            if starts_stmt {
+                if let Some(st) = self.parse_stmt()? { stmts.push(st); }
+                // statements parse_stmt may consume the '}' of inner blocks; loop continues.
+                continue;
+            }
+            let tail = self.parse_expr()?;
+            if stmts.is_empty() { return Ok(tail); }
+            return Ok(Expr::StmtBlock(stmts, Box::new(tail)));
+        }
+    }
+
     fn parse_unary(&mut self) -> Result<Expr, String> {
         if self.at_kw("await") { self.bump(); return Ok(Expr::Await(Box::new(self.parse_unary()?))); }
         if self.at_sym("-") { self.bump(); return Ok(Expr::Neg(Box::new(self.parse_unary()?))); }
@@ -1267,7 +1299,9 @@ impl P {
                 }
                 if params.is_empty() { return Err("lambda needs at least one parameter".into()); }
                 self.bump(); // consume `->`
-                let body = self.parse_expr()?;
+                // Body may be statements ending in a tail expression; if it's a single expression
+                // keep it as-is, otherwise build a StmtBlock.
+                let body = self.parse_lambda_body()?;
                 self.eat_sym("}")?;
                 Ok(Expr::Lambda(params, Box::new(body)))
             }
@@ -1373,6 +1407,7 @@ impl Checker {
     fn check_expr(&mut self, e: &Expr) -> Ty {
         match e {
             Expr::NamedArg(_, inner) => self.check_expr(inner),
+            Expr::StmtBlock(st, t) => { self.check_stmts(st); self.check_expr(t) }
             Expr::ResultOp(kind, recv, lam) => {
                 let rt = self.check_expr(recv);
                 let lt = self.check_expr(lam);
@@ -2394,6 +2429,7 @@ fn rewrite_object_expr(e: &mut Expr, objs: &BTreeMap<String, BTreeMap<String, (O
         Expr::Bin(_, a, b) => { rewrite_object_expr(a, objs); rewrite_object_expr(b, objs); }
         Expr::Neg(a) | Expr::Not(a) | Expr::Ok(a) | Expr::Err(a) | Expr::Try(a) | Expr::IsType(a, _) => rewrite_object_expr(a, objs),
         Expr::Elvis(a, b) => { rewrite_object_expr(a, objs); rewrite_object_expr(b, objs); }
+        Expr::StmtBlock(st, t) => { rewrite_object_stmts(st, objs); rewrite_object_expr(t, objs); }
         Expr::Call(_, args) => { for a in args { rewrite_object_expr(a, objs); } }
         Expr::Await(a) => rewrite_object_expr(a, objs),
         Expr::ResultOp(_, r, l) => { rewrite_object_expr(r, objs); rewrite_object_expr(l, objs); }
@@ -2513,6 +2549,7 @@ fn normalize_calls_expr(e: &mut Expr, defs: &BTreeMap<String, (Vec<String>, Vec<
         Expr::Bin(_, a, b) => { normalize_calls_expr(a, defs)?; normalize_calls_expr(b, defs)?; }
         Expr::Neg(a) | Expr::Not(a) | Expr::Ok(a) | Expr::Err(a) | Expr::Try(a) | Expr::IsType(a, _) | Expr::Field(a, _) => normalize_calls_expr(a, defs)?,
         Expr::Elvis(a, b) => { normalize_calls_expr(a, defs)?; normalize_calls_expr(b, defs)?; }
+        Expr::StmtBlock(st, t) => { normalize_calls_stmts(st, defs)?; normalize_calls_expr(t, defs)?; }
         Expr::ListLit(items) => { for a in items { normalize_calls_expr(a, defs)?; } }
         Expr::Index(a, b) => { normalize_calls_expr(a, defs)?; normalize_calls_expr(b, defs)?; }
         Expr::If(c, a, b) => { normalize_calls_expr(c, defs)?; normalize_calls_expr(a, defs)?; normalize_calls_expr(b, defs)?; }
@@ -2849,6 +2886,7 @@ fn rewrite_ext_typed_expr(e: &mut Expr, env: &mut BTreeMap<String, Ty>, exts: &B
         Expr::Bin(_, a, b) => { rewrite_ext_typed_expr(a, env, exts, structs, gens); rewrite_ext_typed_expr(b, env, exts, structs, gens); }
         Expr::Neg(a) | Expr::Not(a) | Expr::Ok(a) | Expr::Err(a) | Expr::Try(a) | Expr::IsType(a, _) | Expr::Field(a, _) => rewrite_ext_typed_expr(a, env, exts, structs, gens),
         Expr::Elvis(a, b) => { rewrite_ext_typed_expr(a, env, exts, structs, gens); rewrite_ext_typed_expr(b, env, exts, structs, gens); }
+        Expr::StmtBlock(st, t) => { rewrite_ext_typed_stmts(st, env, exts, structs, gens); rewrite_ext_typed_expr(t, env, exts, structs, gens); }
         Expr::Call(_, args) => { for a in args { rewrite_ext_typed_expr(a, env, exts, structs, gens); } }
         Expr::Await(a) => rewrite_ext_typed_expr(a, env, exts, structs, gens),
         Expr::ResultOp(_, r, l) => { rewrite_ext_typed_expr(r, env, exts, structs, gens); rewrite_ext_typed_expr(l, env, exts, structs, gens); }
@@ -2957,6 +2995,7 @@ fn rewrite_struct_methods_typed_expr(e: &mut Expr, env: &mut BTreeMap<String, Ty
         }
         Expr::Neg(a) | Expr::Not(a) | Expr::Ok(a) | Expr::Err(a) | Expr::Try(a) | Expr::IsType(a, _) => rewrite_struct_methods_typed_expr(a, env, own, parents, structs, gens),
         Expr::Elvis(a, b) => { rewrite_struct_methods_typed_expr(a, env, own, parents, structs, gens); rewrite_struct_methods_typed_expr(b, env, own, parents, structs, gens); }
+        Expr::StmtBlock(st, t) => { rewrite_struct_methods_typed_stmts(st, env, own, parents, structs, gens); rewrite_struct_methods_typed_expr(t, env, own, parents, structs, gens); }
         Expr::Call(_, args) => { for a in args { rewrite_struct_methods_typed_expr(a, env, own, parents, structs, gens); } }
         Expr::Await(a) => rewrite_struct_methods_typed_expr(a, env, own, parents, structs, gens),
         Expr::ResultOp(_, r, l) => { rewrite_struct_methods_typed_expr(r, env, own, parents, structs, gens); rewrite_struct_methods_typed_expr(l, env, own, parents, structs, gens); }
@@ -3170,6 +3209,7 @@ use crate::ssa::{BinOp, CollOp, FnBuilder as Sb, Program as SP, ProgramBuilder a
 fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u16>) -> Result<Reg, String> {
     Ok(match e {
         Expr::NamedArg(_, inner) => jssa_expr(b, inner, fns)?,
+        Expr::StmtBlock(st, t) => { jssa_stmts(b, st, fns).map_err(|e| format!("{}", e))?; jssa_expr(b, t, fns)? }
         Expr::ResultOp(kind, recv, lam) => {
             let r = jssa_expr(b, recv, fns)?;
             let fv = jssa_expr(b, lam, fns)?;
@@ -4168,6 +4208,7 @@ fn lift_expr(e: &mut Expr, base: u16, env: &mut Vec<String>, lifted: &mut Vec<Fu
         Expr::Bin(_, a, b) => { lift_expr(a, base, env, lifted); lift_expr(b, base, env, lifted); }
         Expr::Neg(a) | Expr::Not(a) | Expr::Ok(a) | Expr::Err(a) | Expr::Try(a) | Expr::IsType(a, _) => lift_expr(a, base, env, lifted),
         Expr::Elvis(a, b) => { lift_expr(a, base, env, lifted); lift_expr(b, base, env, lifted); }
+        Expr::StmtBlock(st, t) => { lift_stmts(st, base, env, lifted); lift_expr(t, base, env, lifted); }
         Expr::Call(_, args) => { for a in args { lift_expr(a, base, env, lifted); } }
         Expr::Await(a) => lift_expr(a, base, env, lifted),
         Expr::ResultOp(_, r, l) => { lift_expr(r, base, env, lifted); lift_expr(l, base, env, lifted); }
@@ -4194,6 +4235,7 @@ fn collect_vars_expr(e: &Expr, out: &mut Vec<String>) {
         Expr::Call(n, args) => { out.push(n.clone()); for a in args { collect_vars_expr(a, out); } }
         Expr::Await(a) => collect_vars_expr(a, out),
         Expr::ResultOp(_, r, l) => { collect_vars_expr(r, out); collect_vars_expr(l, out); }
+        Expr::StmtBlock(st, t) => { for s in st { collect_vars_stmt(s, out); } collect_vars_expr(t, out); }
         Expr::ListLit(items) => { for a in items { collect_vars_expr(a, out); } }
         Expr::Index(a, b) => { collect_vars_expr(a, out); collect_vars_expr(b, out); }
         Expr::If(c, a, b) => { collect_vars_expr(c, out); collect_vars_expr(a, out); collect_vars_expr(b, out); }
@@ -4203,6 +4245,20 @@ fn collect_vars_expr(e: &Expr, out: &mut Vec<String>) {
         Expr::Method(a, _, args) | Expr::SafeMethod(a, _, args) => { collect_vars_expr(a, out); for x in args { collect_vars_expr(x, out); } }
         Expr::Interp(parts) => { for p in parts { if let StrPart::Expr(x) = p { collect_vars_expr(x, out); } if let StrPart::Name(n) = p { out.push(n.clone()); } } }
         _ => {}
+    }
+}
+
+fn collect_vars_stmt(st: &Stmt, out: &mut Vec<String>) {
+    match st {
+        Stmt::Val { init, .. } => collect_vars_expr(init, out),
+        Stmt::Assign(_, e) | Stmt::FieldSet(_, _, e) | Stmt::Return(e) | Stmt::Print(e) | Stmt::ExprStmt(e) | Stmt::Yield(e) => collect_vars_expr(e, out),
+        Stmt::IndexSet(_, a, b) => { collect_vars_expr(a, out); collect_vars_expr(b, out); }
+        Stmt::If { cond, then, els } => { collect_vars_expr(cond, out); for x in then { collect_vars_stmt(x, out); } for x in els { collect_vars_stmt(x, out); } }
+        Stmt::While { cond, body } | Stmt::Repeat { count: cond, body } => { collect_vars_expr(cond, out); for x in body { collect_vars_stmt(x, out); } }
+        Stmt::ForIn { list, body, .. } => { collect_vars_expr(list, out); for x in body { collect_vars_stmt(x, out); } }
+        Stmt::ForRange { lo, hi, step, body, .. } => { collect_vars_expr(lo, out); collect_vars_expr(hi, out); if let Some(s) = step { collect_vars_expr(s, out); } for x in body { collect_vars_stmt(x, out); } }
+        Stmt::Block(b) => for x in b { collect_vars_stmt(x, out); },
+        Stmt::Break | Stmt::Continue => {}
     }
 }
 
@@ -4245,6 +4301,7 @@ fn rewrite_struct_methods_expr(e: &mut Expr, map: &alloc::collections::BTreeMap<
         Expr::Bin(_, a, b) => { rewrite_struct_methods_expr(a, map); rewrite_struct_methods_expr(b, map); }
         Expr::Neg(a) | Expr::Not(a) | Expr::Ok(a) | Expr::Err(a) | Expr::Try(a) | Expr::IsType(a, _) | Expr::Field(a, _) => rewrite_struct_methods_expr(a, map),
         Expr::Elvis(a, b) => { rewrite_struct_methods_expr(a, map); rewrite_struct_methods_expr(b, map); }
+        Expr::StmtBlock(st, t) => { rewrite_struct_methods_stmts(st, map); rewrite_struct_methods_expr(t, map); }
         Expr::Call(_, args) => { for a in args { rewrite_struct_methods_expr(a, map); } }
         Expr::Await(a) => rewrite_struct_methods_expr(a, map),
         Expr::ResultOp(_, r, l) => { rewrite_struct_methods_expr(r, map); rewrite_struct_methods_expr(l, map); }
@@ -4333,6 +4390,7 @@ fn rewrite_enum_expr(e: &mut Expr, enums: &EnumMap) {
         Expr::Bin(_, a, b) => { rewrite_enum_expr(a, enums); rewrite_enum_expr(b, enums); }
         Expr::Neg(a) | Expr::Not(a) | Expr::Ok(a) | Expr::Err(a) | Expr::Try(a) | Expr::IsType(a, _) => rewrite_enum_expr(a, enums),
         Expr::Elvis(a, b) => { rewrite_enum_expr(a, enums); rewrite_enum_expr(b, enums); }
+        Expr::StmtBlock(st, t) => { rewrite_enum_stmts(st, enums); rewrite_enum_expr(t, enums); }
         Expr::Call(_, args) => { for a in args { rewrite_enum_expr(a, enums); } }
         Expr::Await(a) => rewrite_enum_expr(a, enums),
         Expr::ResultOp(_, r, l) => { rewrite_enum_expr(r, enums); rewrite_enum_expr(l, enums); }
@@ -4374,6 +4432,7 @@ fn rewrite_data_calls_expr(e: &mut Expr, dc: &alloc::collections::BTreeMap<Strin
         Expr::Bin(_, a, b) => { rewrite_data_calls_expr(a, dc); rewrite_data_calls_expr(b, dc); }
         Expr::Neg(a) | Expr::Not(a) | Expr::Ok(a) | Expr::Err(a) | Expr::Try(a) | Expr::IsType(a, _) | Expr::Field(a, _) => rewrite_data_calls_expr(a, dc),
         Expr::Elvis(a, b) => { rewrite_data_calls_expr(a, dc); rewrite_data_calls_expr(b, dc); }
+        Expr::StmtBlock(st, t) => { rewrite_data_calls_stmts(st, dc); rewrite_data_calls_expr(t, dc); }
         Expr::Call(n, args) => {
             for a in args.iter_mut() { rewrite_data_calls_expr(a, dc); }
             if let Some(fields) = dc.get(n) {
