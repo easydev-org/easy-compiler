@@ -104,6 +104,19 @@ pub fn compile_program_at_base(p: &Program, base: u64) -> Result<Vec<u8>, String
             body[field_pos..field_pos + 8].copy_from_slice(&va.to_le_bytes());
         }
     }
+    // Patch fn-address sentinels (0xAA target-idx) emitted by Inst::FnAddr.
+    let mut p = 0usize;
+    while p + 8 <= body.len() {
+        let w = u64::from_le_bytes([body[p], body[p+1], body[p+2], body[p+3], body[p+4], body[p+5], body[p+6], body[p+7]]);
+        if w & 0xFFFF_0000_0000_0000 == 0xAA00_0000_0000_0000 {
+            let tgt = (w & 0xFFFF_FFFF) as usize;
+            if tgt < starts.len() {
+                let va = base + starts[tgt] as u64;
+                body[p..p+8].copy_from_slice(&va.to_le_bytes());
+            }
+        }
+        p += 1;
+    }
     Ok(body)
 }
 
@@ -348,8 +361,12 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, i
         Inst::RefSet(_, _) | Inst::ObjSet(_, _, _) | Inst::ObjRelease(_)
         | Inst::ObjRoot(_) | Inst::Schedule(_) | Inst::SendMsg(_, _) => { /* gated out of native subset */ }
         Inst::FnAddr(r, fi) => {
-            let fr = *funcrefs.get(*fi as usize).ok_or_else(|| alloc::format!("fn_addr target {} out of range", fi))?;
-            let x = fb.ins().func_addr(types::I64, fr);
+            // Emit a sentinel constant encoding the target func index; compile_program*
+            // scans the machine code for the 8-byte sentinel and replaces it with the real
+            // absolute VA (base + starts[target]). Avoids relying on func_addr relocs for
+            // imported functions (which cranelift may resolve to 0 with no relocation).
+            let sentinel = 0xAA00_0000_0000_0000u64 | (*fi as u64);
+            let x = fb.ins().iconst(types::I64, sentinel as i64);
             reg_val.insert(*r, x);
         }
         Inst::RecvTag(r, _) | Inst::RecvAny(r) | Inst::MapOp(r, _, _)
