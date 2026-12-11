@@ -1055,9 +1055,12 @@ impl P {
                     // trailing lambda after parens: `xs.fold(0) { acc, x -> ... }`.
                     // Only when `{` starts a lambda (an identifier param), NOT a block whose
                     // first token is a keyword (so `while c.len() { var x = .. }` parses as a loop).
-                    let lambda_follows = match self.t.get(self.i + 1) {
-                        Some(T::Id(_)) => true,
-                        Some(T::Sym(x)) => x == "}",
+                    // A trailing lambda looks like `{ Id ->` / `{ Id,` / `{ }`. A block after a
+                    // method call (`if xs.contains(2) { print(..) }`) starts with `{ Id (` etc. and
+                    // must NOT be taken as a lambda, so require `->`/`,`/`}` right after the param id.
+                    let lambda_follows = match (self.t.get(self.i + 1), self.t.get(self.i + 2)) {
+                        (Some(T::Id(_)), Some(T::Sym(x))) => x == "->" || x == ",",
+                        (Some(T::Sym(x)), _) => x == "}",
                         _ => false,
                     };
                     if self.at_sym("{") && lambda_follows {
@@ -1599,7 +1602,6 @@ impl Checker {
                         }
                         "len" => { if !args.is_empty() { self.fail("`len()` takes no args".into()); } return Ty::Int; }
                         "sum" => { if !args.is_empty() { self.fail("`sum()` takes no args".into()); } if elem != Ty::Int { self.fail("`sum()` needs a [i64]".into()); } return Ty::Int; }
-                        "contains" => { if args.len() != 1 { self.fail("`contains(x)` takes 1 arg".into()); } let at = self.check_expr(&args[0]); if !self.assignable(&at, &elem) { self.fail(format!("`contains` arg `{}` vs [{}]", at.show(), elem.show())); } return Ty::Bool; }
                         "first" | "last" => { if !args.is_empty() { self.fail(format!("`{}()` takes no args", mname)); } return Ty::Nullable(Box::new(elem)); }
                         "isEmpty" | "is_empty" => { if !args.is_empty() { self.fail(format!("`{}()` takes no args", mname)); } return Ty::Bool; }
                         "any" | "all" => {
@@ -2165,7 +2167,7 @@ fn data_copy(name: &str, fields: &[(String, Ty)]) -> Func {
 /// Set of names that resolve to builtin/struct methods and must take priority over extensions.
 fn is_builtin_method(name: &str) -> bool {
     matches!(name,
-        "len" | "sum" | "contains" | "first" | "last"
+        "len" | "sum" | "first" | "last"
         | "isEmpty" | "is_empty" | "count" | "map" | "filter" | "forEach"
         | "upper" | "lower" | "trim" | "uppercase" | "lowercase" | "find" | "replace"
         | "split" | "starts_with" | "ends_with" | "substring" | "to_int" | "toString" | "to_string")
@@ -2368,6 +2370,7 @@ fun [i64].average() -> i64 { val n = self.len()
 fun [i64].product() -> i64 { return self.fold(1) { acc, x -> acc * x } }
 fun [i64].has(v: i64) -> bool { for x in self { if x == v { return true } }
   return false }
+fun [i64].contains(v: i64) -> bool { return self.has(v) }
 fun [i64].sumBy(fn1: (i64) -> i64) -> i64 { return self.fold(0) { acc, x -> acc + fn1(x) } }
 fun [i64].anyMatch(pred: (i64) -> bool) -> bool { for x in self { if pred(x) { return true } }
   return false }
@@ -2994,11 +2997,10 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
                         }).map_err(|e| format!("{}", e))?;
                     b.ref_get(cnt)
                 }
-            } else if matches!(mname.as_str(), "len" | "sum" | "contains") {
+            } else if matches!(mname.as_str(), "len" | "sum") {
                 let out = match mname.as_str() {
                     "len" => b.coll_op(CollOp::Len, &[r]),
                     "sum" => b.builtin(B::Sum, &[r], STy::I64),
-                    "contains" => { let a = jssa_expr(b, &args[0], fns)?; b.builtin(B::Contains, &[r, a], STy::Bool) }
                     _ => unreachable!(),
                 };
                 out
