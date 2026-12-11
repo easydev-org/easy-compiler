@@ -256,6 +256,8 @@ fn compile_one(isa: &dyn TargetIsa, f: &Func, all: &[Func]) -> Result<CompiledFn
     // track a value map per block; since each reg is defined once and used in dominating
     // blocks, cranelift's SSA basic-block params carry the phi values across edges.
     let mut reg_val: BTreeMap<u32, ir::Value> = BTreeMap::new();
+    // Ref cells (RefNew) map to per-register stack slots (8 bytes, i64).
+    let mut slots: BTreeMap<u32, ir::StackSlot> = BTreeMap::new();
 
     // Emit blocks. Entry gets the function params as its block params.
     for (bi, b) in f.blocks.iter().enumerate() {
@@ -267,7 +269,7 @@ fn compile_one(isa: &dyn TargetIsa, f: &Func, all: &[Func]) -> Result<CompiledFn
             reg_val.insert(*p, *v);
         }
         for ins in &b.insts {
-            emit_inst(&mut fb, &mut reg_val, ins, &funcrefs)?;
+            emit_inst(&mut fb, &mut reg_val, &mut slots, ins, &funcrefs)?;
         }
         match &b.term {
             Term::Jmp(t, args) => {
@@ -333,7 +335,7 @@ fn load_args(reg_val: &BTreeMap<u32, ir::Value>, args: &[u32]) -> Result<Vec<ir:
     args.iter().map(|r| get(reg_val, *r)).collect()
 }
 
-fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, ins: &Inst, funcrefs: &[ir::FuncRef]) -> Result<(), String> {
+fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, slots: &mut BTreeMap<u32, ir::StackSlot>, ins: &Inst, funcrefs: &[ir::FuncRef]) -> Result<(), String> {
     match ins {
         Inst::Null(r) => { let z = fb.ins().iconst(types::I64, 0); reg_val.insert(*r, z); }
         Inst::I64(r, v) => {
@@ -347,6 +349,26 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, i
         Inst::Copy(r, a) => {
             let v = get(reg_val, *a)?;
             reg_val.insert(*r, v);
+        }
+        Inst::RefNew(r, init) => {
+            // allocate an 8-byte stack slot for the cell, store the initial value, and make the
+            // register hold the slot's address.
+            let slot = fb.create_sized_stack_slot(ir::StackSlotData::new(ir::StackSlotKind::ExplicitSlot, 8, 3));
+            slots.insert(*r, slot);
+            let addr = fb.ins().stack_addr(types::I64, slot, 0);
+            let v = get(reg_val, *init)?;
+            fb.ins().store(ir::MemFlags::new(), v, addr, 0);
+            reg_val.insert(*r, addr);
+        }
+        Inst::RefGet(r, cell) => {
+            let addr = get(reg_val, *cell)?;
+            let v = fb.ins().load(types::I64, ir::MemFlags::new(), addr, 0);
+            reg_val.insert(*r, v);
+        }
+        Inst::RefSet(cell, val) => {
+            let addr = get(reg_val, *cell)?;
+            let v = get(reg_val, *val)?;
+            fb.ins().store(ir::MemFlags::new(), v, addr, 0);
         }
         Inst::Neg(r, a) => {
             let v = get(reg_val, *a)?;
@@ -369,7 +391,6 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, i
         | Inst::NewRec(r, _) | Inst::FieldGet(r, _, _) | Inst::FieldSet(r, _, _, _)
         | Inst::MakeClosure(r, _, _) | Inst::CallInd(r, _, _) | Inst::CallInd2(r, _, _, _) | Inst::Apply(r, _, _)
         | Inst::MakeThunk(r, _, _) | Inst::Force(r, _)
-        | Inst::RefNew(r, _) | Inst::RefGet(r, _)
         | Inst::NewObj(r, _) | Inst::ObjGet(r, _, _) => {
             let z = fb.ins().iconst(types::I64, 0);
             reg_val.insert(*r, z);
@@ -447,7 +468,7 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, i
             let v = fb.inst_results(c)[0];
             reg_val.insert(*r, v);
         }
-        Inst::RefSet(_, _) | Inst::ObjSet(_, _, _) | Inst::ObjRelease(_)
+        Inst::ObjSet(_, _, _) | Inst::ObjRelease(_)
         | Inst::ObjRoot(_) | Inst::Schedule(_) | Inst::SendMsg(_, _) | Inst::LocalSet(_, _, _) => { /* gated out of native subset */ }
         Inst::FnAddr(r, fi) => {
             // Emit a sentinel constant encoding the target func index; compile_program*
@@ -460,7 +481,7 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, i
         }
         Inst::RecvTag(r, _) | Inst::RecvAny(r) | Inst::MapOp(r, _, _)
         | Inst::MakeClosure(r, _, _) | Inst::CallInd(r, _, _) | Inst::CallInd2(r, _, _, _) | Inst::Apply(r, _, _)
-        | Inst::MakeThunk(r, _, _) | Inst::Force(r, _) | Inst::RefNew(r, _) | Inst::RefGet(r, _)
+        | Inst::MakeThunk(r, _, _) | Inst::Force(r, _)
         | Inst::ArrOp(r, _, _) | Inst::NewObj(r, _) | Inst::ObjGet(r, _, _) | Inst::NewAgg(r, _)
         | Inst::AggGet(r, _, _) | Inst::AggSet(r, _, _, _) | Inst::NewRec(r, _)
         | Inst::FieldGet(r, _, _) | Inst::FieldSet(r, _, _, _) | Inst::Str(r, _) | Inst::Builtin(r, _, _) => {

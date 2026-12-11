@@ -36,3 +36,19 @@ fn if_else_arithmetic() {
     let src = "fun main() -> i64 { var x = 7\nif x > 5 { return x * 2 } else { return 0 } }";
     assert_eq!(run_native(src), 14);
 }
+
+#[test]
+fn for_range_loop_native() {
+    // `for i in 1..5` sums 1..=5 == 15. Previously this HUNG natively because ref cells
+    // (RefNew/RefGet/RefSet) were 0-stubs so the loop counter never advanced; now they are
+    // real stack slots.
+    let src = "fun main() -> i64 { var s = 0\nfor i in 1..5 { s = s + i }\nreturn s }";
+    assert_eq!(run_native(src), 15);
+}
+
+#[test]
+fn nested_refcells_native() {
+    // while loop with a ref-cell counter + accumulator
+    let src = "fun main() -> i64 { var s = 0\nvar i = 0\nwhile i < 4 { s = s + i\ni = i + 1 }\nreturn s }";
+    assert_eq!(run_native(src), 6);
+}
