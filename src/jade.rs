@@ -107,7 +107,7 @@ enum Expr {
     /// Internal (post-lift): a lambda already lifted to SSA function `fidx` (no captures).
     ClosureFn(u16, Vec<String>),
     /// Internal: an enum variant literal `Color.RED` (enum, variant, ordinal).
-    EnumLit(String, String, i64),
+    EnumLit(String, String, i64, Vec<String>, Vec<Expr>),
     /// A named argument in a call: `name = expr` (used by data-class `copy`).
     NamedArg(String, Box<Expr>),
     /// Type test: `expr is Type` (checks the runtime type tag).
@@ -177,7 +177,10 @@ pub struct ObjectDef {
 #[derive(Clone, Debug)]
 pub struct EnumDef {
     pub name: String,
-    pub variants: Vec<String>,
+    /// Variants in declaration order: (name, constructor args). `ADD("+")` -> ("ADD", [Str("+")]).
+    pub variants: alloc::vec::Vec<(String, alloc::vec::Vec<Expr>)>,
+    /// Constructor parameters (name, type) for `enum class Op(sym: str) { ... }`.
+    pub params: alloc::vec::Vec<(String, Ty)>,
 }
 
 /// An interface declaration: a set of method signatures every implementor must provide.
@@ -457,16 +460,41 @@ impl P {
                     objects.push(ObjectDef { name, vals });
                 }
                 Some(T::Kw(k)) if k == "enum" => {
+                    // `enum Color { RED, GREEN }` or `enum class Op(sym: str) { ADD("+"), SUB("-") }`
+                    if self.at_kw("class") { self.bump(); }
                     let name = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("enum name, got {:?}", o)) };
+                    // optional constructor params: `(sym: str, ...)`
+                    let mut params: alloc::vec::Vec<(String, Ty)> = alloc::vec::Vec::new();
+                    if self.at_sym("(") {
+                        self.bump();
+                        while !self.at_sym(")") {
+                            let pn = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("enum param name, got {:?}", o)) };
+                            self.eat_sym(":")?;
+                            let pt = self.parse_type()?;
+                            params.push((pn, pt));
+                            if self.at_sym(",") { self.bump(); }
+                        }
+                        self.eat_sym(")")?;
+                    }
                     self.eat_sym("{")?;
-                    let mut variants = Vec::new();
+                    let mut variants: alloc::vec::Vec<(String, alloc::vec::Vec<Expr>)> = alloc::vec::Vec::new();
                     while !self.at_sym("}") {
-                        match self.bump() { Some(T::Id(v)) => variants.push(v), o => return Err(format!("enum variant, got {:?}", o)) }
+                        let vn = match self.bump() { Some(T::Id(v)) => v, o => return Err(format!("enum variant, got {:?}", o)) };
+                        let mut args: alloc::vec::Vec<Expr> = alloc::vec::Vec::new();
+                        if self.at_sym("(") {
+                            self.bump();
+                            while !self.at_sym(")") { args.push(self.parse_expr()?); if self.at_sym(",") { self.bump(); } }
+                            self.eat_sym(")")?;
+                        }
+                        if !params.is_empty() && args.len() != params.len() {
+                            return Err(format!("enum variant `{}` expects {} constructor arg(s), got {}", vn, params.len(), args.len()));
+                        }
+                        variants.push((vn, args));
                         if self.at_sym(",") { self.bump(); }
                     }
                     self.eat_sym("}")?;
                     if enums.iter().any(|e| e.name == name) { return Err(format!("duplicate enum `{}`", name)); }
-                    enums.push(EnumDef { name, variants });
+                    enums.push(EnumDef { name, variants, params });
                 }
                 Some(T::Kw(k)) if k == "interface" => {
                     let name = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("interface name, got {:?}", o)) };
@@ -1116,7 +1144,7 @@ impl core::fmt::Display for TypeError {
 struct Checker {
     sigs: BTreeMap<String, (Vec<Ty>, Ty)>,
     bounds: BTreeMap<String, String>,
-    enums: BTreeMap<String, alloc::vec::Vec<String>>,
+    enums: BTreeMap<String, (alloc::vec::Vec<(String, Ty)>, alloc::vec::Vec<(String, alloc::vec::Vec<Expr>)>)>,
     data_classes: BTreeMap<String, alloc::vec::Vec<(String, Ty)>>,
     exts: BTreeMap<String, (Ty, Ty, String)>,
     /// For each sealed base: the set of concrete descendants (direct+transitive subclasses).
@@ -1573,19 +1601,25 @@ impl Checker {
             Expr::Field(recv, fname) => {
                 // Enum variant literal: `Color.RED` (recv is a bare enum name).
                 if let Expr::Var(n) = &**recv {
-                    if let Some(vs) = self.enums.get(n).cloned() {
-                        if !vs.iter().any(|v| v == fname) { self.fail(format!("enum `{}` has no variant `{}`", n, fname)); }
+                    if let Some((_params, vs)) = self.enums.get(n).cloned() {
+                        if !vs.iter().any(|(v, _)| v == fname) { self.fail(format!("enum `{}` has no variant `{}`", n, fname)); }
                         return Ty::Struct(n.clone());
                     }
                 }
                 let rt = self.check_expr(recv);
                 match rt {
-                    // Enum instance members: .name (str) / .ordinal (i64).
+                    // Enum instance members: .name (str) / .ordinal (i64) / constructor params.
                     Ty::Struct(sname) if self.enums.contains_key(&sname) => {
                         match fname.as_str() {
                             "name" => Ty::Str,
                             "ordinal" => Ty::Int,
-                            other => { self.fail(format!("enum `{}` has no property `{}`", sname, other)); Ty::Int }
+                            other => {
+                                let params = self.enums.get(&sname).map(|(p, _)| p.clone()).unwrap_or_default();
+                                match params.iter().find(|(n, _)| n == other).map(|(_, t)| t.clone()) {
+                                    Some(t) => t,
+                                    None => { self.fail(format!("enum `{}` has no property `{}`", sname, other)); Ty::Int }
+                                }
+                            }
                         }
                     }
                     Ty::Struct(sname) => {
@@ -1598,7 +1632,7 @@ impl Checker {
                     other => { self.fail(format!("field access on non-struct `{}`", other.show())); Ty::Int }
                 }
             }
-            Expr::EnumLit(ename, _, _) => Ty::Struct(ename.clone()),
+            Expr::EnumLit(ename, _, _, _, _) => Ty::Struct(ename.clone()),
             Expr::ClosureFn(..) => Ty::Fn(Box::new(Ty::Int), Box::new(Ty::Int)),
             Expr::Lambda(param, body) => {
                 let prev = self.vars.insert(param.clone(), (Ty::Int, false));
@@ -2153,7 +2187,7 @@ pub fn check(src: &str) -> Result<(), TypeError> {
         if sigs.contains_key(&f.name) { return Err(TypeError(format!("duplicate function `{}`", f.name))); }
         sigs.insert(f.name.clone(), (f.params.iter().map(|(_, t)| t.clone()).collect(), f.ret.clone()));
     }
-    let enums: BTreeMap<String, alloc::vec::Vec<String>> = enum_defs.iter().map(|e| (e.name.clone(), e.variants.clone())).collect();
+    let enums: BTreeMap<String, (alloc::vec::Vec<(String, Ty)>, alloc::vec::Vec<(String, alloc::vec::Vec<Expr>)>)> = enum_defs.iter().map(|e| (e.name.clone(), (e.params.clone(), e.variants.clone()))).collect();
     let data_classes: BTreeMap<String, alloc::vec::Vec<(String, Ty)>> = struct_defs.iter().filter(|s| s.is_data).map(|s| (s.name.clone(), s.fields.clone())).collect();
     let exts = build_ext_map(&funcs);
     // Sealed hierarchies: collect the transitive descendants of each sealed base.
@@ -2337,11 +2371,20 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
             for (n, r) in &vals { fs.push((n.as_str(), *r)); }
             b.new_rec(&fs)
         }
-        Expr::EnumLit(ename, variant, ord) => {
+        Expr::EnumLit(ename, variant, ord, params, vargs) => {
             let name_r = b.const_str(variant);
             let ord_r = b.const_i64(*ord);
             let ty_r = b.const_str(ename);
-            b.new_rec(&[("name", name_r), ("ordinal", ord_r), ("__type", ty_r)])
+            let mut fs: alloc::vec::Vec<(alloc::string::String, Reg)> = alloc::vec::Vec::new();
+            fs.push(("name".to_string(), name_r));
+            fs.push(("ordinal".to_string(), ord_r));
+            fs.push(("__type".to_string(), ty_r));
+            for (p, a) in params.iter().zip(vargs.iter()) {
+                let r = jssa_expr(b, a, fns)?;
+                fs.push((p.clone(), r));
+            }
+            let refs: alloc::vec::Vec<(&str, Reg)> = fs.iter().map(|(n, r)| (n.as_str(), *r)).collect();
+            b.new_rec(&refs)
         }
         Expr::Field(recv, fname) => {
             let r = jssa_expr(b, recv, fns)?;
@@ -2680,7 +2723,7 @@ pub fn lower_ssa(src: &str) -> Result<SP, String> {
         for f in funcs.iter_mut() { rewrite_data_calls_stmts(&mut f.body, &data_classes); }
     }
     // Enum rewrite: `Color.RED` (Field(Var, variant)) -> EnumLit(enum, variant, ordinal).
-    let enum_map: alloc::collections::BTreeMap<String, alloc::vec::Vec<String>> = enums.iter().map(|e| (e.name.clone(), e.variants.clone())).collect();
+    let enum_map: EnumMap = enums.iter().map(|e| (e.name.clone(), (e.params.iter().map(|(n,_)| n.clone()).collect(), e.variants.clone()))).collect();
     if !enum_map.is_empty() {
         for f in funcs.iter_mut() { rewrite_enum_stmts(&mut f.body, &enum_map); }
     }
@@ -2985,10 +3028,11 @@ fn jssa_dispatch(
 }
 
 /// Rewrite `Enum.Variant` (an `Expr::Field(Var(Enum), Variant)`) into `Expr::EnumLit`.
-fn rewrite_enum_stmts(stmts: &mut Vec<Stmt>, enums: &alloc::collections::BTreeMap<String, alloc::vec::Vec<String>>) {
+type EnumMap = alloc::collections::BTreeMap<String, (alloc::vec::Vec<String>, alloc::vec::Vec<(String, alloc::vec::Vec<Expr>)>)>;
+fn rewrite_enum_stmts(stmts: &mut Vec<Stmt>, enums: &EnumMap) {
     for st in stmts.iter_mut() { rewrite_enum_stmt(st, enums); }
 }
-fn rewrite_enum_stmt(st: &mut Stmt, enums: &alloc::collections::BTreeMap<String, alloc::vec::Vec<String>>) {
+fn rewrite_enum_stmt(st: &mut Stmt, enums: &EnumMap) {
     match st {
         Stmt::Val { init, .. } => rewrite_enum_expr(init, enums),
         Stmt::Assign(_, e) | Stmt::FieldSet(_, _, e) | Stmt::Return(e) | Stmt::Print(e) | Stmt::ExprStmt(e) => rewrite_enum_expr(e, enums),
@@ -3001,14 +3045,15 @@ fn rewrite_enum_stmt(st: &mut Stmt, enums: &alloc::collections::BTreeMap<String,
         Stmt::Break | Stmt::Continue => {}
     }
 }
-fn rewrite_enum_expr(e: &mut Expr, enums: &alloc::collections::BTreeMap<String, alloc::vec::Vec<String>>) {
+fn rewrite_enum_expr(e: &mut Expr, enums: &EnumMap) {
     match e {
         Expr::Field(recv, fname) => {
             rewrite_enum_expr(recv, enums);
             if let Expr::Var(n) = &**recv {
-                if let Some(vs) = enums.get(n) {
-                    if let Some(idx) = vs.iter().position(|v| v == fname) {
-                        *e = Expr::EnumLit(n.clone(), fname.clone(), idx as i64);
+                if let Some((params, vs)) = enums.get(n) {
+                    if let Some(idx) = vs.iter().position(|(v, _)| v == fname) {
+                        let vargs = vs[idx].1.clone();
+                        *e = Expr::EnumLit(n.clone(), fname.clone(), idx as i64, params.clone(), vargs);
                         return;
                     }
                 }
