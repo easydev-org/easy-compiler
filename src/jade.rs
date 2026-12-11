@@ -138,6 +138,8 @@ struct Func {
     params: Vec<(String, Ty)>,
     ret: Ty,
     body: Vec<Stmt>,
+    /// Upper bounds for generic params: `T : Number` -> {"T": "Number"}.
+    bounds: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug)]
@@ -198,7 +200,7 @@ fn lex(src: &str) -> Result<Vec<T>, String> {
                         let mut depth = 1;
                         while i < b.len() && depth > 0 { if b[i] == b'{' { depth += 1; } else if b[i] == b'}' { depth -= 1; if depth == 0 { break; } } i += 1; }
                         let inner = core::str::from_utf8(&b[es..i]).unwrap_or("");
-                        let mut sub = P { t: lex(inner)?, i: 0, type_params: Vec::new() };
+                        let mut sub = P { t: lex(inner)?, i: 0, type_params: Vec::new(), type_bounds: BTreeMap::new() };
                         let e = sub.parse_expr()?;
                         parts.push(StrPart::Expr(Box::new(e)));
                         i += 1; // consume '}'
@@ -234,7 +236,7 @@ fn lex(src: &str) -> Result<Vec<T>, String> {
 
 // ---------------- Parser ----------------
 
-struct P { t: Vec<T>, i: usize, type_params: Vec<String> }
+struct P { t: Vec<T>, i: usize, type_params: Vec<String>, type_bounds: BTreeMap<String, String> }
 impl P {
     fn peek(&self) -> Option<&T> { self.t.get(self.i) }
     /// `+=` `-=` `*=` `/=` `%=` -> the underlying binary op as a String.
@@ -256,17 +258,25 @@ impl P {
 
 
     /// Parse an optional `<T, U, ...>` type-parameter list. Returns the names.
-    fn parse_type_params(&mut self) -> Result<alloc::vec::Vec<String>, String> {
+    fn parse_type_params(&mut self) -> Result<(alloc::vec::Vec<String>, BTreeMap<String, String>), String> {
         let mut names = alloc::vec::Vec::new();
+        let mut bounds: BTreeMap<String, String> = BTreeMap::new();
         if self.at_sym("<") {
             self.bump();
             while !self.at_sym(">") {
-                match self.bump() { Some(T::Id(n)) => names.push(n), o => return Err(format!("type parameter, got {:?}", o)) }
+                let n = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("type parameter, got {:?}", o)) };
+                // optional upper bound: `T : Number`
+                if self.at_sym(":") {
+                    self.bump();
+                    let bnd = match self.bump() { Some(T::Id(b)) => b, o => return Err(format!("bound name, got {:?}", o)) };
+                    bounds.insert(n.clone(), bnd);
+                }
+                names.push(n);
                 if self.at_sym(",") { self.bump(); }
             }
             self.eat_sym(">")?;
         }
-        Ok(names)
+        Ok((names, bounds))
     }
 
     fn parse_type(&mut self) -> Result<Ty, String> {
@@ -347,8 +357,10 @@ impl P {
                 }
                 Some(T::Kw(k)) if k == "struct" => {
                     let name = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("struct name, got {:?}", o)) };
-                    let tparams = self.parse_type_params()?;
+                    let (tparams, tbounds) = self.parse_type_params()?;
                     let saved_tp = core::mem::replace(&mut self.type_params, tparams);
+                    // struct methods share the struct's generic bounds
+                    let saved_bounds = core::mem::replace(&mut self.type_bounds, tbounds);
                     // optional `: I1, I2` implementation list
                     let mut implements: Vec<String> = Vec::new();
                     if self.at_sym(":") {
@@ -378,7 +390,7 @@ impl P {
                             let ret = if self.at_sym("->") { self.bump(); self.parse_type()? } else { Ty::Void };
                             self.eat_sym("{")?;
                             let body = self.parse_block()?;
-                            funcs.push(Func { name: alloc::format!("{}_{}", name, mname), params: mparams, ret, body });
+                            funcs.push(Func { name: alloc::format!("{}_{}", name, mname), params: mparams, ret, body, bounds: self.type_bounds.clone() });
                             continue;
                         }
                         let fname = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("field name, got {:?}", o)) };
@@ -391,11 +403,13 @@ impl P {
                     if structs.iter().any(|s| s.name == name) { return Err(format!("duplicate struct `{}`", name)); }
                     structs.push(StructDef { name, fields, implements });
                     self.type_params = saved_tp;
+                    self.type_bounds = saved_bounds;
                 }
                 Some(T::Kw(k)) if k == "fun" => {
                     let name = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("fun name, got {:?}", o)) };
-                    let tparams = self.parse_type_params()?;
+                    let (tparams, tbounds) = self.parse_type_params()?;
                     let saved = core::mem::replace(&mut self.type_params, tparams);
+                    let saved_bounds = core::mem::replace(&mut self.type_bounds, tbounds.clone());
                     self.eat_sym("(")?;
                     let mut params = Vec::new();
                     while !self.at_sym(")") {
@@ -410,7 +424,8 @@ impl P {
                     self.eat_sym("{")?;
                     let body = self.parse_block()?;
                     self.type_params = saved;
-                    funcs.push(Func { name, params, ret, body });
+                    self.type_bounds = saved_bounds;
+                    funcs.push(Func { name, params, ret, body, bounds: tbounds });
                 }
                 Some(T::Kw(k)) if k == "val" || k == "var" => {
                     // top-level script: wrap into main later (reject for simplicity)
@@ -790,6 +805,7 @@ impl core::fmt::Display for TypeError {
 
 struct Checker {
     sigs: BTreeMap<String, (Vec<Ty>, Ty)>,
+    bounds: BTreeMap<String, String>,
     structs: BTreeMap<String, Vec<(String, Ty)>>,
     parents: BTreeMap<String, String>,
     cur_ret: Ty,
@@ -799,6 +815,19 @@ struct Checker {
 
 impl Checker {
     fn fail(&mut self, msg: String) { if self.err.is_none() { self.err = Some(msg); } }
+
+    /// A numeric type: `i64`, or a generic `T` whose bound is Number/Int/Comparable.
+    fn is_numeric(&self, t: &Ty) -> bool {
+        match t {
+            Ty::Int => true,
+            Ty::Param(n) => matches!(self.bounds.get(n).map(|s| s.as_str()), Some("Number") | Some("Int") | Some("Comparable")),
+            _ => false,
+        }
+    }
+    /// Comparison-operand compat: equal types, or both numeric (bounded T vs i64 ok).
+    fn cmp_compat(&self, a: &Ty, b: &Ty) -> bool {
+        a == b || (self.is_numeric(a) && self.is_numeric(b))
+    }
 
     fn assignable(&self, from: &Ty, to: &Ty) -> bool {
         if from == to { return true; }
@@ -850,7 +879,7 @@ impl Checker {
                 Some((t, _)) => t.clone(),
                 None => { self.fail(format!("unknown variable `{}`", n)); Ty::Int }
             },
-            Expr::Neg(x) => { let t = self.check_expr(x); if t != Ty::Int { self.fail(format!("unary `-` on non-integer `{}`", t.show())); } Ty::Int }
+            Expr::Neg(x) => { let t = self.check_expr(x); if !self.is_numeric(&t) { self.fail(format!("unary `-` on non-integer `{}`", t.show())); } t }
             Expr::Not(x) => { let t = self.check_expr(x); if t != Ty::Bool { self.fail(format!("unary `!` on non-bool `{}`", t.show())); } Ty::Bool }
             Expr::Bin(op, a, b) => {
                 let ta = self.check_expr(a); let tb = self.check_expr(b);
@@ -858,13 +887,16 @@ impl Checker {
                     "+" | "-" | "*" | "/" | "%" => {
                         // allow string concatenation with `+`
                         if op == "+" && ta == Ty::Str && tb == Ty::Str { return Ty::Str; }
-                        if ta != Ty::Int || tb != Ty::Int {
+                        if !(self.is_numeric(&ta) && self.is_numeric(&tb)) {
                             self.fail(format!("cannot apply `{}` to `{}` and `{}`", op, ta.show(), tb.show()));
                         }
-                        Ty::Int
+                        // a bounded numeric T stays T (so `x + x` : T); i64 stays i64
+                        if ta == Ty::Int && tb == Ty::Int { Ty::Int } else {
+                            match (&ta, &tb) { (Ty::Param(_), _) => ta.clone(), (_, Ty::Param(_)) => tb.clone(), _ => Ty::Int }
+                        }
                     }
                     "==" | "!=" | "<" | ">" | "<=" | ">=" => {
-                        if ta != tb {
+                        if !self.cmp_compat(&ta, &tb) {
                             self.fail(format!("cannot compare `{}` with `{}`", ta.show(), tb.show()));
                         }
                         Ty::Bool
@@ -1407,7 +1439,7 @@ fn subst_ty(t: &Ty, sub: &BTreeMap<String, Ty>) -> Ty {
 
 /// Type-check a Jade program. Returns `Err(TypeError)` if any rule is violated.
 pub fn check(src: &str) -> Result<(), TypeError> {
-    let mut p = P { t: lex(src).map_err(TypeError)?, i: 0, type_params: Vec::new() };
+    let mut p = P { t: lex(src).map_err(TypeError)?, i: 0, type_params: Vec::new(), type_bounds: BTreeMap::new() };
     let (interface_defs, struct_defs, funcs) = p.parse_program().map_err(TypeError)?;
     let iface_names: BTreeMap<String, ()> = interface_defs.iter().map(|i| (i.name.clone(), ())).collect();
     let parents = classify_parents(&struct_defs, &iface_names).map_err(TypeError)?;
@@ -1432,11 +1464,12 @@ pub fn check(src: &str) -> Result<(), TypeError> {
         if sigs.contains_key(&f.name) { return Err(TypeError(format!("duplicate function `{}`", f.name))); }
         sigs.insert(f.name.clone(), (f.params.iter().map(|(_, t)| t.clone()).collect(), f.ret.clone()));
     }
-    let mut ck = Checker { sigs, structs, parents, cur_ret: Ty::Void, vars: BTreeMap::new(), err: None };
+    let mut ck = Checker { sigs, bounds: BTreeMap::new(), structs, parents, cur_ret: Ty::Void, vars: BTreeMap::new(), err: None };
     for f in &funcs {
         ck.vars.clear();
         for (n, t) in &f.params { ck.vars.insert(n.clone(), (t.clone(), false)); }
         ck.cur_ret = f.ret.clone();
+        ck.bounds = f.bounds.clone();
         ck.check_stmts(&f.body);
         if let Some(e) = ck.err.take() {
             return Err(TypeError(format!("in function `{}`: {}", f.name, e)));
@@ -1902,7 +1935,7 @@ fn jssa_stmts(b: &mut Sb, stmts: &[Stmt], fns: &alloc::collections::BTreeMap<Str
 /// Lower a Jade program to the canonical SSA IR.
 pub fn lower_ssa(src: &str) -> Result<SP, String> {
     check(src).map_err(|e| format!("{}", e))?;
-    let mut p = P { t: lex(src)?, i: 0, type_params: Vec::new() };
+    let mut p = P { t: lex(src)?, i: 0, type_params: Vec::new(), type_bounds: BTreeMap::new() };
     let (interfaces, structs, funcs) = p.parse_program()?;
     // Own the funcs so we can rewrite lambda nodes in place.
     let mut funcs: Vec<Func> = funcs.into_iter().collect();
@@ -2061,7 +2094,7 @@ fn lift_expr(e: &mut Expr, base: u16, env: &mut Vec<String>, lifted: &mut Vec<Fu
             // synthesized params: captures first, then the lambda arg (CallInd appends it).
             let mut params: Vec<(String, Ty)> = caps.iter().map(|c| (c.clone(), Ty::Int)).collect();
             params.push((param.clone(), Ty::Int));
-            lifted.push(Func { name: alloc::format!("__lambda{}", id), params, ret: Ty::Int, body: alloc::vec![Stmt::Return(body_expr)] });
+            lifted.push(Func { name: alloc::format!("__lambda{}", id), params, ret: Ty::Int, body: alloc::vec![Stmt::Return(body_expr)], bounds: BTreeMap::new() });
             *e = Expr::ClosureFn(id, caps);
         }
         Expr::Bin(_, a, b) => { lift_expr(a, base, env, lifted); lift_expr(b, base, env, lifted); }
