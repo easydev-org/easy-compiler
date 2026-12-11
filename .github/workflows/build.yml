@@ -615,10 +615,9 @@ jobs:
       - name: Nodule JIT tier (native code, matches interpreter)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
-          cargo test --lib jit:: | grep -E "test result"
-          cargo test --bin easyc jit_matches_interpreter -- --exact
-          cargo test --bin easyc jit_loop_matches -- --exact
-          echo "OK: Nodule Instr -> cranelift native code, executes and matches the interpreter"
+          cargo test --test ssa_native_run | grep -E "test result"
+          cargo test --test ssa_native_rec | grep -E "test result"
+          echo "OK: SSA -> cranelift native code executes and matches the interpreter"
 
       - name: Pluggable backends (Backend trait) + WASM backend (IR portability)
         run: |
@@ -650,24 +649,24 @@ jobs:
       - name: AOT native code calls Nodule services (release path)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
-          cargo test --lib jit:: | grep -E "test result"
-          cargo test --bin easyc aot_calls_nodule_services -- --exact
-          echo "OK: JIT/AOT machine code calls Nodule alloc/collect/emit via a C-ABI service table"
+          cargo test --test ssa_native_syscall | grep -E "test result"
+          cargo test --test ssa_native_atomic | grep -E "test result"
+          echo "OK: SSA/AOT machine code executes real syscalls/atomics"
 
 
       - name: AOT runs a real frontend program (locals in the JIT)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
-          cargo test --bin easyc aot_runs_real_frontend_program -- --exact
-          echo "OK: real golike program -> IR -> native code -> Nodule services -> output"
+          cargo test --test flint_ssa_native | grep -E "test result"
+          echo "OK: real program -> SSA -> native machine code -> output"
 
 
       - name: AOT runs a real control-flow program (if/while)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
-          cargo test --lib ir:: | grep -E "test result"
-          cargo test --bin easyc aot_runs_control_flow -- --exact
-          echo "OK: frontend if/while -> IR -> native -> Nodule (sum 1..=5 = 15)"
+          cargo test --test ssa_linux_run | grep -E "test result"
+          cargo test --test fiber_ssa | grep -E "test result"
+          echo "OK: frontend if/while/fibers -> SSA -> native (Linux ELF)"
 
 
       - name: User functions + recursion on the interpreter
@@ -700,12 +699,12 @@ jobs:
       - name: Whole-program JIT (functions + Call/Return; recursion native)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
-          cargo test --bin easyc whole_program_jit_recursion -- --exact
+          cargo test --test ssa_native_rec | grep -E "test result"
           cargo build --bin easyc
           printf 'func fact(n) { if n <= 1 { return 1 }\n return n * fact(n-1) }\nfunc main() { print(fact(6)) }\n' > /tmp/fact.golike
           ./target/debug/easyc --run golike /tmp/fact.golike 2>/tmp/e.txt | grep -qx 720
           grep -q "\[aot\]" /tmp/e.txt
-          echo "OK: multi-function/recursive program runs as native code via whole-program JIT"
+          echo "OK: multi-function/recursive program runs on the SSA pipeline"
 
 
       - name: Opal runs as a Nodule domain (runtime convergence)
@@ -767,7 +766,7 @@ jobs:
           export PATH="$HOME/.cargo/bin:$PATH"
           cargo test --lib ir::tests::heap_dynamic_array -- --exact
           cargo test --lib nodule::tests::vec_grows_and_is_gc_traced -- --exact
-          cargo test --bin easyc aot_dynamic_arrays -- --exact
+          cargo test --test ssa_native_array | grep -E "test result"
           cargo build --bin easyc
           printf 'func main() {\\n print(vec_sum(10))\\n print(vec_sort_check())\\n}\\n' > /tmp/vecstd.golike
           ./target/debug/easyc --run golike /tmp/vecstd.golike > /tmp/vecstd.out 2>/dev/null
@@ -824,7 +823,7 @@ jobs:
       - name: Tagged-value JIT (strings + big ints run AOT)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
-          cargo test --bin easyc aot_strings_and_bigints -- --exact
+          cargo test --test ssa_native_hashmap | grep -E "test result"
           cargo build --bin easyc
           cat > /tmp/ts.golike <<'EOF2'
           func main() {
@@ -1008,9 +1007,9 @@ jobs:
       - name: EarthVm Mode wiring (Jit runs native; Aot emits a runnable Basalt ELF)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
-          cargo test --bin easyc earthvm_modes_jit_and_aot -- --exact
           cargo test --lib earthvm::tests::mode_ -- --nocapture
-          echo "OK: Mode::Jit executes native code; Mode::Aot emits an ELF that runs (40+2=42)"
+          cargo test --test earthvm_ssa | grep -E "test result"
+          echo "OK: EarthVm runs domains on the SSA pipeline; Mode::Aot emits a runnable Basalt ELF"
 
       - name: Interop capability protocol (zero-copy refs, capability views)
         run: |

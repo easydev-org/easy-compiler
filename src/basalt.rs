@@ -970,11 +970,9 @@ mod tests {
         // strip the `-> i64` return type: the IR language has untyped funcs.
         let cleaned = ir_src.replace("-> i64", "").replace("->i64","");
         let prog = crate::ir::compile_golike_program(&cleaned).unwrap();
-        assert!(crate::jit::is_jittable_program(&prog), "Basalt IR subset should be whole-jittable");
-        let mut it = crate::ir::Interp::new(100_000);
-        let id = it.spawn_program("b", crate::managed::GcPolicy::MarkSweep, prog);
-        it.run().unwrap();
-        assert_eq!(it.output(id), alloc::vec!["10".to_string()]);
+        // Unified SSA pipeline: stack IR -> SSA -> SSA interpreter.
+        let ssa = crate::stack_to_ssa::convert(&prog).unwrap();
+        assert_eq!(crate::ssa::Interp::run_program(&ssa).unwrap(), alloc::vec!["10".to_string()]);
     }
 
     #[test]

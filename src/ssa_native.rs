@@ -86,7 +86,7 @@ fn make_isa() -> Result<alloc::sync::Arc<dyn cranelift_codegen::isa::TargetIsa>,
 
 /// Compile a whole SSA program to native machine code. Entry = func 0. Returns the code
 /// blob; function starts are laid out in original order. Inter-function call relocations are
-/// patched (relative), like `jit::compile_program`.
+/// patched (relative).
 pub fn compile_program(p: &Program) -> Result<Vec<u8>, String> {
     compile_program_at_base(p, 0)
 }

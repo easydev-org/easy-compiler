@@ -2,7 +2,7 @@
 //! and the language frontends that compile to it. NONE of this is in Nodule: Nodule
 //! is only runtime *services* (heaps/GC/mailbox). The interpreter here drives those
 //! services — it is the *dev-mode* engine (EarthVm). AOT/release mode lowers the same
-//! IR to native code (`jit::compile`) and calls Nodule's services directly.
+//! IR to native code (via `ssa_native`) and calls Nodule services directly.
 
 use crate::managed::GcPolicy;
 use crate::nodule::{Nodule, V};

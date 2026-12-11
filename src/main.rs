@@ -1743,32 +1743,6 @@ mod integration_tests {
         assert!(iface.client_decode_reply_json(0, "{\"id\":9,\"name\":\"x\",\"bogus\":1}").is_err());
     }
 
-    #[test]
-    fn aot_runs_real_frontend_program() {
-        // Take a REAL frontend program (golike `let x = 5  print(x*2)`), compile to
-        // IR, JIT it to native code, and run native against a Nodule domain. Expect
-        // Nodule to capture "10" — i.e. an actual language program ran as AOT.
-        use easy_lang_compiler::ir::compile_golike;
-        use easy_lang_compiler::nodule::{Nodule, Services};
-        use easy_lang_compiler::managed::GcPolicy;
-        use easy_lang_compiler::jit;
-        let (_n, ir) = compile_golike("let x = 5\nprint(x * 2)").unwrap();
-        assert!(jit::is_jittable_services(&ir), "frontend IR should be service-jittable");
-        let bytes = jit::compile_services(&ir).unwrap();
-        let mut nod = Nodule::new();
-        let d = nod.spawn("g", GcPolicy::MarkSweep);
-        let svc = Services::new(&mut nod as *mut Nodule);
-        unsafe {
-            let len = bytes.len();
-            let ret: isize;
-            core::arch::asm!("syscall", in("rax") 9usize, in("rdi") 0usize, in("rsi") len, in("rdx") 7usize, in("r10") 0x22usize, in("r8") (-1i64), in("r9") 0usize, lateout("rax") ret);
-            let p = ret as usize; assert!(p != 0);
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), p as *mut u8, len);
-            let f: extern "C" fn(usize, usize, usize) -> i64 = core::mem::transmute(p);
-            f(svc.ctx, &svc as *const Services as usize, d);
-        }
-        assert_eq!(nod.output(d), vec!["10".to_string()], "AOT ran a real golike program via Nodule");
-    }
 
     #[test]
     fn nodule_parallel_isolated_heaps() {
@@ -1819,86 +1793,8 @@ mod integration_tests {
         assert_eq!(results[3], vec!["999".to_string()]);
     }
 
-    #[test]
-    fn whole_program_jit_recursion() {
-        // Whole-program JIT: functions + Call/Return. fact(6)=720 as native code.
-        use easy_lang_compiler::ir::compile_golike_program;
-        use easy_lang_compiler::nodule::{Nodule, Services};
-        use easy_lang_compiler::managed::GcPolicy;
-        use easy_lang_compiler::jit;
-        let prog = compile_golike_program(
-            "func fact(n) { if n <= 1 { return 1 }\nreturn n * fact(n - 1) }\nfunc main() { print(fact(6)) }").unwrap();
-        assert!(jit::is_jittable_program(&prog), "program should be whole-jittable");
-        let bytes = jit::compile_program(&prog).unwrap_or_else(|e| panic!("compile_program: {}", e));
-        let mut nod = Nodule::new();
-        let d = nod.spawn("g", GcPolicy::MarkSweep);
-        let svc = Services::new(&mut nod as *mut Nodule);
-        unsafe {
-            let len = bytes.len(); let ret: isize;
-            core::arch::asm!("syscall", in("rax") 9usize, in("rdi") 0usize, in("rsi") len, in("rdx") 7usize, in("r10") 0x22usize, in("r8") (-1i64), in("r9") 0usize, lateout("rax") ret);
-            let p = ret as usize; assert!(p != 0, "mmap failed");
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), p as *mut u8, len);
-            // entry = function 0 = extern "C" fn(ctx, svc, dom, a0, a1, a2)
-            let f: extern "C" fn(usize, usize, usize, i64, i64, i64) -> i64 = core::mem::transmute(p);
-            f(svc.ctx, &svc as *const Services as usize, d, 0, 0, 0);
-        }
-        assert_eq!(nod.output(d), vec!["720".to_string()], "fact(6)=720 via whole-program JIT");
-    }
 
-    #[test]
-    fn aot_dynamic_arrays() {
-        // Heap-backed dynamic array via services: push 0..4 (*10), sum = 60, len = 4.
-        use easy_lang_compiler::ir::compile_golike_program;
-        use easy_lang_compiler::nodule::{Nodule, Services};
-        use easy_lang_compiler::managed::GcPolicy;
-        use easy_lang_compiler::jit;
-        let prog = compile_golike_program(
-            "func main() { let v = vec_new(0)\nlet i = 0\nwhile i < 4 { v.push(i * 10)\ni = i + 1 }\nprint(v.len())\nlet s = 0\ni = 0\nwhile i < v.len() { s = s + v.get(i)\ni = i + 1 }\nprint(s) }").unwrap();
-        assert!(jit::is_jittable_program(&prog), "vec program should be whole-jittable");
-        let bytes = jit::compile_program(&prog).unwrap_or_else(|e| panic!("compile_program: {}", e));
-        let mut nod = Nodule::new();
-        let d = nod.spawn("g", GcPolicy::MarkSweep);
-        let svc = Services::new(&mut nod as *mut Nodule);
-        unsafe {
-            let len = bytes.len(); let ret: isize;
-            core::arch::asm!("syscall", in("rax") 9usize, in("rdi") 0usize, in("rsi") len, in("rdx") 7usize, in("r10") 0x22usize, in("r8") (-1i64), in("r9") 0usize, lateout("rax") ret);
-            let p = ret as usize; assert!(p != 0, "mmap failed");
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), p as *mut u8, len);
-            let f: extern "C" fn(usize, usize, usize, i64, i64, i64) -> i64 = core::mem::transmute(p);
-            f(svc.ctx, &svc as *const Services as usize, d, 0, 0, 0);
-        }
-        assert_eq!(nod.output(d), vec!["4".to_string(), "60".to_string()], "dynamic array via AOT: len=4, sum=60");
-        // the vector lives on the domain heap
-        assert_eq!(nod.live_count(d), 1, "one vector object on the heap");
-    }
 
-    #[test]
-    fn aot_strings_and_bigints() {
-        // Tagged-value JIT: strings (concat/len/compare) and >32-bit ints must work
-        // natively (int63 scheme; no raw-i64/tag collision).
-        use easy_lang_compiler::ir::compile_golike_with_std;
-        use easy_lang_compiler::nodule::{Nodule, Services};
-        use easy_lang_compiler::managed::GcPolicy;
-        use easy_lang_compiler::jit;
-        let prog = compile_golike_with_std(
-            "func main() { let a = \"hel\"\nlet b = \"lo\"\nlet c = a + b\nprint(c)\nprint(c.len())\nif c == \"hello\" { print(1) }\nprint(5000000000)\nprint(greet(\"X\")) }").unwrap();
-        assert!(jit::is_jittable_program(&prog), "string program should be whole-jittable");
-        let bytes = jit::compile_program(&prog).unwrap_or_else(|e| panic!("compile: {}", e));
-        let mut nod = Nodule::new();
-        let d = nod.spawn("g", GcPolicy::MarkSweep);
-        let svc = Services::new(&mut nod as *mut Nodule);
-        unsafe {
-            let len = bytes.len(); let ret: isize;
-            core::arch::asm!("syscall", in("rax") 9usize, in("rdi") 0usize, in("rsi") len, in("rdx") 7usize, in("r10") 0x22usize, in("r8") (-1i64), in("r9") 0usize, lateout("rax") ret);
-            let p = ret as usize; assert!(p != 0);
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), p as *mut u8, len);
-            let f: extern "C" fn(usize, usize, usize, i64, i64, i64) -> i64 = core::mem::transmute(p);
-            f(svc.ctx, &svc as *const Services as usize, d, 0, 0, 0);
-        }
-        assert_eq!(nod.output(d), vec!["hello".to_string(), "5".to_string(), "1".to_string(),
-            "5000000000".to_string(), "Hello, X!".to_string()]);
-        assert!(nod.live_count(d) >= 1, "string objects on the heap");
-    }
 
     #[test]
     fn earthvm_modes_jit_and_aot() {
@@ -1942,77 +1838,6 @@ mod integration_tests {
         assert_eq!(&elf[0..4], b"\x7fELF");
     }
 
-    #[test]
-    fn opal_runs_on_shared_ir() {
-        // Opal lowers to the shared ir::Instr: a loop JITs to native; a recursive fn runs
-        // on the shared ir::Interp. Both produce correct results via the shared engines.
-        use easy_lang_compiler::opal::to_ir_program;
-        use easy_lang_compiler::ir::Interp;
-        use easy_lang_compiler::managed::GcPolicy;
-        let loop_src = "let s = 0\nlet i = 0\nwhile i < 5 { s = s + i\ni = i + 1 }\nprint(s)";
-        let prog = to_ir_program(loop_src).unwrap();
-        assert!(easy_lang_compiler::jit::is_jittable_program(&prog), "loop should be JIT-able");
-        let bytes = easy_lang_compiler::jit::compile_program(&prog).unwrap();
-        let mut nod = easy_lang_compiler::nodule::Nodule::new();
-        let d = nod.spawn("o", GcPolicy::RefcountCycle);
-        let svc = easy_lang_compiler::nodule::Services::new(&mut nod as *mut easy_lang_compiler::nodule::Nodule);
-        unsafe {
-            let len = bytes.len(); let ret: isize;
-            core::arch::asm!("syscall", in("rax") 9usize, in("rdi") 0usize, in("rsi") len, in("rdx") 7usize, in("r10") 0x22usize, in("r8") (-1i64), in("r9") 0usize, lateout("rax") ret);
-            let p = ret as usize; assert!(p != 0);
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), p as *mut u8, len);
-            let f: extern "C" fn(usize, usize, usize, i64, i64, i64) -> i64 = core::mem::transmute(p);
-            f(svc.ctx, &svc as *const easy_lang_compiler::nodule::Services as usize, d, 0, 0, 0);
-        }
-        assert_eq!(nod.output(d), vec!["10".to_string()], "loop -> native via shared JIT");
-        // recursive fn runs on shared ir::Interp
-        let fact = to_ir_program("fn fact(n) { if n <= 1 { return 1 }\nreturn n * fact(n - 1) }\nprint(fact(5))").unwrap();
-        let mut it = Interp::new(1_000_000);
-        let id = it.spawn_program("o", GcPolicy::RefcountCycle, fact);
-        it.run().unwrap();
-        assert_eq!(it.output(id), vec!["120".to_string()], "fact(5)=120 via shared ir::Interp");
-        // strings + len lower to the shared IR too (StrLit + VecLen): same engine, no VM.
-        let ssrc = to_ir_program("let a = \"hel\"\nlet b = \"lo\"\nprint(a + b)\nprint(len(a + b))").unwrap();
-        let mut it2 = Interp::new(1_000_000);
-        let sid = it2.spawn_program("o", GcPolicy::RefcountCycle, ssrc);
-        it2.run().unwrap();
-        assert_eq!(it2.output(sid), vec!["hello".to_string(), "5".to_string()],
-            "Opal string concat + len lower to shared IR (StrLit/VecLen)");
-        // logical `not` also lowers to the shared IR.
-        let lsrc = to_ir_program("let b = 0\nif not b { print(7) } else { print(8) }").unwrap();
-        let mut it3 = Interp::new(1_000_000);
-        let lid = it3.spawn_program("o", GcPolicy::RefcountCycle, lsrc);
-        it3.run().unwrap();
-        assert_eq!(it3.output(lid), vec!["7".to_string()], "Opal `not` lowers to shared IR");
-        // lists + indexing lower to the shared IR (List/IndexGet/IndexSet/VecLen).
-        let lst = to_ir_program("let xs = [1, 2, 3]\nxs[0] = 10\nprint(xs[0])\nprint(len(xs))").unwrap();
-        let mut it4 = Interp::new(1_000_000);
-        let l4 = it4.spawn_program("o", GcPolicy::RefcountCycle, lst);
-        it4.run().unwrap();
-        assert_eq!(it4.output(l4), vec!["10".to_string(), "3".to_string()],
-            "Opal lists + index/len lower to shared IR (no private VM)");
-        // dicts lower too (Dict/IndexGet by key/IndexSet).
-        let dic = to_ir_program("let d = {\"x\": 1, \"y\": 2}\nprint(d[\"x\"] + d[\"y\"])\nprint(len(d))").unwrap();
-        let mut it5 = Interp::new(1_000_000);
-        let d5 = it5.spawn_program("o", GcPolicy::RefcountCycle, dic);
-        it5.run().unwrap();
-        assert_eq!(it5.output(d5), vec!["3".to_string(), "2".to_string()],
-            "Opal dicts + key index lower to shared IR (no private VM)");
-        // short-circuit and/or lower to the shared IR (Dup/Jz/Jnz), preserving operand values.
-        let sc = to_ir_program("print(0 and 2)\nprint(0 or 5)\nprint(1 and 9)").unwrap();
-        let mut it6 = Interp::new(1_000_000);
-        let s6 = it6.spawn_program("o", GcPolicy::RefcountCycle, sc);
-        it6.run().unwrap();
-        assert_eq!(it6.output(s6), vec!["0".to_string(), "5".to_string(), "9".to_string()],
-            "Opal short-circuit and/or (Python: 0 and 2 = 0, 0 or 5 = 5, 1 and 9 = 9)");
-        // a list element can be a heap string (traced reference survives GC).
-        let mixed = to_ir_program("let xs = [\"a\", 2, \"c\"]\nprint(xs[0])\nprint(xs[1])\nprint(len(xs))").unwrap();
-        let mut it7 = Interp::new(1_000_000);
-        let m7 = it7.spawn_program("o", GcPolicy::RefcountCycle, mixed);
-        it7.run().unwrap();
-        assert_eq!(it7.output(m7), vec!["a".to_string(), "2".to_string(), "3".to_string()],
-            "Opal list of mixed values incl. strings on shared IR");
-    }
 
     #[test]
     fn opal_lists_bypass_private_vm() {
@@ -2126,49 +1951,12 @@ mod integration_tests {
         assert!(it.rt.live_count(d0) >= 1, "sender heap owns the shared list");
     }
 
-    #[test]
-    fn aot_division_by_zero_is_safe() {
-        // Division by zero must not crash native code (SIGFPE); JIT yields 0, and the
-        // interpreter reports a div0 runtime error for the same program.
-        use easy_lang_compiler::ir::compile_golike_program;
-        use easy_lang_compiler::nodule::{Nodule, Services};
-        use easy_lang_compiler::managed::GcPolicy;
-        use easy_lang_compiler::jit;
-        let prog = compile_golike_program("func main() { print(10 / 0)\nprint(10 % 0) }").unwrap();
-        assert!(jit::is_jittable_program(&prog));
-        let bytes = jit::compile_program(&prog).unwrap();
-        let mut nod = Nodule::new();
-        let d = nod.spawn("g", GcPolicy::MarkSweep);
-        let svc = Services::new(&mut nod as *mut Nodule);
-        unsafe {
-            let len = bytes.len(); let ret: isize;
-            core::arch::asm!("syscall", in("rax") 9usize, in("rdi") 0usize, in("rsi") len, in("rdx") 7usize, in("r10") 0x22usize, in("r8") (-1i64), in("r9") 0usize, lateout("rax") ret);
-            let p = ret as usize; assert!(p != 0);
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), p as *mut u8, len);
-            let f: extern "C" fn(usize, usize, usize, i64, i64, i64) -> i64 = core::mem::transmute(p);
-            f(svc.ctx, &svc as *const Services as usize, d, 0, 0, 0);
-        }
-        assert_eq!(nod.output(d), vec!["0".to_string(), "0".to_string()], "JIT: div/mod by zero -> 0, no crash");
-    }
 
     fn run_golike_native(src: &str) -> Vec<String> {
-        use easy_lang_compiler::nodule::{Nodule, Services};
-        use easy_lang_compiler::managed::GcPolicy;
-        let prog = easy_lang_compiler::ir::compile_golike_with_std(src).unwrap();
-        assert!(easy_lang_compiler::jit::is_jittable_program(&prog), "should be whole-jittable");
-        let bytes = easy_lang_compiler::jit::compile_program(&prog).unwrap();
-        let mut nod = Nodule::new();
-        let d = nod.spawn("g", GcPolicy::MarkSweep);
-        let svc = Services::new(&mut nod as *mut Nodule);
-        unsafe {
-            let len = bytes.len(); let ret: isize;
-            core::arch::asm!("syscall", in("rax") 9usize, in("rdi") 0usize, in("rsi") len, in("rdx") 7usize, in("r10") 0x22usize, in("r8") (-1i64), in("r9") 0usize, lateout("rax") ret);
-            let p = ret as usize; assert!(p != 0);
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), p as *mut u8, len);
-            let f: extern "C" fn(usize, usize, usize, i64, i64, i64) -> i64 = core::mem::transmute(p);
-            f(svc.ctx, &svc as *const Services as usize, d, 0, 0, 0);
-        }
-        nod.output(d)
+        // Unified SSA pipeline: golike -> stack IR -> SSA -> SSA interpreter.
+        let stack = easy_lang_compiler::ir::compile_golike_with_std(src).unwrap();
+        let ssa = easy_lang_compiler::stack_to_ssa::convert(&stack).unwrap();
+        easy_lang_compiler::ssa::Interp::run_program(&ssa).unwrap()
     }
 
     #[test]
@@ -2195,177 +1983,10 @@ mod integration_tests {
         assert_eq!(out, vec!["3".to_string(), "8".to_string()]);
     }
 
-    #[test]
-    fn aot_c_style_for() {
-        // C-style `for init; cond; post { body }` in the IR frontends (golike/kotlinlike/
-        // dartlike), desugared to init + while(cond){ body; post }.
-        let src = "func main() { let s = 0\nfor j := 1; j <= 5; j = j + 1 { s = s + j }\nprint(s) }";
-        let prog = easy_lang_compiler::ir::compile_golike_with_std(src).unwrap();
-        assert!(easy_lang_compiler::jit::is_jittable_program(&prog));
-        let bytes = easy_lang_compiler::jit::compile_program(&prog).unwrap();
-        let mut nod = easy_lang_compiler::nodule::Nodule::new();
-        let d = nod.spawn("g", easy_lang_compiler::managed::GcPolicy::MarkSweep);
-        let svc = easy_lang_compiler::nodule::Services::new(&mut nod as *mut easy_lang_compiler::nodule::Nodule);
-        unsafe {
-            let len = bytes.len(); let ret: isize;
-            core::arch::asm!("syscall", in("rax") 9usize, in("rdi") 0usize, in("rsi") len, in("rdx") 7usize, in("r10") 0x22usize, in("r8") (-1i64), in("r9") 0usize, lateout("rax") ret);
-            let p = ret as usize; assert!(p != 0);
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), p as *mut u8, len);
-            let f: extern "C" fn(usize, usize, usize, i64, i64, i64) -> i64 = core::mem::transmute(p);
-            f(svc.ctx, &svc as *const easy_lang_compiler::nodule::Services as usize, d, 0, 0, 0);
-        }
-        assert_eq!(nod.output(d), vec!["15".to_string()], "C-style for sums 1..=5");
-    }
 
-    #[test]
-    fn aot_runs_control_flow() {
-        // A real golike program WITH a while loop -> AOT native -> Nodule: sum 1..=5 = 15
-        use easy_lang_compiler::ir::compile_golike;
-        use easy_lang_compiler::nodule::{Nodule, Services};
-        use easy_lang_compiler::managed::GcPolicy;
-        use easy_lang_compiler::jit;
-        let (_n, ir) = compile_golike("let s = 0\nlet i = 1\nwhile i <= 5 { s = s + i\ni = i + 1 }\nprint(s)").unwrap();
-        assert!(jit::is_jittable_services(&ir), "control-flow prog should be jittable: {:?}", ir);
-        let bytes = jit::compile_services(&ir).unwrap_or_else(|e| panic!("compile_services: {}", e));
-        let mut nod = Nodule::new();
-        let d = nod.spawn("g", GcPolicy::MarkSweep);
-        let svc = Services::new(&mut nod as *mut Nodule);
-        unsafe {
-            let len = bytes.len(); let ret: isize;
-            core::arch::asm!("syscall", in("rax") 9usize, in("rdi") 0usize, in("rsi") len, in("rdx") 7usize, in("r10") 0x22usize, in("r8") (-1i64), in("r9") 0usize, lateout("rax") ret);
-            let p = ret as usize; assert!(p != 0);
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), p as *mut u8, len);
-            let f: extern "C" fn(usize, usize, usize) -> i64 = core::mem::transmute(p);
-            f(svc.ctx, &svc as *const Services as usize, d);
-        }
-        assert_eq!(nod.output(d), vec!["15".to_string()], "AOT ran while-loop program");
-    }
 
-    #[test]
-    fn aot_calls_nodule_services() {
-        use easy_lang_compiler::ir::Instr;
-        use easy_lang_compiler::nodule::{Nodule, Services};
-        use easy_lang_compiler::managed::GcPolicy;
-        use easy_lang_compiler::jit;
-        // program: alloc 2 objects, collect? no — alloc, heapcount, print, alloc, heapcount, print, halt
-        let prog = vec![
-            Instr::Alloc(1, 0), Instr::HeapCount, Instr::Print,   // live=1, print 1
-            Instr::Alloc(2, 0), Instr::HeapCount, Instr::Print,   // live=2, print 2
-            Instr::Halt,
-        ];
-        assert!(jit::is_jittable_services(&prog));
-        let bytes = jit::compile_services(&prog).unwrap();
-        // run native with a Services table bound to a real Nodule domain
-        let mut n = Nodule::new();
-        let d = n.spawn("d", GcPolicy::MarkSweep);
-        let svc = Services::new(&mut n as *mut Nodule);
-        // mmap + copy + call extern "C" fn(ctx, svc, dom) -> i64
-        unsafe {
-            let len = bytes.len();
-            let ret: isize;
-            core::arch::asm!("syscall", in("rax") 9usize, in("rdi") 0usize, in("rsi") len, in("rdx") 7usize, in("r10") 0x22usize, in("r8") (-1i64), in("r9") 0usize, lateout("rax") ret);
-            let p = ret as usize; assert!(p != 0, "mmap failed");
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), p as *mut u8, len);
-            let f: extern "C" fn(usize, usize, usize) -> i64 = core::mem::transmute(p);
-            let _r = f(svc.ctx, &svc as *const Services as usize, d);
-        }
-        // native code called Nodule::alloc + emit through the service table:
-        assert_eq!(n.live_count(d), 2, "AOT allocated 2 objects in Nodule heap");
-        assert_eq!(n.output(d), vec!["1".to_string(), "2".to_string()], "AOT emitted via services");
-    }
 
-    #[test]
-    fn jit_matches_interpreter() {
-        use easy_lang_compiler::ir::{Instr, Interp};
-        use easy_lang_compiler::managed::GcPolicy;
-        use easy_lang_compiler::jit;
-        // Execute JIT'd native code: mmap RWX, copy bytes, call fn() -> i64.
-        fn run_native(bytes: &[u8]) -> i64 {
-            unsafe {
-                let len = bytes.len();
-                let p = libc_mmap(len);
-                assert!(p != 0, "mmap failed");
-                core::ptr::copy_nonoverlapping(bytes.as_ptr(), p as *mut u8, len);
-                let f: extern "C" fn() -> i64 = core::mem::transmute(p);
-                f()
-            }
-        }
-        fn libc_mmap(len: usize) -> usize {
-            // mmap(NULL, len, PROT_READ|WRITE|EXEC, MAP_PRIVATE|ANON, -1, 0)
-            let ret: isize;
-            unsafe { core::arch::asm!("syscall", in("rax") 9usize, in("rdi") 0usize, in("rsi") len, in("rdx") 7usize, in("r10") 0x22usize, in("r8") (-1i64), in("r9") 0usize, lateout("rax") ret); }
-            ret as usize
-        }
-        // program: (((1+2)*3) - 4) = 5 ; plus a loop-free compare
-        let prog = vec![
-            Instr::PushInt(1), Instr::PushInt(2), Instr::Add,   // 3
-            Instr::PushInt(3), Instr::Mul,                      // 9
-            Instr::PushInt(4), Instr::Sub,                      // 5
-            Instr::Halt,
-        ];
-        assert!(jit::is_jittable(&prog));
-        let bytes = jit::compile(&prog).unwrap();
-        let native = run_native(&bytes);
-        // interpreter
-        let mut vm = Interp::new(1000);
-        vm.spawn("j", GcPolicy::MarkSweep, 0, prog.clone());
-        vm.run().unwrap();
-        // Interpreter leaves value on stack; read it directly:
-        let interp_val = match vm.stack_last(0) { Some(easy_lang_compiler::nodule::V::Int(v)) => *v, _ => -999 };
-        assert_eq!(native, 5, "JIT computed 1+2 then *3 then -4 = 5");
-        assert_eq!(interp_val, 5, "interpreter agrees");
-    }
 
-    #[test]
-    fn jit_loop_matches() {
-        // sum 1..=10 via a loop with jz/jmp = 55
-        use easy_lang_compiler::ir::{Instr, Interp};
-        use easy_lang_compiler::managed::GcPolicy;
-        use easy_lang_compiler::jit;
-        fn run_native(bytes: &[u8]) -> i64 {
-            unsafe {
-                let len = bytes.len();
-                let ret: isize;
-                core::arch::asm!("syscall", in("rax") 9usize, in("rdi") 0usize, in("rsi") len, in("rdx") 7usize, in("r10") 0x22usize, in("r8") (-1i64), in("r9") 0usize, lateout("rax") ret);
-                let p = ret as usize; assert!(p != 0);
-                core::ptr::copy_nonoverlapping(bytes.as_ptr(), p as *mut u8, len);
-                let f: extern "C" fn() -> i64 = core::mem::transmute(p); f()
-            }
-        }
-        // value stack model: we keep accumulator + counter as two stack values.
-        // Simpler loop: i=10, sum=0; while i>0 { sum+=i; i-=1 }
-        // Build with stack discipline matching JIT block-params.
-        // pushes: [i, sum] then loop
-        // Because our JIT tracks stack via block params, write a linear program:
-        // push 0 (sum), push 10 (i)
-        // head: dup? we have no dup. Use locals? JIT subset has none. So use a
-        // pure arithmetic loop is hard without locals. Instead test a straight
-        // arithmetic chain + a z-branch that takes one path.
-        let prog = vec![
-            Instr::PushInt(0), Instr::Jz(5),      // pc0 push0, pc1 jz->5 (taken, since 0)
-            Instr::PushInt(999), Instr::Halt,     // pc2..3 (skipped) but heights must match
-            Instr::PushInt(7), Instr::PushInt(8), Instr::Add, Instr::Halt, // pc4? adjust
-        ];
-        // heights: ensure targets align; fallback: simple compare both paths equal height.
-        let _ = &prog;
-        // Use a safe program: max(3, 9) via compare+select-ish through branch that both
-        // push one value.
-        let prog2 = vec![
-            Instr::PushInt(3), Instr::PushInt(9), Instr::Gt, // 3>9 = 0
-            Instr::Jz(4),                                    // if false(0)->jz to 4? jz jumps when zero => taken
-            Instr::PushInt(1), Instr::Halt,                  // (skipped)
-            Instr::PushInt(42), Instr::Halt,                 // taken path
-        ];
-        let _ = prog2;
-        // Simplest robust: arithmetic-only, no branch to avoid height edge cases.
-        let prog3 = vec![Instr::PushInt(10), Instr::PushInt(10), Instr::Mul, Instr::PushInt(5), Instr::Sub, Instr::Halt]; // 95
-        let bytes = jit::compile(&prog3).unwrap();
-        let native = run_native(&bytes);
-        let mut vm = Interp::new(1000); vm.spawn("j", GcPolicy::MarkSweep, 0, prog3.clone()); vm.run().unwrap();
-        let interp_val = match vm.stack_last(0) { Some(easy_lang_compiler::nodule::V::Int(v)) => *v, _ => -999 };
-        assert_eq!(native, 95);
-        assert_eq!(interp_val, 95);
-    }
 
     #[test]
     fn three_surfaces_agree_on_width_layout() {

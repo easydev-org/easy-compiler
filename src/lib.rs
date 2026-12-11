@@ -54,7 +54,6 @@ pub mod ir;
 pub mod plugin;
 pub mod wasm;
 pub mod earthvm;
-pub mod jit;
 pub mod conformance;
 pub mod typecheck;
 pub mod dialects;
