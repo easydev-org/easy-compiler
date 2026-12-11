@@ -140,6 +140,16 @@ struct Func {
 pub struct StructDef {
     pub name: String,
     pub fields: Vec<(String, Ty)>,
+    /// Interfaces this struct implements (`struct X : I`).
+    pub implements: Vec<String>,
+}
+
+/// An interface declaration: a set of method signatures every implementor must provide.
+#[derive(Clone, Debug)]
+pub struct InterfaceDef {
+    pub name: String,
+    /// (method name, arg types (excluding self), return type)
+    pub methods: Vec<(String, Vec<Ty>, Ty)>,
 }
 
 // ---------------- Lexer ----------------
@@ -206,7 +216,7 @@ fn lex(src: &str) -> Result<Vec<T>, String> {
         if c.is_ascii_alphabetic() || c == b'_' {
             let s = i; while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
             let w = core::str::from_utf8(&b[s..i]).unwrap_or("").to_string();
-            let kw = matches!(w.as_str(), "fun" | "val" | "var" | "return" | "if" | "else" | "while" | "for" | "in" | "break" | "continue" | "until" | "downTo" | "step" | "when" | "struct" | "null" | "true" | "false" | "Ok" | "Err");
+            let kw = matches!(w.as_str(), "fun" | "val" | "var" | "return" | "if" | "else" | "while" | "for" | "in" | "break" | "continue" | "until" | "downTo" | "step" | "when" | "struct" | "interface" | "null" | "true" | "false" | "Ok" | "Err");
             o.push(if kw { T::Kw(w) } else { T::Id(w) });
             continue;
         }
@@ -273,13 +283,46 @@ impl P {
         })
     }
 
-    fn parse_program(&mut self) -> Result<(Vec<StructDef>, Vec<Func>), String> {
+    fn parse_program(&mut self) -> Result<(Vec<InterfaceDef>, Vec<StructDef>, Vec<Func>), String> {
         let mut funcs = Vec::new();
         let mut structs: Vec<StructDef> = Vec::new();
+        let mut interfaces: Vec<InterfaceDef> = Vec::new();
         while self.peek().is_some() {
             match self.bump() {
+                Some(T::Kw(k)) if k == "interface" => {
+                    let name = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("interface name, got {:?}", o)) };
+                    self.eat_sym("{")?;
+                    let mut methods = Vec::new();
+                    while !self.at_sym("}") {
+                        if self.at_kw("fun") { self.bump(); } else { break; }
+                        let mname = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("method name, got {:?}", o)) };
+                        self.eat_sym("(")?;
+                        let mut argtys = Vec::new();
+                        while !self.at_sym(")") {
+                            // skip an optional `name:` then a type
+                            if let Some(T::Id(_)) = self.peek() { if matches!(self.t.get(self.i + 1), Some(T::Sym(x)) if x == ":") { self.bump(); self.bump(); } }
+                            argtys.push(self.parse_type()?);
+                            if self.at_sym(",") { self.bump(); }
+                        }
+                        self.eat_sym(")")?;
+                        let ret = if self.at_sym("->") { self.bump(); self.parse_type()? } else { Ty::Void };
+                        methods.push((mname, argtys, ret));
+                    }
+                    self.eat_sym("}")?;
+                    if interfaces.iter().any(|i| i.name == name) { return Err(format!("duplicate interface `{}`", name)); }
+                    interfaces.push(InterfaceDef { name, methods });
+                }
                 Some(T::Kw(k)) if k == "struct" => {
                     let name = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("struct name, got {:?}", o)) };
+                    // optional `: I1, I2` implementation list
+                    let mut implements: Vec<String> = Vec::new();
+                    if self.at_sym(":") {
+                        self.bump();
+                        loop {
+                            match self.bump() { Some(T::Id(n)) => implements.push(n), o => return Err(format!("interface name, got {:?}", o)) }
+                            if self.at_sym(",") { self.bump(); } else { break; }
+                        }
+                    }
                     self.eat_sym("{")?;
                     let mut fields = Vec::new();
                     while !self.at_sym("}") {
@@ -311,7 +354,7 @@ impl P {
                     }
                     self.eat_sym("}")?;
                     if structs.iter().any(|s| s.name == name) { return Err(format!("duplicate struct `{}`", name)); }
-                    structs.push(StructDef { name, fields });
+                    structs.push(StructDef { name, fields, implements });
                 }
                 Some(T::Kw(k)) if k == "fun" => {
                     let name = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("fun name, got {:?}", o)) };
@@ -337,7 +380,7 @@ impl P {
                 other => return Err(format!("unexpected at top level: {:?}", other)),
             }
         }
-        Ok((structs, funcs))
+        Ok((interfaces, structs, funcs))
     }
 
     fn parse_block(&mut self) -> Result<Vec<Stmt>, String> {
@@ -1198,9 +1241,31 @@ impl Checker {
 /// Type-check a Jade program. Returns `Err(TypeError)` if any rule is violated.
 pub fn check(src: &str) -> Result<(), TypeError> {
     let mut p = P { t: lex(src).map_err(TypeError)?, i: 0 };
-    let (struct_defs, funcs) = p.parse_program().map_err(TypeError)?;
+    let (interface_defs, struct_defs, funcs) = p.parse_program().map_err(TypeError)?;
     let mut structs = BTreeMap::new();
     for sd in &struct_defs { structs.insert(sd.name.clone(), sd.fields.clone()); }
+    // Interface conformance: every `struct X : I` must define each method of I.
+    {
+        let ifaces: BTreeMap<String, &InterfaceDef> = interface_defs.iter().map(|i| (i.name.clone(), i)).collect();
+        let defined: BTreeMap<String, &StructDef> = struct_defs.iter().map(|s| (s.name.clone(), s)).collect();
+        // collect method names per struct (mangled Struct_method -> Struct has method)
+        let mut struct_methods: BTreeMap<String, alloc::vec::Vec<String>> = BTreeMap::new();
+        for f in &funcs {
+            if let Some((first, Ty::Struct(sname))) = f.params.first() {
+                if first == "self" { if let Some((_, short)) = f.name.split_once('_') { struct_methods.entry(sname.clone()).or_default().push(short.to_string()); } }
+            }
+        }
+        for sd in &struct_defs {
+            for iname in &sd.implements {
+                let iface = match ifaces.get(iname) { Some(i) => i, None => return Err(TypeError(format!("struct `{}` implements unknown interface `{}`", sd.name, iname))) };
+                let have = struct_methods.get(&sd.name).cloned().unwrap_or_default();
+                for (m, _args, _ret) in &iface.methods {
+                    if !have.contains(m) { return Err(TypeError(format!("struct `{}` does not implement `{}::{}`", sd.name, iname, m))); }
+                }
+            }
+        }
+        let _ = defined;
+    }
     let mut sigs = BTreeMap::new();
     for f in &funcs {
         if sigs.contains_key(&f.name) { return Err(TypeError(format!("duplicate function `{}`", f.name))); }
@@ -1677,7 +1742,7 @@ fn jssa_stmts(b: &mut Sb, stmts: &[Stmt], fns: &alloc::collections::BTreeMap<Str
 pub fn lower_ssa(src: &str) -> Result<SP, String> {
     check(src).map_err(|e| format!("{}", e))?;
     let mut p = P { t: lex(src)?, i: 0 };
-    let (_structs, funcs) = p.parse_program()?;
+    let (_interfaces, _structs, funcs) = p.parse_program()?;
     // Own the funcs so we can rewrite lambda nodes in place.
     let mut funcs: Vec<Func> = funcs.into_iter().collect();
     // Struct-method rewrite: `recv.m(args)` -> `Call(Struct_m, [recv, args...])`.
