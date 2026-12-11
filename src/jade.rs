@@ -1747,6 +1747,12 @@ impl Checker {
                 Ty::Struct(name.clone())
             }
         Expr::Method(recv, mname, args) => {
+                // Enum companion-style access: `Color.values()` / `Color.entries` return [Color].
+                if (mname == "values" || mname == "entries") && args.is_empty() {
+                    if let Expr::Var(n) = &**recv {
+                        if self.enums.contains_key(n) { return Ty::List(Box::new(Ty::Struct(n.clone()))); }
+                    }
+                }
                 let rt = self.check_expr(recv);
                 // Scope functions: `recv.let { x -> .. }` and `recv.also { x -> .. }`.
                 if mname == "let" || mname == "also" {
@@ -4617,6 +4623,16 @@ fn rewrite_enum_expr(e: &mut Expr, enums: &EnumMap) {
                     }
                 }
             }
+        }
+        Expr::Method(recv, m, args) if (m == "values" || m == "entries") && args.is_empty() => {
+            if let Expr::Var(n) = &**recv {
+                if let Some((params, vs)) = enums.get(n) {
+                    let items: alloc::vec::Vec<Expr> = vs.iter().enumerate().map(|(idx, (v, vargs))| Expr::EnumLit(n.clone(), v.clone(), idx as i64, params.clone(), vargs.clone())).collect();
+                    *e = Expr::ListLit(items);
+                    return;
+                }
+            }
+            rewrite_enum_expr(recv, enums);
         }
         Expr::Bin(_, a, b) => { rewrite_enum_expr(a, enums); rewrite_enum_expr(b, enums); }
         Expr::Neg(a) | Expr::Not(a) | Expr::Ok(a) | Expr::Err(a) | Expr::Try(a) | Expr::IsType(a, _) => rewrite_enum_expr(a, enums),
