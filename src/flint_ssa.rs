@@ -28,7 +28,7 @@ fn sbin(op: &BinOp) -> SBin {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Kind { Struct, Array }
+enum Kind { Struct, Array, RawArr }
 
 /// Aggregates (struct/array) are identity values with a stable register; tracked here.
 struct Agg { kinds: BTreeMap<String, (Reg, Kind)> }
@@ -71,12 +71,22 @@ fn lower_expr(b: &mut Sb, e: &Expr, cx: &mut Cx) -> Result<Reg, String> {
         Expr::Index { base, idx } => match &**base {
             Expr::Var(n) => {
                 let (r, k) = *cx.aggs.kinds.get(n).ok_or_else(|| format!("index on unknown `{}`", n))?;
-                if k != Kind::Array { return Err("flint ssa: index on non-array".into()); }
                 let ir = lower_expr(b, idx, cx)?;
-                // Flint arrays are 0-based; ArrOp is 1-based -> shift
-                let one = b.const_i64(1);
-                let ir1 = b.bin(SBin::Add, ir, one);
-                b.arr_index(&[r, ir1])
+                match k {
+                    Kind::RawArr => {
+                        // address-backed array: load i64 at addr + idx*8
+                        let eight = b.const_i64(8);
+                        let off = b.bin(SBin::Mul, ir, eight);
+                        let addr = b.bin(SBin::Add, r, off);
+                        b.mem_load(addr)
+                    }
+                    Kind::Array => {
+                        let one = b.const_i64(1);
+                        let ir1 = b.bin(SBin::Add, ir, one);
+                        b.arr_index(&[r, ir1])
+                    }
+                    _ => return Err("flint ssa: index on non-array".into()),
+                }
             }
             _ => return Err("flint ssa: nested index base not in subset".into()),
         },
@@ -85,6 +95,10 @@ fn lower_expr(b: &mut Sb, e: &Expr, cx: &mut Cx) -> Result<Reg, String> {
                 let a = lower_expr(b, args.get(0).ok_or("print needs an arg")?, cx)?;
                 b.print(a);
                 b.const_i64(0)
+            } else if name == "syscall" {
+                let mut regs = Vec::new();
+                for a in args { regs.push(lower_expr(b, a, cx)?); }
+                b.syscall(&regs)
             } else if let Some(fi) = cx.fns.get(name) {
                 let mut regs = Vec::new();
                 for a in args { regs.push(lower_expr(b, a, cx)?); }
@@ -131,11 +145,13 @@ fn struct_fields_for_ty(ty: &str, cx: &Cx) -> Option<Vec<String>> {
 
 fn lower_stmt(b: &mut Sb, s: &Stmt, cx: &mut Cx) -> Result<(), String> {
     match s {
-        Stmt::Let { name, init, .. } => {
-            // If init is an aggregate (var pointing to agg), alias the reg; else scalar define.
-            let is_agg = matches!(init, Expr::AddrOf(_)) || matches!(init, Expr::Var(n) if cx.aggs.kinds.contains_key(n));
+        Stmt::Let { name, ty, init } => {
             let r = lower_expr(b, init, cx)?;
-            if is_agg {
+            let is_ref_arr = ty.as_deref().map(|t| t.trim_start().starts_with("ref [")).unwrap_or(false);
+            let is_agg = matches!(init, Expr::AddrOf(_)) || matches!(init, Expr::Var(n) if cx.aggs.kinds.contains_key(n));
+            if is_ref_arr {
+                cx.aggs.kinds.insert(name.clone(), (r, Kind::RawArr));
+            } else if is_agg {
                 let k = match init { Expr::Var(n) => cx.aggs.kinds.get(n).map(|(_, k)| *k).unwrap_or(Kind::Struct), _ => Kind::Struct };
                 cx.aggs.kinds.insert(name.clone(), (r, k));
             } else {
@@ -173,12 +189,22 @@ fn lower_stmt(b: &mut Sb, s: &Stmt, cx: &mut Cx) -> Result<(), String> {
         Stmt::IndexAssign { base, idx, value } => {
             let n = match base { Expr::Var(n) => n.clone(), _ => return Err("flint ssa: indexset base not a var".into()) };
             let (r, k) = *cx.aggs.kinds.get(&n).ok_or_else(|| format!("indexset on unknown `{}`", n))?;
-            if k != Kind::Array { return Err("flint ssa: indexset on non-array".into()); }
             let ir = lower_expr(b, idx, cx)?;
             let v = lower_expr(b, value, cx)?;
-            let one = b.const_i64(1);
-            let ir1 = b.bin(SBin::Add, ir, one);
-            b.arr_set(&[r, ir1, v]);
+            match k {
+                Kind::RawArr => {
+                    let eight = b.const_i64(8);
+                    let off = b.bin(SBin::Mul, ir, eight);
+                    let addr = b.bin(SBin::Add, r, off);
+                    b.mem_store(addr, v);
+                }
+                Kind::Array => {
+                    let one = b.const_i64(1);
+                    let ir1 = b.bin(SBin::Add, ir, one);
+                    b.arr_set(&[r, ir1, v]);
+                }
+                _ => return Err("flint ssa: indexset on non-array".into()),
+            }
         }
         Stmt::If { cond, then, els } => {
             let c = lower_expr(b, cond, cx)?;

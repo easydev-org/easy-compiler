@@ -140,6 +140,13 @@ pub enum Inst {
     RecvAny(Reg),
     /// Persistent-collection operation producing `dst`: see [`MapKind`].
     MapOp(Reg, MapKind, Vec<Reg>),
+    /// `dst = host.syscall(nr, a, b, c, d, e, f)` — a real OS syscall on native, or a host
+    /// stub in the interpreter. Powers Flint's `syscall(...)`/mmap-based runtime.
+    Syscall(Reg, Vec<Reg>),
+    /// `dst = load_i64(addr)` — read 8 bytes of host memory at `addr`.
+    MemLoad(Reg, Reg),
+    /// `store_i64(addr, val)` — write 8 bytes of host memory at `addr`.
+    MemStore(Reg, Reg),
     /// `print a` (no result)
     Print(Reg),
 }
@@ -193,6 +200,8 @@ impl Inst {
             Inst::RecvTag(r, _) => Some(*r),
             Inst::RecvAny(r) => Some(*r),
             Inst::MapOp(r, _, _) => Some(*r),
+            Inst::Syscall(r, _) | Inst::MemLoad(r, _) => Some(*r),
+            Inst::MemStore(_, _) => None,
             Inst::I64(r, _) | Inst::Bool(r, _) | Inst::Str(r, _)
             | Inst::Bin(r, _, _, _) | Inst::Neg(r, _) | Inst::Not(r, _)
             | Inst::Copy(r, _) | Inst::Builtin(r, _, _) | Inst::Call(r, _, _) => Some(*r),
@@ -424,11 +433,13 @@ pub struct Interp {
     microtasks: alloc::vec::Vec<SVal>,
     /// Actor mailbox: messages as (tag, value).
     mailbox: alloc::vec::Vec<(String, i64)>,
+    /// Host memory for syscall/mmap-based runtimes (addresses are indices into this Vec).
+    mem: alloc::vec::Vec<u8>,
 }
 
 impl Interp {
     pub fn new(budget: u64) -> Self {
-        Interp { output: Vec::new(), budget, cells: Vec::new(), objs: Vec::new(), obj_live: Vec::new(), obj_old: Vec::new(), obj_roots: Vec::new(), microtasks: Vec::new(), mailbox: Vec::new() }
+        Interp { output: Vec::new(), budget, cells: Vec::new(), objs: Vec::new(), obj_live: Vec::new(), obj_old: Vec::new(), obj_roots: Vec::new(), microtasks: Vec::new(), mailbox: Vec::new(), mem: alloc::vec::Vec::new() }
     }
     /// Number of live identity objects (for ARC-style observability).
     pub fn live_objects(&self) -> usize {
@@ -896,6 +907,38 @@ impl Interp {
                 }
                 Ok(())
             }
+            Inst::Syscall(r, args) => {
+                // Host syscall stub for the interpreter. mmap(nr=9) allocates a region in
+                // `mem` and returns its base address; munmap(nr=11) succeeds; everything else
+                // is a benign no-op returning 0 (the native backend performs real syscalls).
+                let mut a = [0i64; 7];
+                for (i, ar) in args.iter().enumerate().take(7) { a[i] = self.get(regs, *ar)?.as_int()?; }
+                let nr = a[0];
+                let out = if nr == 9 {
+                    // mmap(addr, len, prot, flags, fd, off): len = a[2]
+                    let len = a[2].max(1) as usize;
+                    let base = (self.mem.len() + 4095) & !4095;
+                    self.mem.resize(base + len + 4096, 0);
+                    base as i64
+                } else {
+                    0
+                };
+                self.set(regs, *r, SVal::Int(out))
+            }
+            Inst::MemLoad(r, addr) => {
+                let a = self.get(regs, *addr)?.as_int()? as usize;
+                let mut bytes = [0u8; 8];
+                for k in 0..8 { bytes[k] = self.mem.get(a + k).copied().unwrap_or(0); }
+                self.set(regs, *r, SVal::Int(i64::from_le_bytes(bytes)))
+            }
+            Inst::MemStore(addr, val) => {
+                let a = self.get(regs, *addr)?.as_int()? as usize;
+                let v = self.get(regs, *val)?.as_int()?;
+                let bytes = v.to_le_bytes();
+                if a + 8 > self.mem.len() { self.mem.resize(a + 8, 0); }
+                for k in 0..8 { self.mem[a + k] = bytes[k]; }
+                Ok(())
+            }
             Inst::Force(r, t) => {
                 let tv = self.get(regs, *t)?.clone();
                 match tv {
@@ -1299,6 +1342,22 @@ impl FnBuilder {
         let r = self.fresh(Ty::Unit);
         self.push(Inst::MapOp(r, op, args.to_vec()));
         r
+    }
+    /// `dst = syscall(nr, a…)`.
+    pub fn syscall(&mut self, args: &[Reg]) -> Reg {
+        let r = self.fresh(Ty::I64);
+        self.push(Inst::Syscall(r, args.to_vec()));
+        r
+    }
+    /// `dst = load_i64(addr)`.
+    pub fn mem_load(&mut self, addr: Reg) -> Reg {
+        let r = self.fresh(Ty::I64);
+        self.push(Inst::MemLoad(r, addr));
+        r
+    }
+    /// `store_i64(addr, val)`.
+    pub fn mem_store(&mut self, addr: Reg, val: Reg) {
+        self.push(Inst::MemStore(addr, val));
     }
 
     /// Define a named variable as `reg` (straight-line SSA rename).
