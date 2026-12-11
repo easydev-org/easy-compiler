@@ -46,8 +46,9 @@ lowered IR is the shared mini-syntax — our own format.
 
 ## Runtime support status
 
-The core ships a **self-contained WASM interpreter** covering the subset needed by the ABI
-(hundreds of small plugins fit). The reference `plugins/calc/example_calc.wasm` is a real
-`.wasm` exercising the full path. Arbitrary `rustc`-generated wasm (full control-flow/float/
-bulk-memory codegen) needs a larger engine — planned to be provided by an optional `wasmi`
-backend behind the same `WasmPlugin` interface.
+WASM is the **plugin distribution format** (sandboxed, portable, separately shipped). The
+execution engine is **`wasmi`** — the mature pure-Rust engine — wired behind `WasmPlugin`
+in `src/wasm.rs`. We do NOT hand-write a WASM interpreter (that would only run a toy subset).
+Until `wasmi` is vendored into the offline `vendor/` set, plugins validate structurally
+(magic/version/`easy_*` exports) and `check`/`lower` return an actionable
+"wire the wasmi backend" error rather than pretending to execute.

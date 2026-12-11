@@ -455,7 +455,7 @@ fn main() {
                 }
                 let mut reg = easy_compiler::plugin::Registry::new();
                 h.register_all(&mut reg, &wasm_bytes);
-                println!("language plugins from plugins/ ({}):", reg.count());
+                println!("language plugins from plugins/ ({}); wasm engine: {}", reg.count(), easy_compiler::wasm::ENGINE);
                 for n in reg.names() {
                     let l = reg.get(&n).unwrap(); let r = l.runtime();
                     let m = h.find(&n).map(|m| m.entry.as_str()).unwrap_or("?");
@@ -2669,36 +2669,16 @@ mod integration_tests {
 #[cfg(test)]
 mod wasm_plugin_bin_tests {
     #[test]
-    fn real_wasm_plugin_loads_checks_lowers() {
-        // If the example plugin was built to wasm32, load it via the real runtime and verify
-        // the full path: initialize (easy_abi), check, lower to IR, then run on the shared IR.
+    fn wasm_plugin_structural_validation() {
+        // The shipped reference wasm validates structurally (magic/version/easy_* exports)
+        // without an execution engine. Execution is the wasmi seam (see src/wasm.rs).
         let path = "plugins/calc/example_calc.wasm";
         let bytes = match std::fs::read(path) { Ok(b) => b, Err(_) => return };
-        let p = easy_compiler::wasm::WasmPlugin::load(&bytes, "calc", "calc").expect("load wasm plugin");
-        let chk = p.check("6 * 7");
-        assert!(chk.is_ok(), "check should accept '6 * 7': {:?}", chk.err().map(|e| format!("{}", e)));
-        let ir = p.lower("6 * 7").expect("lower");
-        assert!(ir.contains("print(42)"), "lowered IR = {:?}", ir);
-        let prog = easy_compiler::ir::compile_golike_program(&ir).expect("ir compiles");
-        let mut it = easy_compiler::ir::Interp::new(1_000_000);
-        let id = it.spawn_program("calc", easy_compiler::managed::GcPolicy::MarkSweep, prog);
-        it.run().unwrap();
-        assert_eq!(it.output(id), vec!["42".to_string()]);
-    }
-}
-
-#[cfg(test)]
-mod emit_demo_wasm {
-    // Emits the reference demo wasm plugin to plugins/calc/example_calc.wasm so the repo ships
-    // a real .wasm that the core's interpreter fully executes. (Run once; file is committed.)
-    #[test]
-    fn write_reference_plugin_wasm() {
-        let bytes = easy_compiler::wasm::build_demo_plugin();
-        if std::path::Path::new("plugins/calc").exists() {
-            let _ = std::fs::write("plugins/calc/example_calc.wasm", &bytes);
-        }
-        // sanity: it loads and lowers
-        let p = easy_compiler::wasm::WasmPlugin::load(&bytes, "calc", "calc").unwrap();
-        assert!(p.lower("x").unwrap().contains("print(42)"));
+        let p = easy_compiler::wasm::WasmPlugin::load(&bytes, "calc", "calc")
+            .expect("structural load of a valid wasm plugin");
+        assert!(p.exports().iter().any(|n| n == "easy_lower"), "exports easy_lower");
+        // executing is unavailable until the wasmi backend is wired; the error must say so.
+        let e = p.lower("6 * 7").unwrap_err();
+        assert!(format!("{}", e).contains("wasmi"), "engine error is actionable: {}", e);
     }
 }

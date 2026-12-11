@@ -1,4 +1,5 @@
-# example WASM language plugin (sdk/example-calc) — a bare-arithmetic language.
+# example WASM language plugin (sdk/example-calc): validates structurally.
+# NOTE: execution requires the `wasmi` backend wired into src/wasm.rs (not in offline vendor).
 name = calc
 ext = calc
 version = "0.1.0"
