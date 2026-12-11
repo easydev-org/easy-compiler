@@ -1458,7 +1458,12 @@ impl Interp {
                         let cv = self.get(regs, args[0])?.clone();
                         let k = self.get(regs, args[1])?.clone();
                         let coll = match cv { SVal::Cell(i) => self.cells.get(i).cloned().unwrap_or(SVal::Unit), o => o };
-                        match coll { SVal::Dict(d) => d.iter().find(|(kk, _)| *kk == k).map(|(_, v)| v.clone()).unwrap_or(SVal::Unit), _ => SVal::Unit }
+                        match coll {
+                            SVal::Dict(d) => d.iter().find(|(kk, _)| *kk == k).map(|(_, v)| v.clone()).unwrap_or(SVal::Unit),
+                            SVal::List(l) => match k { SVal::Int(i) => { let i = i as usize; l.get(i).cloned().unwrap_or(SVal::Unit) } _ => SVal::Unit },
+                            SVal::Str(s) => match k { SVal::Int(i) => { let i = i as usize; s.chars().nth(i).map(|c| SVal::Str(c.to_string())).unwrap_or(SVal::Unit) } _ => SVal::Unit },
+                            _ => SVal::Unit,
+                        }
                     }
                     DictSet => {
                         let cv = self.get(regs, args[0])?.clone();

@@ -45,6 +45,8 @@ pub enum Ty {
     Fn2(Box<Ty>, Box<Ty>, Box<Ty>),
     /// A pair `(A, B)` produced by `zip`. Fields: `.first` / `.second`.
     Pair(Box<Ty>, Box<Ty>),
+    /// A map `K -> V`. `m[k]` lookup, `m.keys`/`m.values`.
+    Map(Box<Ty>, Box<Ty>),
     /// A generic type parameter (`T` in `fun id<T>(x: T) -> T`). Erased at runtime; the
     /// checker treats it as a wildcard (assignable both ways).
     Param(String),
@@ -64,6 +66,7 @@ impl Ty {
             Ty::Fn(a, b) => format!("({}) -> {}", a.show(), b.show()),
             Ty::Fn2(a, b, r) => format!("({}, {}) -> {}", a.show(), b.show(), r.show()),
             Ty::Pair(a, b) => format!("({}, {})", a.show(), b.show()),
+            Ty::Map(k, v) => format!("Map<{}, {}>", k.show(), v.show()),
             Ty::Param(n) => n.clone(),
             Ty::Void => "void".into(),
         }
@@ -1234,6 +1237,7 @@ impl Checker {
             (Ty::List(a), Ty::List(b)) => return self.assignable(a, b),
             (Ty::Fn(a1, r1), Ty::Fn(a2, r2)) => return self.assignable(a1, a2) && self.assignable(r1, r2),
             (Ty::Fn2(a1, b1, r1), Ty::Fn2(a2, b2, r2)) => return self.assignable(a1, a2) && self.assignable(b1, b2) && self.assignable(r1, r2),
+            (Ty::Map(k1, v1), Ty::Map(k2, v2)) => return self.assignable(k1, k2) && self.assignable(v1, v2),
             _ => {}
         }
         // T is assignable to T? (a non-null value widens to nullable).
@@ -1335,8 +1339,11 @@ impl Checker {
             Expr::Index(coll, idx) => {
                 let ct = self.check_expr(coll);
                 let it = self.check_expr(idx);
-                if it != Ty::Int { self.fail(format!("index must be i64, got `{}`", it.show())); }
-                match ct { Ty::List(elem) => *elem, other => { self.fail(format!("cannot index non-list `{}`", other.show())); Ty::Int } }
+                match ct {
+                    Ty::Map(k, v) => { if !self.assignable(&it, &k) { self.fail(format!("map key `{}` vs `{}`", it.show(), k.show())); } *v }
+                    _ => { if it != Ty::Int { self.fail(format!("index must be i64, got `{}`", it.show())); }
+                        match ct { Ty::List(elem) => *elem, other => { self.fail(format!("cannot index non-list `{}`", other.show())); Ty::Int } } }
+                }
             }
             Expr::Call(name, args) if name == "len" => {
                 if args.len() != 1 { self.fail("`len` takes exactly 1 argument".into()); }
@@ -1354,6 +1361,16 @@ impl Checker {
                 if args.len() != want { self.fail(format!("`{}` takes {} arg(s)", name, want)); }
                 for a in args { let t = self.check_expr(a); if t != Ty::Int { self.fail(format!("`{}` needs i64 args, got `{}`", name, t.show())); } }
                 Ty::Int
+            }
+            Expr::Call(name, args) if name == "mapOf" => {
+                if args.len() % 2 != 0 { self.fail("`mapOf` takes an even number of args (k, v, ...)".into()); }
+                let mut kt = Ty::Int; let mut vt = Ty::Int;
+                for i in 0..args.len() {
+                    let t = self.check_expr(&args[i]);
+                    if i % 2 == 0 { if i == 0 { kt = t; } else if !self.assignable(&t, &kt) && !self.assignable(&kt, &t) { self.fail("`mapOf` key types differ".into()); } }
+                    else { if i == 1 { vt = t; } else if !self.assignable(&t, &vt) && !self.assignable(&vt, &t) { self.fail("`mapOf` value types differ".into()); } }
+                }
+                Ty::Map(Box::new(kt), Box::new(vt))
             }
             Expr::Call(name, args) => {
                 // Data-class positional construction: `Point(1, 2)`.
@@ -1557,6 +1574,24 @@ impl Checker {
                             let ot = self.check_expr(&args[0]);
                             match ot { Ty::List(other) => return Ty::List(Box::new(Ty::Pair(Box::new(elem.clone()), other))), other => { self.fail(format!("`zip` needs a list, got `{}`", other.show())); return Ty::List(Box::new(elem)); } }
                         }
+                        "groupBy" => {
+                            if args.len() != 1 { self.fail("`groupBy` takes 1 lambda".into()); }
+                            let at = self.check_expr(&args[0]);
+                            match &at {
+                                Ty::Fn(a, r) => { if **a != elem { self.fail(format!("`groupBy` lambda must take `{}`", elem.show())); }
+                                    return Ty::Map(r.clone(), Box::new(Ty::List(Box::new(elem)))); }
+                                other => { self.fail(format!("`groupBy` needs a lambda, got `{}`", other.show())); return Ty::Int; }
+                            }
+                        }
+                        "associateBy" => {
+                            if args.len() != 1 { self.fail("`associateBy` takes 1 lambda".into()); }
+                            let at = self.check_expr(&args[0]);
+                            match &at {
+                                Ty::Fn(a, r) => { if **a != elem { self.fail(format!("`associateBy` lambda must take `{}`", elem.show())); }
+                                    return Ty::Map(r.clone(), Box::new(elem)); }
+                                other => { self.fail(format!("`associateBy` needs a lambda, got `{}`", other.show())); return Ty::Int; }
+                            }
+                        }
                         "fold" => {
                             if args.len() != 2 { self.fail("`fold(init, f)` takes 2 args".into()); }
                             let init_t = self.check_expr(&args[0]);
@@ -1703,6 +1738,11 @@ impl Checker {
                 }
                 let rt = self.check_expr(recv);
                 match rt {
+                    Ty::Map(k, v) => match fname.as_str() {
+                        "keys" => Ty::List(k),
+                        "values" => Ty::List(v),
+                        other => { self.fail(format!("map has no field `{}` (use keys/values)", other)); Ty::Int }
+                    },
                     Ty::Pair(a, b) => match fname.as_str() {
                         "first" => *a,
                         "second" => *b,
@@ -2008,6 +2048,7 @@ fn subst_ty(t: &Ty, sub: &BTreeMap<String, Ty>) -> Ty {
         Ty::Fn(a, b) => Ty::Fn(Box::new(subst_ty(a, sub)), Box::new(subst_ty(b, sub))),
         Ty::Fn2(a, b, r) => Ty::Fn2(Box::new(subst_ty(a, sub)), Box::new(subst_ty(b, sub)), Box::new(subst_ty(r, sub))),
         Ty::Pair(a, b) => Ty::Pair(Box::new(subst_ty(a, sub)), Box::new(subst_ty(b, sub))),
+        Ty::Map(k, v) => Ty::Map(Box::new(subst_ty(k, sub)), Box::new(subst_ty(v, sub))),
         _ => t.clone(),
     }
 }
@@ -2495,7 +2536,11 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
         }
         Expr::Field(recv, fname) => {
             let r = jssa_expr(b, recv, fns)?;
-            b.field_get(r, fname)
+            match fname.as_str() {
+                "keys" => b.builtin(B::Keys, &[r], STy::Unit),
+                "values" => b.builtin(B::Values, &[r], STy::Unit),
+                _ => b.field_get(r, fname),
+            }
         }
         Expr::Elvis(a, dflt) => {
             // Real null (distinct from Int(0)): if a == null -> dflt else a.
@@ -2616,6 +2661,55 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
                         Ok(())
                     }).map_err(|e| format!("{}", e))?;
                 acc
+            } else if mname == "associateBy" {
+                let fv = jssa_expr(b, &args[0], fns)?;
+                let len = b.coll_op(CollOp::Len, &[r]);
+                let zero = b.const_i64(0);
+                let icell = b.ref_new(zero);
+                let map = b.coll_op(CollOp::NewDict, &[]);
+                let list = r;
+                b.while_loop(
+                    |bb| { let i = bb.ref_get(icell); Ok(bb.bin(BinOp::Lt, i, len)) },
+                    |bb| {
+                        let i = bb.ref_get(icell);
+                        let elem = bb.coll_op(CollOp::ListGet, &[list, i]);
+                        let key = bb.call_ind(fv, elem);
+                        bb.coll_op(CollOp::DictSet, &[map, key, elem]);
+                        let one = bb.const_i64(1);
+                        let ni = bb.bin(BinOp::Add, i, one);
+                        bb.ref_set(icell, ni);
+                        Ok(())
+                    }).map_err(|e| format!("{}", e))?;
+                map
+            } else if mname == "groupBy" {
+                let fv = jssa_expr(b, &args[0], fns)?;
+                let len = b.coll_op(CollOp::Len, &[r]);
+                let zero = b.const_i64(0);
+                let icell = b.ref_new(zero);
+                let map = b.coll_op(CollOp::NewDict, &[]);
+                let list = r;
+                b.while_loop(
+                    |bb| { let i = bb.ref_get(icell); Ok(bb.bin(BinOp::Lt, i, len)) },
+                    |bb| {
+                        let i = bb.ref_get(icell);
+                        let elem = bb.coll_op(CollOp::ListGet, &[list, i]);
+                        let key = bb.call_ind(fv, elem);
+                        // existing group list or a fresh list
+                        let existing = bb.coll_op(CollOp::DictGet, &[map, key]);
+                        // if existing is not a list, create new; we detect via len>=0 sentinel:
+                        // simpler: DictGetOr a fresh list, append, set back.
+                        let z = bb.const_i64(0);
+                        let fresh = bb.coll_op(CollOp::NewList, &[]);
+                        let grp = bb.coll_op(CollOp::DictGetOr, &[map, key, fresh]);
+                        bb.builtin(B::Append, &[grp, elem], STy::Unit);
+                        bb.coll_op(CollOp::DictSet, &[map, key, grp]);
+                        let _ = existing; let _ = z;
+                        let one = bb.const_i64(1);
+                        let ni = bb.bin(BinOp::Add, i, one);
+                        bb.ref_set(icell, ni);
+                        Ok(())
+                    }).map_err(|e| format!("{}", e))?;
+                map
             } else if mname == "fold" {
                 let init = jssa_expr(b, &args[0], fns)?;
                 let fv = jssa_expr(b, &args[1], fns)?;
@@ -2837,7 +2931,7 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
         Expr::Index(coll, idx) => {
             let c = jssa_expr(b, coll, fns)?;
             let i = jssa_expr(b, idx, fns)?;
-            b.coll_op(CollOp::ListGet, &[c, i])
+            b.coll_op(CollOp::DictGet, &[c, i])
         }
         Expr::Call(name, args) if name == "len" => {
             let a = jssa_expr(b, &args[0], fns)?;
@@ -2847,6 +2941,11 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
             let a = jssa_expr(b, &args[0], fns)?;
             b.print(a);
             b.const_i64(0)
+        }
+        Expr::Call(name, args) if name == "mapOf" => {
+            let mut regs = Vec::new();
+            for a in args { regs.push(jssa_expr(b, a, fns)?); }
+            b.coll_op(CollOp::NewDict, &regs)
         }
         Expr::Call(name, args) if name == "abs" || name == "min" || name == "max" => {
             let mut regs = Vec::new();
