@@ -262,6 +262,14 @@ fn main() {
         // The IR language is untyped: drop `-> T` return annotations (incl. `-> i64`).
         let cleaned = strip_return_types(&ir_src);
         let prog = match easy_lang_compiler::ir::compile_golike_program(&cleaned) { Ok(p) => p, Err(e) => { eprintln!("compile error: {}", e); std::process::exit(1); } };
+        // Unified SSA pipeline: convert to SSA and run on the SSA interpreter.
+        if let Ok(ssa) = easy_lang_compiler::stack_to_ssa::convert(&prog) {
+            if let Ok(lines) = easy_lang_compiler::ssa::Interp::run_program(&ssa) {
+                eprintln!("[aot] (ssa)");
+                for line in lines { println!("{}", line); }
+                std::process::exit(0);
+            }
+        }
         if easy_lang_compiler::jit::is_jittable_program(&prog) {
             if let Ok(bytes) = easy_lang_compiler::jit::compile_program(&prog) {
                 let mut nod = easy_lang_compiler::nodule::Nodule::new();
