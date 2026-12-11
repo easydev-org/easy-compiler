@@ -12,7 +12,9 @@
 //!     that is *structured by block id* (no pc guessing — the SSA blocks are the structure).
 //!
 //! Supported subset: integers, bools, local regs, arithmetic/logic/compare, `Call`,
-//! `Print` (host import), `Ret`/`Halt`. Strings/builtins stay on native for now.
+//! `Print` (host import), `Ret`/`Halt`, **ref cells** (RefNew/RefGet/RefSet) and **records**
+//! (NewRec/FieldGet/FieldSet) via linear memory + a bump allocator (global 0 = stack pointer).
+//! Strings/builtins/closures/coroutines remain outside the wasm subset (interpreter).
 
 use crate::ssa::{BinOp, Block, Func, Inst, Program, Reg, Term, Ty};
 use alloc::string::String;
@@ -43,6 +45,13 @@ const OP_I32_SUB: u8 = 0x6b;
 const OP_I32_AND: u8 = 0x71;
 const OP_I32_OR: u8 = 0x72;
 const OP_I64_ADD: u8 = 0x7c;
+const OP_I32_LOAD: u8 = 0x28;
+const OP_I64_LOAD: u8 = 0x29;
+const OP_I64_STORE: u8 = 0x37;
+const OP_GLOBAL_GET: u8 = 0x23;
+const OP_GLOBAL_SET: u8 = 0x24;
+const OP_I32_WRAP_I64: u8 = 0xa7;
+const OP_I64_EXTEND_I32_U: u8 = 0xad;
 const OP_I64_SUB: u8 = 0x7d;
 const OP_I64_MUL: u8 = 0x7e;
 const OP_I64_DIV_S: u8 = 0x7f;
@@ -54,7 +63,6 @@ const OP_I64_LT_S: u8 = 0x53;
 const OP_I64_GT_S: u8 = 0x55;
 const OP_I64_LE_S: u8 = 0x57;
 const OP_I64_GE_S: u8 = 0x59;
-const OP_I64_EXTEND_I32_U: u8 = 0xad;
 const BLOCK_EMPTY: u8 = 0x40;
 
 fn uleb(o: &mut Vec<u8>, mut v: u64) {
@@ -89,18 +97,22 @@ fn i64c(o: &mut Vec<u8>, v: i64) { o.push(OP_I64_CONST); sleb(o, v); }
 /// Local index layout: **register id == local index**. The entry block's parameters are
 /// registers 0..nparams-1, which coincide exactly with wasm's parameter locals 0..nparams-1;
 /// the remaining registers get declared locals nparams..nregs-1. `pc`/`ret` are appended.
-struct Layout {
+struct Layout<'a> {
     pc: u32,
     ret: u32,
+    /// Global record field layout: field name -> slot index (8 bytes each).
+    field_index: &'a alloc::collections::BTreeMap<String, u32>,
+    /// Total number of distinct fields (record size = nfields * 8); records allocate this much.
+    nfields: u32,
 }
 
-fn compile_func(f: &Func) -> Result<Vec<u8>, String> {
+fn compile_func(f: &Func, field_index: &alloc::collections::BTreeMap<String, u32>, nfields: u32) -> Result<Vec<u8>, String> {
     let nparams = f.blocks.get(0).map(|b| b.params.len()).unwrap_or(0) as u32;
     let extra = f.nregs() as u32 - nparams; // non-param registers
     let nb = f.blocks.len() as u32;
     let pc_local = f.nregs() as u32;
     let ret_local = pc_local + 1;
-    let layout = Layout { pc: pc_local, ret: ret_local };
+    let layout = Layout { pc: pc_local, ret: ret_local, field_index, nfields };
 
     let mut body = Vec::new();
     // locals: `extra` i64 (registers nparams..nregs-1), 1 i32 (pc), 1 i64 (ret).
@@ -255,14 +267,78 @@ fn emit_inst(out: &mut Vec<u8>, l: &Layout, f: &Func, ins: &Inst) -> Result<(), 
             out.push(OP_CALL);
             uleb(out, 0);
         }
-        Inst::RefSet(_, _) | Inst::ObjSet(_, _, _) | Inst::ObjRelease(_)
+        Inst::RefNew(r, init) => {
+            // bump-allocate 8 bytes: sp = global0 (i32); store init at sp; result addr = sp; sp += 8.
+            // addr (i32) -> widen to i64 for the SSA register; i64.store needs i32 offset base.
+            out.push(OP_GLOBAL_GET); uleb(out, 0);            // [sp]
+            lget(out, lreg(l, *init));                          // [sp, init]
+            out.push(OP_I64_STORE); uleb(out, 3); uleb(out, 0); // i64.store align=3 offset=0  -> []
+            out.push(OP_GLOBAL_GET); uleb(out, 0);              // [sp]
+            out.push(OP_I64_EXTEND_I32_U);                      // [addr as i64]
+            lset(out, lreg(l, *r));
+            out.push(OP_GLOBAL_GET); uleb(out, 0);              // sp
+            out.push(OP_I32_CONST); sleb(out, 8);
+            out.push(OP_I32_ADD);
+            out.push(OP_GLOBAL_SET); uleb(out, 0);
+        }
+        Inst::RefGet(r, cell) => {
+            lget(out, lreg(l, *cell));
+            out.push(OP_I32_WRAP_I64);                          // addr i32
+            out.push(OP_I64_LOAD); uleb(out, 3); uleb(out, 0);
+            lset(out, lreg(l, *r));
+        }
+        Inst::RefSet(cell, val) => {
+            lget(out, lreg(l, *cell));
+            out.push(OP_I32_WRAP_I64);
+            lget(out, lreg(l, *val));
+            out.push(OP_I64_STORE); uleb(out, 3); uleb(out, 0);
+        }
+        Inst::ObjSet(_, _, _) | Inst::ObjRelease(_)
         | Inst::ObjRoot(_) | Inst::Schedule(_) | Inst::SendMsg(_, _) => { /* gated out of wasm subset */ }
         Inst::Builtin(r, _, _) => { i64c(out, 0); lset(out, lreg(l, *r)); } // builtins not in subset
+        Inst::NewRec(r, fields) => {
+            // bump-allocate nfields*8 bytes; base = sp; store each provided field at idx*8; sp += size.
+            let size: i64 = (l.nfields.max(1) as i64) * 8;
+            // base -> local scratch? We need base for stores and result. Keep sp on stack via global.
+            for (name, reg) in fields {
+                if let Some(idx) = l.field_index.get(name) {
+                    out.push(OP_GLOBAL_GET); uleb(out, 0);              // [sp]
+                    out.push(OP_I32_CONST); sleb(out, (*idx as i64) * 8);
+                    out.push(OP_I32_ADD);                               // [addr]
+                    lget(out, lreg(l, *reg));                           // [addr, val]
+                    out.push(OP_I64_STORE); uleb(out, 3); uleb(out, 0); // []
+                }
+            }
+            out.push(OP_GLOBAL_GET); uleb(out, 0);
+            out.push(OP_I64_EXTEND_I32_U);
+            lset(out, lreg(l, *r));
+            out.push(OP_GLOBAL_GET); uleb(out, 0);
+            out.push(OP_I32_CONST); sleb(out, size);
+            out.push(OP_I32_ADD);
+            out.push(OP_GLOBAL_SET); uleb(out, 0);
+        }
+        Inst::FieldGet(r, rec, name) => {
+            lget(out, lreg(l, *rec));
+            out.push(OP_I32_WRAP_I64);
+            let idx = *l.field_index.get(name).unwrap_or(&0) as i64;
+            if idx != 0 { out.push(OP_I32_CONST); sleb(out, idx * 8); out.push(OP_I32_ADD); }
+            out.push(OP_I64_LOAD); uleb(out, 3); uleb(out, 0);
+            lset(out, lreg(l, *r));
+        }
+        Inst::FieldSet(r, rec, name, val) => {
+            lget(out, lreg(l, *rec));
+            out.push(OP_I32_WRAP_I64);
+            let idx = *l.field_index.get(name).unwrap_or(&0) as i64;
+            if idx != 0 { out.push(OP_I32_CONST); sleb(out, idx * 8); out.push(OP_I32_ADD); }
+            lget(out, lreg(l, *val));
+            out.push(OP_I64_STORE); uleb(out, 3); uleb(out, 0);
+            lget(out, lreg(l, *rec));
+            lset(out, lreg(l, *r));
+        }
         Inst::NewAgg(r, _) | Inst::AggGet(r, _, _) | Inst::AggSet(r, _, _, _)
-        | Inst::NewRec(r, _) | Inst::FieldGet(r, _, _) | Inst::FieldSet(r, _, _, _)
         | Inst::MakeClosure(r, _, _) | Inst::CallInd(r, _, _) | Inst::CallInd2(r, _, _, _) | Inst::Apply(r, _, _)
         | Inst::MakeThunk(r, _, _) | Inst::Force(r, _)
-        | Inst::RefNew(r, _) | Inst::RefGet(r, _) | Inst::ArrOp(r, _, _)
+        | Inst::ArrOp(r, _, _)
         | Inst::NewObj(r, _) | Inst::ObjGet(r, _, _) => {
             i64c(out, 0); lset(out, lreg(l, *r)); // aggregates/closures are interpreter-only
         }
@@ -336,10 +412,9 @@ pub fn ssa_wasm_supported(p: &Program) -> bool {
     !p.funcs.is_empty() && p.funcs.iter().all(|f| {
         f.blocks.iter().all(|b| b.insts.iter().all(|i| !matches!(i,
             Inst::Str(..) | Inst::NewAgg(..) | Inst::AggGet(..) | Inst::AggSet(..)
-            | Inst::NewRec(..) | Inst::FieldGet(..) | Inst::FieldSet(..)
             | Inst::MakeClosure(..) | Inst::CallInd(..) | Inst::CallInd2(..) | Inst::Apply(..)
             | Inst::MakeThunk(..) | Inst::Force(..)
-            | Inst::RefNew(..) | Inst::RefGet(..) | Inst::RefSet(..) | Inst::ArrOp(..)
+            | Inst::ArrOp(..)
             | Inst::NewObj(..) | Inst::ObjGet(..) | Inst::ObjSet(..) | Inst::ObjRelease(..) | Inst::ObjRoot(..) | Inst::Schedule(..) | Inst::SendMsg(..) | Inst::RecvTag(..) | Inst::RecvAny(..) | Inst::MapOp(..)
             | Inst::Syscall(..) | Inst::MemLoad(..) | Inst::MemStore(..) | Inst::MemAlloc(..) | Inst::AtomicOp(..) | Inst::FnAddr(..) | Inst::CtxSwitch(..) | Inst::VecOp(..) | Inst::StrLenBytes(..) | Inst::StrCharCount(..) | Inst::LocalAlloc(..) | Inst::LocalGet(..) | Inst::LocalSet(..) | Inst::CollOp(..) | Inst::Builtin(..))))
     })
@@ -347,6 +422,19 @@ pub fn ssa_wasm_supported(p: &Program) -> bool {
 
 fn build_module(program: &Program) -> Result<Vec<u8>, String> {
     let funcs = &program.funcs;
+    // Global record field layout (union of every field used by NewRec/FieldGet/FieldSet, sorted).
+    let mut names: alloc::collections::BTreeSet<&str> = alloc::collections::BTreeSet::new();
+    for f in funcs {
+        for b in &f.blocks { for ins in &b.insts {
+            match ins {
+                Inst::NewRec(_, fields) => { for (n, _) in fields { names.insert(n.as_str()); } }
+                Inst::FieldGet(_, _, n) | Inst::FieldSet(_, _, n, _) => { names.insert(n.as_str()); }
+                _ => {}
+            }
+        } }
+    }
+    let field_index: alloc::collections::BTreeMap<String, u32> = names.into_iter().enumerate().map(|(i, n)| (String::from(n), i as u32)).collect();
+    let nfields = field_index.len() as u32;
 
     // types: type0 = (i64)->() (print), type(1+np) = (i64^np)->i64
     let mut types = Vec::new();
@@ -373,12 +461,13 @@ fn build_module(program: &Program) -> Result<Vec<u8>, String> {
     }
 
     let mut mem = Vec::new();
-    uleb(&mut mem, 1); mem.push(0x00); uleb(&mut mem, 1);
+    // memory: min 16 pages (1 MiB) so the bump allocator has headroom for records/refs.
+    uleb(&mut mem, 1); mem.push(0x00); uleb(&mut mem, 16);
 
     // global: sp i32 mutable = 0 (unused by SSA backend but keeps ABI simple)
     let mut glob = Vec::new();
     uleb(&mut glob, 1); glob.push(T_I32); glob.push(0x01);
-    i32c(&mut glob, 0); glob.push(OP_END);
+    i32c(&mut glob, 16); glob.push(OP_END);
 
     let mut exp = Vec::new();
     uleb(&mut exp, 2);
@@ -387,7 +476,7 @@ fn build_module(program: &Program) -> Result<Vec<u8>, String> {
 
     let mut code = Vec::new();
     uleb(&mut code, funcs.len() as u64);
-    for f in funcs { code.extend_from_slice(&compile_func(f)?); }
+    for f in funcs { code.extend_from_slice(&compile_func(f, &field_index, nfields)?); }
 
     let mut out = Vec::new();
     out.extend_from_slice(b"\0asm");
