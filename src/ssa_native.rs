@@ -22,6 +22,8 @@
 //!   detected via list_regs) concatenates (Dict/map mutation still interpreter)
 //! - generators (GenNew/GenStep/Yield) via EAGER collection into a fixed writable data segment
 //!   (base + DATA_OFFSET): Yield appends, GenNew runs the generator, GenStep drains by cursor
+//! - maps (`NewDict/DictGet/DictGetOr/DictSet`) via an mmap heap block [count@0][cap@8][k,v from 16];
+//!   lookup is a linear scan, insert appends, update overwrites (index-assign m[k]=v supported)
 //! - async tasks (SpawnTask/Await): SpawnTask runs the task eagerly, stores its result in an mmap
 //!   heap cell, returns the cell as the handle; Await loads it (SpawnDyn still interpreter)
 //!
@@ -333,6 +335,7 @@ fn compile_one(isa: &dyn TargetIsa, f: &Func, all: &[Func], field_index: &BTreeM
     // Zero-capture closures: register holding a code pointer -> its static target func index.
     let mut clo_target: BTreeMap<u32, (u16, Vec<u32>)> = BTreeMap::new();
     let list_set = list_regs(f);
+    let dict_set = dict_regs(f);
 
     // Emit blocks. Entry gets the function params as its block params.
     for (bi, b) in f.blocks.iter().enumerate() {
@@ -344,7 +347,7 @@ fn compile_one(isa: &dyn TargetIsa, f: &Func, all: &[Func], field_index: &BTreeM
             reg_val.insert(*p, *v);
         }
         for ins in &b.insts {
-            emit_inst(&mut fb, &mut reg_val, &mut slots, &mut clo_target, ins, &funcrefs, field_index, nfields, base, &list_set)?;
+            emit_inst(&mut fb, &mut reg_val, &mut slots, &mut clo_target, ins, &funcrefs, field_index, nfields, base, &list_set, &dict_set)?;
         }
         match &b.term {
             Term::Jmp(t, args) => {
@@ -469,6 +472,72 @@ fn emit_list_copy(fb: &mut FunctionBuilder, dst: ir::Value, src: ir::Value, dst_
 }
 
 
+
+/// Registers holding a DICT value: NewDict defines; Copy/Jmp/Br propagate; first operand of
+/// DictSet/DictGet/DictGetOr is a dict.
+fn dict_regs(f: &Func) -> alloc::collections::BTreeSet<u32> {
+    use crate::ssa::{CollOp, Inst, Term};
+    let mut is_dict: alloc::collections::BTreeSet<u32> = alloc::collections::BTreeSet::new();
+    loop {
+        let mut changed = false;
+        let mut seeds: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
+        for b in &f.blocks {
+            for ins in &b.insts {
+                match ins {
+                    Inst::CollOp(r, CollOp::NewDict, _) => seeds.push(*r),
+                    Inst::Copy(r, a) => if is_dict.contains(a) { seeds.push(*r); },
+                    Inst::CollOp(r, CollOp::DictSet, _) => seeds.push(*r),
+                    _ => {}
+                }
+            }
+            match &b.term {
+                Term::Jmp(t, args) => { let tp=&f.blocks[*t as usize].params; for (p,a) in tp.iter().zip(args){ if is_dict.contains(a){seeds.push(*p);} } }
+                Term::Br(_,t,ta,e,ea) => { let tp=&f.blocks[*t as usize].params; for (p,a) in tp.iter().zip(ta){ if is_dict.contains(a){seeds.push(*p);} } let ep=&f.blocks[*e as usize].params; for (p,a) in ep.iter().zip(ea){ if is_dict.contains(a){seeds.push(*p);} } }
+                _ => {}
+            }
+        }
+        for r in seeds { if is_dict.insert(r) { changed = true; } }
+        if !changed { break; }
+    }
+    is_dict
+}
+
+/// Runtime dict lookup: linear scan of [count@0][cap@8][k,v,pairs from 16]. Returns the value at
+/// `key`, or `dflt` if absent. dict/key/dflt are cranelift Values.
+fn emit_dict_lookup(fb: &mut FunctionBuilder, dict: ir::Value, key: ir::Value, dflt: ir::Value) -> ir::Value {
+    let count = fb.ins().load(types::I64, ir::MemFlags::new(), dict, 0);
+    let res_slot = fb.create_sized_stack_slot(ir::StackSlotData::new(ir::StackSlotKind::ExplicitSlot, 8, 3));
+    let raddr = fb.ins().stack_addr(types::I64, res_slot, 0);
+    fb.ins().store(ir::MemFlags::new(), dflt, raddr, 0);
+    let hdr = fb.create_block();
+    fb.append_block_param(hdr, types::I64);
+    let body = fb.create_block();
+    let exit = fb.create_block();
+    let zero = fb.ins().iconst(types::I64, 0);
+    fb.ins().jump(hdr, &[zero]);
+    fb.switch_to_block(hdr);
+    let i = fb.block_params(hdr)[0];
+    let cond = fb.ins().icmp(ir::condcodes::IntCC::SignedLessThan, i, count);
+    fb.ins().brif(cond, body, &[], exit, &[]);
+    fb.switch_to_block(body);
+    // entry base = dict + 16 + i*16 ; k at base, v at base+8
+    let off = fb.ins().imul_imm(i, 16);
+    let o16 = fb.ins().iadd_imm(off, 16);
+    let eaddr = fb.ins().iadd(dict, o16);
+    let k = fb.ins().load(types::I64, ir::MemFlags::new(), eaddr, 0);
+    let vaddr = fb.ins().iadd_imm(eaddr, 8);
+    let v = fb.ins().load(types::I64, ir::MemFlags::new(), vaddr, 0);
+    let eq = fb.ins().icmp(ir::condcodes::IntCC::Equal, k, key);
+    // if eq { store v } (conditional store via select on result)
+    let cur = fb.ins().load(types::I64, ir::MemFlags::new(), raddr, 0);
+    let newv = fb.ins().select(eq, v, cur);
+    fb.ins().store(ir::MemFlags::new(), newv, raddr, 0);
+    let ni = fb.ins().iadd_imm(i, 1);
+    fb.ins().jump(hdr, &[ni]);
+    fb.switch_to_block(exit);
+    fb.ins().load(types::I64, ir::MemFlags::new(), raddr, 0)
+}
+
 /// Compute the set of registers that hold a LIST value at runtime, by a fixpoint over the function:
 /// NewList/Concat define lists; Copy/Jmp/Br args propagate list-ness to the destination register/param;
 /// Append returns its list; and the operands of Len/ListGet/DictGet/Append/Concat are lists.
@@ -483,7 +552,7 @@ fn list_regs(f: &Func) -> alloc::collections::BTreeSet<u32> {
                 match ins {
                     Inst::CollOp(r, CollOp::NewList, _) | Inst::CollOp(r, CollOp::Concat, _) => seeds.push(*r),
                     Inst::Copy(r, a) => if is_list.contains(a) { seeds.push(*r); },
-                    Inst::CollOp(_, CollOp::Len, a) | Inst::CollOp(_, CollOp::ListGet, a) | Inst::CollOp(_, CollOp::DictGet, a) => { if let Some(x) = a.first() { seeds.push(*x); } }
+                    Inst::CollOp(_, CollOp::ListGet, a) => { if let Some(x) = a.first() { seeds.push(*x); } }
                     Inst::Builtin(r, crate::ir::B::Append, a) => { if let Some(x) = a.first() { seeds.push(*x); } seeds.push(*r); }
                     _ => {}
                 }
@@ -508,7 +577,7 @@ fn list_regs(f: &Func) -> alloc::collections::BTreeSet<u32> {
     is_list
 }
 
-fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, slots: &mut BTreeMap<u32, ir::StackSlot>, clo_target: &mut BTreeMap<u32, (u16, Vec<u32>)>, ins: &Inst, funcrefs: &[ir::FuncRef], field_index: &BTreeMap<String, u32>, nfields: u32, base: u64, list_set: &alloc::collections::BTreeSet<u32>) -> Result<(), String> {
+fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, slots: &mut BTreeMap<u32, ir::StackSlot>, clo_target: &mut BTreeMap<u32, (u16, Vec<u32>)>, ins: &Inst, funcrefs: &[ir::FuncRef], field_index: &BTreeMap<String, u32>, nfields: u32, base: u64, list_set: &alloc::collections::BTreeSet<u32>, dict_set: &alloc::collections::BTreeSet<u32>) -> Result<(), String> {
     match ins {
         Inst::Null(r) => { let z = fb.ins().iconst(types::I64, 0); reg_val.insert(*r, z); }
         Inst::I64(r, v) => {
@@ -820,6 +889,103 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, s
             use crate::ssa::CollOp;
             match op {
                 // Bounded list model in native: a list is a heap block [len, e0, e1, ...] (i64 words).
+                CollOp::NewDict => {
+                    // dict = [count@0][cap@8][k,v pairs from 16]; fixed cap for growth.
+                    const CAP: i64 = 4096;
+                    let npairs = (args.len() / 2) as i64;
+                    let nf = funcrefs.len();
+                    let fr = funcrefs[nf - 2];
+                    let nr = fb.ins().iconst(types::I64, 9);
+                    let a0 = fb.ins().iconst(types::I64, 0);
+                    let lb = fb.ins().iconst(types::I64, (CAP * 2 + 2) * 8);
+                    let prot = fb.ins().iconst(types::I64, 3);
+                    let flags = fb.ins().iconst(types::I64, 34);
+                    let fd = fb.ins().iconst(types::I64, -1);
+                    let off = fb.ins().iconst(types::I64, 0);
+                    let c = fb.ins().call(fr, &[nr, a0, lb, prot, flags, fd, off]);
+                    let base = fb.inst_results(c)[0];
+                    let nval = fb.ins().iconst(types::I64, npairs);
+                    fb.ins().store(ir::MemFlags::new(), nval, base, 0);
+                    let capv = fb.ins().iconst(types::I64, CAP);
+                    fb.ins().store(ir::MemFlags::new(), capv, base, 8);
+                    for (i, a) in args.iter().enumerate() {
+                        let v = get(reg_val, *a)?;
+                        fb.ins().store(ir::MemFlags::new(), v, base, 16 + (i as i32) * 8);
+                    }
+                    reg_val.insert(*r, base);
+                }
+                CollOp::DictSet if dict_set.contains(&args[0]) => {
+                    // dict_set(dict, k, v): find k -> update v; else append pair at 16+count*16; count++.
+                    let dict = get(reg_val, args[0])?;
+                    let key = get(reg_val, args[1])?;
+                    let val = get(reg_val, args[2])?;
+                    let count = fb.ins().load(types::I64, ir::MemFlags::new(), dict, 0);
+                    let flag_slot = fb.create_sized_stack_slot(ir::StackSlotData::new(ir::StackSlotKind::ExplicitSlot, 8, 3));
+                    let faddr = fb.ins().stack_addr(types::I64, flag_slot, 0);
+                    let z = fb.ins().iconst(types::I64, 0);
+                    fb.ins().store(ir::MemFlags::new(), z, faddr, 0);
+                    let hdr = fb.create_block(); fb.append_block_param(hdr, types::I64);
+                    let body = fb.create_block(); let exit = fb.create_block();
+                    fb.ins().jump(hdr, &[z]);
+                    fb.switch_to_block(hdr);
+                    let i = fb.block_params(hdr)[0];
+                    let cond = fb.ins().icmp(ir::condcodes::IntCC::SignedLessThan, i, count);
+                    fb.ins().brif(cond, body, &[], exit, &[]);
+                    fb.switch_to_block(body);
+                    let off = fb.ins().imul_imm(i, 16);
+                    let o16 = fb.ins().iadd_imm(off, 16);
+                    let eaddr = fb.ins().iadd(dict, o16);
+                    let k = fb.ins().load(types::I64, ir::MemFlags::new(), eaddr, 0);
+                    let vaddr = fb.ins().iadd_imm(eaddr, 8);
+                    let eq = fb.ins().icmp(ir::condcodes::IntCC::Equal, k, key);
+                    // if eq { store val; flag=1 }
+                    let hit = fb.create_block(); let cont = fb.create_block();
+                    fb.ins().brif(eq, hit, &[], cont, &[]);
+                    fb.switch_to_block(hit);
+                    fb.ins().store(ir::MemFlags::new(), val, vaddr, 0);
+                    let one = fb.ins().iconst(types::I64, 1);
+                    fb.ins().store(ir::MemFlags::new(), one, faddr, 0);
+                    fb.ins().jump(cont, &[]);
+                    fb.switch_to_block(cont);
+                    let ni = fb.ins().iadd_imm(i, 1);
+                    fb.ins().jump(hdr, &[ni]);
+                    fb.switch_to_block(exit);
+                    // if flag==0 append new pair at 16+count*16
+                    let flag = fb.ins().load(types::I64, ir::MemFlags::new(), faddr, 0);
+                    let missing = fb.ins().icmp_imm(ir::condcodes::IntCC::Equal, flag, 0);
+                    let app = fb.create_block(); let done = fb.create_block();
+                    fb.ins().brif(missing, app, &[], done, &[]);
+                    fb.switch_to_block(app);
+                    let off = fb.ins().imul_imm(count, 16);
+                    let o16 = fb.ins().iadd_imm(off, 16);
+                    let eaddr = fb.ins().iadd(dict, o16);
+                    fb.ins().store(ir::MemFlags::new(), key, eaddr, 0);
+                    let vaddr = fb.ins().iadd_imm(eaddr, 8);
+                    fb.ins().store(ir::MemFlags::new(), val, vaddr, 0);
+                    let nc = fb.ins().iadd_imm(count, 1);
+                    fb.ins().store(ir::MemFlags::new(), nc, dict, 0);
+                    fb.ins().jump(done, &[]);
+                    fb.switch_to_block(done);
+                    reg_val.insert(*r, dict);
+                }
+                CollOp::DictSet => {
+                    // list index-set: list[idx] = v at base+16+8*idx
+                    let base = get(reg_val, args[0])?;
+                    let idx = get(reg_val, args[1])?;
+                    let v = get(reg_val, args[2])?;
+                    let byteoff = fb.ins().imul_imm(idx, 8);
+                    let plus16 = fb.ins().iadd_imm(byteoff, 16);
+                    let addr = fb.ins().iadd(base, plus16);
+                    fb.ins().store(ir::MemFlags::new(), v, addr, 0);
+                    reg_val.insert(*r, base);
+                }
+                CollOp::DictGetOr => {
+                    let dict = get(reg_val, args[0])?;
+                    let key = get(reg_val, args[1])?;
+                    let dflt = get(reg_val, args[2])?;
+                    let v = emit_dict_lookup(fb, dict, key, dflt);
+                    reg_val.insert(*r, v);
+                }
                 CollOp::Concat => {
                     let a = get(reg_val, args[0])?;
                     let b = get(reg_val, args[1])?;
@@ -856,6 +1022,13 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, s
                 CollOp::Len => {
                     let base = get(reg_val, args[0])?;
                     let v = fb.ins().load(types::I64, ir::MemFlags::new(), base, 0);
+                    reg_val.insert(*r, v);
+                }
+                CollOp::DictGet if dict_set.contains(&args[0]) => {
+                    let dict = get(reg_val, args[0])?;
+                    let key = get(reg_val, args[1])?;
+                    let z = fb.ins().iconst(types::I64, 0);
+                    let v = emit_dict_lookup(fb, dict, key, z);
                     reg_val.insert(*r, v);
                 }
                 CollOp::ListGet | CollOp::DictGet => {

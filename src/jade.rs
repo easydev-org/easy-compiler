@@ -1537,7 +1537,7 @@ impl Checker {
             Expr::Call(name, args) if name == "len" => {
                 if args.len() != 1 { self.fail("`len` takes exactly 1 argument".into()); }
                 let t = self.check_expr(&args[0]);
-                match t { Ty::List(_) | Ty::Str => {}, other => self.fail(format!("`len` needs a list or string, got `{}`", other.show())) }
+                match t { Ty::List(_) | Ty::Str | Ty::Map(..) => {}, other => self.fail(format!("`len` needs a list, map or string, got `{}`", other.show())) }
                 Ty::Int
             }
             Expr::Call(name, args) if name == "print" || name == "println" => {
@@ -2164,6 +2164,11 @@ impl Checker {
                         }
                     }
                     Some((Ty::List(_), false)) => self.fail(format!("cannot mutate `{}` list: it is a `val`; declare it `var`", name)),
+                    Some((Ty::Map(k, v), mutb)) => {
+                        if !mutb { self.fail(format!("cannot mutate `{}` map: it is a `val`; declare it `var`", name)); }
+                        if !self.assignable(&it, &k) { self.fail(format!("map key `{}` vs `{}`", it.show(), k.show())); }
+                        if !self.assignable(&vt, &v) { self.fail(format!("map value `{}` vs `{}`", vt.show(), v.show())); }
+                    }
                     Some((other, _)) => self.fail(format!("cannot index-assign to `{}` of type `{}`", name, other.show())),
                     None => self.fail(format!("assignment to unknown variable `{}`", name)),
                 }

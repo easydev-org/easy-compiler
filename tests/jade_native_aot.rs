@@ -159,3 +159,21 @@ fn async_await_loop_native() {
     let src = "async fun fact(n: i64) -> i64 { var r = 1\nvar i = 1\nwhile i <= n { r = r * i\ni = i + 1 }\nreturn r }\nfun main() -> i64 { return await fact(5) }";
     assert_eq!(run_native(src), 120);
 }
+
+#[test]
+fn map_basic_native() {
+    // Map model: [count@0][cap@8][k,v pairs from 16]; lookup is a linear scan. get + len.
+    let src = "fun main() -> i64 { var m = mapOf(1, 100, 2, 200)\nreturn m[2] }";
+    assert_eq!(run_native(src), 200);
+    let src2 = "fun main() -> i64 { var m = mapOf(1, 10, 2, 20)\nreturn len(m) }";
+    assert_eq!(run_native(src2), 2);
+}
+
+#[test]
+fn map_insert_and_update_native() {
+    // Insert a new key, then update an existing one.
+    let src = "fun main() -> i64 { var m = mapOf(1, 10)\nm[5] = 50\nreturn m[5] + len(m) }";
+    assert_eq!(run_native(src), 52);
+    let src2 = "fun main() -> i64 { var m = mapOf(1, 10)\nm[1] = 99\nreturn m[1] }";
+    assert_eq!(run_native(src2), 99);
+}
