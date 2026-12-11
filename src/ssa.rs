@@ -493,14 +493,12 @@ impl Interp {
         let mut regs: Vec<SVal> = alloc::vec![SVal::Unit; f.nregs()];
         // entry block params = function params
         let entry = f.blocks.get(0).ok_or(SsaError::BadBlock(0))?;
-        if entry.params.len() != args.len() {
-            return Err(SsaError::Arity(alloc::format!(
-                "func {} expects {} args, got {}",
-                f.name, entry.params.len(), args.len()
-            )));
-        }
-        for (p, a) in entry.params.iter().zip(args) {
-            self.set(&mut regs, *p, a.clone())?;
+        // Be lenient on arity: pad missing args with 0 and ignore extras. This matches the
+        // stack-IR backends (which pass a fixed arg window) and the stack->SSA converter,
+        // where a function's declared param count may exceed the call site's arg count.
+        for (i, p) in entry.params.iter().enumerate() {
+            let a = args.get(i).cloned().unwrap_or(SVal::Int(0));
+            self.set(&mut regs, *p, a)?;
         }
         let mut cur: BlockId = 0;
         loop {

@@ -20,7 +20,7 @@ fn main() {
         eprintln!("");
         eprintln!("Run / execute:");
         eprintln!("  easyc --run <basalt|golike|kotlinlike|dartlike> <file>   # AOT-first, interp fallback");
-        eprintln!("  easyc --ssa <lang> <file>   # run via the canonical SSA pipeline (spinel|mica|jade|obsidian|diamond|tourmaline|quartz|graphite|amber|onyx|fluorite|slate)");
+        eprintln!("  easyc --ssa <lang> <file>   # run via the canonical SSA pipeline (spinel|mica|jade|obsidian|diamond|tourmaline|quartz|graphite|amber|onyx|fluorite|slate|basalt|opal)");
         eprintln!("  easyc --wasm <lang> <file> [-o out.wasm]   # compile to portable WebAssembly (pluggable backend)");
         eprintln!("  easyc --opal <file.op>              # Python-like script (host networking)");
         eprintln!("  easyc --opal-on-runtime <file.op>   # Opal as a Nodule domain");
@@ -412,7 +412,7 @@ fn main() {
     // ssa::Interp). This is the unified path every migrated language shares.
     if argv[0] == "--ssa" {
         let lang = argv.get(1).cloned().unwrap_or_default();
-        let file = match argv.get(2) { Some(f) => f.clone(), None => { eprintln!("usage: easyc --ssa <spinel|mica|jade|obsidian|diamond|tourmaline|quartz|graphite|amber|onyx|fluorite|slate> <file>"); std::process::exit(2); } };
+        let file = match argv.get(2) { Some(f) => f.clone(), None => { eprintln!("usage: easyc --ssa <spinel|mica|jade|obsidian|diamond|tourmaline|quartz|graphite|amber|onyx|fluorite|slate|basalt|opal> <file>"); std::process::exit(2); } };
         let src = std::fs::read_to_string(&file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
         let prog = match lang.as_str() {
             "spinel" => easy_lang_compiler::spinel::lower_ssa(&src),
@@ -427,6 +427,12 @@ fn main() {
             "onyx" => easy_lang_compiler::onyx::lower_ssa(&src),
             "fluorite" => easy_lang_compiler::fluorite::lower_ssa(&src),
             "slate" => easy_lang_compiler::slate::lower_ssa(&src),
+            // Basalt and Opal already lower to the stack IR; route them through the shared
+            // stack->SSA converter so they run on the same SSA pipeline.
+            "basalt" => easy_lang_compiler::basalt::to_ir_program(&src)
+                .and_then(|st| easy_lang_compiler::stack_to_ssa::convert(&st)),
+            "opal" => easy_lang_compiler::opal::to_ir_program(&src)
+                .and_then(|st| easy_lang_compiler::stack_to_ssa::convert(&st)),
             other => { eprintln!("--ssa: language `{}` not yet on the SSA pipeline", other); std::process::exit(2); }
         };
         let prog = match prog { Ok(p) => p, Err(e) => { eprintln!("{}: {}", lang, e); std::process::exit(1); } };

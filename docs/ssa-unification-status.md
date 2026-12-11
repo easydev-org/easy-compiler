@@ -19,6 +19,8 @@ same three engines (interpreter / cranelift-native / wasm). This file is the sco
 | Onyx | `onyx::lower_ssa` | actor mailbox (SendMsg/RecvTag/RecvAny, selective receive), supervision restart/escalate logs |
 | Fluorite | `fluorite::lower_ssa` | algebraic effects: single-op handler, perform/resume (continue with value) and no-resume (discard continuation) |
 | Slate | `slate::lower_ssa` | persistent maps (MapOp assoc/get/count), STM refs + commit/abort with invariant rollback + txn log |
+| Basalt | `stack_to_ssa::convert` | reuses its stack `ir::Program` -> SSA (scalars, locals, control flow, calls) |
+| Opal | `stack_to_ssa::convert` | reuses its stack `ir::Program` -> SSA |
 
 SSA feature coverage: scalars, aggregates/arrays, named records, Result, first-class
 closures, thunks (MakeThunk/Force), mutable cells (RefNew/RefGet/RefSet).
@@ -44,9 +46,9 @@ uses a feature SSA must gain first — this is the concrete migration queue:
 | Slate | ~~persistent maps + STM~~ **DONE** | MapOp + ref cells; dosync commit/abort-branch, invariant rollback, txn log |
 | Tourmaline | arrays done; **multiple dispatch** remains | array/broadcast subset on SSA; dispatch-by-type needs runtime tags |
 | Graphite | ~~AOT via Flint path~~ **runtime DONE** | runtime now lowers to SSA (check() still enforces ownership) |
-| Basalt | (already on legacy stack IR) | migrate `to_ir_program` → `lower_ssa` |
+| Basalt | ~~stack IR~~ **DONE via converter** | `stack_to_ssa::convert` maps its ir::Program to SSA |
 | Flint | (own AST→cranelift backend `backend.rs`) | retire `backend.rs`; lower Flint AST → SSA (has structs/ref/defer/switch → needs SSA struct/ref/defer/switch) |
-| Opal | (private bytecode VM + partial stack IR) | migrate to SSA; needs dynamic objects/dicts |
+| Opal | ~~VM/stack IR~~ **DONE via converter (scalar subset)** | `stack_to_ssa::convert`; dynamic objects/dicts still fall back |
 
 ## What "unified" requires (ordered)
 

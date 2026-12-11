@@ -53,3 +53,19 @@ fn amber_conforms() {
 conforms!(onyx, easy_lang_compiler::onyx::lower_ssa, "def main do\nsend(self, (\"hello\", 1))\nsend(self, (\"bye\", 2))\nprint(recv {bye})\nprint(recv {hello})\nprint(recv {missing})\nend", vec!["bye=2".to_string(), "hello=1".to_string(), "none".to_string()]);
 conforms!(fluorite, easy_lang_compiler::fluorite::lower_ssa, "effect Ask { question : Int -> Int }\nfun main() {\nhandle Ask { question(x, k) => { resume k (x + 1) } } in {\nlet a: Int = perform question(41)\nprint(a)\n}\n}", vec!["42".to_string()]);
 conforms!(slate, easy_lang_compiler::slate::lower_ssa, "(def m (hash-map 1 10))\n(def m2 (assoc m 2 20))\n(println (count m))\n(println (count m2))", vec!["1".to_string(), "2".to_string()]);
+// Basalt & Opal reach SSA via the stack->SSA converter (they already emit stack ir::Program).
+#[test]
+fn basalt_conforms_via_stack_to_ssa() {
+    use easy_lang_compiler::ssa::Interp;
+    let p = easy_lang_compiler::basalt::to_ir_program("func main() { var s = 0\nvar i = 1\nwhile i <= 5 { s = s + i\ni = i + 1 }\nprint(s) }").unwrap();
+    let ssa = easy_lang_compiler::stack_to_ssa::convert(&p).unwrap();
+    assert_eq!(Interp::run_program(&ssa).unwrap(), vec!["15".to_string()]);
+}
+
+#[test]
+fn opal_conforms_via_stack_to_ssa() {
+    use easy_lang_compiler::ssa::Interp;
+    let p = easy_lang_compiler::opal::to_ir_program("print(6 * 7)").unwrap();
+    let ssa = easy_lang_compiler::stack_to_ssa::convert(&p).unwrap();
+    assert_eq!(Interp::run_program(&ssa).unwrap(), vec!["42".to_string()]);
+}
