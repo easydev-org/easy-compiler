@@ -1146,466 +1146,6 @@ fn v_equal(a: &V, b: &V) -> bool {
     }
 }
 
-// ---- frontends (EarthVm/toolchain side) ----
-mod mini {
-    use super::{Instr, Program, Func};
-    use alloc::string::{String, ToString};
-    use alloc::vec::Vec;
-
-    #[derive(Clone, Debug, PartialEq)]
-    enum Tk { Int(i64), Str(String), Id(String), Op(String) }
-
-    fn lex(src: &str) -> Vec<Tk> {
-        let b = src.as_bytes(); let mut i = 0; let mut o = Vec::new();
-        while i < b.len() {
-            let c = b[i];
-            if c.is_ascii_whitespace() { i += 1; continue; }
-            if c == b'#' { while i < b.len() && b[i] != b'\n' { i += 1; } continue; }
-            if c.is_ascii_digit() { let s=i; while i<b.len()&&b[i].is_ascii_digit(){i+=1;} o.push(Tk::Int(core::str::from_utf8(&b[s..i]).unwrap().parse().unwrap())); continue; }
-            if c == b'"' { i+=1; let s=i; while i<b.len()&&b[i]!=b'"'{i+=1;} o.push(Tk::Str(core::str::from_utf8(&b[s..i]).unwrap().to_string())); i+=1; continue; }
-            if c.is_ascii_alphabetic() || c == b'_' { let s=i; while i<b.len()&&(b[i].is_ascii_alphanumeric()||b[i]==b'_'){i+=1;} o.push(Tk::Id(core::str::from_utf8(&b[s..i]).unwrap().to_string())); continue; }
-            if c == b'=' && i+1 < b.len() && b[i+1]==b'=' { o.push(Tk::Op("==".into())); i+=2; continue; }
-            if c == b'!' && i+1 < b.len() && b[i+1]==b'=' { o.push(Tk::Op("!=".into())); i+=2; continue; }
-            if c == b'<' && i+1 < b.len() && b[i+1]==b'=' { o.push(Tk::Op("<=".into())); i+=2; continue; }
-            if c == b'>' && i+1 < b.len() && b[i+1]==b'=' { o.push(Tk::Op(">=".into())); i+=2; continue; }
-            match c {
-                b'<' => { o.push(Tk::Op("<".into())); i+=1; } b'>' => { o.push(Tk::Op(">".into())); i+=1; }
-                b'+' => { o.push(Tk::Op("+".into())); i+=1; } b'-' => { o.push(Tk::Op("-".into())); i+=1; }
-                b'*' => { o.push(Tk::Op("*".into())); i+=1; } b'/' => { o.push(Tk::Op("/".into())); i+=1; }
-                b'%' => { o.push(Tk::Op("%".into())); i+=1; } b'(' => { o.push(Tk::Op("(".into())); i+=1; }
-                b')' => { o.push(Tk::Op(")".into())); i+=1; } b'[' => { o.push(Tk::Op("[".into())); i+=1; }
-                b']' => { o.push(Tk::Op("]".into())); i+=1; } b':' if i+1 < b.len() && b[i+1]==b'=' => { o.push(Tk::Op(":=".into())); i+=2; } b':' => { o.push(Tk::Op(":".into())); i+=1; }
-                b'.' => { o.push(Tk::Op(".".into())); i+=1; }
-                b'{' => { o.push(Tk::Op("{".into())); i+=1; }
-                b'}' => { o.push(Tk::Op("}".into())); i+=1; } b';' => { o.push(Tk::Op(";".into())); i+=1; }
-                b',' => { o.push(Tk::Op(",".into())); i+=1; } b'=' => { o.push(Tk::Op("=".into())); i+=1; }
-                _ => { i+=1; }
-            }
-        }
-        o
-    }
-
-    pub struct Dialect { pub print_kw: &'static str }
-
-    struct Cx<'a> { toks: &'a [Tk], code: Vec<Instr>, nlocals: u16, slots: Vec<(String, u16)>, print_kw: &'static str, fns: Vec<(String, u8)>, arr_len: Vec<(u16, u16)>, loops: Vec<(Vec<usize>, Vec<usize>, u32)> }
-
-    /// Compile a MULTI-FUNCTION program. Entry is the function named `main` (or the
-    /// first if none). Functions are parsed first (for the name->index table), then
-    /// bodies compiled; entry is placed at index 0.
-    pub fn compile_program(src: &str, d: &Dialect) -> Result<Program, String> {
-        let toks = lex(src);
-        // Pass 1: collect `func name(params) { body }` signatures + body token ranges.
-        struct Def { name: String, params: Vec<String>, body_start: usize, body_end: usize, print_kw: &'static str }
-        let mut defs: Vec<Def> = Vec::new();
-        let mut p = 0usize;
-        while p < toks.len() {
-            if let Some(Tk::Id(w)) = toks.get(p) {
-                if w == "func" || w == "fn" {
-                    let name = match toks.get(p + 1) { Some(Tk::Id(n)) => n.clone(), _ => return Err("func name expected".into()) };
-                    let mut q = p + 2;
-                    let mut params = Vec::new();
-                    // optional (params)
-                    if matches!(toks.get(q), Some(Tk::Op(o)) if o == "(") {
-                        q += 1;
-                        while !matches!(toks.get(q), Some(Tk::Op(o)) if o == ")") {
-                            if let Some(Tk::Id(pn)) = toks.get(q) { params.push(pn.clone()); }
-                            q += 1;
-                        }
-                        q += 1; // ')'
-                    }
-                    // body { ... }
-                    while !matches!(toks.get(q), Some(Tk::Op(o)) if o == "{") { if q>=toks.len() { return Err("func body expected".into()); } q += 1; }
-                    q += 1;
-                    let body_start = q;
-                    let mut depth = 1;
-                    while q < toks.len() {
-                        match toks.get(q) { Some(Tk::Op(o)) if o == "{" => depth += 1, Some(Tk::Op(o)) if o == "}" => { depth -= 1; if depth == 0 { break; } }, _ => {} }
-                        q += 1;
-                    }
-                    defs.push(Def { name, params, body_start, body_end: q, print_kw: d.print_kw });
-                    p = q + 1;
-                    continue;
-                }
-            }
-            p += 1;
-        }
-        if defs.is_empty() { return Err("no functions".into()); }
-        // entry index: main if present, else 0. Reorder so entry is func 0.
-        let main_pos = defs.iter().position(|d| d.name == "main").unwrap_or(0);
-        defs.swap(0, main_pos);
-        let fns: Vec<(String, u8)> = defs.iter().enumerate().map(|(i, d)| (d.name.clone(), i as u8)).collect();
-        // Pass 2: compile each function body.
-        let mut funcs: Vec<Func> = Vec::new();
-        for d in &defs {
-            let body_toks = &toks[d.body_start..d.body_end];
-            let mut cx = Cx { toks: body_toks, code: Vec::new(), nlocals: 0, slots: Vec::new(), print_kw: d.print_kw, fns: fns.clone(), arr_len: Vec::new(), loops: Vec::new() };
-            // params become the first locals
-            for pn in &d.params { let s = cx.nlocals; cx.nlocals += 1; cx.slots.push((pn.clone(), s)); }
-            let mut q = 0usize;
-            while q < cx.toks.len() { q = stmt(&mut cx, q)?; }
-            cx.code.push(Instr::Halt);
-            funcs.push(Func { name: d.name.clone(), nparams: d.params.len() as u8, nlocals: cx.nlocals, code: cx.code });
-        }
-        Ok(Program { funcs })
-    }
-
-
-    pub fn compile(src: &str, d: &Dialect) -> Result<(u16, Vec<Instr>), String> {
-        let toks = lex(src);
-        let mut cx = Cx { toks: &toks, code: Vec::new(), nlocals: 0, slots: Vec::new(), print_kw: d.print_kw, fns: Vec::new(), arr_len: Vec::new(), loops: Vec::new() };
-        let mut p = 0usize;
-        while p < cx.toks.len() { p = stmt(&mut cx, p)?; }
-        cx.code.push(Instr::Halt);
-        Ok((cx.nlocals, cx.code))
-    }
-
-    /// Compile statements until `}` or end. Returns new position.
-    fn block(cx: &mut Cx, mut p: usize) -> Result<usize, String> {
-        loop {
-            match cx.toks.get(p) {
-                None => return Ok(p),
-                Some(Tk::Op(o)) if o == "}" => return Ok(p + 1),
-                _ => p = stmt(cx, p)?,
-            }
-        }
-    }
-
-    fn stmt(cx: &mut Cx, p: usize) -> Result<usize, String> {
-        match cx.toks.get(p) {
-            Some(Tk::Id(w)) if w == "if" => {
-                let mut p = p + 1;
-                p = bool_expr(cx, p)?;                    // condition on stack
-                let jz = cx.code.len(); cx.code.push(Instr::Jz(0));
-                p = expect(cx, p, "{")?;                 // '{'
-                p = block(cx, p)?;
-                let mut end_jmps: Vec<usize> = Vec::new();
-                if matches!(cx.toks.get(p), Some(Tk::Id(k)) if k == "else") {
-                    end_jmps.push(cx.code.len()); cx.code.push(Instr::Jmp(0));
-                    let here = cx.code.len() as u32;
-                    if let Instr::Jz(t) = &mut cx.code[jz] { *t = here; }
-                    p += 1;
-                    if matches!(cx.toks.get(p), Some(Tk::Id(k)) if k == "if") {
-                        p = stmt(cx, p)?;                // else if -> nested if handles its own end
-                    } else {
-                        p = expect(cx, p, "{")?; p = block(cx, p)?;
-                    }
-                } else {
-                    let here = cx.code.len() as u32;
-                    if let Instr::Jz(t) = &mut cx.code[jz] { *t = here; }
-                }
-                let end = cx.code.len() as u32;
-                for j in end_jmps { if let Instr::Jmp(t) = &mut cx.code[j] { *t = end; } }
-                Ok(p)
-            }
-            Some(Tk::Id(w)) if w == "break" => {
-                let j = cx.code.len(); cx.code.push(Instr::Jmp(0));
-                if let Some(lp) = cx.loops.last_mut() { lp.0.push(j); }
-                Ok(p + 1)
-            }
-            Some(Tk::Id(w)) if w == "continue" => {
-                let j = cx.code.len(); cx.code.push(Instr::Jmp(0));
-                if let Some(lp) = cx.loops.last_mut() { lp.1.push(j); }
-                Ok(p + 1)
-            }
-            Some(Tk::Id(w)) if w == "for" => {
-                // C-style: `for init; cond; post { body }`  (init may use `:=`)
-                let mut p = p + 1;
-                // init: `name := expr` or `name = expr` or `let name = expr`
-                let init_is_decl = matches!(cx.toks.get(p), Some(Tk::Id(k)) if k == "let" || k == "var" || k == "val");
-                let mp = if init_is_decl { p + 1 } else { p };
-                let iname = match cx.toks.get(mp) { Some(Tk::Id(n)) => n.clone(), _ => return Err("for init name expected".into()) };
-                let op = match cx.toks.get(mp + 1) { Some(Tk::Op(o)) if o == ":=" || o == "=" => o.clone(), _ => return Err("for init needs := or =".into()) };
-                p = mp + 2;
-                p = cmp_expr(cx, p)?;                 // init value on stack
-                let islot = match cx.slots.iter().rev().find(|(x, _)| x == &iname) {
-                    Some((_, sl)) => *sl,
-                    None => { let sl = cx.nlocals; cx.nlocals += 1; cx.slots.push((iname.clone(), sl)); sl }
-                };
-                cx.code.push(Instr::Stash(islot)); cx.code.push(Instr::Pop);
-                let _ = op;
-                p = expect(cx, p, ";")?;
-                let head = cx.code.len() as u32;
-                p = bool_expr(cx, p)?;                  // cond
-                let jz = cx.code.len(); cx.code.push(Instr::Jz(0));
-                p = expect(cx, p, ";")?;
-                // post: `name = expr` — find body '{' boundary; parse post now into a buffer
-                let post_start = p;
-                // scan to the body '{' (post tokens are between here and '{')
-                let mut q = p;
-                while !matches!(cx.toks.get(q), Some(Tk::Op(o)) if o == "{") { if q >= cx.toks.len() { return Err("for body expected".into()); } q += 1; }
-                // body
-                cx.loops.push((Vec::new(), Vec::new(), 0));
-                let mut bp = q;
-                bp = expect(cx, bp, "{")?; bp = block(cx, bp)?;
-                let post_pc = cx.code.len() as u32;
-                // post statement compiled after body (reparse from post_start limited to q)
-                let _ = post_start;
-                // inline post parse: reuse stmt on the original toks by temporarily... simplest:
-                // post is `ident = expr` (the common case). Parse it directly:
-                let pn = match cx.toks.get(p) { Some(Tk::Id(n)) => n.clone(), _ => return Err("for post expected".into()) };
-                let mut pp = p + 1;
-                pp = expect(cx, pp, "=")?;
-                pp = cmp_expr(cx, pp)?;
-                let pslot = match cx.slots.iter().rev().find(|(x, _)| x == &pn) { Some((_, sl)) => *sl, None => islot };
-                cx.code.push(Instr::Stash(pslot)); cx.code.push(Instr::Pop);
-                cx.code.push(Instr::Jmp(head));
-                let end = cx.code.len() as u32;
-                let (breaks, conts, _) = cx.loops.pop().unwrap();
-                for j in breaks { if let Instr::Jmp(t) = &mut cx.code[j] { *t = end; } }
-                for j in conts { if let Instr::Jmp(t) = &mut cx.code[j] { *t = post_pc; } }
-                if let Instr::Jz(t) = &mut cx.code[jz] { *t = end; }
-                Ok(bp)
-            }
-            Some(Tk::Id(w)) if w == "while" => {
-                let head = cx.code.len() as u32;
-                let mut p = bool_expr(cx, p + 1)?;
-                let jz = cx.code.len(); cx.code.push(Instr::Jz(0));
-                cx.loops.push((Vec::new(), Vec::new(), head));
-                p = expect(cx, p, "{")?; p = block(cx, p)?;
-                cx.code.push(Instr::Jmp(head));
-                let end = cx.code.len() as u32;
-                let (breaks, conts, _) = cx.loops.pop().unwrap();
-                for j in breaks { if let Instr::Jmp(t) = &mut cx.code[j] { *t = end; } }
-                for j in conts { if let Instr::Jmp(t) = &mut cx.code[j] { *t = head; } }
-                if let Instr::Jz(t) = &mut cx.code[jz] { *t = end; }
-                Ok(p)
-            }
-            Some(Tk::Id(w)) if w == cx.print_kw || w == "print" => {
-                let mut p = p + 1;
-                if matches!(cx.toks.get(p), Some(Tk::Op(o)) if o == "(") { p += 1; }
-                p = bool_expr(cx, p)?;
-                if matches!(cx.toks.get(p), Some(Tk::Op(o)) if o == ")") { p += 1; }
-                cx.code.push(Instr::Print); Ok(p)
-            }
-            Some(Tk::Id(w)) if w == "let" || w == "var" || w == "val" => {
-                let mut p = p + 1;
-                let name = match cx.toks.get(p) { Some(Tk::Id(n)) => { p += 1; n.clone() }, _ => return Err("name expected".into()) };
-                // array decl: `let name : [ T ; N ]`  -> N consecutive local slots
-                if matches!(cx.toks.get(p), Some(Tk::Op(o)) if o == ":") && matches!(cx.toks.get(p+1), Some(Tk::Op(o)) if o == "[") {
-                    let mut q = p + 2; // skip ': ['
-                    // skip element type tokens until ';'
-                    while !matches!(cx.toks.get(q), Some(Tk::Op(o)) if o == ";" || o == "]") { q += 1; }
-                    let n = if matches!(cx.toks.get(q), Some(Tk::Op(o)) if o == ";") {
-                        let nv = match cx.toks.get(q+1) { Some(Tk::Int(v)) => *v as usize, _ => return Err("array size expected".into()) };
-                        q += 2; nv
-                    } else { q += 1; 0 };
-                    // skip to ']'
-                    while !matches!(cx.toks.get(q), Some(Tk::Op(o)) if o == "]") { q += 1; }
-                    q += 1;
-                    let base = cx.nlocals;
-                    for _ in 0..n { cx.nlocals += 1; }
-                    cx.slots.push((name, base));       // name -> base slot
-                    cx.arr_len.push((base, n as u16));  // array bounds by base slot
-                    // zero-initialize
-                    for k in 0..n { cx.code.push(Instr::PushInt(0)); cx.code.push(Instr::Stash(base + k as u16)); cx.code.push(Instr::Pop); }
-                    return Ok(q);
-                }
-                if matches!(cx.toks.get(p), Some(Tk::Op(o)) if o == "=") { p += 1; }
-                p = bool_expr(cx, p)?;
-                let slot = cx.nlocals; cx.nlocals += 1; cx.slots.push((name, slot)); cx.code.push(Instr::Stash(slot)); cx.code.push(Instr::Pop); Ok(p)
-            }
-            Some(Tk::Id(w)) if w == "return" => {
-                let p = p + 1;
-                let p = if matches!(cx.toks.get(p), Some(Tk::Op(o)) if o == "}") { cx.code.push(Instr::PushInt(0)); p } else { bool_expr(cx, p)? };
-                cx.code.push(Instr::Return);
-                Ok(p)
-            }
-            Some(Tk::Id(w)) if w == "send" => {
-                let mut p = p + 1; p = cmp_expr(cx, p)?;
-                if let Some(Tk::Id(k)) = cx.toks.get(p) { if k == "to" { p += 1; } }
-                let to = match cx.toks.get(p) { Some(Tk::Int(n)) => { p += 1; *n as u32 }, _ => 0 };
-                cx.code.push(Instr::Send(to)); Ok(p)
-            }
-            Some(Tk::Id(w)) if w == "recv" => {
-                let mut p = p + 1;
-                let name = match cx.toks.get(p) { Some(Tk::Id(n)) => { p += 1; n.clone() }, _ => return Err("recv name".into()) };
-                cx.code.push(Instr::Recv); let slot = cx.nlocals; cx.nlocals += 1; cx.slots.push((name, slot)); cx.code.push(Instr::Stash(slot)); cx.code.push(Instr::Pop); Ok(p)
-            }
-            Some(Tk::Id(name)) => {
-                // assignment `name = expr` (to an existing local slot)
-                if matches!(cx.toks.get(p + 1), Some(Tk::Op(o)) if o == "[") {
-                    let base = match cx.slots.iter().rev().find(|(x,_)| x == name) { Some((_,s)) => *s, None => { return Ok(p + 1); } };
-                    let alen = cx.arr_len.iter().rev().find(|(b,_)| *b == base).map(|(_,n)| *n).unwrap_or(0);
-                    let mut q = p + 2;
-                    q = cmp_expr(cx, q)?;          // index
-                    q = expect(cx, q, "]")?;
-                    q = expect(cx, q, "=")?;
-                    q = cmp_expr(cx, q)?;          // value
-                    cx.code.push(Instr::StoreIdx(base, alen));
-                    return Ok(q);
-                }
-                // method-call statement: a.push(v) / a.set(i,v) (value discarded)
-                if matches!(cx.toks.get(p + 1), Some(Tk::Op(o)) if o == ".") {
-                    let q = factor(cx, p)?;
-                    cx.code.push(Instr::Pop);
-                    return Ok(q);
-                }
-                if matches!(cx.toks.get(p + 1), Some(Tk::Op(o)) if o == "=") {
-                    let name = name.clone();
-                    let mut q = p + 2;
-                    q = cmp_expr(cx, q)?;
-                    match cx.slots.iter().rev().find(|(x, _)| x == &name) {
-                        Some((_, slot)) => { cx.code.push(Instr::Stash(*slot)); cx.code.push(Instr::Pop); },
-                        None => { let slot = cx.nlocals; cx.nlocals += 1; cx.slots.push((name, slot)); cx.code.push(Instr::Stash(slot)); cx.code.push(Instr::Pop); }
-                    }
-                    Ok(q)
-                } else { Ok(p + 1) }
-            }
-            Some(Tk::Op(o)) if o == "{" => { let p = p + 1; block(cx, p) }  // bare block
-            Some(Tk::Op(o)) if o == "}" => Ok(p),   // shouldn't happen at top
-            _ => Ok(p + 1),
-        }
-    }
-
-    fn expect(cx: &mut Cx, p: usize, op: &str) -> Result<usize, String> {
-        match cx.toks.get(p) { Some(Tk::Op(o)) if o == op => Ok(p + 1), o => Err(alloc::format!("expected `{}`, got {:?}", op, o)) }
-    }
-
-    /// comparison level: expr (==|!=|<|>|<=|>=) expr
-    // boolean level: or < and < cmp < expr. Produces a truthy value on the stack.
-    fn bool_expr(cx: &mut Cx, p: usize) -> Result<usize, String> { p_or(cx, p) }
-    // Short-circuit `or`: a or b -> if a truthy result true (skip b) else result b.
-    // Result is a Bool (Go/Kotlin/Dart semantics). Uses only Jz/Jmp/PushBool.
-    fn p_or(cx: &mut Cx, mut p: usize) -> Result<usize, String> {
-        // collect and-chains separated by `or`
-        let mut starts: Vec<usize> = Vec::new();   // pc where each operand begins
-        let mut jz_sites: Vec<usize> = Vec::new();
-        let mut true_jmps: Vec<usize> = Vec::new();
-        loop {
-            starts.push(cx.code.len());
-            p = p_and(cx, p)?;                     // operand on stack
-            if matches!(cx.toks.get(p), Some(Tk::Id(w)) if w == "or") {
-                // if truthy -> PushBool(true); Jmp end ; else fall to next operand
-                let jz = cx.code.len(); cx.code.push(Instr::Jz(0));
-                jz_sites.push(jz);
-                cx.code.push(Instr::PushBool(true));
-                let j = cx.code.len(); cx.code.push(Instr::Jmp(0)); true_jmps.push(j);
-                let here = cx.code.len() as u32; if let Instr::Jz(t) = &mut cx.code[jz] { *t = here; }
-                p = p + 1;                          // consume `or`
-            } else { break; }
-        }
-        let end = cx.code.len() as u32;
-        for j in true_jmps { if let Instr::Jmp(t) = &mut cx.code[j] { *t = end; } }
-        Ok(p)
-    }
-    // Short-circuit `and`: a and b -> if a falsey result false (skip b) else result b.
-    fn p_and(cx: &mut Cx, mut p: usize) -> Result<usize, String> {
-        let mut jz_sites: Vec<usize> = Vec::new();
-        loop {
-            p = p_not(cx, p)?;                     // operand on stack
-            if matches!(cx.toks.get(p), Some(Tk::Id(w)) if w == "and") {
-                let jz = cx.code.len(); cx.code.push(Instr::Jz(0)); jz_sites.push(jz);
-                p = p + 1;                          // consume `and`
-            } else { break; }
-        }
-        if !jz_sites.is_empty() {
-            let done_jmps: Vec<usize> = (0..0).collect(); let _ = done_jmps;
-            // result is the last operand (a Bool); if any earlier operand falsey -> false.
-            let end_before_false = cx.code.len();
-            let done = cx.code.len(); cx.code.push(Instr::Jmp(0)); let done_pc = done;
-            let false_lbl = cx.code.len() as u32; cx.code.push(Instr::PushBool(false));
-            let end = cx.code.len() as u32;
-            for j in jz_sites { if let Instr::Jz(t) = &mut cx.code[j] { *t = false_lbl; } }
-            if let Instr::Jmp(t) = &mut cx.code[done_pc] { *t = end; }
-            let _ = end_before_false;
-        }
-        Ok(p)
-    }
-    fn p_not(cx: &mut Cx, p: usize) -> Result<usize, String> {
-        if matches!(cx.toks.get(p), Some(Tk::Id(w)) if w == "not") { let q = cmp_expr(cx, p + 1)?; cx.code.push(Instr::Not); Ok(q) }
-        else { cmp_expr(cx, p) }
-    }
-
-    fn cmp_expr(cx: &mut Cx, p: usize) -> Result<usize, String> {
-        let mut p = expr(cx, p)?;
-        let ins = match cx.toks.get(p) {
-            Some(Tk::Op(o)) => match o.as_str() { "==" => Some(Instr::Eq), "!=" => Some(Instr::Ne), "<" => Some(Instr::Lt), ">" => Some(Instr::Gt), "<=" => Some(Instr::Le), ">=" => Some(Instr::Ge), _ => None },
-            _ => None,
-        };
-        if let Some(i) = ins { p += 1; p = expr(cx, p)?; cx.code.push(i); }
-        Ok(p)
-    }
-    fn expr(cx: &mut Cx, mut p: usize) -> Result<usize, String> {
-        p = term(cx, p)?;
-        loop {
-            let ins = match cx.toks.get(p) { Some(Tk::Op(o)) => match o.as_str() { "+" => Some(Instr::Add), "-" => Some(Instr::Sub), _ => None }, _ => None };
-            match ins { Some(i) => { p += 1; p = term(cx, p)?; cx.code.push(i); } None => break }
-        }
-        Ok(p)
-    }
-    fn term(cx: &mut Cx, mut p: usize) -> Result<usize, String> {
-        p = factor(cx, p)?;
-        loop {
-            let ins = match cx.toks.get(p) { Some(Tk::Op(o)) => match o.as_str() { "*" => Some(Instr::Mul), "/" => Some(Instr::Div), "%" => Some(Instr::Mod), _ => None }, _ => None };
-            match ins { Some(i) => { p += 1; p = factor(cx, p)?; cx.code.push(i); } None => break }
-        }
-        Ok(p)
-    }
-    fn factor(cx: &mut Cx, p: usize) -> Result<usize, String> {
-        match cx.toks.get(p) {
-            Some(Tk::Int(v)) => { cx.code.push(Instr::PushInt(*v)); Ok(p + 1) }
-            Some(Tk::Str(sv)) => { cx.code.push(Instr::StrLit(sv.clone())); Ok(p + 1) }
-            Some(Tk::Op(o)) if o == "(" => { let p2 = cmp_expr(cx, p + 1)?; Ok(expect(cx, p2, ")")?) }
-            Some(Tk::Op(o)) if o == "-" => { let p2 = factor(cx, p + 1)?; cx.code.push(Instr::Neg); Ok(p2) }
-            Some(Tk::Id(n)) => {
-                let n2 = n.clone();
-                // function call `name(args...)`?
-                if matches!(cx.toks.get(p + 1), Some(Tk::Op(o)) if o == "(") && cx.fns.iter().any(|(nm,_)| nm==&n2) {
-                    let fi = cx.fns.iter().find(|(nm,_)| nm==&n2).unwrap().1;
-                    let mut q = p + 2; let mut argc = 0u8;
-                    while !matches!(cx.toks.get(q), Some(Tk::Op(o)) if o == ")") {
-                        q = cmp_expr(cx, q)?; argc += 1;
-                        if matches!(cx.toks.get(q), Some(Tk::Op(o)) if o == ",") { q += 1; }
-                    }
-                    q += 1; // ')'
-                    cx.code.push(Instr::Call(fi as u16, argc));
-                    return Ok(q);
-                }
-                // builtin: vec_new(cap) -> heap-backed dynamic array handle
-                if n2 == "vec_new" && matches!(cx.toks.get(p + 1), Some(Tk::Op(o)) if o == "(") {
-                    let mut q = p + 2;
-                    q = cmp_expr(cx, q)?;                 // capacity expr
-                    q = expect(cx, q, ")")?;
-                    cx.code.push(Instr::VecNew);
-                    return Ok(q);
-                }
-                // method call: a.push(v) / a.len() / a.get(i) / a.set(i,v)
-                if matches!(cx.toks.get(p + 1), Some(Tk::Op(o)) if o == ".") {
-                    if let Some(Tk::Id(m)) = cx.toks.get(p + 2) {
-                        let m = m.clone();
-                        let mut q = p + 3;
-                        q = expect(cx, q, "(")?;
-                        // load receiver
-                        match cx.slots.iter().rev().find(|(x,_)| x == &n2) { Some((_,s)) => cx.code.push(Instr::Load(*s)), None => cx.code.push(Instr::PushInt(0)) }
-                        match m.as_str() {
-                            "len" => { q = expect(cx, q, ")")?; cx.code.push(Instr::VecLen); }
-                            "chars" => { q = expect(cx, q, ")")?; cx.code.push(Instr::StrCharCount); }
-                            "get" => { q = cmp_expr(cx, q)?; q = expect(cx, q, ")")?; cx.code.push(Instr::VecGet); }
-                            "push" => { q = cmp_expr(cx, q)?; q = expect(cx, q, ")")?; cx.code.push(Instr::VecPush); }
-                            "set" => { q = cmp_expr(cx, q)?; q = expect(cx, q, ",")?; q = cmp_expr(cx, q)?; q = expect(cx, q, ")")?; cx.code.push(Instr::VecSet); cx.code.push(Instr::PushInt(0)); }
-                            _ => return Err(alloc::format!("unknown method `{}`", m)),
-                        }
-                        return Ok(q);
-                    }
-                }
-                if matches!(cx.toks.get(p + 1), Some(Tk::Op(o)) if o == "[") {
-                    let base = match cx.slots.iter().rev().find(|(x,_)| x == &n2) { Some((_,s)) => *s, None => 0 };
-                    let alen = cx.arr_len.iter().rev().find(|(b,_)| *b == base).map(|(_,n)| *n).unwrap_or(0);
-                    let mut q = p + 2;
-                    q = cmp_expr(cx, q)?;          // index expr
-                    q = expect(cx, q, "]")?;
-                    cx.code.push(Instr::LoadIdx(base, alen));
-                    return Ok(q);
-                }
-                match cx.slots.iter().rev().find(|(x,_)| x == &n2) { Some((_,s)) => cx.code.push(Instr::Load(*s)), None => cx.code.push(Instr::PushInt(0)) }
-                Ok(p + 1)
-            }
-            _ => { cx.code.push(Instr::PushInt(0)); Ok(p + 1) }
-        }
-    }
-}
-
-pub fn compile_golike(src: &str) -> Result<(u16, Vec<Instr>), String> { mini::compile(src, &mini::Dialect { print_kw: "print" }) }
 /// Core stdlib, WRITTEN IN THE LANGUAGE ITSELF (not builtins) — proving the language
 /// expresses its own algorithms. Only `print` + arithmetic/control flow are used, so
 /// it type-checks and runs on the same frontend/backend. Users call these as normal
@@ -1695,220 +1235,94 @@ func repeat_str(s, n) { let acc = ""
 "#;
 
 /// Wrap a bare statement body (a "script" with no `func`/`fn` declarations) into a
-/// `func main { ... }` so script-style sources get the stdlib entry point. Sources
-/// that already declare functions are returned unchanged.
-fn ensure_main(src: &str) -> alloc::string::String {
-    let has_fn = src.split(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .any(|w| w == "func" || w == "fn");
-    if has_fn { return alloc::string::String::from(src); }
-    let mut out = alloc::string::String::from("func main() {\n");
-    out.push_str(src);
-    out.push_str("\n}\n");
-    out
-}
-
-pub fn compile_golike_with_std(src: &str) -> Result<Program, String> {
-    let src = ensure_main(src);
-    let mut full = alloc::string::String::from(CORE_STDLIB);
-    full.push_str(&src);
-    mini::compile_program(&full, &mini::Dialect { print_kw: "print" })
-}
-
-pub fn compile_golike_program(src: &str) -> Result<Program, String> { mini::compile_program(src, &mini::Dialect { print_kw: "print" }) }
-pub fn compile_kotlinlike_program(src: &str) -> Result<Program, String> { mini::compile_program(src, &mini::Dialect { print_kw: "println" }) }
-pub fn compile_dartlike_program(src: &str) -> Result<Program, String> { mini::compile_program(src, &mini::Dialect { print_kw: "write" }) }
-
-/// Like the above, but prepend the shared core stdlib (abs/min/max/gcd/pow/fib/clamp,
-/// array/string/vec helpers) so every dialect has the same standard library.
-pub fn compile_kotlinlike_with_std(src: &str) -> Result<Program, String> {
-    let src = ensure_main(src);
-    let mut full = alloc::string::String::from(CORE_STDLIB);
-    full.push_str(&src);
-    mini::compile_program(&full, &mini::Dialect { print_kw: "println" })
-}
-pub fn compile_dartlike_with_std(src: &str) -> Result<Program, String> {
-    let src = ensure_main(src);
-    let mut full = alloc::string::String::from(CORE_STDLIB);
-    full.push_str(&src);
-    mini::compile_program(&full, &mini::Dialect { print_kw: "write" })
-}
-pub fn compile_kotlinlike(src: &str) -> Result<(u16, Vec<Instr>), String> { mini::compile(src, &mini::Dialect { print_kw: "println" }) }
-pub fn compile_dartlike(src: &str) -> Result<(u16, Vec<Instr>), String> { mini::compile(src, &mini::Dialect { print_kw: "write" }) }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use alloc::vec;
+    // Language-semantics tests now run on the canonical SSA pipeline (mini_ssa + ssa::Interp);
+    // the stack `Interp` here is Opal's runtime and is exercised by Opal's own tests.
+    use crate::ssa;
+
+    fn ssa_out(src: &str) -> Vec<String> {
+        let p = crate::mini_ssa::golike_with_std(src).unwrap();
+        ssa::Interp::run_program(&p).unwrap()
+    }
 
     #[test]
     fn interp_runs_numeric() {
-        let (n, c) = compile_golike("print(1 + 2 * 3)").unwrap();
-        let mut it = Interp::new(100_000);
-        let id = it.spawn("g", GcPolicy::MarkSweep, n, c);
-        it.run().unwrap();
-        assert_eq!(it.output(id), vec!["7".to_string()]);
+        assert_eq!(ssa_out("func main() { print(1 + 2 * 3) }"), vec!["7".to_string()]);
     }
 
     #[test]
     fn three_languages_one_interp() {
-        let (n1, c1) = compile_golike("print(6 * 7)").unwrap();
-        let (n2, c2) = compile_kotlinlike("println(10 - 3)").unwrap();
-        let (n3, c3) = compile_dartlike("write(2 + 2)").unwrap();
-        let mut it = Interp::new(100_000);
-        it.spawn("go", GcPolicy::MarkSweep, n1, c1);
-        it.spawn("kt", GcPolicy::RefcountCycle, n2, c2);
-        it.spawn("dart", GcPolicy::Generational, n3, c3);
-        it.run().unwrap();
-        let all = it.all_output();
-        assert!(all.contains(&"42".to_string()) && all.contains(&"7".to_string()) && all.contains(&"4".to_string()));
+        let g = crate::mini_ssa::golike_with_std("func main() { print(6 * 7) }").unwrap();
+        let k = crate::mini_ssa::kotlinlike_with_std("func main() { println(10 - 3) }").unwrap();
+        let d = crate::mini_ssa::dartlike_with_std("func main() { write(2 + 2) }").unwrap();
+        assert_eq!(ssa::Interp::run_program(&g).unwrap(), vec!["42".to_string()]);
+        assert_eq!(ssa::Interp::run_program(&k).unwrap(), vec!["7".to_string()]);
+        assert_eq!(ssa::Interp::run_program(&d).unwrap(), vec!["4".to_string()]);
     }
 
     #[test]
     fn if_else_and_while() {
-        // if/else
-        let (n, c) = compile_golike("let x = 3\nif x > 2 { print(100) } else { print(200) }").unwrap();
-        let mut it = Interp::new(100_000);
-        let id = it.spawn("g", GcPolicy::MarkSweep, n, c);
-        it.run().unwrap();
-        assert_eq!(it.output(id), vec!["100".to_string()]);
-        // while loop: sum 1..=5 = 15
-        let (n2, c2) = compile_golike("let s = 0\nlet i = 1\nwhile i <= 5 { s = s + i\ni = i + 1 }\nprint(s)").unwrap();
-        let dbg = c2.clone();
-        let mut it2 = Interp::new(1_000_000);
-        let id2 = it2.spawn("g", GcPolicy::MarkSweep, n2, c2);
-        it2.run().unwrap();
-        assert_eq!(it2.output(id2), vec!["15".to_string()], "prog: {:?}", dbg);
+        assert_eq!(ssa_out("func main() { let x = 3\nif x > 2 { print(100) } else { print(200) } }"), vec!["100".to_string()]);
+        assert_eq!(ssa_out("func main() { let s = 0\nlet i = 1\nwhile i <= 5 { s = s + i\ni = i + 1 }\nprint(s) }"), vec!["15".to_string()]);
     }
 
     #[test]
     fn functions_and_recursion() {
-        // fact(n) = n<=1 ? 1 : n*fact(n-1); fact(5)=120
-        let prog = compile_golike_program(
-            "func fact(n) { if n <= 1 { return 1 }\nreturn n * fact(n - 1) }\nfunc main() { print(fact(5)) }").unwrap();
-        let mut it = Interp::new(1_000_000);
-        let id = it.spawn_program("g", GcPolicy::MarkSweep, prog);
-        it.run().unwrap();
-        assert_eq!(it.output(id), vec!["120".to_string()]);
+        assert_eq!(ssa_out("func fact(n) { if n <= 1 { return 1 }\nreturn n * fact(n - 1) }\nfunc main() { print(fact(5)) }"), vec!["120".to_string()]);
     }
 
     #[test]
     fn kotlinlike_has_stdlib() {
-        let prog = compile_kotlinlike_with_std("func main() { println(fib(10))\nprintln(gcd(48,36)) }").unwrap();
-        let mut it = Interp::new(5_000_000);
-        let id = it.spawn_program("k", GcPolicy::MarkSweep, prog);
-        it.run().unwrap();
-        assert_eq!(it.output(id), vec!["55".to_string(), "12".to_string()]);
+        let p = crate::mini_ssa::kotlinlike_with_std("func main() { println(fib(10))\nprintln(gcd(48,36)) }").unwrap();
+        assert_eq!(ssa::Interp::run_program(&p).unwrap(), vec!["55".to_string(), "12".to_string()]);
     }
 
     #[test]
     fn core_stdlib_written_in_language() {
-        let prog = compile_golike_with_std(
-            "func main() { print(fib(10) + gcd(48, 36) + pow(2, 10) + abs(0 - 7) + max(3, 9) + clamp(100, 0, 50)) }").unwrap();
-        // fib(10)=55, gcd=12, pow=1024, abs=7, max=9, clamp=50 => 1157
-        let mut it = Interp::new(5_000_000);
-        let id = it.spawn_program("g", GcPolicy::MarkSweep, prog);
-        it.run().unwrap();
-        assert_eq!(it.output(id), vec!["1157".to_string()]);
+        assert_eq!(ssa_out("func main() { print(fib(10) + gcd(48, 36) + pow(2, 10) + abs(0 - 7) + max(3, 9) + clamp(100, 0, 50)) }"), vec!["1157".to_string()]);
     }
 
     #[test]
     fn array_bounds_checked() {
-        // Out-of-bounds index must trap in the interpreter (not read/write garbage).
-        let src = "func main() { let a: [i64; 3]\na[0] = 7\nprint(a[5]) }";
-        let prog = compile_golike_program(src).unwrap();
-        let mut it = Interp::new(100_000);
-        let id = it.spawn_program("g", GcPolicy::MarkSweep, prog);
-        assert!(it.run().is_err(), "OOB index should be a runtime error");
-        let _ = id;
-        // in-bounds still fine
-        let ok = compile_golike_program("func main() { let a: [i64; 3]\na[2] = 9\nprint(a[2]) }").unwrap();
-        let mut it2 = Interp::new(100_000);
-        let id2 = it2.spawn_program("g", GcPolicy::MarkSweep, ok);
-        it2.run().unwrap();
-        assert_eq!(it2.output(id2), vec!["9".to_string()]);
+        // The SSA numeric array traps on out-of-bounds (ArrOp::Index).
+        let p = crate::mini_ssa::golike_with_std("func main() { let a: [i64; 3]\na[0] = 7\nprint(a[5]) }").unwrap();
+        assert!(ssa::Interp::run_program(&p).is_err(), "OOB index should trap");
+        assert_eq!(ssa_out("func main() { let a: [i64; 3]\na[2] = 9\nprint(a[2]) }"), vec!["9".to_string()]);
     }
 
     #[test]
     fn arrays_and_indexing() {
-        // fill a[0..5]=i*i, then sum -> 0+1+4+9+16=30
-        let src = "func main() { let a: [i64; 5]\nlet i = 0\nwhile i < 5 { a[i] = i * i\ni = i + 1 }\nlet s = 0\ni = 0\nwhile i < 5 { s = s + a[i]\ni = i + 1 }\nprint(s) }";
-        let prog = compile_golike_program(src).unwrap();
-        let mut it = Interp::new(1_000_000);
-        let id = it.spawn_program("g", GcPolicy::MarkSweep, prog);
-        it.run().unwrap();
-        assert_eq!(it.output(id), vec!["30".to_string()]);
+        assert_eq!(ssa_out("func main() { let a: [i64; 5]\nlet i = 0\nwhile i < 5 { a[i] = i * i\ni = i + 1 }\nlet s = 0\ni = 0\nwhile i < 5 { s = s + a[i]\ni = i + 1 }\nprint(s) }"), vec!["30".to_string()]);
     }
 
     #[test]
     fn heap_dynamic_array() {
-        // vec_new(0) auto-grows; push 0,10,20,30; sum via get -> 60
-        let src = "func main() { let v = vec_new(0)\nlet i = 0\nwhile i < 4 { v.push(i * 10)\ni = i + 1 }\nprint(v.len())\nlet s = 0\ni = 0\nwhile i < v.len() { s = s + v.get(i)\ni = i + 1 }\nprint(s) }";
-        let prog = compile_golike_program(src).unwrap();
-        let mut it = Interp::new(1_000_000);
-        let id = it.spawn_program("g", GcPolicy::MarkSweep, prog);
-        it.run().unwrap();
-        assert_eq!(it.output(id), vec!["4".to_string(), "60".to_string()]);
+        assert_eq!(ssa_out("func main() { let v = vec_new(0)\nlet i = 0\nwhile i < 4 { v.push(i * 10)\ni = i + 1 }\nprint(v.len())\nlet s = 0\ni = 0\nwhile i < v.len() { s = s + v.get(i)\ni = i + 1 }\nprint(s) }"), vec!["4".to_string(), "60".to_string()]);
     }
 
     #[test]
     fn stdlib_array_algorithms() {
-        // sum_squares(5) = 0+1+4+9+16 = 30 ; sort_demo() = 1*100+9 = 109
-        let prog = compile_golike_with_std(
-            "func main() { print(sum_squares(5))\nprint(sort_demo())\nprint(vec_sum(10))\nprint(vec_sort_check())\nprint(greet(\"World\"))\nprint(str_len_of(\"abcde\"))\nprint(repeat_str(\"ab\", 3)) }").unwrap();
-        let mut it = Interp::new(5_000_000);
-        let id = it.spawn_program("g", GcPolicy::MarkSweep, prog);
-        it.run().unwrap();
-        // sum_squares(5)=30, sort_demo=109, vec_sum(10)=45, vec_sort_check=109,
-        // greet="Hello, World!", strlen=5, repeat="ababab"
-        assert_eq!(it.output(id), vec!["30".to_string(), "109".to_string(), "45".to_string(), "109".to_string(),
-            "Hello, World!".to_string(), "5".to_string(), "ababab".to_string()]);
+        assert_eq!(ssa_out("func main() { print(sum_squares(5))\nprint(sort_demo())\nprint(vec_sum(10))\nprint(vec_sort_check())\nprint(greet(\"World\"))\nprint(str_len_of(\"abcde\"))\nprint(repeat_str(\"ab\", 3)) }"),
+            vec!["30", "109", "45", "109", "Hello, World!", "5", "ababab"]);
     }
 
     #[test]
     fn heap_strings_concat_len_cmp() {
-        // Strings are heap objects on the shared runtime: concat, char-length,
-        // equality and ordering, all via the language surface.
-        let src = "func main() { let a = \"hel\"\nlet b = \"lo\"\nlet c = a + b\nprint(c)\nprint(c.len())\nprint(c.chars())\nif c == \"hello\" { print(1) }\nif \"abc\" < \"abd\" { print(2) } }";
-        let prog = compile_golike_program(src).unwrap();
-        let mut it = Interp::new(1_000_000);
-        let id = it.spawn_program("g", GcPolicy::MarkSweep, prog);
-        it.run().unwrap();
-        assert_eq!(it.output(id), vec!["hello".to_string(), "5".to_string(), "5".to_string(), "1".to_string(), "2".to_string()]);
-    }
-
-    #[test]
-    fn strings_are_gc_objects() {
-        // A string literal creates a real heap object with STR_TAG.
-        let prog = compile_golike_program("func main() { let s = \"hi\"\nprint(s) }").unwrap();
-        let mut it = Interp::new(100_000);
-        let id = it.spawn_program("g", GcPolicy::MarkSweep, prog);
-        it.run().unwrap();
-        assert_eq!(it.output(id), vec!["hi".to_string()]);
-        assert_eq!(it.rt.domains[it.execs[id].dom].heap.live_count(), 1, "one string object on the heap");
+        assert_eq!(ssa_out("func main() { let a = \"hel\"\nlet b = \"lo\"\nlet c = a + b\nprint(c)\nprint(c.len())\nprint(c.chars())\nif c == \"hello\" { print(1) }\nif \"abc\" < \"abd\" { print(2) } }"),
+            vec!["hello", "5", "5", "1", "2"]);
     }
 
     #[test]
     fn prints_strings() {
-        let (n, c) = compile_golike("print(\"hello\")").unwrap();
-        let mut it = Interp::new(10_000);
-        let id = it.spawn("g", GcPolicy::MarkSweep, n, c);
-        it.run().unwrap();
-        assert_eq!(it.output(id), vec!["hello".to_string()]);
-    }
-
-    #[test]
-    fn cross_domain_message() {
-        let (n0, c0) = compile_golike("recv got\nprint(got + 1)").unwrap();
-        let (n1, c1) = compile_kotlinlike("send 41 to 0\nprintln(0)").unwrap();
-        let mut it = Interp::new(100_000);
-        it.spawn("go", GcPolicy::MarkSweep, n0, c0);
-        it.spawn("kt", GcPolicy::RefcountCycle, n1, c1);
-        it.run().unwrap();
-        assert_eq!(it.output(0), vec!["42".to_string()]);
+        assert_eq!(ssa_out("func main() { print(\"hello\") }"), vec!["hello".to_string()]);
     }
 
     #[test]
     fn per_domain_gc_isolated() {
+        // Genuine stack-runtime GC test (Opal's runtime): hand-built Instr programs.
         let code_a = vec![Instr::Alloc(1, 0), Instr::Alloc(1, 0), Instr::Pop, Instr::Pop, Instr::Collect, Instr::HeapCount, Instr::Print, Instr::Halt];
         let code_b = vec![Instr::PushInt(9), Instr::Alloc(1, 0), Instr::HeapCount, Instr::Print, Instr::Halt];
         let mut it = Interp::new(1000);

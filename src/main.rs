@@ -1735,22 +1735,19 @@ mod integration_tests {
     fn parallel_domains_run_concurrently() {
         // Each domain is isolated (own Nodule heap/mailbox), so distinct programs can
         // run on separate OS threads concurrently. Verify each computes correctly.
-        use easy_lang_compiler::ir::{compile_golike, Interp};
-        use easy_lang_compiler::managed::GcPolicy;
+        use easy_lang_compiler::mini_ssa;
+        use easy_lang_compiler::ssa::Interp;
         let srcs: Vec<(&str, i64)> = vec![
-            ("let s = 0\nlet i = 1\nwhile i <= 100 { s = s + i\ni = i + 1 }\nprint(s)", 5050),
-            ("print(6 * 7)", 42),
-            ("let s = 0\nlet i = 1\nwhile i <= 10 { s = s + i\ni = i + 1 }\nprint(s)", 55),
-            ("print(1000 - 1)", 999),
+            ("func main() { let s = 0\nlet i = 1\nwhile i <= 100 { s = s + i\ni = i + 1 }\nprint(s) }", 5050),
+            ("func main() { print(6 * 7) }", 42),
+            ("func main() { let s = 0\nlet i = 1\nwhile i <= 10 { s = s + i\ni = i + 1 }\nprint(s) }", 55),
+            ("func main() { print(1000 - 1) }", 999),
         ];
         let handles: Vec<_> = srcs.into_iter().map(|(code, _expect)| {
             let code = code.to_string();
             std::thread::spawn(move || {
-                let (n, c) = compile_golike(&code).unwrap();
-                let mut it = Interp::new(10_000_000);
-                let id = it.spawn("d", GcPolicy::MarkSweep, n, c);
-                it.run().unwrap();
-                it.output(id)
+                let p = mini_ssa::golike_with_std(&code).unwrap();
+                Interp::run_program(&p).unwrap()
             })
         }).collect();
         let results: Vec<Vec<String>> = handles.into_iter().map(|h| h.join().unwrap()).collect();
