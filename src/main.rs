@@ -675,6 +675,19 @@ fn main() {
         let prog_opt = easy_lang_compiler::opal::to_ir_program(&src).ok();
         let uses_net = prog_opt.as_ref().map(|p| p.funcs.iter().any(|f| f.code.iter().any(|i| matches!(i,
             easy_lang_compiler::ir::Instr::CallB(easy_lang_compiler::ir::B::NetConnect | easy_lang_compiler::ir::B::NetSend | easy_lang_compiler::ir::B::NetRecvLine | easy_lang_compiler::ir::B::NetClose | easy_lang_compiler::ir::B::NetTryRecv, _))))).unwrap_or(false);
+        // Unified SSA pipeline: convert to SSA and run on the SSA interpreter (non-network
+        // subset). Falls through to the shared-IR/TCP host for network or container programs.
+        if let Some(prog0) = &prog_opt {
+            if !uses_net {
+                if let Ok(ssa) = easy_lang_compiler::stack_to_ssa::convert(prog0) {
+                    if let Ok(lines) = easy_lang_compiler::ssa::Interp::run_program(&ssa) {
+                        eprintln!("[aot] (ssa)");
+                        for line in lines { println!("{}", line); }
+                        std::process::exit(0);
+                    }
+                }
+            }
+        }
         // AOT-FIRST: lower Opal to the SHARED ir::Instr and run via the shared JIT when
         // the program is in the JIT-able subset (and not a network program).
         if let Some(prog) = &prog_opt {
