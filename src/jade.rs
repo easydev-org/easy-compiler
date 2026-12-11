@@ -74,6 +74,8 @@ enum Expr {
 enum Stmt {
     Val { name: String, ty: Ty, init: Expr, mutable: bool },
     Assign(String, Expr),
+    /// `name[idx] = val` — in-place list element write (base must be a `var`).
+    IndexSet(String, Expr, Expr),
     Return(Expr),
     Print(Expr),
     If { cond: Expr, then: Vec<Stmt>, els: Vec<Stmt> },
@@ -249,9 +251,16 @@ impl P {
                 Ok(Some(Stmt::Print(e)))
             }
             Some(T::Id(_)) => {
-                // assignment `name = expr`
                 let name = match self.bump() { Some(T::Id(n)) => n, _ => unreachable!() };
-                if self.at_sym("=") {
+                // `name[idx,...] = expr`  (single index)  or  `name = expr`
+                if self.at_sym("[") {
+                    self.bump();
+                    let idx = self.parse_expr()?;
+                    self.eat_sym("]")?;
+                    self.eat_sym("=")?;
+                    let val = self.parse_expr()?;
+                    Ok(Some(Stmt::IndexSet(name, idx, val)))
+                } else if self.at_sym("=") {
                     self.bump();
                     let e = self.parse_expr()?;
                     Ok(Some(Stmt::Assign(name, e)))
@@ -496,6 +505,21 @@ impl Checker {
                     None => self.fail(format!("assignment to unknown variable `{}`", name)),
                 }
             }
+            Stmt::IndexSet(name, idx, val) => {
+                let it = self.check_expr(idx);
+                if it != Ty::Int { self.fail(format!("index must be i64, got `{}`", it.show())); }
+                let vt = self.check_expr(val);
+                match self.vars.get(name).cloned() {
+                    Some((Ty::List(elem), true)) => {
+                        if !self.assignable(&vt, &elem) {
+                            self.fail(format!("cannot store `{}` into [{}] element", vt.show(), elem.show()));
+                        }
+                    }
+                    Some((Ty::List(_), false)) => self.fail(format!("cannot mutate `{}` list: it is a `val`; declare it `var`", name)),
+                    Some((other, _)) => self.fail(format!("cannot index-assign to `{}` of type `{}`", name, other.show())),
+                    None => self.fail(format!("assignment to unknown variable `{}`", name)),
+                }
+            }
             Stmt::Return(e) => {
                 let t = self.check_expr(e);
                 if !self.assignable(&t, &self.cur_ret) {
@@ -677,6 +701,13 @@ fn jssa_stmts(b: &mut Sb, stmts: &[Stmt], fns: &alloc::collections::BTreeMap<Str
             Stmt::Assign(n, e) => {
                 let r = jssa_expr(b, e, fns).map_err(crate::ssa::SsaError::Msg)?;
                 b.define(n, r);
+            }
+            Stmt::IndexSet(n, idx, val) => {
+                let coll = b.load(n).map_err(|e| crate::ssa::SsaError::Msg(format!("{}", e)))?;
+                let i = jssa_expr(b, idx, fns).map_err(crate::ssa::SsaError::Msg)?;
+                let v = jssa_expr(b, val, fns).map_err(crate::ssa::SsaError::Msg)?;
+                // DictSet dispatches by runtime kind: for a list it sets list[idx]=v in place.
+                b.coll_op(CollOp::DictSet, &[coll, i, v]);
             }
             Stmt::Print(e) => {
                 let r = jssa_expr(b, e, fns).map_err(crate::ssa::SsaError::Msg)?;

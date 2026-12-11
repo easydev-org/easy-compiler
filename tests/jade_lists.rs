@@ -21,3 +21,18 @@ fn list_type_errors() {
     assert!(jade::lower_ssa("fun main() { val xs: [i64] = 5\nprint(len(xs)) }").is_err(), "non-list rejected");
     assert!(jade::lower_ssa("fun main() { val xs: [i64] = [1]\nprint(xs[true]) }").is_err(), "non-i64 index rejected");
 }
+
+#[test]
+fn list_element_assignment() {
+    // var list is mutable: xs[i] = v
+    assert_eq!(jade::run("fun main() { var xs: [i64] = [1, 2, 3]\nxs[1] = 20\nprint(xs[1]) }").unwrap(), vec!["20"]);
+    // build a list in a loop
+    let build = "fun main() { var xs: [i64] = [0,0,0,0]\nvar i: i64 = 0\nwhile i < 4 { xs[i] = i * i\ni = i + 1 }\nvar s: i64 = 0\ni = 0\nwhile i < 4 { s = s + xs[i]\ni = i + 1 }\nprint(s) }";
+    assert_eq!(jade::run(build).unwrap(), vec!["14"]);
+}
+
+#[test]
+fn val_list_is_immutable() {
+    assert!(jade::lower_ssa("fun main() { val xs: [i64] = [1,2,3]\nxs[0] = 9\nprint(xs[0]) }").is_err(), "val list cannot be mutated");
+    assert!(jade::lower_ssa("fun main() { var xs: [i64] = [1,2,3]\nxs[0] = true\nprint(xs[0]) }").is_err(), "element type mismatch rejected");
+}
