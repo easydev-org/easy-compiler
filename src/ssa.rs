@@ -658,6 +658,8 @@ pub struct Interp {
     /// When true, `Print` renders values in Opal/Python style (True/False, quoted nested
     /// strings, tuple parens, dict {"k": v}). Used by Opal's own `run`.
     pub opal_mode: bool,
+    /// Optional network host (Opal net_* builtins). None = no network.
+    pub host: Option<alloc::boxed::Box<dyn crate::opal::Host>>,
 }
 
 /// A resumable activation of an SSA function (a generator/coroutine). Running it to a
@@ -677,7 +679,7 @@ struct Task {
 
 impl Interp {
     pub fn new(budget: u64) -> Self {
-        Interp { output: Vec::new(), budget, cells: Vec::new(), objs: Vec::new(), obj_live: Vec::new(), obj_old: Vec::new(), obj_roots: Vec::new(), microtasks: Vec::new(), mailbox: Vec::new(), mem: alloc::vec::Vec::new(), domain: None, nodule: None, tasks: Vec::new(), opal_mode: false }
+        Interp { output: Vec::new(), budget, cells: Vec::new(), objs: Vec::new(), obj_live: Vec::new(), obj_old: Vec::new(), obj_roots: Vec::new(), microtasks: Vec::new(), mailbox: Vec::new(), mem: alloc::vec::Vec::new(), domain: None, nodule: None, tasks: Vec::new(), opal_mode: false, host: None }
     }
     /// Opal/Python-style rendering that resolves cell-backed nested containers.
     fn repr_opal(&self, v: &SVal) -> String {
@@ -757,6 +759,18 @@ impl Interp {
     pub fn run_program_opal(prog: &Program) -> Result<Vec<String>, SsaError> {
         let mut it = Interp::new(50_000_000);
         it.opal_mode = true;
+        it.call(prog, 0, &[])?;
+        Ok(it.output)
+    }
+
+    /// Run an Opal program with a network host attached (Opal mode + net_* builtins).
+    pub fn run_program_opal_host(
+        prog: &Program,
+        host: alloc::boxed::Box<dyn crate::opal::Host>,
+    ) -> Result<Vec<String>, SsaError> {
+        let mut it = Interp::new(50_000_000);
+        it.opal_mode = true;
+        it.host = Some(host);
         it.call(prog, 0, &[])?;
         Ok(it.output)
     }
@@ -1054,6 +1068,33 @@ impl Interp {
                         let items = match cv { SVal::List(l) | SVal::Tuple(l) => dedup(l), SVal::Dict(d) => d.into_iter().map(|(k, _)| k).collect(), other => alloc::vec![other] };
                         self.cells.push(SVal::List(items));
                         return self.set(regs, *r, SVal::Cell(self.cells.len() - 1));
+                    }
+                    // Network builtins route to the host (Opal net_*).
+                    crate::ir::B::NetConnect => {
+                        let p = self.get(regs, args[0])?.as_int()?;
+                        let res = match self.host.as_mut() { Some(h) => h.net_connect(p), None => -1 };
+                        return self.set(regs, *r, SVal::Int(res));
+                    }
+                    crate::ir::B::NetSend => {
+                        let fd = self.get(regs, args[0])?.as_int()?;
+                        let msg = self.get(regs, args[1])?.show();
+                        let res = match self.host.as_mut() { Some(h) => h.net_send(fd, &msg), None => -1 };
+                        return self.set(regs, *r, SVal::Int(res));
+                    }
+                    crate::ir::B::NetRecvLine => {
+                        let fd = self.get(regs, args[0])?.as_int()?;
+                        let line = match self.host.as_mut() { Some(h) => h.net_recv_line(fd), None => String::new() };
+                        return self.set(regs, *r, SVal::Str(line));
+                    }
+                    crate::ir::B::NetClose => {
+                        let fd = self.get(regs, args[0])?.as_int()?;
+                        if let Some(h) = self.host.as_mut() { let _ = h.net_close(fd); }
+                        return self.set(regs, *r, SVal::Int(0));
+                    }
+                    crate::ir::B::NetTryRecv => {
+                        let fd = self.get(regs, args[0])?.as_int()?;
+                        let line = match self.host.as_mut() { Some(h) => h.net_try_recv_line(fd), None => None };
+                        return self.set(regs, *r, match line { Some(s) => SVal::Str(s), None => SVal::Unit });
                     }
                     // SetDefault: mutate the dict cell (insert if absent), return the value.
                     crate::ir::B::SetDefault => {
@@ -1765,7 +1806,8 @@ fn eval_builtin(b: crate::ir::B, args: &[SVal]) -> Result<SVal, SsaError> {
         },
         Expect => match arg(0) {
             SVal::Res { ok: true, payload } => (**payload).clone(),
-            _ => SVal::Unit,
+            SVal::Unit => return Err(SsaError::Msg(alloc::format!("expect: {}", arg(1).show()))),
+            other => other.clone(),
         },
         Pow => SVal::Int(powi(arg(0).as_int()?, arg(1).as_int()?)),
         FloorDiv => {
