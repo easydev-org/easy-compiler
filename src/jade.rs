@@ -397,6 +397,26 @@ impl P {
     }
 
     fn parse_type(&mut self) -> Result<Ty, String> {
+        // Function type: `(T, U) -> R` (arity 1/2/N map to Fn/Fn2/FnN).
+        if matches!(self.peek(), Some(T::Sym(s)) if s == "(") {
+            self.bump();
+            let mut ps: alloc::vec::Vec<Ty> = alloc::vec::Vec::new();
+            while !self.at_sym(")") {
+                ps.push(self.parse_type()?);
+                if self.at_sym(",") { self.bump(); }
+            }
+            self.eat_sym(")")?;
+            self.eat_sym("->")?;
+            let ret = self.parse_type()?;
+            let base = match ps.len() {
+                0 => Ty::Void,
+                1 => Ty::Fn(Box::new(ps[0].clone()), Box::new(ret)),
+                2 => Ty::Fn2(Box::new(ps[0].clone()), Box::new(ps[1].clone()), Box::new(ret)),
+                _ => Ty::FnN(ps, Box::new(ret)),
+            };
+            if self.at_sym("?") { self.bump(); return Ok(Ty::Nullable(Box::new(base))); }
+            return Ok(base);
+        }
         let mut base = match self.peek().cloned() {
             Some(T::Sym(s)) if s == "[" => {
                 self.bump();
@@ -2334,6 +2354,11 @@ fun [i64].total() -> i64 { return self.fold(0) { acc, x -> acc + x } }
 fun [i64].average() -> i64 { val n = self.len()
   if n == 0 { return 0 } else { return self.total() / n } }
 fun [i64].product() -> i64 { return self.fold(1) { acc, x -> acc * x } }
+fun [i64].has(v: i64) -> bool { for x in self { if x == v { return true } }
+  return false }
+fun [i64].sumBy(fn1: (i64) -> i64) -> i64 { return self.fold(0) { acc, x -> acc + fn1(x) } }
+fun [i64].anyMatch(pred: (i64) -> bool) -> bool { for x in self { if pred(x) { return true } }
+  return false }
 "#;
 
 /// Type-check a Jade program. Returns `Err(TypeError)` if any rule is violated.
