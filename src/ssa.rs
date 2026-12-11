@@ -1762,6 +1762,16 @@ impl FnBuilder {
         self.push(Inst::Schedule(clo));
     }
     /// Enqueue a tagged message (tag is a str reg, val an int reg).
+    /// `send(to_domain, value)` — deliver to another domain's mailbox.
+    pub fn send_msg_to(&mut self, to: Reg, val: Reg) {
+        self.push(Inst::SendMsgTo(to, val));
+    }
+    /// `dst = recv()` — take a message from this domain's mailbox (yields if empty).
+    pub fn recv_msg(&mut self) -> Reg {
+        let r = self.fresh(Ty::Unit);
+        self.push(Inst::RecvMsg(r));
+        r
+    }
     pub fn send_msg(&mut self, tag: Reg, val: Reg) {
         self.push(Inst::SendMsg(tag, val));
     }

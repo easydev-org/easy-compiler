@@ -349,24 +349,29 @@ fn main() {
         let lang = argv.get(1).cloned().unwrap_or_default();
         let file = match argv.get(2) { Some(f) => f.clone(), None => { eprintln!("usage: easyc --run <basalt|golike|kotlinlike|dartlike> <file>"); std::process::exit(2); } };
         let src = std::fs::read_to_string(&file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
-        let prog = match lang.as_str() {
-            "basalt" => easy_lang_compiler::basalt::to_ir_program(&src),
-            "golike" => easy_lang_compiler::ir::compile_golike_with_std(&src),
-            "kotlinlike" => easy_lang_compiler::ir::compile_kotlinlike_with_std(&src),
-            "dartlike" => easy_lang_compiler::ir::compile_dartlike_with_std(&src),
-            "opal" => easy_lang_compiler::opal::to_ir_program(&src),
-            // the 13 family languages (flint + 12 new) all go through the shared dialect engine
-            "flint" | "jade" | "quartz" | "amber" | "graphite" | "mica" | "spinel"
-            | "obsidian" | "onyx" | "slate" | "fluorite" | "tourmaline" | "diamond"
-                => easy_lang_compiler::dialects::compile(lang.as_str(), &src),
-            other => { eprintln!("unknown language: {}", other); std::process::exit(2); }
+        // Direct SSA languages (no stack IR): golike/kotlinlike/dartlike.
+        let direct_ssa: Option<Result<easy_lang_compiler::ssa::Program, String>> = match lang.as_str() {
+            "golike" => Some(easy_lang_compiler::mini_ssa::golike_with_std(&src)),
+            "kotlinlike" => Some(easy_lang_compiler::mini_ssa::kotlinlike_with_std(&src)),
+            "dartlike" => Some(easy_lang_compiler::mini_ssa::dartlike_with_std(&src)),
+            _ => None,
         };
-        let prog = match prog { Ok(p) => p, Err(e) => { eprintln!("compile error: {}", e); std::process::exit(1); } };
-        // Unified SSA pipeline: convert the stack-IR program to SSA and run it on the SSA
-        // interpreter. No stack VM fallback — programs outside the converter's subset error.
-        let ssa = match easy_lang_compiler::stack_to_ssa::convert(&prog) {
-            Ok(x) => x,
-            Err(e) => { eprintln!("--run: cannot lower to SSA: {}", e); std::process::exit(1); }
+        let ssa = if let Some(d) = direct_ssa {
+            match d { Ok(x) => x, Err(e) => { eprintln!("compile error: {}", e); std::process::exit(1); } }
+        } else {
+            let prog = match lang.as_str() {
+                "basalt" => easy_lang_compiler::basalt::to_ir_program(&src),
+                "opal" => easy_lang_compiler::opal::to_ir_program(&src),
+                "flint" | "jade" | "quartz" | "amber" | "graphite" | "mica" | "spinel"
+                | "obsidian" | "onyx" | "slate" | "fluorite" | "tourmaline" | "diamond"
+                    => easy_lang_compiler::dialects::compile(lang.as_str(), &src),
+                other => { eprintln!("unknown language: {}", other); std::process::exit(2); }
+            };
+            let prog = match prog { Ok(p) => p, Err(e) => { eprintln!("compile error: {}", e); std::process::exit(1); } };
+            match easy_lang_compiler::stack_to_ssa::convert(&prog) {
+                Ok(x) => x,
+                Err(e) => { eprintln!("--run: cannot lower to SSA: {}", e); std::process::exit(1); }
+            }
         };
         match easy_lang_compiler::ssa::Interp::run_program(&ssa) {
             Ok(lines) => { eprintln!("[aot] (ssa)"); for l in lines { println!("{}", l); } std::process::exit(0); }
@@ -399,6 +404,9 @@ fn main() {
                 .and_then(|st| easy_lang_compiler::stack_to_ssa::convert(&st)),
             "opal" => easy_lang_compiler::opal::to_ir_program(&src)
                 .and_then(|st| easy_lang_compiler::stack_to_ssa::convert(&st)),
+            "golike" => easy_lang_compiler::mini_ssa::golike_with_std(&src),
+            "kotlinlike" => easy_lang_compiler::mini_ssa::kotlinlike_with_std(&src),
+            "dartlike" => easy_lang_compiler::mini_ssa::dartlike_with_std(&src),
             other => { eprintln!("--ssa: language `{}` not yet on the SSA pipeline", other); std::process::exit(2); }
         };
         let mut prog = match prog { Ok(p) => p, Err(e) => { eprintln!("{}: {}", lang, e); std::process::exit(1); } };

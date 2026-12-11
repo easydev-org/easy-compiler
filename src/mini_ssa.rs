@@ -1,0 +1,543 @@
+//! **Direct SSA compiler for the golike / kotlinlike / dartlike dialects** — the same
+//! surface as `ir::mini`, but it emits the canonical [`crate::ssa::Program`] directly (no
+//! intermediate stack IR). This lets the script dialects reach SSA without `stack_to_ssa`.
+//!
+//! It reuses the `FnBuilder` (virtual registers + block params) so `if`/`while`/`for`/
+//! `break`/`continue` thread live variables through phis automatically.
+
+use crate::ssa::{BinOp, FnBuilder, Program as SsaProgram, ProgramBuilder, Reg, Ty, VecOp};
+use alloc::collections::BTreeMap;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+#[derive(Clone, Debug, PartialEq)]
+enum Tk { Int(i64), Str(String), Id(String), Op(String) }
+
+fn lex(src: &str) -> Vec<Tk> {
+    let b = src.as_bytes();
+    let mut i = 0;
+    let mut o = Vec::new();
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_whitespace() { i += 1; continue; }
+        if c == b'#' { while i < b.len() && b[i] != b'\n' { i += 1; } continue; }
+        if c.is_ascii_digit() {
+            let s = i; while i < b.len() && b[i].is_ascii_digit() { i += 1; }
+            o.push(Tk::Int(core::str::from_utf8(&b[s..i]).unwrap().parse().unwrap_or(0)));
+            continue;
+        }
+        if c == b'"' { i += 1; let s = i; while i < b.len() && b[i] != b'"' { i += 1; }
+            o.push(Tk::Str(core::str::from_utf8(&b[s..i]).unwrap_or("").to_string())); i += 1; continue; }
+        if c.is_ascii_alphabetic() || c == b'_' {
+            let s = i; while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
+            o.push(Tk::Id(core::str::from_utf8(&b[s..i]).unwrap().to_string())); continue;
+        }
+        if c == b'=' && i + 1 < b.len() && b[i + 1] == b'=' { o.push(Tk::Op("==".into())); i += 2; continue; }
+        if c == b'!' && i + 1 < b.len() && b[i + 1] == b'=' { o.push(Tk::Op("!=".into())); i += 2; continue; }
+        if c == b'<' && i + 1 < b.len() && b[i + 1] == b'=' { o.push(Tk::Op("<=".into())); i += 2; continue; }
+        if c == b'>' && i + 1 < b.len() && b[i + 1] == b'=' { o.push(Tk::Op(">=".into())); i += 2; continue; }
+        if c == b'&' && i + 1 < b.len() && b[i + 1] == b'&' { o.push(Tk::Op("and".into())); i += 2; continue; }
+        if c == b'|' && i + 1 < b.len() && b[i + 1] == b'|' { o.push(Tk::Op("or".into())); i += 2; continue; }
+        let one = |o: &mut Vec<Tk>, s: &str, i: &mut usize| { o.push(Tk::Op(s.to_string())); *i += 1; };
+        match c {
+            b'<' => one(&mut o, "<", &mut i), b'>' => one(&mut o, ">", &mut i),
+            b'+' => one(&mut o, "+", &mut i), b'-' => one(&mut o, "-", &mut i),
+            b'*' => one(&mut o, "*", &mut i), b'/' => one(&mut o, "/", &mut i),
+            b'%' => one(&mut o, "%", &mut i), b'(' => one(&mut o, "(", &mut i),
+            b')' => one(&mut o, ")", &mut i), b'[' => one(&mut o, "[", &mut i),
+            b']' => one(&mut o, "]", &mut i), b'.' => one(&mut o, ".", &mut i),
+            b'{' => one(&mut o, "{", &mut i), b'}' => one(&mut o, "}", &mut i),
+            b';' => one(&mut o, ";", &mut i), b',' => one(&mut o, ",", &mut i),
+            b':' if i + 1 < b.len() && b[i + 1] == b'=' => { o.push(Tk::Op(":=".into())); i += 2; }
+            b':' => one(&mut o, ":", &mut i),
+            b'=' => one(&mut o, "=", &mut i),
+            _ => { i += 1; }
+        }
+    }
+    o
+}
+
+pub struct Dialect { pub print_kw: &'static str }
+
+/// What kind of storage a name refers to.
+#[derive(Clone)]
+enum Var { Scalar, Array(u16), Vec } // Array(len) is a cell-backed numeric array
+
+struct Ci {
+    toks: Vec<Tk>,
+    /// function name -> index (declaration order)
+    fns: BTreeMap<String, u16>,
+    /// current function's local kind table
+    vars: BTreeMap<String, Var>,
+    print_kw: String,
+}
+
+impl Ci {
+    fn peek(&self, p: usize) -> Option<&Tk> { self.toks.get(p) }
+    fn expect(&self, p: usize, op: &str) -> Result<usize, String> {
+        match self.peek(p) { Some(Tk::Op(o)) if o == op => Ok(p + 1), o => Err(alloc::format!("expected `{}`, got {:?}", op, o)) }
+    }
+}
+
+fn binop_of(op: &str) -> Option<BinOp> {
+    Some(match op {
+        "+" => BinOp::Add, "-" => BinOp::Sub, "*" => BinOp::Mul, "/" => BinOp::Div, "%" => BinOp::Mod,
+        "==" => BinOp::Eq, "!=" => BinOp::Ne, "<" => BinOp::Lt, ">" => BinOp::Gt, "<=" => BinOp::Le, ">=" => BinOp::Ge,
+        _ => return None,
+    })
+}
+
+/// Parse a full function definition list and compile each to SSA. Entry is `main` (or first).
+pub fn compile_program(src: &str, d: &Dialect) -> Result<SsaProgram, String> {
+    let toks = lex(src);
+    // Pass 1: signatures
+    struct Def { name: String, params: Vec<String>, bs: usize, be: usize }
+    let mut defs: Vec<Def> = Vec::new();
+    let mut p = 0usize;
+    while p < toks.len() {
+        if let Some(Tk::Id(w)) = toks.get(p) {
+            if w == "func" || w == "fn" {
+                let name = match toks.get(p + 1) { Some(Tk::Id(n)) => n.clone(), _ => return Err("func name expected".into()) };
+                let mut q = p + 2;
+                let mut params = Vec::new();
+                if matches!(toks.get(q), Some(Tk::Op(o)) if o == "(") {
+                    q += 1;
+                    while !matches!(toks.get(q), Some(Tk::Op(o)) if o == ")") {
+                        if let Some(Tk::Id(pn)) = toks.get(q) { params.push(pn.clone()); }
+                        q += 1;
+                    }
+                    q += 1;
+                }
+                while !matches!(toks.get(q), Some(Tk::Op(o)) if o == "{") { if q >= toks.len() { return Err("func body expected".into()); } q += 1; }
+                q += 1;
+                let bs = q;
+                let mut depth = 1;
+                while q < toks.len() {
+                    match toks.get(q) { Some(Tk::Op(o)) if o == "{" => depth += 1, Some(Tk::Op(o)) if o == "}" => { depth -= 1; if depth == 0 { break; } }, _ => {} }
+                    q += 1;
+                }
+                defs.push(Def { name, params, bs, be: q });
+                p = q + 1;
+                continue;
+            }
+        }
+        p += 1;
+    }
+    if defs.is_empty() { return Err("no functions".into()); }
+    let main_pos = defs.iter().position(|d| d.name == "main").unwrap_or(0);
+    defs.swap(0, main_pos);
+    let mut fns: BTreeMap<String, u16> = BTreeMap::new();
+    for (i, d) in defs.iter().enumerate() { fns.insert(d.name.clone(), i as u16); }
+
+    let dialect_pk = d.print_kw;
+    let mut pb = ProgramBuilder::new();
+    for d in &defs {
+        let params: Vec<(&str, Ty)> = d.params.iter().map(|p| (p.as_str(), Ty::I64)).collect();
+        let mut b = FnBuilder::new(&d.name, &params);
+        let mut ci = Ci { toks: toks[d.bs..d.be].to_vec(), fns: fns.clone(), vars: BTreeMap::new(), print_kw: dialect_pk.to_string() };
+        for pn in &d.params { ci.vars.insert(pn.clone(), Var::Scalar); }
+        let mut q = 0usize;
+        while q < ci.toks.len() { q = stmt(&mut b, &mut ci, q)?; }
+        // fall-through returns 0 (Halt handled by finish)
+        pb.add(b.finish());
+    }
+    pb.build()
+}
+
+fn stmt(b: &mut FnBuilder, ci: &mut Ci, p: usize) -> Result<usize, String> {
+    match ci.peek(p) {
+        Some(Tk::Id(w)) if w == "if" => {
+            let mut p = p + 1;
+            let (cond, np) = bool_expr(b, ci, p)?;
+            p = np;
+            p = ci.expect(p, "{")?;
+            // capture then-tokens & else-tokens as ranges by brace matching
+            let then_start = p;
+            let then_end = match_brace(&ci.toks, then_start)?;
+            // is there `else`?
+            let mut after = then_end + 1;
+            let mut else_range: Option<(usize, usize)> = None;
+            let mut else_if: Option<usize> = None;
+            if matches!(ci.peek(after), Some(Tk::Id(k)) if k == "else") {
+                after += 1;
+                if matches!(ci.peek(after), Some(Tk::Id(k)) if k == "if") {
+                    else_if = Some(after);
+                } else {
+                    let es = ci.expect(after, "{")?;
+                    let ee = match_brace(&ci.toks, es)?;
+                    else_range = Some((es, ee));
+                    after = ee + 1;
+                }
+            }
+            // We must lower the branches with the SAME token buffer; use a temporary Ci clone
+            // sharing fns/vars by cloning the token slice into each arm.
+            let base_toks = ci.toks.clone();
+            let then_toks = base_toks[then_start..then_end].to_vec();
+            let else_toks = else_range.map(|(s, e)| base_toks[s..e].to_vec());
+            let else_if_pos = else_if;
+            // snapshot vars for each arm
+            let vars_snap = ci.vars.clone();
+            let fns = ci.fns.clone();
+            let pk = ci.print_kw.clone();
+            let mut result: Result<(), String> = Ok(());
+            // We need two closures; but FnBuilder::if_else takes FnOnce each. Use a shared
+            // collected error via the closure return.
+            let mut then_ci = Ci { toks: then_toks, fns: fns.clone(), vars: vars_snap.clone(), print_kw: pk.clone() };
+            // For else-if, lower the remainder after `else` as a nested if by capturing it.
+            let ei_toks = else_if_pos.map(|s| base_toks[s..].to_vec());
+            let mut else_ci = Ci {
+                toks: match &else_toks { Some(t) => t.clone(), None => ei_toks.clone().unwrap_or_default() },
+                fns: fns.clone(), vars: vars_snap.clone(), print_kw: pk.clone(),
+            };
+            b.if_else(cond,
+                |bb| { let mut q = 0usize; while q < then_ci.toks.len() { q = stmt(bb, &mut then_ci, q).map_err(crate::ssa::SsaError::Msg)?; } Ok(()) },
+                |bb| { let mut q = 0usize; while q < else_ci.toks.len() { q = stmt(bb, &mut else_ci, q).map_err(crate::ssa::SsaError::Msg)?; } Ok(()) },
+            ).map_err(|e| alloc::format!("{}", e))?;
+            let _ = &mut result;
+            Ok(after)
+        }
+        Some(Tk::Id(w)) if w == "break" => { b.break_loop().map_err(|e| alloc::format!("{}", e))?; Ok(p + 1) }
+        Some(Tk::Id(w)) if w == "continue" => { b.continue_loop().map_err(|e| alloc::format!("{}", e))?; Ok(p + 1) }
+        Some(Tk::Id(w)) if w == "while" => {
+            let p = p + 1;
+            // extract condition tokens up to `{` and body to matching `}`
+            let mut q = p;
+            while !matches!(ci.peek(q), Some(Tk::Op(o)) if o == "{") { if q >= ci.toks.len() { return Err("while body expected".into()); } q += 1; }
+            let cond_toks = ci.toks[p..q].to_vec();
+            let body_start = ci.expect(q, "{")?;
+            let body_end = match_brace(&ci.toks, body_start)?;
+            let body_toks = ci.toks[body_start..body_end].to_vec();
+            let vars_snap = ci.vars.clone();
+            let fns = ci.fns.clone(); let pk = ci.print_kw.clone();
+            let mut cond_ci = Ci { toks: cond_toks, fns: fns.clone(), vars: vars_snap.clone(), print_kw: pk.clone() };
+            let mut body_ci = Ci { toks: body_toks, fns: fns, vars: vars_snap, print_kw: pk };
+            b.while_loop(
+                |bb| {
+                    let (c, _) = bool_expr(bb, &mut cond_ci, 0).map_err(crate::ssa::SsaError::Msg)?;
+                    Ok(c)
+                },
+                |bb| {
+                    let mut q = 0usize;
+                    while q < body_ci.toks.len() { q = stmt(bb, &mut body_ci, q).map_err(crate::ssa::SsaError::Msg)?; }
+                    Ok(())
+                },
+            ).map_err(|e| alloc::format!("{}", e))?;
+            Ok(body_end + 1)
+        }
+        Some(Tk::Id(w)) if w == "for" => {
+            // C-style: `for init; cond; post { body }`  (init: name := expr / = expr / let name = expr)
+            let mut p = p + 1;
+            let init_is_decl = matches!(ci.peek(p), Some(Tk::Id(k)) if k == "let" || k == "var" || k == "val");
+            let mp = if init_is_decl { p + 1 } else { p };
+            let iname = match ci.peek(mp) { Some(Tk::Id(n)) => n.clone(), _ => return Err("for init name expected".into()) };
+            p = mp + 2; // skip name and := or =
+            let (iv, nq) = bool_expr(b, ci, p)?; p = nq;
+            b.define(&iname, iv);
+            if !ci.vars.contains_key(&iname) { ci.vars.insert(iname.clone(), Var::Scalar); }
+            p = ci.expect(p, ";")?;
+            // cond tokens up to ';'
+            let mut q = p;
+            while !matches!(ci.peek(q), Some(Tk::Op(o)) if o == ";") { if q >= ci.toks.len() { return Err("for cond expected".into()); } q += 1; }
+            let cond_toks = ci.toks[p..q].to_vec();
+            p = q + 1; // skip ';'
+            // post tokens up to '{'
+            let mut r = p;
+            while !matches!(ci.peek(r), Some(Tk::Op(o)) if o == "{") { if r >= ci.toks.len() { return Err("for body expected".into()); } r += 1; }
+            let post_toks = ci.toks[p..r].to_vec();
+            let body_start = ci.expect(r, "{")?;
+            let body_end = match_brace(&ci.toks, body_start)?;
+            let body_toks = ci.toks[body_start..body_end].to_vec();
+            let vars_snap = ci.vars.clone();
+            let fns = ci.fns.clone(); let pk = ci.print_kw.clone();
+            let mut cond_ci = Ci { toks: cond_toks, fns: fns.clone(), vars: vars_snap.clone(), print_kw: pk.clone() };
+            let mut body_ci = Ci { toks: body_toks, fns: fns.clone(), vars: vars_snap.clone(), print_kw: pk.clone() };
+            let mut post_ci = Ci { toks: post_toks, fns, vars: vars_snap, print_kw: pk };
+            b.while_loop(
+                |bb| { let (c, _) = bool_expr(bb, &mut cond_ci, 0).map_err(crate::ssa::SsaError::Msg)?; Ok(c) },
+                |bb| {
+                    let mut q = 0usize;
+                    while q < body_ci.toks.len() { q = stmt(bb, &mut body_ci, q).map_err(crate::ssa::SsaError::Msg)?; }
+                    let mut q = 0usize;
+                    while q < post_ci.toks.len() { q = stmt(bb, &mut post_ci, q).map_err(crate::ssa::SsaError::Msg)?; }
+                    Ok(())
+                },
+            ).map_err(|e| alloc::format!("{}", e))?;
+            Ok(body_end + 1)
+        }
+        Some(Tk::Id(w)) if w.as_str() == ci.print_kw.trim() || w == "print" || w == "println" || w == "write" => {
+            let mut p = p + 1;
+            if matches!(ci.peek(p), Some(Tk::Op(o)) if o == "(") { p += 1; }
+            let (r, np) = bool_expr(b, ci, p)?;
+            p = np;
+            if matches!(ci.peek(p), Some(Tk::Op(o)) if o == ")") { p += 1; }
+            b.print(r);
+            Ok(p)
+        }
+        Some(Tk::Id(w)) if w == "let" || w == "var" || w == "val" => {
+            let mut p = p + 1;
+            let name = match ci.peek(p) { Some(Tk::Id(n)) => { p += 1; n.clone() }, _ => return Err("name expected".into()) };
+            // array decl `name : [T; N]`
+            if matches!(ci.peek(p), Some(Tk::Op(o)) if o == ":") && matches!(ci.peek(p + 1), Some(Tk::Op(o)) if o == "[") {
+                let mut q = p + 2;
+                while !matches!(ci.peek(q), Some(Tk::Op(o)) if o == ";" || o == "]") { q += 1; }
+                let n = if matches!(ci.peek(q), Some(Tk::Op(o)) if o == ";") {
+                    let nv = match ci.peek(q + 1) { Some(Tk::Int(v)) => *v as u16, _ => return Err("array size expected".into()) };
+                    q += 2; nv
+                } else { q += 1; 0 };
+                while !matches!(ci.peek(q), Some(Tk::Op(o)) if o == "]") { q += 1; }
+                q += 1;
+                let dim = b.const_i64(n as i64);
+                let arr = b.zeros(&[dim]);
+                b.define(&name, arr);
+                ci.vars.insert(name, Var::Array(n));
+                return Ok(q);
+            }
+            if matches!(ci.peek(p), Some(Tk::Op(o)) if o == "=") { p += 1; }
+            let (r, np) = bool_expr(b, ci, p)?;
+            b.define(&name, r);
+            ci.vars.insert(name, Var::Scalar);
+            Ok(np)
+        }
+        Some(Tk::Id(w)) if w == "send" => {
+            let mut p = p + 1;
+            let (v, nq) = cmp_expr(b, ci, p)?; p = nq;
+            if matches!(ci.peek(p), Some(Tk::Id(k)) if k == "to") { p += 1; }
+            let to = match ci.peek(p) { Some(Tk::Int(n)) => { p += 1; *n }, _ => 0 };
+            let tor = b.const_i64(to);
+            b.send_msg_to(tor, v);
+            Ok(p)
+        }
+        Some(Tk::Id(w)) if w == "recv" => {
+            let mut p = p + 1;
+            // optional target name: `recv name`
+            let r = b.recv_msg();
+            if let Some(Tk::Id(name)) = ci.peek(p).cloned() { b.define(&name, r); ci.vars.insert(name, Var::Scalar); p += 1; }
+            Ok(p)
+        }
+        Some(Tk::Id(w)) if w == "return" => {
+            let p = p + 1;
+            if matches!(ci.peek(p), Some(Tk::Op(o)) if o == "}") { let z = b.const_i64(0); b.ret(z); Ok(p) }
+            else { let (r, np) = bool_expr(b, ci, p)?; b.ret(r); Ok(np) }
+        }
+        Some(Tk::Id(_)) => {
+            // assignment / method-call statement / index-set
+            let name = match ci.peek(p) { Some(Tk::Id(n)) => n.clone(), _ => unreachable!() };
+            // name[idx] = val
+            if matches!(ci.peek(p + 1), Some(Tk::Op(o)) if o == "[") {
+                let base = match ci.vars.get(&name) { Some(Var::Array(_)) => b.load(&name).map_err(|e| alloc::format!("{}", e))?, _ => return Err(alloc::format!("index-set on non-array `{}`", name)) };
+                let mut q = p + 2;
+                let (idx, nq) = bool_expr(b, ci, q)?; q = nq;
+                q = ci.expect(q, "]")?;
+                q = ci.expect(q, "=")?;
+                let (val, nq2) = bool_expr(b, ci, q)?; q = nq2;
+                // ArrOp is 1-based; golike arrays are 0-based
+                let one = b.const_i64(1);
+                let idx1 = b.bin(BinOp::Add, idx, one);
+                b.arr_set(&[base, idx1, val]);
+                return Ok(q);
+            }
+            // method statement a.push(v)
+            if matches!(ci.peek(p + 1), Some(Tk::Op(o)) if o == ".") {
+                let (_, q) = factor(b, ci, p)?;
+                return Ok(q);
+            }
+            if matches!(ci.peek(p + 1), Some(Tk::Op(o)) if o == "=") {
+                let mut q = p + 2;
+                let (r, nq) = bool_expr(b, ci, q)?; q = nq;
+                b.define(&name, r);
+                if !ci.vars.contains_key(&name) { ci.vars.insert(name, Var::Scalar); }
+                return Ok(q);
+            }
+            Ok(p + 1)
+        }
+        Some(Tk::Op(o)) if o == "{" => { let p = p + 1; block(b, ci, p) }
+        Some(Tk::Op(o)) if o == "}" => Ok(p),
+        _ => Ok(p + 1),
+    }
+}
+
+fn block(b: &mut FnBuilder, ci: &mut Ci, p: usize) -> Result<usize, String> {
+    let mut q = p;
+    while q < ci.toks.len() && !matches!(ci.peek(q), Some(Tk::Op(o)) if o == "}") {
+        q = stmt(b, ci, q)?;
+    }
+    Ok(if matches!(ci.peek(q), Some(Tk::Op(o)) if o == "}") { q + 1 } else { q })
+}
+
+/// Given index of `{`, return index of matching `}`.
+fn match_brace(toks: &[Tk], open: usize) -> Result<usize, String> {
+    // `open` is the index of the first token INSIDE the `{` (depth starts at 1).
+    let mut depth = 1i32;
+    let mut q = open;
+    while q < toks.len() {
+        match toks.get(q) { Some(Tk::Op(o)) if o == "{" => depth += 1, Some(Tk::Op(o)) if o == "}" => { depth -= 1; if depth == 0 { return Ok(q); } }, _ => {} }
+        q += 1;
+    }
+    Err("unbalanced braces".into())
+}
+
+// ---- expression compilation (produce a Reg) ----
+
+fn bool_expr(b: &mut FnBuilder, ci: &mut Ci, p: usize) -> Result<(Reg, usize), String> { p_or(b, ci, p) }
+
+fn p_or(b: &mut FnBuilder, ci: &mut Ci, mut p: usize) -> Result<(Reg, usize), String> {
+    let (mut acc, mut np) = p_and(b, ci, p)?;
+    p = np;
+    while matches!(ci.peek(p), Some(Tk::Id(w)) if w == "or") {
+        p += 1;
+        let (rhs, q) = p_and(b, ci, p)?;
+        p = q;
+        // bitor of truthiness (short-circuit is unobservable for pure bytecode here)
+        acc = b.bin(BinOp::Or, acc, rhs);
+        np = p; let _ = np;
+    }
+    Ok((acc, p))
+}
+
+fn p_and(b: &mut FnBuilder, ci: &mut Ci, mut p: usize) -> Result<(Reg, usize), String> {
+    let (mut acc, mut np) = p_not(b, ci, p)?;
+    p = np;
+    while matches!(ci.peek(p), Some(Tk::Id(w)) if w == "and") {
+        p += 1;
+        let (rhs, q) = p_not(b, ci, p)?;
+        p = q;
+        acc = b.bin(BinOp::And, acc, rhs);
+        np = p; let _ = np;
+    }
+    Ok((acc, p))
+}
+
+fn p_not(b: &mut FnBuilder, ci: &mut Ci, p: usize) -> Result<(Reg, usize), String> {
+    if matches!(ci.peek(p), Some(Tk::Id(w)) if w == "not") {
+        let (r, q) = cmp_expr(b, ci, p + 1)?;
+        Ok((b.not(r), q))
+    } else { cmp_expr(b, ci, p) }
+}
+
+fn cmp_expr(b: &mut FnBuilder, ci: &mut Ci, p: usize) -> Result<(Reg, usize), String> {
+    let (a, mut p) = expr(b, ci, p)?;
+    if let Some(Tk::Op(o)) = ci.peek(p) {
+        if let Some(op) = binop_of(o) {
+            if op.is_compare() {
+                p += 1;
+                let (c, q) = expr(b, ci, p)?;
+                return Ok((b.bin(op, a, c), q));
+            }
+        }
+    }
+    Ok((a, p))
+}
+
+fn expr(b: &mut FnBuilder, ci: &mut Ci, mut p: usize) -> Result<(Reg, usize), String> {
+    let (mut a, mut np) = term(b, ci, p)?;
+    p = np;
+    while let Some(Tk::Op(o)) = ci.peek(p) {
+        if o == "+" || o == "-" {
+            let op = if o == "+" { BinOp::Add } else { BinOp::Sub };
+            p += 1;
+            let (c, q) = term(b, ci, p)?;
+            a = b.bin(op, a, c);
+            p = q;
+        } else { break; }
+        np = p; let _ = np;
+    }
+    Ok((a, p))
+}
+
+fn term(b: &mut FnBuilder, ci: &mut Ci, mut p: usize) -> Result<(Reg, usize), String> {
+    let (mut a, mut np) = factor(b, ci, p)?;
+    p = np;
+    while let Some(Tk::Op(o)) = ci.peek(p) {
+        let op = match o.as_str() { "*" => BinOp::Mul, "/" => BinOp::Div, "%" => BinOp::Mod, _ => break };
+        p += 1;
+        let (c, q) = factor(b, ci, p)?;
+        a = b.bin(op, a, c);
+        p = q;
+        np = p; let _ = np;
+    }
+    Ok((a, p))
+}
+
+fn factor(b: &mut FnBuilder, ci: &mut Ci, p: usize) -> Result<(Reg, usize), String> {
+    match ci.peek(p).cloned() {
+        Some(Tk::Int(v)) => Ok((b.const_i64(v), p + 1)),
+        Some(Tk::Str(s)) => Ok((b.const_str(&s), p + 1)),
+        Some(Tk::Op(o)) if o == "(" => { let (r, q) = bool_expr(b, ci, p + 1)?; let q = ci.expect(q, ")")?; Ok((r, q)) }
+        Some(Tk::Op(o)) if o == "-" => { let (r, q) = factor(b, ci, p + 1)?; Ok((b.neg(r), q)) }
+        Some(Tk::Id(n)) => {
+            // function call
+            if matches!(ci.peek(p + 1), Some(Tk::Op(o)) if o == "(") && ci.fns.contains_key(&n) {
+                let fi = ci.fns[&n];
+                let mut q = p + 2;
+                let mut args = Vec::new();
+                while !matches!(ci.peek(q), Some(Tk::Op(o)) if o == ")") {
+                    let (r, nq) = bool_expr(b, ci, q)?; args.push(r); q = nq;
+                    if matches!(ci.peek(q), Some(Tk::Op(o)) if o == ",") { q += 1; }
+                }
+                q += 1;
+                return Ok((b.call(fi, &args, Ty::I64), q));
+            }
+            // vec_new(cap)
+            if n == "vec_new" && matches!(ci.peek(p + 1), Some(Tk::Op(o)) if o == "(") {
+                let mut q = p + 2;
+                let (_cap, nq) = bool_expr(b, ci, q)?; q = nq;
+                q = ci.expect(q, ")")?;
+                return Ok((b.vec_op(VecOp::New, &[]), q));
+            }
+            // method call
+            if matches!(ci.peek(p + 1), Some(Tk::Op(o)) if o == ".") {
+                if let Some(Tk::Id(m)) = ci.peek(p + 2).cloned() {
+                    let mut q = p + 3;
+                    q = ci.expect(q, "(")?;
+                    let recv = b.load(&n).unwrap_or_else(|_| b.const_i64(0));
+                    match m.as_str() {
+                        "len" => { q = ci.expect(q, ")")?; return Ok((b.vec_op(VecOp::Len, &[recv]), q)); }
+                        "chars" => { q = ci.expect(q, ")")?; return Ok((b.str_char_count(recv), q)); }
+                        "get" => { let (i, nq) = bool_expr(b, ci, q)?; q = nq; q = ci.expect(q, ")")?; return Ok((b.vec_op(VecOp::Get, &[recv, i]), q)); }
+                        "push" => { let (v, nq) = bool_expr(b, ci, q)?; q = nq; q = ci.expect(q, ")")?; let h = b.vec_op(VecOp::Push, &[recv, v]); b.define(&n, h); return Ok((h, q)); }
+                        "set" => { let (i, nq) = bool_expr(b, ci, q)?; q = nq; q = ci.expect(q, ",")?; let (v, nq2) = bool_expr(b, ci, q)?; q = nq2; q = ci.expect(q, ")")?; let _ = b.vec_op(VecOp::Set, &[recv, i, v]); return Ok((b.const_i64(0), q)); }
+                        _ => return Err(alloc::format!("unknown method `{}`", m)),
+                    }
+                }
+            }
+            // array index
+            if matches!(ci.peek(p + 1), Some(Tk::Op(o)) if o == "[") {
+                let base = b.load(&n).map_err(|e| alloc::format!("{}", e))?;
+                let mut q = p + 2;
+                let (idx, nq) = bool_expr(b, ci, q)?; q = nq;
+                q = ci.expect(q, "]")?;
+                let one = b.const_i64(1);
+                let idx1 = b.bin(BinOp::Add, idx, one);
+                return Ok((b.arr_index(&[base, idx1]), q));
+            }
+            // variable
+            let r = b.load(&n).unwrap_or_else(|_| b.const_i64(0));
+            Ok((r, p + 1))
+        }
+        _ => Ok((b.const_i64(0), p + 1)),
+    }
+}
+
+
+/// Compile to a full SSA program with the in-language CORE_STDLIB prepended, and a bare
+/// script body wrapped in `func main`. Mirrors `ir::compile_golike_with_std` but emits SSA.
+pub fn compile_with_std(src: &str, d: &Dialect) -> Result<SsaProgram, String> {
+    let body = ensure_main(src);
+    let mut full = alloc::string::String::from(crate::ir::CORE_STDLIB);
+    full.push_str(&body);
+    compile_program(&full, d)
+}
+
+pub fn golike_with_std(src: &str) -> Result<SsaProgram, String> { compile_with_std(src, &Dialect { print_kw: "print" }) }
+pub fn kotlinlike_with_std(src: &str) -> Result<SsaProgram, String> { compile_with_std(src, &Dialect { print_kw: "println" }) }
+pub fn dartlike_with_std(src: &str) -> Result<SsaProgram, String> { compile_with_std(src, &Dialect { print_kw: "write" }) }
+
+/// Wrap a bare script (no `func`/`fn`) into `func main { ... }`.
+fn ensure_main(src: &str) -> String {
+    let has_fn = src.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == "func" || w == "fn");
+    if has_fn { return String::from(src); }
+    let mut out = String::from("func main() {\n");
+    out.push_str(src);
+    out.push_str("\n}\n");
+    out
+}
