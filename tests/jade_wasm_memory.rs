@@ -192,3 +192,26 @@ fn async_task_await_wasm() {
         assert_eq!(run_wasm(&w, "async").expect("node run"), vec!["42"]);
     }
 }
+
+#[test]
+fn list_concat_wasm() {
+    // Jade lowers list `+` as Bin(Add); wasm detects two list operands (list_set) and concatenates.
+    // [1,2] + [3,4,5] -> len 5; c[0]+c[4] == 6.
+    let mut f = FnBuilder::new("main", &[]);
+    let x1 = f.const_i64(1); let x2 = f.const_i64(2);
+    let a = f.coll_op(CollOp::NewList, &[x1, x2]);
+    let y1 = f.const_i64(3); let y2 = f.const_i64(4); let y3 = f.const_i64(5);
+    let b = f.coll_op(CollOp::NewList, &[y1, y2, y3]);
+    let c = f.bin(BinOp::Add, a, b);
+    let l = f.coll_op(CollOp::Len, &[c]); f.print(l);
+    let i0 = f.const_i64(0); let i4 = f.const_i64(4);
+    let e0 = f.coll_op(CollOp::ListGet, &[c, i0]);
+    let e4 = f.coll_op(CollOp::ListGet, &[c, i4]);
+    let sum = f.bin(BinOp::Add, e0, e4); f.print(sum);
+    let mut pb = ProgramBuilder::new(); pb.add(f.finish());
+    let p = pb.build().unwrap();
+    let w = easy_lang_compiler::ssa_wasm::SsaWasmBackend.compile_ssa(&p).expect("wasm");
+    if have_node() {
+        assert_eq!(run_wasm(&w, "cc").expect("node run"), vec!["5", "6"]);
+    }
+}

@@ -33,6 +33,7 @@ const OP_IF: u8 = 0x04;
 const OP_ELSE: u8 = 0x05;
 const OP_END: u8 = 0x0b;
 const OP_BR: u8 = 0x0c;
+const OP_BR_IF: u8 = 0x0d;
 const OP_BR_TABLE: u8 = 0x0e;
 const OP_RETURN: u8 = 0x0f;
 const OP_CALL: u8 = 0x10;
@@ -111,6 +112,95 @@ struct Layout<'a> {
     field_index: &'a alloc::collections::BTreeMap<String, u32>,
     /// Total number of distinct fields (record size = nfields * 8); records allocate this much.
     nfields: u32,
+    /// Registers that statically hold a list value (for Bin(Add)->concat detection).
+    list_set: &'a alloc::collections::BTreeSet<u32>,
+}
+
+
+/// Registers that statically hold a LIST value: fixpoint over NewList/Concat (define), Copy/Jmp/Br
+/// (propagate), and operands of Len/ListGet/DictGet/Append (are lists). Mirrors native list_regs.
+fn wasm_list_regs(f: &Func) -> alloc::collections::BTreeSet<u32> {
+    use crate::ssa::{CollOp, Inst, Term};
+    let mut is_list: alloc::collections::BTreeSet<u32> = alloc::collections::BTreeSet::new();
+    loop {
+        let mut changed = false;
+        let mut seeds: Vec<u32> = Vec::new();
+        for b in &f.blocks {
+            for ins in &b.insts {
+                match ins {
+                    Inst::CollOp(r, CollOp::NewList, _) | Inst::CollOp(r, CollOp::Concat, _) => seeds.push(*r),
+                    Inst::Copy(r, a) => if is_list.contains(a) { seeds.push(*r); },
+                    Inst::CollOp(_, CollOp::Len, a) | Inst::CollOp(_, CollOp::ListGet, a) | Inst::CollOp(_, CollOp::DictGet, a) => { if let Some(x) = a.first() { seeds.push(*x); } }
+                    Inst::Builtin(r, crate::ir::B::Append, a) => { if let Some(x) = a.first() { seeds.push(*x); } seeds.push(*r); }
+                    _ => {}
+                }
+            }
+            match &b.term {
+                Term::Jmp(t, args) => { let tp=&f.blocks[*t as usize].params; for (p,a) in tp.iter().zip(args){ if is_list.contains(a){ seeds.push(*p);} } }
+                Term::Br(_,t,ta,e,ea) => { let tp=&f.blocks[*t as usize].params; for (p,a) in tp.iter().zip(ta){ if is_list.contains(a){ seeds.push(*p);} } let ep=&f.blocks[*e as usize].params; for (p,a) in ep.iter().zip(ea){ if is_list.contains(a){ seeds.push(*p);} } }
+                _ => {}
+            }
+        }
+        for r in seeds { if is_list.insert(r) { changed = true; } }
+        if !changed { break; }
+    }
+    is_list
+}
+
+
+/// Emit `r = a ++ b` for lists (bump-allocated fixed-capacity block). Copies a then b element-wise.
+fn emit_concat_wasm(out: &mut Vec<u8>, l: &Layout, r: Reg, a: Reg, b: Reg) {
+    const CAP: i64 = 4096;
+    let size = ((CAP + 2) * 8) as i32;
+    // base in r
+    out.push(OP_GLOBAL_GET); uleb(out, 0); out.push(OP_I64_EXTEND_I32_U); lset(out, lreg(l, r));
+    // cap = CAP at base+8
+    lget(out, lreg(l, r)); out.push(OP_I32_WRAP_I64); i64c(out, CAP); out.push(OP_I64_STORE); uleb(out, 3); uleb(out, 8);
+    // len(base) = len(a) + len(b)
+    lget(out, lreg(l, r)); out.push(OP_I32_WRAP_I64);
+    lget(out, lreg(l, a)); out.push(OP_I32_WRAP_I64); out.push(OP_I64_LOAD); uleb(out, 3); uleb(out, 0);
+    lget(out, lreg(l, b)); out.push(OP_I32_WRAP_I64); out.push(OP_I64_LOAD); uleb(out, 3); uleb(out, 0);
+    out.push(OP_I64_ADD); out.push(OP_I64_STORE); uleb(out, 3); uleb(out, 0);
+    // copy a at dst offset 0
+    i64c(out, 0); lset(out, l.ret);
+    emit_copy_list_wasm(out, l, r, a);
+    // copy b at dst offset len(a)
+    lget(out, lreg(l, a)); out.push(OP_I32_WRAP_I64); out.push(OP_I64_LOAD); uleb(out, 3); uleb(out, 0);
+    lset(out, l.ret);
+    emit_copy_list_wasm(out, l, r, b);
+    // sp += size
+    out.push(OP_GLOBAL_GET); uleb(out, 0); out.push(OP_I32_CONST); sleb(out, size as i64); out.push(OP_I32_ADD); out.push(OP_GLOBAL_SET); uleb(out, 0);
+}
+
+/// Copy element-wise: for i in 0..len(src): dst[16 + 8*(start+i)] = src[16 + 8*i], where `start` is
+/// the i64 value in the `ret` local. Uses the `pc` i32 local as the loop index (safe: the enclosing
+/// block's terminator rewrites pc afterwards).
+fn emit_copy_list_wasm(out: &mut Vec<u8>, l: &Layout, dst: Reg, src: Reg) {
+    i32c(out, 0); lset(out, l.pc);
+    out.push(OP_BLOCK); out.push(BLOCK_EMPTY);   // exit
+    out.push(OP_LOOP); out.push(BLOCK_EMPTY);    // header
+    // if i >= len(src) break
+    lget(out, l.pc); out.push(OP_I64_EXTEND_I32_U);
+    lget(out, lreg(l, src)); out.push(OP_I32_WRAP_I64); out.push(OP_I64_LOAD); uleb(out, 3); uleb(out, 0);
+    out.push(OP_I64_GE_S);
+    out.push(OP_BR_IF); uleb(out, 1);
+    // addr_d = dst + 16 + 8*(start + i)
+    lget(out, lreg(l, dst)); out.push(OP_I32_WRAP_I64);
+    lget(out, l.ret);
+    lget(out, l.pc); out.push(OP_I64_EXTEND_I32_U); out.push(OP_I64_ADD);
+    i64c(out, 8); out.push(OP_I64_MUL); i64c(out, 16); out.push(OP_I64_ADD);
+    out.push(OP_I32_WRAP_I64); out.push(OP_I32_ADD);
+    // value = src[16 + 8*i]
+    lget(out, lreg(l, src)); out.push(OP_I32_WRAP_I64);
+    lget(out, l.pc); out.push(OP_I64_EXTEND_I32_U); i64c(out, 8); out.push(OP_I64_MUL); i64c(out, 16); out.push(OP_I64_ADD);
+    out.push(OP_I32_WRAP_I64); out.push(OP_I32_ADD);
+    out.push(OP_I64_LOAD); uleb(out, 3); uleb(out, 0);
+    out.push(OP_I64_STORE); uleb(out, 3); uleb(out, 0);
+    // i++
+    lget(out, l.pc); out.push(OP_I32_CONST); sleb(out, 1); out.push(OP_I32_ADD); lset(out, l.pc);
+    out.push(OP_BR); uleb(out, 0);
+    out.push(OP_END); // end loop
+    out.push(OP_END); // end block
 }
 
 fn compile_func(f: &Func, field_index: &alloc::collections::BTreeMap<String, u32>, nfields: u32) -> Result<Vec<u8>, String> {
@@ -119,7 +209,8 @@ fn compile_func(f: &Func, field_index: &alloc::collections::BTreeMap<String, u32
     let nb = f.blocks.len() as u32;
     let pc_local = f.nregs() as u32;
     let ret_local = pc_local + 1;
-    let layout = Layout { pc: pc_local, ret: ret_local, field_index, nfields };
+    let list_set = wasm_list_regs(f);
+    let layout = Layout { pc: pc_local, ret: ret_local, field_index, nfields, list_set: &list_set };
     // Zero/static-target closures: register -> (target func index, captured regs).
     let mut clo: alloc::collections::BTreeMap<u32, (u16, Vec<Reg>)> = alloc::collections::BTreeMap::new();
 
@@ -250,7 +341,13 @@ fn emit_inst(out: &mut Vec<u8>, l: &Layout, f: &Func, ins: &Inst, clo: &mut allo
         Inst::Copy(r, a) => { lget(out, lreg(l, *a)); lset(out, lreg(l, *r)); }
         Inst::Neg(r, a) => { i64c(out, 0); lget(out, lreg(l, *a)); out.push(OP_I64_SUB); lset(out, lreg(l, *r)); }
         Inst::Not(r, a) => { lget(out, lreg(l, *a)); out.push(OP_I64_EQZ); out.push(OP_I64_EXTEND_I32_U); lset(out, lreg(l, *r)); }
-        Inst::Bin(r, op, a, b) => emit_bin(out, l, *r, *op, *a, *b)?,
+        Inst::Bin(r, op, a, b) => {
+            if matches!(op, BinOp::Add) && l.list_set.contains(a) && l.list_set.contains(b) {
+                emit_concat_wasm(out, l, *r, *a, *b);
+            } else {
+                emit_bin(out, l, *r, *op, *a, *b)?;
+            }
+        }
         Inst::Str(r, _) => { i64c(out, 0); lset(out, lreg(l, *r)); } // str not in wasm subset
         Inst::Call(r, fi, args) => {
             for a in args { lget(out, lreg(l, *a)); }
