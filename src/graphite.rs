@@ -328,7 +328,10 @@ impl Ck {
                 }
             }
             Expr::Call(name, args) => {
-                let (ps, ret) = match self.sigs.get(name).cloned() { Some(x) => x, None => { self.fail(format!("unknown function `{}`", name)); return Ty::Int; } };
+                let (ps, ret) = match self.sigs.get(name).cloned() {
+                    Some(x) => x,
+                    None => { for a in args { let _ = self.check_expr(a); } return Ty::Int; }
+                };
                 if ps.len() != args.len() { self.fail(format!("`{}` expects {} args, got {}", name, ps.len(), args.len())); }
                 for (i, a) in args.iter().enumerate() {
                     // passing an owned value by value MOVES it
@@ -703,8 +706,10 @@ fn g_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u16>,
         Expr::Call(name, args) => {
             let mut regs = alloc::vec::Vec::new();
             for a in args { regs.push(g_expr(b, a, fns, vars)?); }
-            let fi = *fns.get(name).ok_or_else(|| format!("graphite ssa: unknown fn {}", name))?;
-            b.call(fi, &regs, STy::I64)
+            match fns.get(name) {
+                Some(fi) => b.call(*fi, &regs, STy::I64),
+                None => b.call_extern(name, &regs, STy::I64),
+            }
         }
     })
 }

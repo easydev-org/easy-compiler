@@ -473,8 +473,12 @@ fn ssa_expr_mica(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String
         Expr::Call(name, args) => {
             let mut regs = Vec::new();
             for a in args { regs.push(ssa_expr_mica(b, a, fns)?); }
-            let fi = *fns.get(name).ok_or_else(|| format!("mica ssa: unknown fn {}", name))?;
-            b.call(fi, &regs, STy::I64)
+            // Known locally -> direct call; otherwise emit a name-resolved extern call so a
+            // linked module (e.g. a Flint-written stdlib) provides it.
+            match fns.get(name) {
+                Some(fi) => b.call(*fi, &regs, STy::I64),
+                None => b.call_extern(name, &regs, STy::I64),
+            }
         }
     })
 }

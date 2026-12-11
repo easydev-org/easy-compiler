@@ -334,7 +334,10 @@ impl<'a> Ck<'a> {
                 }
             }
             Expr::Call(name, args) => {
-                let (ps, ret) = match self.sigs.get(name).cloned() { Some(x) => x, None => { self.fail(format!("unknown function `{}`", name)); return Kind::Int; } };
+                let (ps, ret) = match self.sigs.get(name).cloned() {
+                    Some(x) => x,
+                    None => { for a in args { let _ = self.check_expr(a); } return Kind::Int; }
+                };
                 if ps.len() != args.len() { self.fail(format!("`{}` expects {} args, got {}", name, ps.len(), args.len())); }
                 for (i, a) in args.iter().enumerate() { let at = self.check_expr(a); if let Some(pt) = ps.get(i) { if at != *pt { self.fail(format!("arg {} of `{}`: expected {:?}, got {:?}", i + 1, name, pt, at)); } } }
                 ret
@@ -619,8 +622,11 @@ fn q_expr(b: &mut Sb, e: &Expr, cx: &QCtx, vars: &alloc::collections::BTreeMap<S
         Expr::Call(name, args) => {
             let mut regs = alloc::vec::Vec::new();
             for a in args { regs.push(q_expr(b, a, cx, vars)?.0); }
-            let fi = *cx.fns.get(name).ok_or_else(|| format!("quartz ssa: unknown fn {}", name))?;
-            (b.call(fi, &regs, STy::I64), K::Int)
+            let r = match cx.fns.get(name) {
+                Some(fi) => b.call(*fi, &regs, STy::I64),
+                None => b.call_extern(name, &regs, STy::I64),
+            };
+            (r, K::Int)
         }
     })
 }

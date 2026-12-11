@@ -247,7 +247,11 @@ impl<'a> Ck<'a> {
                 }
             }
             Expr::Call(name, args) => {
-                let (ps, using, ret) = match self.sigs.get(name).cloned() { Some(x) => x, None => { self.fail(format!("unknown function `{}`", name)); return Ty::Int; } };
+                let (ps, using, ret) = match self.sigs.get(name).cloned() {
+                    Some(x) => x,
+                    // unknown => external (provided by a linked module, e.g. Flint stdlib)
+                    None => { for a in args { self.infer(a); } return Ty::Int; }
+                };
                 if ps.len() != args.len() { self.fail(format!("`{}` expects {} args, got {}", name, ps.len(), args.len())); }
                 let mut argtys = Vec::new();
                 for (i, a) in args.iter().enumerate() {
@@ -432,8 +436,10 @@ fn ssa_expr(b: &mut SsaBuilder, e: &Expr, fns: &BTreeMap<String, u16>, sigs: &BT
                 }
             }
             let _ = argc;
-            let fi = *fns.get(name).ok_or_else(|| format!("spinel ssa: unknown fn {}", name))?;
-            b.call(fi, &regs, STy::I64)
+            match fns.get(name) {
+                Some(fi) => b.call(*fi, &regs, STy::I64),
+                None => b.call_extern(name, &regs, STy::I64),
+            }
         }
     })
 }

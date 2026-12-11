@@ -424,7 +424,19 @@ fn main() {
                 .and_then(|st| easy_lang_compiler::stack_to_ssa::convert(&st)),
             other => { eprintln!("--ssa: language `{}` not yet on the SSA pipeline", other); std::process::exit(2); }
         };
-        let prog = match prog { Ok(p) => p, Err(e) => { eprintln!("{}: {}", lang, e); std::process::exit(1); } };
+        let mut prog = match prog { Ok(p) => p, Err(e) => { eprintln!("{}: {}", lang, e); std::process::exit(1); } };
+        // --import <file.fl> ... : link Flint-written modules into this program at the SSA
+        // level (generic "any language reuses the Flint stdlib"). name = file stem.
+        for j in 3..argv.len() {
+            if argv[j].as_str() == "--import" {
+                if let Some(imp) = argv.get(j + 1) {
+                    let msrc = match std::fs::read_to_string(imp) { Ok(x) => x, Err(e) => { eprintln!("import read ({}): {}", imp, e); std::process::exit(1); } };
+                    let name = std::path::Path::new(imp).file_stem().and_then(|s| s.to_str()).unwrap_or("m").to_string();
+                    let module = match easy_lang_compiler::flint_ssa::lower_ssa(&msrc) { Ok(p) => p, Err(e) => { eprintln!("import lower ({}): {}", imp, e); std::process::exit(1); } };
+                    if let Err(e) = prog.link(&format!("{}_", name), module) { eprintln!("link ({}): {}", imp, e); std::process::exit(1); }
+                }
+            }
+        }
         let ran = if lang == "amber" {
             easy_lang_compiler::ssa::Interp::run_event_loop(&prog)
         } else {

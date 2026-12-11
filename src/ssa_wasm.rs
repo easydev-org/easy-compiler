@@ -240,6 +240,7 @@ fn emit_inst(out: &mut Vec<u8>, l: &Layout, f: &Func, ins: &Inst) -> Result<(), 
         Inst::LocalSet(_, _, _) => {}
         Inst::CtxSwitch(_, _) => {}
         Inst::MemStore(_, _) => {}
+        Inst::CallExtern(_, _, _) => { return Err("ssa: unresolved extern call (link before codegen)".into()); }
         Inst::Print(a) => {
             lget(out, lreg(l, *a));
             out.push(OP_CALL);

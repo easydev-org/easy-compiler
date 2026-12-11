@@ -381,7 +381,8 @@ impl Checker {
             Expr::Call(name, args) => {
                 let (ps, ret) = match self.sigs.get(name).cloned() {
                     Some(x) => x,
-                    None => { self.fail(format!("call to unknown function `{}`", name)); return Ty::Int; }
+                    // unknown => external (linked module)
+                    None => { for a in args { self.check_expr(a); } return Ty::Int; }
                 };
                 if ps.len() != args.len() {
                     self.fail(format!("`{}` expects {} args, got {}", name, ps.len(), args.len()));
@@ -759,8 +760,10 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
         Expr::Call(name, args) => {
             let mut regs = Vec::new();
             for a in args { regs.push(jssa_expr(b, a, fns)?); }
-            let fi = *fns.get(name).ok_or_else(|| format!("jade ssa: unknown fn {}", name))?;
-            b.call(fi, &regs, STy::I64)
+            match fns.get(name) {
+                Some(fi) => b.call(*fi, &regs, STy::I64),
+                None => b.call_extern(name, &regs, STy::I64),
+            }
         }
     })
 }

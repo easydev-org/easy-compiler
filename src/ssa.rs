@@ -93,6 +93,10 @@ pub enum Inst {
     Builtin(Reg, crate::ir::B, Vec<Reg>),
     /// `dst = call func(args)`
     Call(Reg, u16, Vec<Reg>),
+    /// `dst = extern fn(args…)` — call a function by NAME that is resolved by the linker
+    /// (e.g. a Flint-written stdlib module imported into any family language). After linking
+    /// these become ordinary `Call`s; an unresolved name is a link error.
+    CallExtern(Reg, String, Vec<Reg>),
     /// `dst = new aggregate [vals…]` (struct: by field index; array: by element)
     NewAgg(Reg, Vec<Reg>),
     /// `dst = agg[idx]`  (struct field / array element; out-of-range yields unit)
@@ -267,7 +271,7 @@ impl Inst {
             Inst::MemStore(_, _) | Inst::CtxSwitch(_, _) => None,
             Inst::I64(r, _) | Inst::Bool(r, _) | Inst::Str(r, _)
             | Inst::Bin(r, _, _, _) | Inst::Neg(r, _) | Inst::Not(r, _)
-            | Inst::Copy(r, _) | Inst::Builtin(r, _, _) | Inst::Call(r, _, _) => Some(*r),
+            | Inst::Copy(r, _) | Inst::Builtin(r, _, _) | Inst::Call(r, _, _) | Inst::CallExtern(r, _, _) => Some(*r),
         }
     }
 }
@@ -318,6 +322,56 @@ pub struct Program {
 impl Program {
     pub fn find(&self, name: &str) -> Option<u16> {
         self.funcs.iter().position(|f| f.name == name).map(|i| i as u16)
+    }
+
+    /// **Link** another SSA program (typically a Flint-written stdlib module) into this one.
+    /// Every function of `module` is added under `format!("{prefix}{}", f.name)` (so its
+    /// internal calls stay consistent), then all `CallExtern(name, …)` in BOTH this program
+    /// and the module are rewritten to plain `Call` (by name) or, for qualified names, to the
+    /// mangled local index. This is the SSA-level equivalent of `--import` and makes any
+    /// family language able to reuse a Flint module regardless of its own calling convention.
+    pub fn link(&mut self, prefix: &str, module: Program) -> Result<(), String> {
+        // Append the module's functions (names mangled by the prefix). Their INTERNAL
+        // Call/MakeClosure/FnAddr targets are program-relative, so shift them by `base`.
+        let base = self.funcs.len() as u16;
+        for mut f in module.funcs {
+            f.name = alloc::format!("{}{}", prefix, f.name);
+            for b in &mut f.blocks {
+                for ins in &mut b.insts {
+                    match ins {
+                        Inst::Call(_, t, _) | Inst::MakeClosure(_, t, _) | Inst::FnAddr(_, t) => *t += base,
+                        _ => {}
+                    }
+                }
+            }
+            self.funcs.push(f);
+        }
+        // Build a fresh name->index map and rewrite every Call/CallExtern to an index.
+        let name_to_idx: alloc::collections::BTreeMap<String, u16> =
+            self.funcs.iter().enumerate().map(|(i, f)| (f.name.clone(), i as u16)).collect();
+        for f in &mut self.funcs {
+            for b in &mut f.blocks {
+                for ins in &mut b.insts {
+                    if let Inst::CallExtern(dst, name, args) = ins.clone() {
+                        // Try the exact name (host already-qualified), else the mangled module one.
+                        let target = name_to_idx.get(&name)
+                            .or_else(|| name_to_idx.get(&alloc::format!("{}{}", prefix, name)))
+                            .copied();
+                        match target {
+                            Some(t) => { *ins = Inst::Call(dst, t, args); }
+                            None => return Err(alloc::format!("unresolved extern fn `{}`", name)),
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Convenience: link and return a new program (host + one module).
+    pub fn linked_with(mut self, prefix: &str, module: Program) -> Result<Program, String> {
+        self.link(prefix, module)?;
+        Ok(self)
     }
 }
 
@@ -672,6 +726,13 @@ impl Interp {
                     vals.push(self.get(regs, *a)?.clone());
                 }
                 let out = eval_builtin(*b, &vals)?;
+                self.set(regs, *r, out)
+            }
+            Inst::CallExtern(r, name, args) => {
+                let fidx = prog.find(name).ok_or_else(|| SsaError::Msg(alloc::format!("unresolved extern fn `{}`", name)))?;
+                let mut vals = Vec::with_capacity(args.len());
+                for a in args { vals.push(self.get(regs, *a)?.clone()); }
+                let out = self.call(prog, fidx, &vals)?;
                 self.set(regs, *r, out)
             }
             Inst::Call(r, fidx, args) => {
@@ -1338,6 +1399,12 @@ impl FnBuilder {
     pub fn builtin(&mut self, b: crate::ir::B, args: &[Reg], ty: Ty) -> Reg {
         let r = self.fresh(ty);
         self.push(Inst::Builtin(r, b, args.to_vec()));
+        r
+    }
+    /// Call a function by name (resolved at link time against imported modules).
+    pub fn call_extern(&mut self, name: &str, args: &[Reg], ty: Ty) -> Reg {
+        let r = self.fresh(ty);
+        self.push(Inst::CallExtern(r, String::from(name), args.to_vec()));
         r
     }
     pub fn call(&mut self, fidx: u16, args: &[Reg], ty: Ty) -> Reg {
