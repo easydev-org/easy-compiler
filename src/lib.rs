@@ -70,7 +70,6 @@ pub mod slate;
 pub mod mica;
 pub mod spinel;
 pub mod obsidian;
-pub mod backend;
 pub mod target;
 pub mod ssa;
 pub mod ssa_wasm;
@@ -95,15 +94,8 @@ pub fn compile_source_for(source: &str, target: easy_elf::Target) -> Result<Vec<
     // static type check, then escape checks, before codegen.
     typecheck::check(&program)?;
     borrow::check(&program)?;
-    // Unified SSA pipeline first; fall back to backend.rs for programs still outside
-    // flint_ssa's coverage (e.g. nested/cross-var array indexing).
-    if let Ok(ssa) = flint_ssa::lower_ssa(source) {
-        if let Ok(elf) = crate::ssa_native::compile_program_elf_for(&ssa, target) {
-            return Ok(elf);
-        }
-    }
-    let (code, entry_off) = backend::compile_with_entry(&program, target)?;
-    Ok(easy_elf::build_for(target, &code, entry_off))
+    let ssa = flint_ssa::lower_ssa(source)?;
+    crate::ssa_native::compile_program_elf_for(&ssa, target)
 }
 
 /// Compile with imported modules visible: `module.func(...)` calls link to the
@@ -124,14 +116,8 @@ pub fn compile_source_with_modules(
     mono::monomorphize(&mut program)?;
     typecheck::check_with_modules(&program, Some(&set))?;
     borrow::check(&program)?;
-    // Prefer SSA for modules; fall back to backend.rs for Vec/String-heavy module programs.
-    if let Ok(ssa) = flint_ssa::lower_ssa_with_modules(source, sources) {
-        if let Ok(elf) = crate::ssa_native::compile_program_elf_for(&ssa, target) {
-            return Ok(elf);
-        }
-    }
-    let (code, entry_off) = backend::compile_with_modules(&program, Some(&set), target)?;
-    Ok(easy_elf::build_for(target, &code, entry_off))
+    let ssa = flint_ssa::lower_ssa_with_modules(source, sources)?;
+    crate::ssa_native::compile_program_elf_for(&ssa, target)
 }
 
 /// Compile with a schema IDL as the single source of truth for types: schema
@@ -149,8 +135,8 @@ pub fn compile_source_with_schema(
     boundary::check_boundary(&program, env)?;
     typecheck::check(&program)?;
     borrow::check(&program)?;
-    let (code, entry_off) = backend::compile_with_entry(&program, target)?;
-    Ok(easy_elf::build_for(target, &code, entry_off))
+    let ssa = flint_ssa::lower_program(&program)?;
+    crate::ssa_native::compile_program_elf_for(&ssa, target)
 }
 
 /// Emit a module's neutral IR text (interface + metadata) for other family

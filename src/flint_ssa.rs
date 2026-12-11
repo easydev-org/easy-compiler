@@ -471,14 +471,20 @@ pub fn lower_ssa_with_modules(src: &str, modules: &[(String, String)]) -> Result
 fn qualify_calls(blk: &mut Block, module: &str) {
     for s in &mut blk.stmts {
         match s {
-            Stmt::Expr(Expr::Call { name, .. }) => { *name = format!("{}.{}", module, name); }
+            Stmt::Expr(Expr::Call { name, .. }) => {
+                let builtin = name=="syscall"||name=="print"||name.starts_with("atomic_")||name=="faddr_of"||name=="ctx_switch"||name.starts_with("str_");
+                if !builtin && !name.contains('.') { *name = format!("{}.{}", module, name); }
+                if let Stmt::Expr(Expr::Call { args, .. }) = s { for a in args { qualify_expr(a, module); } }
+            }
             Stmt::Expr(e) => qualify_expr(e, module),
             Stmt::Return(Some(e)) => qualify_expr(e, module),
             Stmt::Let { init, .. } => qualify_expr(init, module),
             Stmt::Assign { value, .. } => qualify_expr(value, module),
-            Stmt::If { then, els, .. } => { qualify_calls_block(then, module); if let Some(e) = els { qualify_calls_block(e, module); } }
-            Stmt::While { body, .. } => qualify_calls_block(body, module),
-            Stmt::For { body, .. } => qualify_calls_block(body, module),
+            Stmt::FieldAssign { value, .. } => qualify_expr(value, module),
+            Stmt::IndexAssign { idx, value, .. } => { qualify_expr(idx, module); qualify_expr(value, module); }
+            Stmt::If { cond, then, els } => { qualify_expr(cond, module); qualify_calls_block(then, module); if let Some(e) = els { qualify_calls_block(e, module); } }
+            Stmt::While { cond, body } => { qualify_expr(cond, module); qualify_calls_block(body, module); }
+            Stmt::For { start, end, body, .. } => { qualify_expr(start, module); qualify_expr(end, module); qualify_calls_block(body, module); }
             _ => {}
         }
     }
@@ -486,14 +492,21 @@ fn qualify_calls(blk: &mut Block, module: &str) {
 fn qualify_calls_block(b: &mut Block, m: &str) { qualify_calls(b, m); }
 fn qualify_expr(e: &mut Expr, module: &str) {
     match e {
-        Expr::Call { name, args } => { *name = format!("{}.{}", module, name); for a in args { qualify_expr(a, module); } }
+        Expr::Call { name, args } => {
+            let builtin = name=="syscall"||name=="print"||name.starts_with("atomic_")
+                ||name=="faddr_of"||name=="ctx_switch"||name.starts_with("str_");
+            if !builtin && !name.contains('.') { *name = format!("{}.{}", module, name); }
+            for a in args { qualify_expr(a, module); }
+        }
         Expr::Binary { lhs, rhs, .. } => { qualify_expr(lhs, module); qualify_expr(rhs, module); }
-        Expr::Unary { e, .. } | Expr::Field { base: e, .. } | Expr::AddrOf(e) | Expr::Index { base: e, .. } => qualify_expr(e, module),
+        Expr::Unary { e, .. } | Expr::AddrOf(e) | Expr::Field { base: e, .. } => qualify_expr(e, module),
+        Expr::Index { base, idx } => { qualify_expr(base, module); qualify_expr(idx, module); }
+        Expr::PathCall { args, .. } => { for a in args { qualify_expr(a, module); } }
         _ => {}
     }
 }
 
-fn lower_program(prog: &Program) -> Result<SP, String> {
+pub fn lower_program(prog: &Program) -> Result<SP, String> {
     let structs: BTreeMap<String, Vec<(String, i64)>> =
         prog.structs.iter().map(|s| {
             let mut off = 0i64;

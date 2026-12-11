@@ -26,13 +26,29 @@ use crate::ir::Instr;
 /// All cranelift compiles — backend (AOT) and JIT — share ONE global lock because
 /// the vendored cranelift timing uses a process-global RefCell. Hold the backend's
 /// guard inside JitGuard so both paths exclude each other (parallel tests race otherwise).
-struct JitGuard(crate::backend::CompileGuard);
-impl JitGuard { fn acquire() -> JitGuard { JitGuard(crate::backend::CompileGuard::acquire()) } }
+struct JitGuard(CompileGuard);
+impl JitGuard { fn acquire() -> JitGuard { JitGuard(CompileGuard::acquire()) } }
 
-/// Public RAII guard so other cranelift-using backend modules (ssa_native) serialize on
-/// the same process-global lock as the stack-IR JIT and the Flint AOT backend.
-pub fn guard() -> crate::backend::CompileGuard {
-    crate::backend::CompileGuard::acquire()
+/// Process-global lock serializing cranelift compiles (the vendored cranelift's timing uses
+/// a process-global RefCell). Lives here now (was in backend.rs, which is retiring).
+static COMPILE_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub struct CompileGuard;
+impl CompileGuard {
+    pub fn acquire() -> Self {
+        use core::sync::atomic::Ordering;
+        while COMPILE_LOCK.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            core::hint::spin_loop();
+        }
+        CompileGuard
+    }
+}
+impl Drop for CompileGuard {
+    fn drop(&mut self) { COMPILE_LOCK.store(false, core::sync::atomic::Ordering::Release); }
+}
+
+/// Public RAII guard so other cranelift-using backend modules (ssa_native) serialize.
+pub fn guard() -> CompileGuard {
+    CompileGuard::acquire()
 }
 
 pub fn make_isa() -> Result<Arc<dyn TargetIsa>, String> {
