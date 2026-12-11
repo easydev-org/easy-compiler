@@ -75,6 +75,8 @@ enum Expr {
     /// `when subj { cond { expr } … else { expr } }` — first arm whose cond equals subj wins;
     /// `else` (cond = None) is the catch-all. All arms yield the same type.
     When(Box<Expr>, Vec<(Option<Expr>, Expr)>),
+    /// `when { cond -> expr ... else -> expr }` (subject-less): first true condition wins.
+    WhenCond(Vec<(Expr, Expr)>, Box<Expr>),
     /// `Name { f: e, ... }` — construct a struct value.
     StructLit(String, Vec<(String, Expr)>),
     /// `expr.field` — read a struct field.
@@ -502,6 +504,29 @@ impl P {
                 Ok(Expr::If(Box::new(cond), Box::new(a), Box::new(b)))
             }
             Some(T::Kw(k)) if k == "when" => {
+                // Subject-less form: `when { cond -> expr ... else -> expr }`
+                if self.at_sym("{") {
+                    self.bump();
+                    let mut arms: Vec<(Expr, Expr)> = Vec::new();
+                    let mut els: Option<Expr> = None;
+                    while !self.at_sym("}") {
+                        if self.at_kw("else") {
+                            self.bump();
+                            let e = if self.at_sym("->") { self.bump(); self.parse_expr()? }
+                                    else { self.eat_sym("{")?; let x = self.parse_expr()?; self.eat_sym("}")?; x };
+                            els = Some(e);
+                        } else {
+                            if els.is_some() { return Err("`else` must be the last arm of `when`".into()); }
+                            let c = self.parse_expr()?;
+                            let e = if self.at_sym("->") { self.bump(); self.parse_expr()? }
+                                    else { self.eat_sym("{")?; let x = self.parse_expr()?; self.eat_sym("}")?; x };
+                            arms.push((c, e));
+                        }
+                    }
+                    self.eat_sym("}")?;
+                    let els = els.ok_or_else(|| "`when`-expression needs an `else` arm".to_string())?;
+                    return Ok(Expr::WhenCond(arms, Box::new(els)));
+                }
                 let subject = self.parse_expr()?;
                 self.eat_sym("{")?;
                 let mut arms: Vec<(Option<Expr>, Expr)> = Vec::new();
@@ -706,6 +731,24 @@ impl Checker {
                         }
                     }
                 }
+                result.unwrap_or(Ty::Void)
+            }
+            Expr::WhenCond(arms, els) => {
+                let mut result: Option<Ty> = None;
+                let mut consider = |ck: &mut Checker, bt: Ty, result: &mut Option<Ty>| {
+                    match result {
+                        None => *result = Some(bt),
+                        Some(rt) => { if ck.assignable(&bt, rt) {} else if ck.assignable(rt, &bt) { *result = Some(bt); } else { ck.fail(format!("`when` arms have incompatible types `{}` vs `{}`", rt.show(), bt.show())); } }
+                    }
+                };
+                for (c, body) in arms {
+                    let ct = self.check_expr(c);
+                    if ct != Ty::Bool { self.fail(format!("`when {{}}` condition must be bool, got `{}`", ct.show())); }
+                    let bt = self.check_expr(body);
+                    consider(self, bt, &mut result);
+                }
+                let et = self.check_expr(els);
+                consider(self, et, &mut result);
                 result.unwrap_or(Ty::Void)
             }
             Expr::StructLit(name, fields) => {
@@ -1041,6 +1084,12 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
             jssa_when(b, sv, arms, 0, out, fns)?;
             b.ref_get(out)
         }
+        Expr::WhenCond(arms, els) => {
+            let z = b.const_i64(0);
+            let out = b.ref_new(z);
+            jssa_whencond(b, arms, els, 0, out, fns)?;
+            b.ref_get(out)
+        }
         Expr::StructLit(_name, fields) => {
             let mut fs: alloc::vec::Vec<(&str, Reg)> = alloc::vec::Vec::new();
             let mut vals: alloc::vec::Vec<(alloc::string::String, Reg)> = alloc::vec::Vec::new();
@@ -1257,4 +1306,31 @@ fn jssa_when(
             ).map_err(|e| format!("{}", e))
         }
     }
+}
+
+/// Lower a subject-less `when { cond -> expr ... else -> expr }`: first true condition wins.
+fn jssa_whencond(
+    b: &mut Sb,
+    arms: &[(Expr, Expr)],
+    els: &Expr,
+    idx: usize,
+    out: Reg,
+    fns: &alloc::collections::BTreeMap<String, u16>,
+) -> Result<(), String> {
+    if idx >= arms.len() {
+        let r = jssa_expr(b, els, fns)?;
+        b.ref_set(out, r);
+        return Ok(());
+    }
+    let (cond, body) = &arms[idx];
+    let cv = jssa_expr(b, cond, fns)?;
+    let body2 = body.clone();
+    let rest: alloc::vec::Vec<(Expr, Expr)> = arms.to_vec();
+    let els2 = els.clone();
+    let next = idx + 1;
+    b.if_else(
+        cv,
+        |br| { let r = jssa_expr(br, &body2, fns).map_err(crate::ssa::SsaError::Msg)?; br.ref_set(out, r); Ok(()) },
+        |br| jssa_whencond(br, &rest, &els2, next, out, fns).map_err(crate::ssa::SsaError::Msg),
+    ).map_err(|e| format!("{}", e))
 }
