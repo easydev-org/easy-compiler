@@ -120,8 +120,10 @@ enum Stmt {
     While { cond: Expr, body: Vec<Stmt> },
     /// `for x in list { body }` — iterate a list's elements in order.
     ForIn { var: String, list: Expr, body: Vec<Stmt> },
+    /// `repeat(n) { ... }` — run the body n times with `it` = 0..n-1.
+    Repeat { count: Expr, body: Vec<Stmt> },
     /// `for i in a..b { }` (inclusive) / `for i in a until b { }` (exclusive).
-    ForRange { var: String, lo: Expr, hi: Expr, inclusive: bool, body: Vec<Stmt> },
+    ForRange { var: String, lo: Expr, hi: Expr, inclusive: bool, descending: bool, step: Option<Expr>, body: Vec<Stmt> },
 }
 
 #[derive(Clone, Debug)]
@@ -202,7 +204,7 @@ fn lex(src: &str) -> Result<Vec<T>, String> {
         if c.is_ascii_alphabetic() || c == b'_' {
             let s = i; while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
             let w = core::str::from_utf8(&b[s..i]).unwrap_or("").to_string();
-            let kw = matches!(w.as_str(), "fun" | "val" | "var" | "return" | "if" | "else" | "while" | "for" | "in" | "break" | "continue" | "until" | "when" | "struct" | "null" | "true" | "false" | "Ok" | "Err");
+            let kw = matches!(w.as_str(), "fun" | "val" | "var" | "return" | "if" | "else" | "while" | "for" | "in" | "break" | "continue" | "until" | "downTo" | "step" | "when" | "struct" | "null" | "true" | "false" | "Ok" | "Err");
             o.push(if kw { T::Kw(w) } else { T::Id(w) });
             continue;
         }
@@ -394,24 +396,30 @@ impl P {
                 if !self.at_kw("in") { return Err("expected `in` in for-loop".into()); }
                 self.bump();
                 let first = self.parse_expr()?;
-                // `a..b` (inclusive) or `a until b` (exclusive) -> integer range loop
-                if self.at_sym("..") {
-                    self.bump();
-                    let hi = self.parse_expr()?;
+                // `a..b` (inclusive) / `a until b` (exclusive) / `a downTo b`, optional `step n`
+                let mut range: Option<(Expr, bool, bool)> = None; // (hi, inclusive, descending)
+                if self.at_sym("..") { self.bump(); let hi = self.parse_expr()?; range = Some((hi, true, false)); }
+                else if self.at_kw("until") { self.bump(); let hi = self.parse_expr()?; range = Some((hi, false, false)); }
+                else if self.at_kw("downTo") { self.bump(); let hi = self.parse_expr()?; range = Some((hi, true, true)); }
+                if let Some((hi, inclusive, descending)) = range {
+                    let step = if self.at_kw("step") { self.bump(); Some(self.parse_expr()?) } else { None };
                     self.eat_sym("{")?;
                     let body = self.parse_block()?;
-                    Ok(Some(Stmt::ForRange { var, lo: first, hi, inclusive: true, body }))
-                } else if self.at_kw("until") {
-                    self.bump();
-                    let hi = self.parse_expr()?;
-                    self.eat_sym("{")?;
-                    let body = self.parse_block()?;
-                    Ok(Some(Stmt::ForRange { var, lo: first, hi, inclusive: false, body }))
+                    Ok(Some(Stmt::ForRange { var, lo: first, hi, inclusive, descending, step, body }))
                 } else {
                     self.eat_sym("{")?;
                     let body = self.parse_block()?;
                     Ok(Some(Stmt::ForIn { var, list: first, body }))
                 }
+            }
+            Some(T::Id(n)) if n == "repeat" => {
+                self.bump();
+                self.eat_sym("(")?;
+                let count = self.parse_expr()?;
+                self.eat_sym(")")?;
+                self.eat_sym("{")?;
+                let body = self.parse_block()?;
+                Ok(Some(Stmt::Repeat { count, body }))
             }
             Some(T::Id(n)) if n == "print" || n == "println" => {
                 self.bump();
@@ -945,6 +953,15 @@ impl Checker {
                         "sorted" | "reversed" => { if !args.is_empty() { self.fail(format!("`{}()` takes no args", mname)); } return Ty::List(Box::new(elem)); }
                         "contains" => { if args.len() != 1 { self.fail("`contains(x)` takes 1 arg".into()); } let at = self.check_expr(&args[0]); if !self.assignable(&at, &elem) { self.fail(format!("`contains` arg `{}` vs [{}]", at.show(), elem.show())); } return Ty::Bool; }
                         "join" => { if args.len() != 1 { self.fail("`join(sep)` takes 1 arg".into()); } let at = self.check_expr(&args[0]); if at != Ty::Str { self.fail("`join` needs a str separator".into()); } return Ty::Str; }
+                        "first" | "last" => { if !args.is_empty() { self.fail(format!("`{}()` takes no args", mname)); } return Ty::Nullable(Box::new(elem)); }
+                        "isEmpty" | "is_empty" => { if !args.is_empty() { self.fail(format!("`{}()` takes no args", mname)); } return Ty::Bool; }
+                        "count" => {
+                            if args.is_empty() { return Ty::Int; } // count() = len
+                            if args.len() != 1 { self.fail("`count(pred)` takes 0 or 1 lambda".into()); }
+                            let at = self.check_expr(&args[0]);
+                            match &at { Ty::Fn(a, r) => { if **a != elem { self.fail(format!("`count` lambda must take `{}`", elem.show())); } if **r != Ty::Bool { self.fail("`count` lambda must return bool".into()); } } other => { self.fail(format!("`count` needs a lambda, got `{}`", other.show())); } }
+                            return Ty::Int;
+                        }
                         _ => { self.fail(format!("unknown list method `{}`", mname)); return Ty::Int; }
                     }
                 }
@@ -1120,6 +1137,13 @@ impl Checker {
                 if ct != Ty::Bool { self.fail(format!("`while` condition must be bool, got `{}`", ct.show())); }
                 self.check_stmts(body);
             }
+            Stmt::Repeat { count, body } => {
+                let ct = self.check_expr(count);
+                if ct != Ty::Int { self.fail(format!("`repeat` count must be i64, got `{}`", ct.show())); }
+                let prev = self.vars.insert("it".to_string(), (Ty::Int, false));
+                self.check_stmts(body);
+                match prev { Some(p) => { self.vars.insert("it".to_string(), p); }, None => { self.vars.remove("it"); } }
+            }
             Stmt::ForIn { var, list, body } => {
                 let lt = self.check_expr(list);
                 let elem = match lt {
@@ -1131,11 +1155,19 @@ impl Checker {
                 // restore any prior binding of the same name
                 match prev { Some(p) => { self.vars.insert(var.clone(), p); }, None => { self.vars.remove(var); } }
             }
-            Stmt::ForRange { var, lo, hi, body, .. } => {
+            Stmt::Repeat { count, body } => {
+                let ct = self.check_expr(count);
+                if ct != Ty::Int { self.fail(format!("`repeat` count must be i64, got `{}`", ct.show())); }
+                let prev = self.vars.insert("it".to_string(), (Ty::Int, false));
+                self.check_stmts(body);
+                match prev { Some(p) => { self.vars.insert("it".to_string(), p); }, None => { self.vars.remove("it"); } }
+            }
+            Stmt::ForRange { var, lo, hi, step, body, .. } => {
                 for (e, w) in [(lo, "start"), (hi, "end")] {
                     let t = self.check_expr(e);
                     if t != Ty::Int { self.fail(format!("`for {}..{}` bounds must be i64, got `{}` in {}", var, var, t.show(), w)); }
                 }
+                if let Some(e) = step { let t = self.check_expr(e); if t != Ty::Int { self.fail(format!("`step` must be i64, got `{}`", t.show())); } }
                 let prev = self.vars.insert(var.clone(), (Ty::Int, false));
                 self.check_stmts(body);
                 match prev { Some(p) => { self.vars.insert(var.clone(), p); }, None => { self.vars.remove(var); } }
@@ -1336,7 +1368,52 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
             if mname == "toString" || mname == "to_string" { return Ok(b.builtin(B::Str, &[r], STy::Str)); }
             if mname == "to_int" { return Ok(b.builtin(B::StrToInt, &[r], STy::I64)); }
             // List higher-order methods: map/filter/forEach over a lambda.
-            if matches!(mname.as_str(), "len" | "sum" | "sorted" | "reversed" | "contains" | "join") {
+            if mname == "first" || mname == "last" {
+                // first()/last(): element at 0 / len-1, or null (0) when empty.
+                let len = b.coll_op(CollOp::Len, &[r]);
+                let zero = b.const_i64(0);
+                let empty = b.bin(BinOp::Le, len, zero);
+                let z = b.const_i64(0);
+                let out = b.ref_new(z);
+                let is_last = mname == "last";
+                b.if_else(empty,
+                    |br| { let nv = br.const_i64(0); br.ref_set(out, nv); Ok(()) },
+                    |br| {
+                        let idx = if is_last { let one = br.const_i64(1); br.bin(BinOp::Sub, len, one) } else { br.const_i64(0) };
+                        let elem = br.coll_op(CollOp::ListGet, &[r, idx]);
+                        br.ref_set(out, elem); Ok(())
+                    }).map_err(|e| format!("{}", e))?;
+                b.ref_get(out)
+            } else if mname == "isEmpty" || mname == "is_empty" {
+                let len = b.coll_op(CollOp::Len, &[r]);
+                let zero = b.const_i64(0);
+                b.bin(BinOp::Eq, len, zero)
+            } else if mname == "count" {
+                if args.is_empty() {
+                    b.coll_op(CollOp::Len, &[r])
+                } else {
+                    let fv = jssa_expr(b, &args[0], fns)?;
+                    let len = b.coll_op(CollOp::Len, &[r]);
+                    let zero = b.const_i64(0);
+                    let icell = b.ref_new(zero);
+                    let cnt = b.ref_new(zero);
+                    b.while_loop(
+                        |bb| { let i = bb.ref_get(icell); Ok(bb.bin(BinOp::Lt, i, len)) },
+                        |bb| {
+                            let i = bb.ref_get(icell);
+                            let elem = bb.coll_op(CollOp::ListGet, &[r, i]);
+                            let res = bb.call_ind(fv, elem);
+                            bb.if_else(res,
+                                |c| { let cu = c.ref_get(cnt); let one = c.const_i64(1); let nu = c.bin(BinOp::Add, cu, one); c.ref_set(cnt, nu); Ok(()) },
+                                |_| Ok(()))?;
+                            let one = bb.const_i64(1);
+                            let ni = bb.bin(BinOp::Add, i, one);
+                            bb.ref_set(icell, ni);
+                            Ok(())
+                        }).map_err(|e| format!("{}", e))?;
+                    b.ref_get(cnt)
+                }
+            } else if matches!(mname.as_str(), "len" | "sum" | "sorted" | "reversed" | "contains" | "join") {
                 let out = match mname.as_str() {
                     "len" => b.coll_op(CollOp::Len, &[r]),
                     "sum" => b.builtin(B::Sum, &[r], STy::I64),
@@ -1502,6 +1579,14 @@ fn jssa_stmts(b: &mut Sb, stmts: &[Stmt], fns: &alloc::collections::BTreeMap<Str
                     |bb| jssa_expr(bb, &cond, fns).map_err(crate::ssa::SsaError::Msg),
                     |bb| jssa_stmts(bb, &body, fns))?;
             }
+            Stmt::Repeat { count, body } => {
+                let n = jssa_expr(b, count, fns).map_err(crate::ssa::SsaError::Msg)?;
+                let zero = b.const_i64(0);
+                let body = body.clone();
+                b.for_range("it", zero,
+                    |bb| { let i = bb.load("it").map_err(|e| crate::ssa::SsaError::Msg(format!("{}", e)))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                    |bb| jssa_stmts(bb, &body, fns)).map_err(|e| format!("{}", e))?;
+            }
             Stmt::ForIn { var, list, body } => {
                 let list_reg = jssa_expr(b, list, fns).map_err(crate::ssa::SsaError::Msg)?;
                 let len = b.coll_op(CollOp::Len, &[list_reg]);
@@ -1524,22 +1609,27 @@ fn jssa_stmts(b: &mut Sb, stmts: &[Stmt], fns: &alloc::collections::BTreeMap<Str
                         jssa_stmts(bb, &body, fns)
                     })?;
             }
-            Stmt::ForRange { var, lo, hi, inclusive, body } => {
+            Stmt::ForRange { var, lo, hi, inclusive, descending, step, body } => {
                 let lo_r = jssa_expr(b, lo, fns).map_err(crate::ssa::SsaError::Msg)?;
                 let hi_r = jssa_expr(b, hi, fns).map_err(crate::ssa::SsaError::Msg)?;
+                let step_r = match step { Some(e) => jssa_expr(b, e, fns).map_err(crate::ssa::SsaError::Msg)?, None => b.const_i64(1) };
                 let icell = b.ref_new(lo_r);
-                let body = body.clone(); let var = var.clone(); let inclusive = *inclusive;
+                let body = body.clone(); let var = var.clone();
+                let inclusive = *inclusive; let descending = *descending;
                 b.while_loop(
                     |bb| {
                         let i = bb.ref_get(icell);
-                        let cmp = if inclusive { BinOp::Le } else { BinOp::Lt };
+                        // ascending: i <= hi (inclusive) / i < hi ; descending: i >= hi / i > hi
+                        let cmp = match (inclusive, descending) {
+                            (true, false) => BinOp::Le, (false, false) => BinOp::Lt,
+                            (true, true) => BinOp::Ge, (false, true) => BinOp::Gt,
+                        };
                         Ok(bb.bin(cmp, i, hi_r))
                     },
                     |bb| {
                         let i = bb.ref_get(icell);
                         bb.define(&var, i);
-                        let one = bb.const_i64(1);
-                        let ni = bb.bin(BinOp::Add, i, one);
+                        let ni = if descending { bb.bin(BinOp::Sub, i, step_r) } else { bb.bin(BinOp::Add, i, step_r) };
                         bb.ref_set(icell, ni);
                         jssa_stmts(bb, &body, fns)
                     })?;
@@ -1691,7 +1781,8 @@ fn lift_stmt(st: &mut Stmt, base: u16, env: &mut Vec<String>, lifted: &mut Vec<F
             let mut e3 = env.clone(); lift_stmts(els, base, &mut e3, lifted); }
         Stmt::While { cond, body } => { lift_expr(cond, base, env, lifted); let mut e2 = env.clone(); lift_stmts(body, base, &mut e2, lifted); }
         Stmt::ForIn { var, list, body } => { lift_expr(list, base, env, lifted); let mut e2 = env.clone(); e2.push(var.clone()); lift_stmts(body, base, &mut e2, lifted); }
-        Stmt::ForRange { var, lo, hi, body, .. } => { lift_expr(lo, base, env, lifted); lift_expr(hi, base, env, lifted); let mut e2 = env.clone(); e2.push(var.clone()); lift_stmts(body, base, &mut e2, lifted); }
+        Stmt::ForRange { var, lo, hi, step, body, .. } => { lift_expr(lo, base, env, lifted); lift_expr(hi, base, env, lifted); if let Some(s) = step { lift_expr(s, base, env, lifted); } let mut e2 = env.clone(); e2.push(var.clone()); lift_stmts(body, base, &mut e2, lifted); }
+        Stmt::Repeat { count, body } => { lift_expr(count, base, env, lifted); let mut e2 = env.clone(); e2.push("it".to_string()); lift_stmts(body, base, &mut e2, lifted); }
         Stmt::Break | Stmt::Continue => {}
     }
 }
@@ -1767,7 +1858,8 @@ fn rewrite_struct_methods_stmt(st: &mut Stmt, map: &alloc::collections::BTreeMap
         Stmt::If { cond, then, els } => { rewrite_struct_methods_expr(cond, map); rewrite_struct_methods_stmts(then, map); rewrite_struct_methods_stmts(els, map); }
         Stmt::While { cond, body } => { rewrite_struct_methods_expr(cond, map); rewrite_struct_methods_stmts(body, map); }
         Stmt::ForIn { list, body, .. } => { rewrite_struct_methods_expr(list, map); rewrite_struct_methods_stmts(body, map); }
-        Stmt::ForRange { lo, hi, body, .. } => { rewrite_struct_methods_expr(lo, map); rewrite_struct_methods_expr(hi, map); rewrite_struct_methods_stmts(body, map); }
+        Stmt::ForRange { lo, hi, step, body, .. } => { rewrite_struct_methods_expr(lo, map); rewrite_struct_methods_expr(hi, map); if let Some(s) = step { rewrite_struct_methods_expr(s, map); } rewrite_struct_methods_stmts(body, map); }
+        Stmt::Repeat { count, body } => { rewrite_struct_methods_expr(count, map); rewrite_struct_methods_stmts(body, map); }
         Stmt::Break | Stmt::Continue => {}
     }
 }
