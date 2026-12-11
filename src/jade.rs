@@ -1335,7 +1335,7 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
         Expr::Int(i) => b.const_i64(*i),
         Expr::Str(s) => b.const_str(s),
         Expr::Bool(v) => b.const_bool(*v),
-        Expr::Null => b.const_i64(0),
+        Expr::Null => b.const_null(),
         Expr::Var(n) => b.load(n).map_err(|e| format!("{}", e))?,
         Expr::Neg(x) => { let a = jssa_expr(b, x, fns)?; b.neg(a) }
         Expr::Not(x) => { let a = jssa_expr(b, x, fns)?; b.not(a) }
@@ -1432,10 +1432,10 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
             b.field_get(r, fname)
         }
         Expr::Elvis(a, dflt) => {
-            // null is the i64 sentinel 0: if a == 0 -> dflt else a.
+            // Real null (distinct from Int(0)): if a == null -> dflt else a.
             let av = jssa_expr(b, a, fns)?;
-            let zero = b.const_i64(0);
-            let is_null = b.bin(BinOp::Eq, av, zero);
+            let nul = b.const_null();
+            let is_null = b.bin(BinOp::Eq, av, nul);
             let z = b.const_i64(0);
             let out = b.ref_new(z);
             let dflt2 = (**dflt).clone();
@@ -1447,13 +1447,13 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
         }
         Expr::SafeMethod(recv, mname, sargs) => {
             let r = jssa_expr(b, recv, fns)?;
-            let zero = b.const_i64(0);
-            let is_null = b.bin(BinOp::Eq, r, zero);
+            let nul = b.const_null();
+            let is_null = b.bin(BinOp::Eq, r, nul);
             let z = b.const_i64(0);
             let out = b.ref_new(z);
             let mname2 = mname.clone(); let sargs2 = sargs.clone();
             b.if_else(is_null,
-                |br| { let nullv = br.const_i64(0); br.ref_set(out, nullv); Ok(()) },
+                |br| { let nullv = br.const_null(); br.ref_set(out, nullv); Ok(()) },
                 |br| {
                     // receiver non-null: compute the method normally
                     let res = jssa_method(br, r, &mname2, &sargs2, fns).map_err(crate::ssa::SsaError::Msg)?;
@@ -1476,7 +1476,7 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
                 let out = b.ref_new(z);
                 let is_last = mname == "last";
                 b.if_else(empty,
-                    |br| { let nv = br.const_i64(0); br.ref_set(out, nv); Ok(()) },
+                    |br| { let nv = br.const_null(); br.ref_set(out, nv); Ok(()) },
                     |br| {
                         let idx = if is_last { let one = br.const_i64(1); br.bin(BinOp::Sub, len, one) } else { br.const_i64(0) };
                         let elem = br.coll_op(CollOp::ListGet, &[r, idx]);

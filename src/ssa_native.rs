@@ -335,6 +335,7 @@ fn load_args(reg_val: &BTreeMap<u32, ir::Value>, args: &[u32]) -> Result<Vec<ir:
 
 fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, ins: &Inst, funcrefs: &[ir::FuncRef]) -> Result<(), String> {
     match ins {
+        Inst::Null(r) => { let z = fb.ins().iconst(types::I64, 0); reg_val.insert(*r, z); }
         Inst::I64(r, v) => {
             let x = fb.ins().iconst(types::I64, *v);
             reg_val.insert(*r, x);

@@ -223,6 +223,8 @@ fn emit_inst(out: &mut Vec<u8>, l: &Layout, f: &Func, ins: &Inst) -> Result<(), 
     let dst = ins.dst();
     match ins {
         Inst::I64(r, v) => { i64c(out, *v); lset(out, lreg(l, *r)); }
+        Inst::Null(r) => { i64c(out, 0); lset(out, lreg(l, *r)); }
+
         Inst::Bool(r, v) => { i64c(out, if *v { 1 } else { 0 }); lset(out, lreg(l, *r)); }
         Inst::Copy(r, a) => { lget(out, lreg(l, *a)); lset(out, lreg(l, *r)); }
         Inst::Neg(r, a) => { i64c(out, 0); lget(out, lreg(l, *a)); out.push(OP_I64_SUB); lset(out, lreg(l, *r)); }

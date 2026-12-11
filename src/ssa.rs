@@ -191,6 +191,8 @@ pub enum Inst {
     LocalGet(Reg, Reg, Reg),
     /// `locals[base + idx] = val` (any SVal; no result).
     LocalSet(Reg, Reg, Reg),
+    /// `dst = null` — the null/absent value (distinct from Int(0)).
+    Null(Reg),
     /// `print a` (no result)
     Print(Reg),
     /// `dst = gen_new(func, args…)` — create a suspended generator (coroutine) over `func`.
@@ -312,7 +314,7 @@ impl Inst {
             Inst::Syscall(r, _) | Inst::MemLoad(r, _) | Inst::MemAlloc(r, _) | Inst::AtomicOp(r, _, _) | Inst::FnAddr(r, _) | Inst::VecOp(r, _, _) | Inst::StrLenBytes(r, _) | Inst::StrCharCount(r, _) | Inst::TyOf(r, _) | Inst::LocalAlloc(r, _) | Inst::LocalGet(r, _, _) => Some(*r),
             Inst::LocalSet(_, _, _) => None,
             Inst::MemStore(_, _) | Inst::CtxSwitch(_, _) => None,
-            Inst::I64(r, _) | Inst::Bool(r, _) | Inst::Str(r, _)
+            Inst::I64(r, _) | Inst::Bool(r, _) | Inst::Str(r, _) | Inst::Null(r)
             | Inst::Bin(r, _, _, _) | Inst::Neg(r, _) | Inst::Not(r, _)
             | Inst::Copy(r, _) | Inst::Builtin(r, _, _) | Inst::Call(r, _, _) | Inst::CallExtern(r, _, _) | Inst::RecvMsg(r) => Some(*r),
             Inst::SendMsgTo(_, _) => None,
@@ -959,6 +961,7 @@ impl Interp {
             Inst::I64(r, v) => self.set(regs, *r, SVal::Int(*v)),
             Inst::Bool(r, v) => self.set(regs, *r, SVal::Bool(*v)),
             Inst::Str(r, s) => self.set(regs, *r, SVal::Str(s.clone())),
+            Inst::Null(r) => self.set(regs, *r, SVal::Unit),
             Inst::Copy(r, a) => {
                 let v = self.get(regs, *a)?.clone();
                 self.set(regs, *r, v)
@@ -2227,6 +2230,12 @@ impl FnBuilder {
     pub fn const_bool(&mut self, v: bool) -> Reg {
         let r = self.fresh(Ty::Bool);
         self.push(Inst::Bool(r, v));
+        r
+    }
+    /// `dst = null` (the absent value, distinct from 0).
+    pub fn const_null(&mut self) -> Reg {
+        let r = self.fresh(Ty::Unit);
+        self.push(Inst::Null(r));
         r
     }
     pub fn const_str(&mut self, s: &str) -> Reg {
