@@ -9,7 +9,7 @@ fn run(p: Program) -> Vec<String> {
 }
 
 #[test]
-fn five_languages_one_ssa_pipeline() {
+fn six_languages_one_ssa_pipeline() {
     // Spinel (given language): scalar arithmetic + given resolution.
     let spinel = easy_lang_compiler::spinel::lower_ssa("fn main() {\nval x = 6 * 7\nprintln(x)\n}").unwrap();
     assert_eq!(run(spinel), vec!["42".to_string()]);
@@ -30,11 +30,15 @@ fn five_languages_one_ssa_pipeline() {
     let diamond = easy_lang_compiler::diamond::lower_ssa("class Show a where show : a -> Str\ninstance Show Int where show = 5\nfn main() { print(show 42) }").unwrap();
     assert_eq!(run(diamond), vec!["42".to_string()]);
 
-    // All five produced programs of the SAME IR type and ran on the SAME interpreter.
+    // Tourmaline (arrays): zeros + fill + broadcast.
+    let tourmaline = easy_lang_compiler::tourmaline::lower_ssa("function main()\nlet a = zeros(3)\na[1] = 10\na[2] = 20\na[3] = 30\nlet b = a .+ 1\nprintln(b)\nend").unwrap();
+    assert_eq!(run(tourmaline), vec!["[11 21 31]".to_string()]);
+
+    // All six produced programs of the SAME IR type and ran on the SAME interpreter.
 }
 
 #[test]
-fn five_languages_compile_to_native_and_wasm() {
+fn six_languages_compile_to_native_and_wasm() {
     // The plain-scalar programs also compile through the shared native + wasm backends.
     let p = easy_lang_compiler::spinel::lower_ssa("fn main() {\nval x = 6 * 7\nprintln(x)\n}").unwrap();
     // (wasm/native subsets reject records/closures; scalar spinel is in-subset for wasm)
