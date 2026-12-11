@@ -102,6 +102,8 @@ enum Stmt {
     While { cond: Expr, body: Vec<Stmt> },
     /// `for x in list { body }` — iterate a list's elements in order.
     ForIn { var: String, list: Expr, body: Vec<Stmt> },
+    /// `for i in a..b { }` (inclusive) / `for i in a until b { }` (exclusive).
+    ForRange { var: String, lo: Expr, hi: Expr, inclusive: bool, body: Vec<Stmt> },
 }
 
 #[derive(Clone, Debug)]
@@ -143,12 +145,12 @@ fn lex(src: &str) -> Result<Vec<T>, String> {
         if c.is_ascii_alphabetic() || c == b'_' {
             let s = i; while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
             let w = core::str::from_utf8(&b[s..i]).unwrap_or("").to_string();
-            let kw = matches!(w.as_str(), "fun" | "val" | "var" | "return" | "if" | "else" | "while" | "for" | "in" | "break" | "continue" | "when" | "struct" | "null" | "true" | "false" | "Ok" | "Err");
+            let kw = matches!(w.as_str(), "fun" | "val" | "var" | "return" | "if" | "else" | "while" | "for" | "in" | "break" | "continue" | "until" | "when" | "struct" | "null" | "true" | "false" | "Ok" | "Err");
             o.push(if kw { T::Kw(w) } else { T::Id(w) });
             continue;
         }
         let two = if i + 1 < b.len() { &src[i..i + 2] } else { "" };
-        if matches!(two, "->" | "==" | "!=" | "<=" | ">=" | "&&" | "||" | "+=" | "-=" | "*=" | "/=" | "%=") { o.push(T::Sym(two.to_string())); i += 2; continue; }
+        if matches!(two, "->" | "==" | "!=" | "<=" | ">=" | "&&" | "||" | "+=" | "-=" | "*=" | "/=" | "%=" | "..") { o.push(T::Sym(two.to_string())); i += 2; continue; }
         o.push(T::Sym((c as char).to_string()));
         i += 1;
     }
@@ -314,10 +316,25 @@ impl P {
                 let var = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("for var, got {:?}", o)) };
                 if !self.at_kw("in") { return Err("expected `in` in for-loop".into()); }
                 self.bump();
-                let list = self.parse_expr()?;
-                self.eat_sym("{")?;
-                let body = self.parse_block()?;
-                Ok(Some(Stmt::ForIn { var, list, body }))
+                let first = self.parse_expr()?;
+                // `a..b` (inclusive) or `a until b` (exclusive) -> integer range loop
+                if self.at_sym("..") {
+                    self.bump();
+                    let hi = self.parse_expr()?;
+                    self.eat_sym("{")?;
+                    let body = self.parse_block()?;
+                    Ok(Some(Stmt::ForRange { var, lo: first, hi, inclusive: true, body }))
+                } else if self.at_kw("until") {
+                    self.bump();
+                    let hi = self.parse_expr()?;
+                    self.eat_sym("{")?;
+                    let body = self.parse_block()?;
+                    Ok(Some(Stmt::ForRange { var, lo: first, hi, inclusive: false, body }))
+                } else {
+                    self.eat_sym("{")?;
+                    let body = self.parse_block()?;
+                    Ok(Some(Stmt::ForIn { var, list: first, body }))
+                }
             }
             Some(T::Id(n)) if n == "print" => {
                 self.bump();
@@ -815,6 +832,15 @@ impl Checker {
                 // restore any prior binding of the same name
                 match prev { Some(p) => { self.vars.insert(var.clone(), p); }, None => { self.vars.remove(var); } }
             }
+            Stmt::ForRange { var, lo, hi, body, .. } => {
+                for (e, w) in [(lo, "start"), (hi, "end")] {
+                    let t = self.check_expr(e);
+                    if t != Ty::Int { self.fail(format!("`for {}..{}` bounds must be i64, got `{}` in {}", var, var, t.show(), w)); }
+                }
+                let prev = self.vars.insert(var.clone(), (Ty::Int, false));
+                self.check_stmts(body);
+                match prev { Some(p) => { self.vars.insert(var.clone(), p); }, None => { self.vars.remove(var); } }
+            }
         }
     }
 }
@@ -1068,6 +1094,26 @@ fn jssa_stmts(b: &mut Sb, stmts: &[Stmt], fns: &alloc::collections::BTreeMap<Str
                         let i = bb.ref_get(icell);
                         let elem = bb.coll_op(CollOp::ListGet, &[list_reg, i]);
                         bb.define(&var, elem);
+                        let one = bb.const_i64(1);
+                        let ni = bb.bin(BinOp::Add, i, one);
+                        bb.ref_set(icell, ni);
+                        jssa_stmts(bb, &body, fns)
+                    })?;
+            }
+            Stmt::ForRange { var, lo, hi, inclusive, body } => {
+                let lo_r = jssa_expr(b, lo, fns).map_err(crate::ssa::SsaError::Msg)?;
+                let hi_r = jssa_expr(b, hi, fns).map_err(crate::ssa::SsaError::Msg)?;
+                let icell = b.ref_new(lo_r);
+                let body = body.clone(); let var = var.clone(); let inclusive = *inclusive;
+                b.while_loop(
+                    |bb| {
+                        let i = bb.ref_get(icell);
+                        let cmp = if inclusive { BinOp::Le } else { BinOp::Lt };
+                        Ok(bb.bin(cmp, i, hi_r))
+                    },
+                    |bb| {
+                        let i = bb.ref_get(icell);
+                        bb.define(&var, i);
                         let one = bb.const_i64(1);
                         let ni = bb.bin(BinOp::Add, i, one);
                         bb.ref_set(icell, ni);
