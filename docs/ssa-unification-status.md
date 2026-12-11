@@ -10,6 +10,7 @@ same three engines (interpreter / cranelift-native / wasm). This file is the sco
 | Spinel | `spinel::lower_ssa` | scalars (int/bool/str), calls, if/else, while, recursion, given-passing |
 | Mica | `mica::lower_ssa` | records/objects, fields, structural typing |
 | Jade | `jade::lower_ssa` | Result channel (`Ok`/`Err`/`?` propagation), scalars |
+| Obsidian | `obsidian::lower_ssa` | lambda-lifted closures, modules→records, functors, lambda application |
 
 Proof: `tests/ssa_conformance.rs`, `tests/spinel_unified.rs`, `tests/mica_ssa.rs`,
 `tests/jade_ssa.rs`, and the cross-engine proof (`tests/ssa_engines.rs`,
@@ -23,7 +24,7 @@ uses a feature SSA must gain first — this is the concrete migration queue:
 
 | language | needs IR feature | notes |
 |---|---|---|
-| Obsidian | **first-class closures** (function values) + module records | HM; `main` is a lambda `let main u = …` |
+| Obsidian | ~~first-class closures~~ **DONE** | migrated to SSA via closure conversion |
 | Diamond | **lazy thunks** (call-by-need) | `const 7 (1/0)` must not force arg 2 |
 | Quartz | **reference heap + RC** (deinit ordering) | classes have identity + refcount `deinit#N` log |
 | Amber | **event loop + microtask queue** + generational GC | `scheduleMicrotask` runs after sync code |

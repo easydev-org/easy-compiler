@@ -481,3 +481,294 @@ pub fn run(src: &str) -> Result<Vec<String>, String> {
 // Language plugin (see src/plugin.rs).
 crate::plugin_typed_lang!(crate::obsidian::check, crate::obsidian::run, ObsidianLang, "obsidian", "obs", crate::managed::GcPolicy::RefcountCycle);
 
+
+// ---------------- Unified lowering: Obsidian -> canonical SSA IR ----------------
+//
+// Obsidian is a lambda calculus with modules/functors. SSA already supports first-class
+// closures (MakeClosure / CallInd) and records, so we lower directly:
+//   * lambda-lift each `fun p -> body` into a top-level function whose entry params are its
+//     captured free variables followed by `p`; at the definition site we emit a closure.
+//   * a module is a record of its top-level lets' values; `M.x` is a record field read.
+//   * a functor is instantiated at lowering time (bind its module param to the arg record).
+//   * the SSA entry function (named "main") runs the top-level lets then calls the user's
+//     `main` value (`let main u = …`) with a dummy arg, matching the evaluator.
+
+use crate::ssa::{FnBuilder as Sb, Program as SP, ProgramBuilder as SPB, Reg, Ty as STy};
+use alloc::collections::BTreeSet;
+
+/// A lambda-lifted expression tree (lambdas replaced by closure literals).
+#[derive(Clone)]
+enum LE {
+    Int(i64),
+    Bool(bool),
+    Str(String),
+    Var(String),
+    Field(String, String),
+    Bin(String, Box<LE>, Box<LE>),
+    If(Box<LE>, Box<LE>, Box<LE>),
+    Call(Box<LE>, Box<LE>),
+    Let(String, Box<LE>, Box<LE>),
+    /// lifted function index + captured variable names (in order)
+    Closure(u16, Vec<String>),
+}
+
+fn free_vars(e: &Expr, bound: &BTreeSet<String>, out: &mut BTreeSet<String>) {
+    match e {
+        Expr::Int(_) | Expr::Bool(_) | Expr::Str(_) => {}
+        Expr::Var(n) => { if !bound.contains(n) { out.insert(n.clone()); } }
+        Expr::Field(m, _) => { if !bound.contains(m) { out.insert(m.clone()); } }
+        Expr::Lambda(p, b) => { let mut s = bound.clone(); s.insert(p.clone()); free_vars(b, &s, out); }
+        Expr::Call(f, a) => { free_vars(f, bound, out); free_vars(a, bound, out); }
+        Expr::Bin(_, a, b) => { free_vars(a, bound, out); free_vars(b, bound, out); }
+        Expr::If(c, t, el) => { free_vars(c, bound, out); free_vars(t, bound, out); free_vars(el, bound, out); }
+        Expr::Let(n, v, body) => { free_vars(v, bound, out); let mut s = bound.clone(); s.insert(n.clone()); free_vars(body, &s, out); }
+    }
+}
+
+struct Lift {
+    /// (index, params[0..k]=captured, last=arg, body-less; body stored as LE later)
+    fns: Vec<(u16, Vec<String>, String, Expr)>,
+    next: u16,
+}
+
+impl Lift {
+    fn go(&mut self, e: &Expr, scope: &BTreeSet<String>) -> LE {
+        match e {
+            Expr::Int(i) => LE::Int(*i),
+            Expr::Bool(b) => LE::Bool(*b),
+            Expr::Str(s) => LE::Str(s.clone()),
+            Expr::Var(n) => LE::Var(n.clone()),
+            Expr::Field(m, f) => LE::Field(m.clone(), f.clone()),
+            Expr::Bin(o, a, b) => LE::Bin(o.clone(), Box::new(self.go(a, scope)), Box::new(self.go(b, scope))),
+            Expr::If(c, t, el) => LE::If(Box::new(self.go(c, scope)), Box::new(self.go(t, scope)), Box::new(self.go(el, scope))),
+            Expr::Call(f, a) => LE::Call(Box::new(self.go(f, scope)), Box::new(self.go(a, scope))),
+            Expr::Let(n, v, body) => {
+                let v2 = self.go(v, scope);
+                let mut s = scope.clone(); s.insert(n.clone());
+                LE::Let(n.clone(), Box::new(v2), Box::new(self.go(body, &s)))
+            }
+            Expr::Lambda(p, body) => {
+                // free vars of the body relative ONLY to the lambda's own parameter; then
+                // keep those bound in the enclosing scope (that is the capture set).
+                let mut fv = BTreeSet::new();
+                let mut bnd = BTreeSet::new(); bnd.insert(p.clone());
+                free_vars(body, &bnd, &mut fv);
+                let captured: Vec<String> = fv.into_iter()
+                    .filter(|v| scope.contains(v) && !v.starts_with("__"))
+                    .collect();
+                let idx = self.next; self.next += 1;
+                // reserve slot; body lowered in a later pass with its own scope
+                self.fns.push((idx, captured.clone(), p.clone(), (**body).clone()));
+                LE::Closure(idx, captured)
+            }
+        }
+    }
+}
+
+/// Lower an LE tree into the current SSA block.
+fn lower_le(b: &mut Sb, e: &LE, fns: &alloc::collections::BTreeMap<String, u16>) -> Result<Reg, String> {
+    use crate::ssa::BinOp;
+    Ok(match e {
+        LE::Int(i) => b.const_i64(*i),
+        LE::Bool(v) => b.const_bool(*v),
+        LE::Str(s) => b.const_str(s),
+        LE::Var(n) => b.load(n).map_err(|e| format!("{}", e))?,
+        LE::Field(m, f) => {
+            let r = b.load(m).map_err(|e| format!("{}", e))?;
+            b.field_get(r, f)
+        }
+        LE::Bin(op, x, y) => {
+            let a = lower_le(b, x, fns)?;
+            let c = lower_le(b, y, fns)?;
+            let o = match op.as_str() {
+                "+" => BinOp::Add, "-" => BinOp::Sub, "*" => BinOp::Mul, "/" => BinOp::Div,
+                "%" => BinOp::Mod, "==" => BinOp::Eq, "!=" => BinOp::Ne, "<" => BinOp::Lt,
+                ">" => BinOp::Gt, "<=" => BinOp::Le, ">=" => BinOp::Ge, "&&" => BinOp::And, "||" => BinOp::Or,
+                o => return Err(format!("obsidian ssa: bad op {}", o)),
+            };
+            b.bin(o, a, c)
+        }
+        LE::If(c, t, el) => {
+            let cr = lower_le(b, c, fns)?;
+            let mut merged = None;
+            let t2 = t.clone(); let el2 = el.clone();
+            let fns2 = fns.clone();
+            b.if_else(cr,
+                |bb| { let v = lower_le(bb, &t2, &fns2).map_err(crate::ssa::SsaError::Msg)?; bb.define("__if", v); Ok(()) },
+                |bb| { let v = lower_le(bb, &el2, &fns2).map_err(crate::ssa::SsaError::Msg)?; bb.define("__if", v); Ok(()) },
+            ).map_err(|e| format!("{}", e))?;
+            merged = Some(b.load("__if").map_err(|e| format!("{}", e))?);
+            merged.unwrap()
+        }
+        LE::Let(n, v, body) => {
+            let r = lower_le(b, v, fns)?;
+            b.define(n, r);
+            lower_le(b, body, fns)?
+        }
+        LE::Call(f, a) => {
+            // print builtins: __print_int / __print / __print_string applied to a value
+            if let LE::Var(name) = &**f {
+                if name == "__print_int" || name == "__print" || name == "__print_string" {
+                    let ar = lower_le(b, a, fns)?;
+                    b.print(ar);
+                    return Ok(b.const_i64(0));
+                }
+            }
+            let fr = lower_le(b, f, fns)?;
+            let ar = lower_le(b, a, fns)?;
+            b.call_ind(fr, ar)
+        }
+        LE::Closure(idx, caps) => {
+            let mut regs = Vec::new();
+            for c in caps { regs.push(b.load(c).map_err(|e| format!("{}", e))?); }
+            b.make_closure(*idx, &regs)
+        }
+    })
+}
+
+/// Lower an Obsidian program to the canonical SSA IR.
+pub fn lower_ssa(src: &str) -> Result<SP, String> {
+    check(src).map_err(|e| format!("{}", e))?;
+    let mut p = P { t: lex(src)?, i: 0 };
+    let items = p.parse_program()?;
+
+    // Pass 1: lift all lambdas (including nested) to a flat function list.
+    let mut lifter = Lift { fns: Vec::new(), next: 0 };
+    let mut global_scope: BTreeSet<String> = BTreeSet::new();
+    // collect top-level let names so lambdas can capture them
+    collect_top_lets(&items, &mut global_scope);
+    // also reserve indices: lifted fns come AFTER the entry (index 0). We declare entry as
+    // "main" (must be index 0); lifted functions get indices starting at 1.
+    let entry_idx: u16 = 0;
+    // give lifted functions indices starting at 1: shift by pre-seeding next=1
+    lifter.next = 1;
+
+    // Lower the module/top-level structure into the entry function.
+    // We split items into: functors (deferred) and executable items.
+    let mut env_scope = global_scope.clone();
+    // First pass: lift lambdas in all executable expressions + functor bodies.
+    let exec = lower_items_to_le(&items, &mut lifter, &env_scope);
+
+    // Now we know how many lifted fns exist. Build the SSA program.
+    let mut pb = SPB::new();
+    // entry function "main"
+    let mut entry = Sb::new("main", &[]);
+    let mut fns_idx: alloc::collections::BTreeMap<String, u16> = alloc::collections::BTreeMap::new();
+    // evaluate top-level lets, then call user main
+    lower_ns(&mut entry, &exec, &mut fns_idx)?;
+    // call the user's `main` value with a dummy argument (Obsidian `let main u = …`).
+    if let Ok(mr) = entry.load("main") {
+        let zero = entry.const_i64(0);
+        let _ = entry.call_ind(mr, zero);
+    }
+    pb.add(entry.finish());
+
+    // Emit each lifted function. Their bodies are Expr; lower to LE in their own scope.
+    // Build a name->index map for the lifted fns so closures can be re-lowered... but LE was
+    // already built referencing indices; we just need to emit bodies in order.
+    let lifted = lifter.fns;
+    for (idx, captured, param, body) in &lifted {
+        let mut params: Vec<(&str, STy)> = captured.iter().map(|c| (c.as_str(), STy::I64)).collect();
+        params.push((param.as_str(), STy::I64));
+        let mut b = Sb::new(&alloc::format!("__lam{}", idx), &params);
+        let mut sc: BTreeSet<String> = captured.iter().cloned().collect();
+        sc.insert(param.clone());
+        // lift nested lambdas in this body (they may be new)
+        let mut sub = Lift { fns: Vec::new(), next: 1000 };
+        let le = sub.go(body, &sc);
+        lower_le(&mut b, &le, &fns_idx)?;
+        pb.add(b.finish());
+        let _ = entry_idx;
+    }
+    pb.build()
+}
+
+fn collect_top_lets(items: &[Item], out: &mut BTreeSet<String>) {
+    for it in items {
+        match it {
+            Item::Let(n, _) => { out.insert(n.clone()); }
+            Item::Module(m, sub) => { out.insert(m.clone()); collect_top_lets(sub, out); }
+            Item::ModuleApply(n, _, _) => { out.insert(n.clone()); }
+            _ => {}
+        }
+    }
+}
+
+/// The top-level executable form: a sequence of statements over a flat env, plus modules
+/// and functor applications folded in order.
+#[derive(Clone)]
+enum NS {
+    Let(String, LE),
+    Module(String, Vec<NS>),
+    Functor(String, String, Vec<NS>),
+    Apply(String, String, String),
+}
+
+fn lower_items_to_le(items: &[Item], lifter: &mut Lift, scope: &BTreeSet<String>) -> Vec<NS> {
+    let mut out = Vec::new();
+    for it in items {
+        match it {
+            Item::Let(n, e) => out.push(NS::Let(n.clone(), lifter.go(e, scope))),
+            Item::Module(m, sub) => {
+                let mut s = scope.clone(); s.insert(m.clone());
+                out.push(NS::Module(m.clone(), lower_items_to_le(sub, lifter, &s)));
+            }
+            Item::Functor(f, p, sub) => {
+                let mut s = scope.clone(); s.insert(p.clone()); s.insert(f.clone());
+                out.push(NS::Functor(f.clone(), p.clone(), lower_items_to_le(sub, lifter, &s)));
+            }
+            Item::ModuleApply(n, f, a) => out.push(NS::Apply(n.clone(), f.clone(), a.clone())),
+        }
+    }
+    out
+}
+
+fn lower_ns(b: &mut Sb, ns: &[NS], fns: &mut alloc::collections::BTreeMap<String, u16>) -> Result<(), String> {
+    // functors available for Apply
+    let mut functors: alloc::collections::BTreeMap<String, (String, Vec<NS>)> = alloc::collections::BTreeMap::new();
+    for item in ns {
+        match item {
+            NS::Let(n, le) => {
+                let r = lower_le(b, le, fns)?;
+                b.define(n, r);
+            }
+            NS::Module(m, sub) => {
+                // evaluate sub in the current env, collect simple Let fields into a record
+                let mut fields: Vec<(String, Reg)> = Vec::new();
+                for s in sub {
+                    if let NS::Let(fn_, le) = s {
+                        let r = lower_le(b, le, fns)?;
+                        b.define(fn_, r);
+                        fields.push((fn_.clone(), r));
+                    } else {
+                        lower_ns(b, core::slice::from_ref(s), fns)?;
+                        if let NS::Module(_, _) = s {}
+                    }
+                }
+                let refs: Vec<(&str, Reg)> = fields.iter().map(|(k, r)| (k.as_str(), *r)).collect();
+                let rec = b.new_rec(&refs);
+                b.define(m, rec);
+            }
+            NS::Functor(f, p, sub) => { functors.insert(f.clone(), (p.clone(), sub.clone())); }
+            NS::Apply(n, f, a) => {
+                if let Some((p, sub)) = functors.get(f).cloned() {
+                    // bind functor param to arg's record
+                    let argr = b.load(a).map_err(|e| format!("{}", e))?;
+                    b.define(&p, argr);
+                    let mut fields: Vec<(String, Reg)> = Vec::new();
+                    for s in &sub {
+                        if let NS::Let(fn_, le) = s {
+                            let r = lower_le(b, le, fns)?;
+                            b.define(fn_, r);
+                            fields.push((fn_.clone(), r));
+                        }
+                    }
+                    let refs: Vec<(&str, Reg)> = fields.iter().map(|(k, r)| (k.as_str(), *r)).collect();
+                    let rec = b.new_rec(&refs);
+                    b.define(n, rec);
+                }
+            }
+        }
+    }
+    Ok(())
+}

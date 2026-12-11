@@ -750,6 +750,17 @@ impl FnBuilder {
     pub fn load(&self, name: &str) -> Result<Reg, SsaError> {
         self.env.get(name).copied().ok_or_else(|| SsaError::Msg(alloc::format!("undefined var `{}`", name)))
     }
+    /// Names currently bound in the environment (for closure free-variable capture).
+    pub fn env_names(&self) -> alloc::vec::Vec<String> {
+        self.env.keys().cloned().collect()
+    }
+    /// Current block being filled (for capturing joins in lifted closures).
+    pub fn cur_block(&self) -> BlockId {
+        self.cur
+    }
+    pub fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
     pub fn ty_of(&self, r: Reg) -> Ty {
         self.types[r as usize]
     }

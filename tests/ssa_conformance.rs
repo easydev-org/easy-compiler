@@ -24,3 +24,4 @@ macro_rules! conforms {
 conforms!(spinel, easy_lang_compiler::spinel::lower_ssa, "fn main() {\nval x = 6 * 7\nprintln(x)\n}", vec!["42".to_string()]);
 conforms!(mica, easy_lang_compiler::mica::lower_ssa, "function main() {\nlet p = {x: 1, y: 2};\nconsole.log(p.x + p.y);\n}", vec!["3".to_string()]);
 conforms!(jade, easy_lang_compiler::jade::lower_ssa, "fun main() { val x: i64 = 6 * 7\nprint(x) }", vec!["42".to_string()]);
+conforms!(obsidian, easy_lang_compiler::obsidian::lower_ssa, "module M = struct let base = 40 end\nlet main u = print_int (M.base + 2)", vec!["42".to_string()]);
