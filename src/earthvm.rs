@@ -192,6 +192,20 @@ impl EarthVm {
         self.vm.run().map_err(|e| format!("{:?}", e))
     }
 
+    /// Host a language program as a domain, lowering it to the CANONICAL SSA IR and running
+    /// it on the SSA interpreter into this EarthVm's shared Nodule (so output/introspection
+    /// work like every other domain). This is the SSA-native hosting path (乙): the language
+    /// is compiled through the one unified pipeline, not the legacy stack VM.
+    pub fn submit_ssa(&mut self, lang: &str, name: &str, source: &str) -> Result<usize, String> {
+        let policy = *self.policies.get(lang).unwrap_or(&GcPolicy::MarkSweep);
+        let lowering = lower_ssa_for(lang, source).ok_or_else(|| format!("no SSA lowering for `{}`", lang))?;
+        let prog = lowering?;
+        let dom = self.vm.rt.spawn(name, policy);
+        crate::ssa::Interp::run_program_into(&prog, &mut self.vm.rt, dom).map_err(|e| format!("ssa: {}", e))?;
+        self.jobs.push(Job { language: lang.to_string(), name: name.to_string(), native: true, native_bytes: 0, dom, elf: alloc::vec::Vec::new() });
+        Ok(dom)
+    }
+
     /// Submit a pre-compiled multi-function Program to run as a domain (used for
     /// programs with user functions / recursion, beyond the single-func Frontend ABI).
     pub fn submit_program(&mut self, lang: &str, name: &str, prog: crate::ir::Program) -> usize {
@@ -223,6 +237,32 @@ unsafe fn run_native_bytes(bytes: &[u8], nod: &mut crate::nodule::Nodule, dom: u
 
 /// The default registry: the three frontends we ship, each with a distinct default GC
 /// policy — demonstrating "one VM, many languages, per-language policy".
+/// Lower `lang` source to the canonical SSA IR (the unified pipeline). Returns None for
+/// languages that have no SSA lowering (currently only the script VM, Opal).
+pub fn lower_ssa_for(lang: &str, src: &str) -> Option<Result<crate::ssa::Program, String>> {
+    let r = match lang {
+        "basalt" => crate::basalt::to_ir_program(src).and_then(|st| crate::stack_to_ssa::convert(&st)),
+        "golike" => crate::ir::compile_golike_with_std(src).and_then(|st| crate::stack_to_ssa::convert(&st)),
+        "kotlinlike" => crate::ir::compile_kotlinlike_with_std(src).and_then(|st| crate::stack_to_ssa::convert(&st)),
+        "dartlike" => crate::ir::compile_dartlike_with_std(src).and_then(|st| crate::stack_to_ssa::convert(&st)),
+        "flint" => crate::flint_ssa::lower_ssa(src),
+        "jade" => crate::jade::lower_ssa(src),
+        "quartz" => crate::quartz::lower_ssa(src),
+        "amber" => crate::amber::lower_ssa(src),
+        "graphite" => crate::graphite::lower_ssa(src),
+        "mica" => crate::mica::lower_ssa(src),
+        "spinel" => crate::spinel::lower_ssa(src),
+        "obsidian" => crate::obsidian::lower_ssa(src),
+        "onyx" => crate::onyx::lower_ssa(src),
+        "slate" => crate::slate::lower_ssa(src),
+        "fluorite" => crate::fluorite::lower_ssa(src),
+        "tourmaline" => crate::tourmaline::lower_ssa(src),
+        "diamond" => crate::diamond::lower_ssa(src),
+        _ => return None,
+    };
+    Some(r)
+}
+
 pub fn default_earthvm(max_steps: u64) -> EarthVm {
     let mut g = EarthVm::new(max_steps);
     // The go-like language is Basalt (one frontend, not a duplicate): `basalt` lowers to

@@ -606,6 +606,15 @@ impl Interp {
         Ok(it)
     }
 
+    /// Run `prog` and append everything it prints to `nod` domain `dom`'s output. This is
+    /// how the SSA interpreter hosts a domain inside a shared `Nodule` (EarthVm): the heap
+    /// is shared, output is captured per-domain.
+    pub fn run_program_into(prog: &Program, nod: &mut crate::nodule::Nodule, dom: usize) -> Result<(), SsaError> {
+        let out = Interp::run_program(prog)?;
+        for line in out { nod.emit(dom, line); }
+        Ok(())
+    }
+
     /// Run a program and return `(printed output, entry return value as i64)`.
     pub fn run_program_ret(prog: &Program) -> Result<(Vec<String>, i64), SsaError> {
         let mut it = Interp::new(50_000_000);
