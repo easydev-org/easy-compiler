@@ -119,7 +119,7 @@ mod tests {
         fn check(&self, src: &str) -> Result<(), &'static str> {
             if src.trim().is_empty() { Err("empty program") } else { Ok(()) }
         }
-        fn lower(&self, src: &str) -> Result<String, &'static str> {
+        fn lower(&self, _src: &str) -> Result<&'static str, &'static str> {
             Ok("func main() { print(40 + 2) }")
         }
     }
