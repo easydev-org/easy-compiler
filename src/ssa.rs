@@ -1280,6 +1280,9 @@ impl FnBuilder {
     }
 
     fn set_env_regs(&mut self, names: &[(String, Ty)], regs: &[Reg]) {
+        // Each block's environment is EXACTLY its parameters — clear first so variables
+        // introduced inside another block (loop body / branch) never leak across the edge.
+        self.env.clear();
         for ((n, _), r) in names.iter().zip(regs) {
             self.env.insert(n.clone(), *r);
         }
