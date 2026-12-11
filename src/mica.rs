@@ -350,89 +350,6 @@ pub fn check(src: &str) -> Result<(), MicaErr> {
     Ok(())
 }
 
-// ---------------- Runtime (dynamic; objects are field maps) ----------------
-
-#[derive(Clone, Debug)]
-enum Val { Int(i64), Bool(bool), Str(String), Obj(BTreeMap<String, Val>) }
-impl Val {
-    fn show(&self) -> String {
-        match self {
-            Val::Int(i) => format!("{}", i), Val::Bool(b) => (if *b {"true"} else {"false"}).into(), Val::Str(s) => s.clone(),
-            Val::Obj(m) => { let parts: Vec<String> = m.iter().map(|(k, v)| format!("{}: {}", k, v.show())).collect(); format!("{{{}}}", parts.join(", ")) }
-        }
-    }
-}
-
-struct Ev { funcs: BTreeMap<String, Func>, out: Vec<String> }
-impl Ev {
-    fn eval(&mut self, e: &Expr, env: &mut BTreeMap<String, Val>) -> Result<Val, String> {
-        match e {
-            Expr::Int(i) => Ok(Val::Int(*i)),
-            Expr::Bool(b) => Ok(Val::Bool(*b)),
-            Expr::Str(s) => Ok(Val::Str(s.clone())),
-            Expr::Var(n) => env.get(n).cloned().ok_or_else(|| format!("undefined `{}`", n)),
-            Expr::Object(fields) => { let mut m = BTreeMap::new(); for (k, v) in fields { m.insert(k.clone(), self.eval(v, env)?); } Ok(Val::Obj(m)) }
-            Expr::Field(r, f) => {
-                let rv = self.eval(r, env)?;
-                match rv { Val::Obj(m) => m.get(f).cloned().ok_or_else(|| format!("field `{}` not found (dynamic)", f)), _ => Err("field on non-object".into()) }
-            }
-            Expr::Bin(op, a, b) => {
-                let x = self.eval(a, env)?; let y = self.eval(b, env)?;
-                if op == "+" { if let (Val::Str(m), Val::Str(n)) = (&x, &y) { return Ok(Val::Str(format!("{}{}", m, n))); } }
-                match (x, y) {
-                    (Val::Int(m), Val::Int(n)) => Ok(Val::Int(match op.as_str() {
-                        "+" => m + n, "-" => m - n, "*" => m * n,
-                        "/" => if n == 0 { return Err("div0".into()); } else { m / n },
-                        "%" => if n == 0 { return Err("mod0".into()); } else { m % n },
-                        "==" => return Ok(Val::Bool(m == n)), "!=" => return Ok(Val::Bool(m != n)),
-                        "<" => return Ok(Val::Bool(m < n)), ">" => return Ok(Val::Bool(m > n)),
-                        "<=" => return Ok(Val::Bool(m <= n)), ">=" => return Ok(Val::Bool(m >= n)),
-                        _ => return Err("bad op".into()),
-                    })),
-                    (Val::Bool(m), Val::Bool(n)) => Ok(Val::Bool(if op == "==" { m == n } else if op == "!=" { m != n } else { return Err("bad bool".into()) })),
-                    _ => Err("type mismatch (dynamic)".into()),
-                }
-            }
-            Expr::Call(name, args) => {
-                let mut vals = Vec::new(); for a in args { vals.push(self.eval(a, env)?); }
-                let f = self.funcs.get(name).cloned().ok_or_else(|| format!("no fn `{}`", name))?;
-                let mut e2 = BTreeMap::new();
-                for (i, (pn, _)) in f.params.iter().enumerate() { e2.insert(pn.clone(), vals.get(i).cloned().unwrap_or(Val::Int(0))); }
-                match self.run(&f.body, &mut e2)? { Some(v) => Ok(v), None => Ok(Val::Int(0)) }
-            }
-        }
-    }
-    fn run(&mut self, stmts: &[Stmt], env: &mut BTreeMap<String, Val>) -> Result<Option<Val>, String> {
-        for s in stmts {
-            match s {
-                Stmt::Let { name, init, .. } => { let v = self.eval(init, env)?; env.insert(name.clone(), v); }
-                Stmt::Assign(n, e) => { let v = self.eval(e, env)?; env.insert(n.clone(), v); }
-                Stmt::Print(e) => { let v = self.eval(e, env)?; self.out.push(v.show()); }
-                Stmt::Return(e) => { return Ok(Some(self.eval(e, env)?)); }
-                Stmt::If { cond, then, els } => { let c = matches!(self.eval(cond, env)?, Val::Bool(true)); let br = if c { then } else { els }; if let Some(v) = self.run(br, env)? { return Ok(Some(v)); } }
-                Stmt::While { cond, body } => { while matches!(self.eval(cond, env)?, Val::Bool(true)) { if let Some(v) = self.run(body, env)? { return Ok(Some(v)); } } }
-            }
-        }
-        Ok(None)
-    }
-}
-
-pub fn run(src: &str) -> Result<Vec<String>, String> {
-    check(src).map_err(|e| format!("{}", e))?;
-    let mut p = P { t: lex(src)?, i: 0 };
-    let funcs = p.parse_program()?;
-    let mut map = BTreeMap::new();
-    for f in funcs { map.insert(f.name.clone(), f); }
-    let main = map.get("main").cloned().ok_or_else(|| "no `main`".to_string())?;
-    let mut ev = Ev { funcs: map, out: Vec::new() };
-    let mut env = BTreeMap::new();
-    ev.run(&main.body, &mut env)?;
-    Ok(ev.out)
-}
-
-// Language plugin (see src/plugin.rs).
-crate::plugin_ssa_lang!(crate::mica::lower_ssa, crate::mica::check, crate::mica::run, MicaLang, "mica", "mic", crate::managed::GcPolicy::MarkSweep);
-
 // ---------------- Unified lowering: Mica AST -> canonical SSA IR ----------------
 //
 // Architecture (A): a second template language lowering to the ONE SSA IR. Exercises
@@ -538,3 +455,11 @@ pub fn lower_ssa(src: &str) -> Result<SP, String> {
     }
     pb.build()
 }
+
+/// Run on the SSA pipeline (check + lower_ssa + ssa::Interp) — one engine, no private VM.
+pub fn run(src: &str) -> Result<Vec<String>, String> {
+    let prog = lower_ssa(src)?;
+    crate::ssa::Interp::run_program(&prog).map_err(|e| format!("{}", e))
+}
+
+crate::plugin_ssa_lang!(crate::mica::lower_ssa, crate::mica::check, crate::mica::run, MicaLang, "mica", "mic", crate::managed::GcPolicy::MarkSweep);

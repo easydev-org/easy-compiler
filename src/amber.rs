@@ -282,128 +282,14 @@ pub fn check(src: &str) -> Result<(), AmbErr> {
     Ok(())
 }
 
-// ---------------- Event loop + generational GC interpreter ----------------
-
-#[derive(Clone, Debug)]
-enum Val { Int(i64), Bool(bool), Str(String), Obj(usize) }
-impl Val { fn show(&self) -> String { match self { Val::Int(i)=>format!("{}",i), Val::Bool(b)=>(if *b {"true"} else {"false"}).into(), Val::Str(s)=>s.clone(), Val::Obj(x)=>format!("obj#{}", x) } } }
-
-#[derive(Clone, Copy, PartialEq)]
-enum Gen { Young, Old }
-
-struct Gc { total: usize, gen: Vec<Gen>, alive: Vec<bool> }
-impl Gc {
-    fn new() -> Self { Gc { total: 0, gen: Vec::new(), alive: Vec::new() } }
-    fn alloc(&mut self) -> usize { self.total += 1; self.gen.push(Gen::Young); self.alive.push(true); self.total - 1 }
-    fn young_live(&self) -> usize { (0..self.total).filter(|&i| self.alive[i] && self.gen[i] == Gen::Young).count() }
-    fn old_live(&self) -> usize { (0..self.total).filter(|&i| self.alive[i] && self.gen[i] == Gen::Old).count() }
-    /// Minor collection: promote live young objects to old gen; where `reachable` marks the
-    /// surviving set; unreachable young objects are reclaimed.
-    fn collect_minor(&mut self, reachable: &[usize]) {
-        for i in 0..self.total {
-            if self.alive[i] && self.gen[i] == Gen::Young {
-                if reachable.contains(&i) { self.gen[i] = Gen::Old; } // promote survivor
-                else { self.alive[i] = false; }                       // reclaim garbage
-            }
-        }
-    }
-}
-
-/// A scheduled microtask/macrotask: a body to run plus a captured environment.
-struct Task { body: Vec<Stmt>, env: BTreeMap<String, Val> }
-
-struct Ev {
-    funcs: BTreeMap<String, Func>,
-    gc: Gc,
-    out: Vec<String>,
-    microtasks: Vec<Task>,
-    roots: Vec<usize>,      // strong objects currently reachable from live envs
-    awaits: Vec<String>,
-}
-
-impl Ev {
-    fn eval(&mut self, e: &Expr, env: &BTreeMap<String, Val>) -> Result<Val, String> {
-        match e {
-            Expr::Int(i) => Ok(Val::Int(*i)),
-            Expr::Bool(b) => Ok(Val::Bool(*b)),
-            Expr::Str(s) => Ok(Val::Str(s.clone())),
-            Expr::Alloc => { let h = self.gc.alloc(); self.roots.push(h); Ok(Val::Obj(h)) }
-            Expr::Delay(_) => Ok(Val::Int(0)),
-            Expr::Var(n) => env.get(n).cloned().ok_or_else(|| format!("undefined `{}`", n)),
-            Expr::Call(_) => Ok(Val::Int(0)),
-            Expr::Bin(op, a, b) => {
-                let x = self.eval(a, env)?; let y = self.eval(b, env)?;
-                if op == "+" { if let (Val::Str(m), Val::Str(n)) = (&x, &y) { return Ok(Val::Str(format!("{}{}", m, n))); } }
-                match (x, y) {
-                    (Val::Int(m), Val::Int(n)) => Ok(Val::Int(match op.as_str() {
-                        "+" => m + n, "-" => m - n, "*" => m * n,
-                        "/" => if n == 0 { return Err("div0".into()); } else { m / n },
-                        "%" => if n == 0 { return Err("mod0".into()); } else { m % n },
-                        "==" => return Ok(Val::Bool(m == n)), "!=" => return Ok(Val::Bool(m != n)),
-                        "<" => return Ok(Val::Bool(m < n)), ">" => return Ok(Val::Bool(m > n)),
-                        "<=" => return Ok(Val::Bool(m <= n)), ">=" => return Ok(Val::Bool(m >= n)),
-                        _ => return Err("bad op".into()),
-                    })),
-                    (Val::Bool(m), Val::Bool(n)) => Ok(Val::Bool(if op == "==" { m == n } else if op == "!=" { m != n } else { return Err("bad bool".into()) })),
-                    _ => Err("type mismatch".into()),
-                }
-            }
-        }
-    }
-
-    fn run_stmts(&mut self, stmts: &[Stmt], env: &mut BTreeMap<String, Val>) -> Result<Option<Val>, String> {
-        for s in stmts {
-            match s {
-                Stmt::Var { name, init, .. } => { let v = self.eval(init, env)?; env.insert(name.clone(), v); }
-                Stmt::Assign(n, e) => { let v = self.eval(e, env)?; env.insert(n.clone(), v); }
-                Stmt::Print(e) => { let v = self.eval(e, env)?; self.out.push(v.show()); }
-                Stmt::ExprStmt(e) => { self.eval(e, env)?; }
-                Stmt::Schedule(_, body) => {
-                    // enqueue as a microtask with a snapshot of the current env
-                    self.microtasks.push(Task { body: body.clone(), env: env.clone() });
-                }
-                Stmt::Await(n) => { self.awaits.push(n.clone()); }
-                Stmt::If { cond, then, els } => { let c = matches!(self.eval(cond, env)?, Val::Bool(true)); let br = if c { then } else { els }; if let Some(v) = self.run_stmts(br, env)? { return Ok(Some(v)); } }
-                Stmt::While { cond, body } => { while matches!(self.eval(cond, env)?, Val::Bool(true)) { if let Some(v) = self.run_stmts(body, env)? { return Ok(Some(v)); } } }
-                Stmt::Return(e) => { let v = self.eval(e, env)?; return Ok(Some(v)); }
-            }
-        }
-        Ok(None)
-    }
-
-    /// Drain the microtask queue (FIFO) — this is the microtask phase of the event loop.
-    fn drain_microtasks(&mut self) -> Result<(), String> {
-        while let Some(task) = { if self.microtasks.is_empty() { None } else { Some(self.microtasks.remove(0)) } } {
-            let mut env = task.env.clone();
-            self.run_stmts(&task.body, &mut env)?;
-        }
-        Ok(())
-    }
-}
-
 /// Check then run `main` on the event loop, then trigger a minor GC and report generational
 /// counts appended as `young=N old=M`.
 pub fn run(src: &str) -> Result<Vec<String>, String> {
-    check(src).map_err(|e| format!("{}", e))?;
-    let mut p = P { t: lex(src)?, i: 0 };
-    let funcs = p.parse_program()?;
-    let mut map = BTreeMap::new();
-    for f in funcs { map.insert(f.name.clone(), f); }
-    let mut ev = Ev { funcs: map.clone(), gc: Gc::new(), out: Vec::new(), microtasks: Vec::new(), roots: Vec::new(), awaits: Vec::new() };
-    // run main (synchronously; its scheduled microtasks are queued)
-    if let Some(main) = map.get("main").cloned() {
-        let mut env = BTreeMap::new();
-        for (n, _) in &main.params { env.insert(n.clone(), Val::Int(0)); }
-        ev.run_stmts(&main.body, &mut env)?;
-    }
-    // then the event loop drains microtasks
-    ev.drain_microtasks()?;
-    // generational GC: promote live (roots) young objects; reclaim the rest
-    let reachable = ev.roots.clone();
-    ev.gc.collect_minor(&reachable);
-    let (y, o) = (ev.gc.young_live(), ev.gc.old_live());
-    let mut out = ev.out;
-    out.push(format!("young={} old={}", y, o));
+    let prog = lower_ssa(src)?;
+    // SSA + event loop: main runs, then microtasks drain (Dart ordering), then a minor GC.
+    let it = crate::ssa::Interp::run_program_eventloop(&prog).map_err(|e| format!("{}", e))?;
+    let mut out = it.output.clone();
+    out.push(format!("young={} old={}", it.young_live(), it.old_live()));
     Ok(out)
 }
 

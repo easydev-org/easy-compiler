@@ -300,86 +300,6 @@ pub fn check(src: &str) -> Result<(), SpinErr> {
     Ok(())
 }
 
-// ---------------- Runtime: dictionary passing from resolved givens ----------------
-
-#[derive(Clone, Debug)]
-enum Val { Int(i64), Bool(bool), Str(String) }
-impl Val { fn show(&self) -> String { match self { Val::Int(i) => format!("{}", i), Val::Bool(b) => (if *b {"true"} else {"false"}).into(), Val::Str(s) => s.clone() } } }
-
-struct Ev<'a> { funcs: BTreeMap<String, Func>, givens: &'a [Given], out: Vec<String> }
-impl<'a> Ev<'a> {
-    fn eval(&mut self, e: &Expr, env: &mut BTreeMap<String, Val>) -> Result<Val, String> {
-        match e {
-            Expr::Int(i) => Ok(Val::Int(*i)),
-            Expr::Bool(b) => Ok(Val::Bool(*b)),
-            Expr::Str(s) => Ok(Val::Str(s.clone())),
-            Expr::Var(n) => env.get(n).cloned().ok_or_else(|| format!("undefined `{}`", n)),
-            Expr::Bin(op, a, b) => {
-                let x = self.eval(a, env)?; let y = self.eval(b, env)?;
-                if op == "+" { if let (Val::Str(m), Val::Str(n)) = (&x, &y) { return Ok(Val::Str(format!("{}{}", m, n))); } }
-                match (x, y) {
-                    (Val::Int(m), Val::Int(n)) => Ok(Val::Int(match op.as_str() {
-                        "+" => m + n, "-" => m - n, "*" => m * n,
-                        "/" => if n == 0 { return Err("div0".into()); } else { m / n },
-                        "%" => if n == 0 { return Err("mod0".into()); } else { m % n },
-                        "==" => return Ok(Val::Bool(m == n)), "!=" => return Ok(Val::Bool(m != n)),
-                        "<" => return Ok(Val::Bool(m < n)), ">" => return Ok(Val::Bool(m > n)),
-                        "<=" => return Ok(Val::Bool(m <= n)), ">=" => return Ok(Val::Bool(m >= n)),
-                        _ => return Err("bad op".into()),
-                    })),
-                    (Val::Bool(m), Val::Bool(n)) => Ok(Val::Bool(if op == "==" { m == n } else if op == "!=" { m != n } else { return Err("bad bool".into()) })),
-                    _ => Err("type mismatch".into()),
-                }
-            }
-            Expr::Call(name, args) => {
-                let mut vals = Vec::new(); for a in args { vals.push(self.eval(a, env)?); }
-                let f = self.funcs.get(name).cloned().ok_or_else(|| format!("no fn `{}`", name))?;
-                let mut env2 = BTreeMap::new();
-                for (i, (pn, _)) in f.params.iter().enumerate() { env2.insert(pn.clone(), vals.get(i).cloned().unwrap_or(Val::Int(0))); }
-                // resolve the implicit given and pass it as a dictionary on the function name.
-                let mut inst_name = String::new();
-                if let Some((class, idx)) = &f.using {
-                    let t = match vals.get(*idx) { Some(Val::Int(_)) => Ty::Int, Some(Val::Bool(_)) => Ty::Bool, Some(Val::Str(_)) => Ty::Str, _ => Ty::Int };
-                    if let Some(g) = self.givens.iter().find(|g| g.class == *class && g.ty == t) { inst_name = g.name.clone(); }
-                }
-                if !inst_name.is_empty() {
-                    // Run the instance body to get the dictionary value; expose it as `__dict`.
-                    if let Some(g) = self.givens.iter().find(|g| g.name == inst_name).cloned() {
-                        let dv = self.eval(&g.body, env)?;
-                        env2.insert("__dict".to_string(), dv);
-                    }
-                }
-                if let Some(v) = self.run(&f.body, &mut env2)? { Ok(v) } else { Ok(Val::Int(0)) }
-            }
-        }
-    }
-    fn run(&mut self, stmts: &[Stmt], env: &mut BTreeMap<String, Val>) -> Result<Option<Val>, String> {
-        for s in stmts {
-            match s {
-                Stmt::Var { name, init } => { let v = self.eval(init, env)?; env.insert(name.clone(), v); }
-                Stmt::Print(e) => { let v = self.eval(e, env)?; self.out.push(v.show()); }
-                Stmt::Return(e) => { return Ok(Some(self.eval(e, env)?)); }
-                Stmt::If { cond, then, els } => { let c = matches!(self.eval(cond, env)?, Val::Bool(true)); let br = if c { then } else { els }; if let Some(v) = self.run(br, env)? { return Ok(Some(v)); } }
-                Stmt::While { cond, body } => { while matches!(self.eval(cond, env)?, Val::Bool(true)) { if let Some(v) = self.run(body, env)? { return Ok(Some(v)); } } }
-            }
-        }
-        Ok(None)
-    }
-}
-
-pub fn run(src: &str) -> Result<Vec<String>, String> {
-    check(src).map_err(|e| format!("{}", e))?;
-    let mut p = P { t: lex(src)?, i: 0 };
-    let (givens, funcs) = p.parse_program()?;
-    let mut map = BTreeMap::new();
-    for f in funcs { map.insert(f.name.clone(), f); }
-    let main = map.get("main").cloned().ok_or_else(|| "no `main`".to_string())?;
-    let mut ev = Ev { funcs: map, givens: &givens, out: Vec::new() };
-    let mut env = BTreeMap::new();
-    ev.run(&main.body, &mut env)?;
-    Ok(ev.out)
-}
-
 // ---------------- Unified lowering to the canonical SSA IR ----------------
 //
 // The (A) architecture: languages lower to `ssa::Program` (virtual registers + basic blocks
@@ -525,3 +445,9 @@ impl crate::plugin::Language for SpinelLang {
     }
 }
 pub fn plugin() -> alloc::boxed::Box<dyn crate::plugin::Language> { alloc::boxed::Box::new(SpinelLang) }
+
+/// Run on the SSA pipeline (check + lower_ssa + ssa::Interp) — one engine, no private VM.
+pub fn run(src: &str) -> Result<Vec<String>, String> {
+    let prog = lower_ssa(src)?;
+    crate::ssa::Interp::run_program(&prog).map_err(|e| format!("{}", e))
+}

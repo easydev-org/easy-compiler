@@ -782,6 +782,16 @@ impl Interp {
         Ok(it)
     }
 
+    /// Like `run_program_full`, but drains the microtask queue (event loop) after main and
+    /// runs a minor GC — the model Amber's `scheduleMicrotask` + generational GC relies on.
+    pub fn run_program_eventloop(prog: &Program) -> Result<Interp, SsaError> {
+        let mut it = Interp::new(50_000_000);
+        it.call(prog, 0, &[])?;
+        it.drain_microtasks(prog)?;
+        it.collect_minor();
+        Ok(it)
+    }
+
     /// Run `prog` and append everything it prints to `nod` domain `dom`'s output. This is
     /// how the SSA interpreter hosts a domain inside a shared `Nodule` (EarthVm): the heap
     /// is shared, output is captured per-domain.
