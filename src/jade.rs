@@ -1803,7 +1803,7 @@ impl Checker {
                         match mname.as_str() {
                             "isOk" => { if !args.is_empty() { self.fail("`isOk()` takes no args".into()); } return Ty::Bool; }
                             "isErr" => { if !args.is_empty() { self.fail("`isErr()` takes no args".into()); } return Ty::Bool; }
-                            "okOr" | "unwrapOr" => {
+                            "okOr" | "unwrapOr" | "getOrElse" => {
                                 if args.len() != 1 { self.fail(format!("`{}(default)` takes 1 arg", mname)); }
                                 let dt = self.check_expr(&args[0]);
                                 if !self.assignable(&dt, ok) && !self.assignable(ok, &dt) { self.fail(format!("`{}` default `{}` vs ok `{}`", mname, dt.show(), ok.show())); }
@@ -3137,7 +3137,7 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
             // Result methods: isOk()/isErr()/okOr(default)/unwrapOr(default).
             if mname == "isOk" { return Ok(b.builtin(B::IsOk, &[r], STy::Bool)); }
             if mname == "isErr" { return Ok(b.builtin(B::IsErr, &[r], STy::Bool)); }
-            if mname == "okOr" || mname == "unwrapOr" { let d = jssa_expr(b, &args[0], fns)?; return Ok(b.builtin(B::UnwrapOr, &[r, d], STy::I64)); }
+            if mname == "okOr" || mname == "unwrapOr" || mname == "getOrElse" { let d = jssa_expr(b, &args[0], fns)?; return Ok(b.builtin(B::UnwrapOr, &[r, d], STy::I64)); }
             // List higher-order methods: map/filter/forEach over a lambda.
             if mname == "first" || mname == "last" {
                 // first()/last(): element at 0 / len-1, or null (0) when empty.
