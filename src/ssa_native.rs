@@ -224,7 +224,8 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, i
         }
         Inst::NewAgg(r, _) | Inst::AggGet(r, _, _) | Inst::AggSet(r, _, _, _)
         | Inst::NewRec(r, _) | Inst::FieldGet(r, _, _) | Inst::FieldSet(r, _, _, _)
-        | Inst::MakeClosure(r, _, _) | Inst::CallInd(r, _, _) => {
+        | Inst::MakeClosure(r, _, _) | Inst::CallInd(r, _, _)
+        | Inst::MakeThunk(r, _, _) | Inst::Force(r, _) => {
             let z = fb.ins().iconst(types::I64, 0);
             reg_val.insert(*r, z);
         }

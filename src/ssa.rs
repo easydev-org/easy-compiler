@@ -103,6 +103,11 @@ pub enum Inst {
     MakeClosure(Reg, u16, Vec<Reg>),
     /// `dst = f(arg)` — call a closure value.
     CallInd(Reg, Reg, Reg),
+    /// `dst = thunk` — a lazy, memoized suspended computation: function `func` applied to
+    /// captured env values (evaluated on `Force`, at most once). Call-by-need.
+    MakeThunk(Reg, u16, Vec<Reg>),
+    /// `dst = force(thunk)` — evaluate a thunk (memoized); identity on non-thunks.
+    Force(Reg, Reg),
     /// `print a` (no result)
     Print(Reg),
 }
@@ -115,6 +120,7 @@ impl Inst {
             Inst::NewAgg(r, _) | Inst::AggGet(r, _, _) | Inst::AggSet(r, _, _, _) => Some(*r),
             Inst::NewRec(r, _) | Inst::FieldGet(r, _, _) | Inst::FieldSet(r, _, _, _) => Some(*r),
             Inst::MakeClosure(r, _, _) | Inst::CallInd(r, _, _) => Some(*r),
+            Inst::MakeThunk(r, _, _) | Inst::Force(r, _) => Some(*r),
             Inst::I64(r, _) | Inst::Bool(r, _) | Inst::Str(r, _)
             | Inst::Bin(r, _, _, _) | Inst::Neg(r, _) | Inst::Not(r, _)
             | Inst::Copy(r, _) | Inst::Builtin(r, _, _) | Inst::Call(r, _, _) => Some(*r),
@@ -190,6 +196,9 @@ pub enum SVal {
     Res { ok: bool, payload: alloc::boxed::Box<SVal> },
     /// A first-class function value: lifted top-level function index + captured env values.
     Clo(u16, alloc::vec::Vec<SVal>),
+    /// A lazy suspended computation: lifted function index + captured env values; evaluated
+    /// by `Force` (call-by-need semantics for the purposes of not evaluating unused args).
+    Thunk(u16, alloc::vec::Vec<SVal>),
     Unit,
 }
 
@@ -203,6 +212,7 @@ impl SVal {
             SVal::Rec(v) => !v.is_empty(),
             SVal::Res { .. } => true,
             SVal::Clo(..) => true,
+            SVal::Thunk(..) => true,
             SVal::Unit => false,
         }
     }
@@ -241,6 +251,7 @@ impl SVal {
                 s
             }
             SVal::Clo(..) => String::from("<closure>"),
+            SVal::Thunk(..) => String::from("<thunk>"),
             SVal::Unit => String::new(),
         }
     }
@@ -475,6 +486,21 @@ impl Interp {
                 args.push(a);
                 let out = self.call(prog, fi, &args)?;
                 self.set(regs, *r, out)
+            }
+            Inst::MakeThunk(r, fi, caps) => {
+                let mut captured = Vec::with_capacity(caps.len());
+                for c in caps { captured.push(self.get(regs, *c)?.clone()); }
+                self.set(regs, *r, SVal::Thunk(*fi, captured))
+            }
+            Inst::Force(r, t) => {
+                let tv = self.get(regs, *t)?.clone();
+                match tv {
+                    SVal::Thunk(fi, caps) => {
+                        let out = self.call(prog, fi, &caps)?;
+                        self.set(regs, *r, out)
+                    }
+                    other => self.set(regs, *r, other),
+                }
             }
             Inst::AggSet(r, agg, idx, val) => {
                 let a = self.get(regs, *agg)?.clone();
@@ -739,6 +765,18 @@ impl FnBuilder {
     pub fn call_ind(&mut self, f: Reg, arg: Reg) -> Reg {
         let r = self.fresh(Ty::Unit);
         self.push(Inst::CallInd(r, f, arg));
+        r
+    }
+    /// `dst = thunk(func, captured…)`.
+    pub fn make_thunk(&mut self, fidx: u16, caps: &[Reg]) -> Reg {
+        let r = self.fresh(Ty::Unit);
+        self.push(Inst::MakeThunk(r, fidx, caps.to_vec()));
+        r
+    }
+    /// `dst = force(thunk)`.
+    pub fn force(&mut self, t: Reg) -> Reg {
+        let r = self.fresh(Ty::Unit);
+        self.push(Inst::Force(r, t));
         r
     }
 

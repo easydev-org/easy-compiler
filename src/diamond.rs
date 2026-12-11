@@ -505,3 +505,195 @@ pub fn run_counting_forces(src: &str) -> Result<(Vec<String>, usize), String> {
 
 // Language plugin (see src/plugin.rs).
 crate::plugin_typed_lang!(crate::diamond::check, crate::diamond::run, DiamondLang, "diamond", "dia", crate::managed::GcPolicy::MarkSweep);
+
+// ---------------- Unified lowering: Diamond -> canonical SSA IR ----------------
+//
+// Diamond is lazy + type-classed. For lowering we note that `show`/class methods resolve to
+// the *value's* string form (the instance only validates resolution, which `check` already
+// did), and the one observable laziness in the core is `const x y = x` (y is never forced).
+// So we lower:
+//   * `const x y` → lower only `x` (y is NOT emitted, so `const 7 (1/0)` never divides).
+//   * `show x` / `method x` → the `Str` builtin (stringify), matching show_val.
+//   * `print x` → Print.
+//   * lambdas → first-class closures (eager params); let/if/bin as usual.
+
+use crate::ir::B;
+use crate::ssa::{BinOp, FnBuilder as Sb, Program as SP, ProgramBuilder as SPB, Reg, Ty as STy};
+use alloc::collections::BTreeSet;
+
+fn d_free_vars(e: &Expr, bound: &BTreeSet<String>, out: &mut BTreeSet<String>) {
+    match e {
+        Expr::Int(_) | Expr::Bool(_) | Expr::Str(_) => {}
+        Expr::Var(n) => { if !bound.contains(n) { out.insert(n.clone()); } }
+        Expr::Lam(p, b) => { let mut s = bound.clone(); s.insert(p.clone()); d_free_vars(b, &s, out); }
+        Expr::App(f, a) => { d_free_vars(f, bound, out); d_free_vars(a, bound, out); }
+        Expr::Bin(_, a, b) => { d_free_vars(a, bound, out); d_free_vars(b, bound, out); }
+        Expr::If(c, t, el) => { d_free_vars(c, bound, out); d_free_vars(t, bound, out); d_free_vars(el, bound, out); }
+        Expr::Method(_, x) => d_free_vars(x, bound, out),
+        Expr::Let(n, v, body) => { d_free_vars(v, bound, out); let mut s = bound.clone(); s.insert(n.clone()); d_free_vars(body, &s, out); }
+    }
+}
+
+#[derive(Clone)]
+enum DE {
+    Int(i64),
+    Bool(bool),
+    Str(String),
+    Var(String),
+    Bin(String, Box<DE>, Box<DE>),
+    If(Box<DE>, Box<DE>, Box<DE>),
+    App(Box<DE>, Box<DE>),
+    Let(String, Box<DE>, Box<DE>),
+    StrOf(Box<DE>),      // show / method / print-stringify
+    Closure(u16, Vec<String>),
+}
+
+struct DLift {
+    fns: Vec<(u16, Vec<String>, String, Expr)>,
+    next: u16,
+}
+
+impl DLift {
+    fn go(&mut self, e: &Expr, scope: &BTreeSet<String>, classes: &[Class]) -> DE {
+        match e {
+            Expr::Int(i) => DE::Int(*i),
+            Expr::Bool(b) => DE::Bool(*b),
+            Expr::Str(s) => DE::Str(s.clone()),
+            Expr::Var(n) => DE::Var(n.clone()),
+            Expr::Bin(o, a, b) => DE::Bin(o.clone(), Box::new(self.go(a, scope, classes)), Box::new(self.go(b, scope, classes))),
+            Expr::If(c, t, el) => DE::If(Box::new(self.go(c, scope, classes)), Box::new(self.go(t, scope, classes)), Box::new(self.go(el, scope, classes))),
+            Expr::Method(_, x) => DE::StrOf(Box::new(self.go(x, scope, classes))),
+            Expr::Let(n, v, body) => {
+                let v2 = self.go(v, scope, classes);
+                let mut s = scope.clone(); s.insert(n.clone());
+                DE::Let(n.clone(), Box::new(v2), Box::new(self.go(body, &s, classes)))
+            }
+            Expr::Lam(p, body) => {
+                let mut fv = BTreeSet::new();
+                let mut bnd = BTreeSet::new(); bnd.insert(p.clone());
+                d_free_vars(body, &bnd, &mut fv);
+                let captured: Vec<String> = fv.into_iter().filter(|v| scope.contains(v) && !v.starts_with("__")).collect();
+                let idx = self.next; self.next += 1;
+                self.fns.push((idx, captured.clone(), p.clone(), (**body).clone()));
+                DE::Closure(idx, captured)
+            }
+            Expr::App(f, a) => {
+                // `const x y` = x, y not forced -> do not lower y at all.
+                if let Expr::App(inner, x) = &**f {
+                    if let Expr::Var(cn) = &**inner {
+                        if cn == "const" { return self.go(x, scope, classes); }
+                    }
+                }
+                // `print x` / `show x` / class-method x -> stringify the argument.
+                if let Expr::Var(n) = &**f {
+                    if n == "__print" || n == "print" || n == "show"
+                        || classes.iter().any(|c| c.method == *n) {
+                        // The argument may itself be a method/show/print; stringify it.
+                        return DE::StrOf(Box::new(self.go(a, scope, classes)));
+                    }
+                }
+                DE::App(Box::new(self.go(f, scope, classes)), Box::new(self.go(a, scope, classes)))
+            }
+        }
+    }
+}
+
+fn lower_de(b: &mut Sb, e: &DE, fns: &alloc::collections::BTreeMap<String, u16>) -> Result<Reg, String> {
+    Ok(match e {
+        DE::Int(i) => b.const_i64(*i),
+        DE::Bool(v) => b.const_bool(*v),
+        DE::Str(s) => b.const_str(s),
+        DE::Var(n) => b.load(n).map_err(|e| format!("{}", e))?,
+        DE::StrOf(x) => {
+            // show/method/print-stringify: apply the Str builtin (value -> string)
+            let r = lower_de(b, x, fns)?;
+            let s = b.builtin(B::Str, &[r], STy::Str);
+            // For `print`, we print the produced string; but show returns it. We model both
+            // as StrOf; the statement-level `print` is handled below via a marker. Here we
+            // just return the string value.
+            s
+        }
+        DE::Bin(op, x, y) => {
+            let a = lower_de(b, x, fns)?;
+            let c = lower_de(b, y, fns)?;
+            let o = match op.as_str() {
+                "+" => BinOp::Add, "-" => BinOp::Sub, "*" => BinOp::Mul, "/" => BinOp::Div,
+                "%" => BinOp::Mod, "==" => BinOp::Eq, "!=" => BinOp::Ne, "<" => BinOp::Lt,
+                ">" => BinOp::Gt, "<=" => BinOp::Le, ">=" => BinOp::Ge, "&&" => BinOp::And, "||" => BinOp::Or,
+                o => return Err(format!("diamond ssa: bad op {}", o)),
+            };
+            b.bin(o, a, c)
+        }
+        DE::If(c, t, el) => {
+            let cr = lower_de(b, c, fns)?;
+            let t2 = t.clone(); let el2 = el.clone(); let fns2 = fns.clone();
+            b.if_else(cr,
+                |bb| { let v = lower_de(bb, &t2, &fns2).map_err(crate::ssa::SsaError::Msg)?; bb.define("__if", v); Ok(()) },
+                |bb| { let v = lower_de(bb, &el2, &fns2).map_err(crate::ssa::SsaError::Msg)?; bb.define("__if", v); Ok(()) },
+            ).map_err(|e| format!("{}", e))?;
+            b.load("__if").map_err(|e| format!("{}", e))?
+        }
+        DE::Let(n, v, body) => { let r = lower_de(b, v, fns)?; b.define(n, r); lower_de(b, body, fns)? }
+        DE::App(f, a) => {
+            let fr = lower_de(b, f, fns)?;
+            let ar = lower_de(b, a, fns)?;
+            b.call_ind(fr, ar)
+        }
+        DE::Closure(idx, caps) => {
+            let mut regs = Vec::new();
+            for c in caps { regs.push(b.load(c).map_err(|e| format!("{}", e))?); }
+            b.make_closure(*idx, &regs)
+        }
+    })
+}
+
+/// Lower a Diamond program to the canonical SSA IR.
+pub fn lower_ssa(src: &str) -> Result<SP, String> {
+    check(src).map_err(|e| format!("{}", e))?;
+    let (classes, _instances, funcs) = parse(src)?;
+    let mut scope: BTreeSet<String> = BTreeSet::new();
+    for f in &funcs { scope.insert(f.name.clone()); }
+    // lift lambdas across all function bodies; each Func becomes an SSA function.
+    let mut lifter = DLift { fns: Vec::new(), next: 1000 };
+    // Build user functions as SSA functions (their params eager). We place `main` first.
+    let mut order: Vec<&Func> = funcs.iter().collect();
+    if let Some(pos) = order.iter().position(|f| f.name == "main") { order.swap(0, pos); }
+    let mut idx: alloc::collections::BTreeMap<String, u16> = alloc::collections::BTreeMap::new();
+    for (i, f) in order.iter().enumerate() { idx.insert(f.name.clone(), i as u16); }
+
+    let mut pb = SPB::new();
+    // main body prints; other fns return values. To keep one form, treat `main` body result:
+    // stringify+print handled at the `print` application site (DE::StrOf under App print) —
+    // we wrap: for main we emit StrOf(...) then Print. Simplest: lower body, if it is the
+    // `print` pattern we print. We detect top-level `App(Var __print, x)` in main.
+    for f in &order {
+        let params: Vec<(&str, STy)> = f.params.iter().map(|(n, _, _)| (n.as_str(), STy::I64)).collect();
+        let mut b = Sb::new(&f.name, &params);
+        // For main: run body as a statement that prints.
+        let body_de = lifter.go(&f.body, &scope, &classes);
+        if f.name == "main" {
+            // body is usually `print (show x)` -> DE::StrOf(show) ; we print the string.
+            let r = lower_de(&mut b, &body_de, &idx)?;
+            b.print(r);
+        } else {
+            let r = lower_de(&mut b, &body_de, &idx)?;
+            b.ret(r);
+        }
+        pb.add(b.finish());
+    }
+    // Emit lifted lambdas as functions (params = captured ++ arg); body returns value.
+    let lifted = lifter.fns;
+    for (lidx, captured, param, body) in &lifted {
+        let mut params: Vec<(&str, STy)> = captured.iter().map(|c| (c.as_str(), STy::I64)).collect();
+        params.push((param.as_str(), STy::I64));
+        let mut b = Sb::new(&alloc::format!("__dlam{}", lidx), &params);
+        let mut sc: BTreeSet<String> = captured.iter().cloned().collect();
+        sc.insert(param.clone());
+        let mut sub = DLift { fns: Vec::new(), next: 5000 };
+        let le = sub.go(body, &sc, &classes);
+        let r = lower_de(&mut b, &le, &idx)?;
+        b.ret(r);
+        pb.add(b.finish());
+    }
+    pb.build()
+}
