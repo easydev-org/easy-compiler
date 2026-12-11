@@ -13,8 +13,10 @@
 //!
 //! Supported subset: integers, bools, local regs, arithmetic/logic/compare, `Call`,
 //! `Print` (host import), `Ret`/`Halt`, **ref cells** (RefNew/RefGet/RefSet) and **records**
-//! (NewRec/FieldGet/FieldSet) via linear memory + a bump allocator (global 0 = stack pointer).
-//! Strings/builtins/closures/coroutines remain outside the wasm subset (interpreter).
+//! (NewRec/FieldGet/FieldSet) via linear memory + a bump allocator (global 0 = stack pointer),
+//! and **closures** (MakeClosure/CallInd/CallInd2/Apply) via static-closure-target dispatch: the
+//! closure's captured values are passed as leading arguments to a direct `call` to the lifted
+//! lambda. Strings/builtins/collections/coroutines remain outside the wasm subset (interpreter).
 
 use crate::ssa::{BinOp, Block, Func, Inst, Program, Reg, Term, Ty};
 use alloc::string::String;
@@ -113,6 +115,8 @@ fn compile_func(f: &Func, field_index: &alloc::collections::BTreeMap<String, u32
     let pc_local = f.nregs() as u32;
     let ret_local = pc_local + 1;
     let layout = Layout { pc: pc_local, ret: ret_local, field_index, nfields };
+    // Zero/static-target closures: register -> (target func index, captured regs).
+    let mut clo: alloc::collections::BTreeMap<u32, (u16, Vec<Reg>)> = alloc::collections::BTreeMap::new();
 
     let mut body = Vec::new();
     // locals: `extra` i64 (registers nparams..nregs-1), 1 i32 (pc), 1 i64 (ret).
@@ -147,7 +151,7 @@ fn compile_func(f: &Func, field_index: &alloc::collections::BTreeMap<String, u32
 
     for bi in (0..nb as usize).rev() {
         body.push(OP_END); // close b_bi (innermost first)
-        emit_block(&mut body, &layout, f, &f.blocks[bi], bi as u32)?;
+        emit_block(&mut body, &layout, f, &f.blocks[bi], bi as u32, &mut clo)?;
     }
     body.push(OP_END); // end dispatch loop
     body.push(OP_END); // end exit
@@ -172,11 +176,11 @@ fn lreg(_l: &Layout, r: Reg) -> u32 { r }
 /// parameter locals and writes the target id into `pc`, then branches back to the dispatch
 /// loop. The innermost block depth for block `bi` is `bi` (b_0 is outermost, b_{nb-1}
 /// innermost), so branching to the loop is depth `bi + 1`.
-fn emit_block(out: &mut Vec<u8>, l: &Layout, f: &Func, b: &Block, bi: u32) -> Result<(), String> {
+fn emit_block(out: &mut Vec<u8>, l: &Layout, f: &Func, b: &Block, bi: u32, clo: &mut alloc::collections::BTreeMap<u32, (u16, Vec<Reg>)>) -> Result<(), String> {
     // Copy this block's params into their registers (their local IS the param reg already,
     // because a jump sets param regs directly). Nothing to do.
     for ins in &b.insts {
-        emit_inst(out, l, f, ins)?;
+        emit_inst(out, l, f, ins, clo)?;
     }
     // code for block `bi` lives inside blocks b_0..b_{i-1} then the dispatch loop, so the
     // loop label is at depth `bi` (b_0 is outermost).
@@ -231,7 +235,7 @@ fn bind_params(out: &mut Vec<u8>, f: &Func, target: u32, args: &[Reg]) {
     }
 }
 
-fn emit_inst(out: &mut Vec<u8>, l: &Layout, f: &Func, ins: &Inst) -> Result<(), String> {
+fn emit_inst(out: &mut Vec<u8>, l: &Layout, f: &Func, ins: &Inst, clo: &mut alloc::collections::BTreeMap<u32, (u16, Vec<Reg>)>) -> Result<(), String> {
     let dst = ins.dst();
     match ins {
         Inst::I64(r, v) => { i64c(out, *v); lset(out, lreg(l, *r)); }
@@ -247,6 +251,32 @@ fn emit_inst(out: &mut Vec<u8>, l: &Layout, f: &Func, ins: &Inst) -> Result<(), 
             for a in args { lget(out, lreg(l, *a)); }
             out.push(OP_CALL);
             uleb(out, (1 + *fi as u32) as u64); // import env.print = 0; funcs from 1
+            lset(out, lreg(l, *r));
+        }
+        Inst::MakeClosure(r, fidx, caps) => {
+            clo.insert(*r, (*fidx, caps.clone()));
+            i64c(out, 0); lset(out, lreg(l, *r)); // value unused; closure identity is compile-time
+        }
+        Inst::CallInd(r, fp, arg) => {
+            let (tgt, caps) = clo.get(fp).cloned().ok_or_else(|| String::from("wasm: CallInd on non-static closure; use the interpreter"))?;
+            for c in &caps { lget(out, lreg(l, *c)); }
+            lget(out, lreg(l, *arg));
+            out.push(OP_CALL); uleb(out, (1 + tgt as u32) as u64);
+            lset(out, lreg(l, *r));
+        }
+        Inst::CallInd2(r, fp, a1, a2) => {
+            let (tgt, caps) = clo.get(fp).cloned().ok_or_else(|| String::from("wasm: CallInd2 on non-static closure; use the interpreter"))?;
+            for c in &caps { lget(out, lreg(l, *c)); }
+            lget(out, lreg(l, *a1));
+            lget(out, lreg(l, *a2));
+            out.push(OP_CALL); uleb(out, (1 + tgt as u32) as u64);
+            lset(out, lreg(l, *r));
+        }
+        Inst::Apply(r, fp, args) => {
+            let (tgt, caps) = clo.get(fp).cloned().ok_or_else(|| String::from("wasm: Apply on non-static closure; use the interpreter"))?;
+            for c in &caps { lget(out, lreg(l, *c)); }
+            for a in args { lget(out, lreg(l, *a)); }
+            out.push(OP_CALL); uleb(out, (1 + tgt as u32) as u64);
             lset(out, lreg(l, *r));
         }
         Inst::RecvTag(r, _) | Inst::RecvAny(r) | Inst::MapOp(r, _, _)
@@ -336,7 +366,6 @@ fn emit_inst(out: &mut Vec<u8>, l: &Layout, f: &Func, ins: &Inst) -> Result<(), 
             lset(out, lreg(l, *r));
         }
         Inst::NewAgg(r, _) | Inst::AggGet(r, _, _) | Inst::AggSet(r, _, _, _)
-        | Inst::MakeClosure(r, _, _) | Inst::CallInd(r, _, _) | Inst::CallInd2(r, _, _, _) | Inst::Apply(r, _, _)
         | Inst::MakeThunk(r, _, _) | Inst::Force(r, _)
         | Inst::ArrOp(r, _, _)
         | Inst::NewObj(r, _) | Inst::ObjGet(r, _, _) => {
@@ -412,7 +441,6 @@ pub fn ssa_wasm_supported(p: &Program) -> bool {
     !p.funcs.is_empty() && p.funcs.iter().all(|f| {
         f.blocks.iter().all(|b| b.insts.iter().all(|i| !matches!(i,
             Inst::Str(..) | Inst::NewAgg(..) | Inst::AggGet(..) | Inst::AggSet(..)
-            | Inst::MakeClosure(..) | Inst::CallInd(..) | Inst::CallInd2(..) | Inst::Apply(..)
             | Inst::MakeThunk(..) | Inst::Force(..)
             | Inst::ArrOp(..)
             | Inst::NewObj(..) | Inst::ObjGet(..) | Inst::ObjSet(..) | Inst::ObjRelease(..) | Inst::ObjRoot(..) | Inst::Schedule(..) | Inst::SendMsg(..) | Inst::RecvTag(..) | Inst::RecvAny(..) | Inst::MapOp(..)
@@ -436,11 +464,13 @@ fn build_module(program: &Program) -> Result<Vec<u8>, String> {
     let field_index: alloc::collections::BTreeMap<String, u32> = names.into_iter().enumerate().map(|(i, n)| (String::from(n), i as u32)).collect();
     let nfields = field_index.len() as u32;
 
-    // types: type0 = (i64)->() (print), type(1+np) = (i64^np)->i64
+    // types: type0 = (i64)->() (print), type(1+np) = (i64^np)->i64. Allow up to 8 params so
+    // closures pass their captured values as leading arguments.
+    const MAXP: u64 = 8;
     let mut types = Vec::new();
-    uleb(&mut types, 5);
+    uleb(&mut types, 1 + (MAXP + 1));
     types.push(0x60); uleb(&mut types, 1); types.push(T_I64); uleb(&mut types, 0);
-    for np in 0..=3u64 {
+    for np in 0..=MAXP {
         types.push(0x60); uleb(&mut types, np);
         for _ in 0..np { types.push(T_I64); }
         uleb(&mut types, 1); types.push(T_I64);
@@ -456,7 +486,7 @@ fn build_module(program: &Program) -> Result<Vec<u8>, String> {
     uleb(&mut funct, funcs.len() as u64);
     for f in funcs {
         let np = f.blocks.get(0).map(|b| b.params.len()).unwrap_or(0) as u64;
-        if np > 3 { return Err("ssa-wasm32: function has >3 params".into()); }
+        if np > MAXP { return Err("ssa-wasm32: function has too many params".into()); }
         uleb(&mut funct, 1 + np);
     }
 

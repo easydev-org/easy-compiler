@@ -86,3 +86,42 @@ fn refs_and_records_are_in_wasm_subset() {
     let mut pb = ProgramBuilder::new(); pb.add(f.finish()); let p = pb.build().unwrap();
     assert!(easy_lang_compiler::ssa_wasm::ssa_wasm_supported(&p));
 }
+
+#[test]
+fn zero_capture_closure_wasm() {
+    // lambda (x)->x*2 ; main: f = closure(lam); apply(f,[5]) -> 10
+    let mut lam = FnBuilder::new("lam", &[("x", Ty::I64)]);
+    let x = lam.load("x").unwrap(); let two = lam.const_i64(2);
+    let r = lam.bin(BinOp::Mul, x, two); lam.ret(r);
+    let mut main = FnBuilder::new("main", &[]);
+    let f = main.make_closure(1, &[]);
+    let arg = main.const_i64(5);
+    let out = main.apply(f, &[arg]);
+    main.print(out);
+    let mut pb = ProgramBuilder::new(); pb.add(main.finish()); pb.add(lam.finish());
+    let p = pb.build().unwrap();
+    let w = easy_lang_compiler::ssa_wasm::SsaWasmBackend.compile_ssa(&p).expect("wasm");
+    if have_node() {
+        assert_eq!(run_wasm(&w, "clo0").expect("node run"), vec!["10"]);
+    }
+}
+
+#[test]
+fn capturing_closure_wasm() {
+    // lambda (k,x)->x+k ; main: k=10; f=closure(lam,[k]); apply(f,[5]) -> 15
+    let mut lam = FnBuilder::new("lam", &[("k", Ty::I64), ("x", Ty::I64)]);
+    let k = lam.load("k").unwrap(); let x = lam.load("x").unwrap();
+    let r = lam.bin(BinOp::Add, x, k); lam.ret(r);
+    let mut main = FnBuilder::new("main", &[]);
+    let k = main.const_i64(10);
+    let f = main.make_closure(1, &[k]);
+    let arg = main.const_i64(5);
+    let out = main.apply(f, &[arg]);
+    main.print(out);
+    let mut pb = ProgramBuilder::new(); pb.add(main.finish()); pb.add(lam.finish());
+    let p = pb.build().unwrap();
+    let w = easy_lang_compiler::ssa_wasm::SsaWasmBackend.compile_ssa(&p).expect("wasm");
+    if have_node() {
+        assert_eq!(run_wasm(&w, "clo1").expect("node run"), vec!["15"]);
+    }
+}
