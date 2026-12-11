@@ -258,139 +258,6 @@ fn check_spawns(stmts: &[Stmt], actors: &[Actor], who: &str) -> Result<(), Actor
     Ok(())
 }
 
-// ---------------- Actor runtime (isolated processes + supervision) ----------------
-
-#[derive(Clone, Debug, PartialEq)]
-enum Msg { Tagged(String, i64), Int(i64) }
-
-struct Proc { name: String, mailbox: Vec<Msg>, alive: bool, printed: Vec<String> }
-
-/// A message send may crash (Crash expression) and a supervisor restarts the child.
-/// We model one "run" of a process; failure surfaces as `Err`.
-struct Rt { procs: Vec<Proc>, out: Vec<String>, log: Vec<String> }
-
-impl Rt {
-    fn spawn(&mut self, name: &str) -> usize { self.procs.push(Proc { name: name.to_string(), mailbox: Vec::new(), alive: true, printed: Vec::new() }); self.procs.len() - 1 }
-    fn send(&mut self, pid: usize, m: Msg) { if let Some(p) = self.procs.get_mut(pid) { p.mailbox.push(m); } }
-
-    /// Selective receive: pop the first message matching `tag`.
-    fn selective(&mut self, pid: usize, tag: &str) -> Option<Msg> {
-        let mb = &mut self.procs.get_mut(pid)?.mailbox;
-        if let Some(pos) = mb.iter().position(|m| matches!(m, Msg::Tagged(t, _) if t == tag)) {
-            Some(mb.remove(pos))
-        } else { None }
-    }
-    fn any(&mut self, pid: usize) -> Option<Msg> { self.procs.get_mut(pid)?.mailbox.pop() }
-}
-
-/// Run a process body once. Returns Err(()) if it "crashes".
-fn run_proc(rt: &mut Rt, pid: usize, stmts: &[Stmt]) -> Result<(), ()> {
-    for s in stmts {
-        match s {
-            Stmt::ExprStmt(Expr::Crash) => return Err(()),
-            Stmt::Print(e) => { if let Some(v) = eval_simple(e) { rt.out.push(v); rt.procs[pid].printed.push(format!("{}", rt.out.len())); } }
-            Stmt::Var { init: Expr::Crash, .. } => return Err(()),
-            Stmt::ExprStmt(Expr::Send(to, m)) => {
-                if matches!(&**to, Expr::Var(_)) {
-                    // send to self pid 0 in this core
-                    let mm = match &**m { Expr::Tuple(xs) => { let tag = match &xs[0] { Expr::Str(s) => s.clone(), Expr::Var(v)=>v.clone(), _ => "msg".into() }; let val = xs.get(1).and_then(eval_int).unwrap_or(0); Msg::Tagged(tag, val) }, _ => Msg::Int(eval_int(m).unwrap_or(0)) };
-                    rt.send(pid, mm);
-                }
-            }
-            Stmt::If { cond, then, els } => {
-                let c = match cond { Expr::Bool(b) => *b, _ => false };
-                if let Err(()) = run_proc(rt, pid, if c { then } else { els }) { return Err(()); }
-            }
-            Stmt::ExprStmt(Expr::Crash) => return Err(()),
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-
-/// Resolve an expression that may perform selective/any receive against the process mailbox.
-fn eval_msg_expr(rt: &mut Rt, pid: usize, e: &Expr) -> Option<String> {
-    match e {
-        Expr::SelectReceive(tag) => match rt.selective(pid, tag) {
-            Some(Msg::Tagged(t, v)) => Some(format!("{}={}", t, v)),
-            Some(Msg::Int(i)) => Some(format!("{}", i)),
-            None => Some("none".into()),
-        },
-        Expr::AnyReceive => match rt.any(pid) {
-            Some(Msg::Tagged(t, v)) => Some(format!("{}={}", t, v)),
-            Some(Msg::Int(i)) => Some(format!("{}", i)),
-            None => Some("none".into()),
-        },
-        _ => eval_simple(e),
-    }
-}
-
-fn eval_int(e: &Expr) -> Option<i64> { match e { Expr::Int(i) => Some(*i), Expr::Bin(_, a, b) => { let (x, y) = (eval_int(a)?, eval_int(b)?); Some(match &**&"+" { _ => x + y }) } _ => None } }
-fn eval_simple(e: &Expr) -> Option<String> { match e { Expr::Int(i) => Some(format!("{}", i)), Expr::Str(s) => Some(s.clone()), Expr::Bool(b) => Some((if *b {"true"} else {"false"}).into()), _ => eval_int(e).map(|i| format!("{}", i)) } }
-
-/// Public entry: check, then run `main` (spawning processes / demonstrating supervision +
-/// selective receive). The result reports the supervision restarts and printed lines.
-pub fn run(src: &str) -> Result<Vec<String>, String> {
-    check(src).map_err(|e| format!("{}", e))?;
-    let mut p = P { t: lex(src)?, i: 0 };
-    let (actors, sups, main) = p.parse_program()?;
-    let mut rt = Rt { procs: Vec::new(), out: Vec::new(), log: Vec::new() };
-
-    // Demonstrate supervision: for each supervisor, run its child; if the child crashes,
-    // restart it up to max_restarts, counting restarts.
-    for s in &sups {
-        let child = match actors.iter().find(|a| a.name == s.child) { Some(c) => c.clone(), None => continue };
-        let pid = rt.spawn(&s.child);
-        let mut restarts = 0;
-        loop {
-            match run_proc(&mut rt, pid, &child.body) {
-                Ok(()) => break,
-                Err(()) => {
-                    restarts += 1;
-                    if restarts > s.max_restarts {
-                        rt.log.push(format!("supervisor {} escalated after {} restarts", s.name, restarts - 1));
-                        break;
-                    }
-                    rt.log.push(format!("restart {}/{}", restarts, s.max_restarts));
-                }
-            }
-        }
-        rt.log.push(format!("supervisor {} ok ({} restarts)", s.name, core::cmp::min(restarts, s.max_restarts)));
-    }
-
-    // Run main with a real mailbox: send-to-self enqueues, `recv {tag}` does a SELECTIVE
-    // receive (leaving non-matching messages queued), `recv` (any) pops the top.
-    let mpid = rt.spawn("main");
-    for s in &main {
-        match s {
-            Stmt::ExprStmt(Expr::Crash) => { rt.out.push("main crashed".into()); }
-            Stmt::Print(e) => {
-                // A print may wrap a recv: resolve it first.
-                if let Some(v) = eval_msg_expr(&mut rt, mpid, e) { rt.out.push(v); }
-            }
-            Stmt::ExprStmt(Expr::Send(to, m)) => {
-                if matches!(&**to, Expr::Var(_) | Expr::SelfPid) {
-                    let mm = match &**m { Expr::Tuple(xs) => { let tag = match &xs[0] { Expr::Str(s) => s.clone(), Expr::Var(v) => v.clone(), _ => "msg".into() }; Msg::Tagged(tag, xs.get(1).and_then(eval_int).unwrap_or(0)) }, _ => Msg::Int(eval_int(m).unwrap_or(0)) };
-                    rt.send(mpid, mm);
-                }
-            }
-            Stmt::Var { name, init } => {
-                if let Some(v) = eval_msg_expr(&mut rt, mpid, init) { rt.out.push(format!("{}={}", name, v)); }
-            }
-            _ => {}
-        }
-    }
-
-    let mut out = rt.out;
-    out.extend(rt.log);
-    let _ = mpid;
-    Ok(out)
-}
-
-// Language plugin (see src/plugin.rs).
-crate::plugin_ssa_lang!(crate::onyx::lower_ssa, crate::onyx::check, crate::onyx::run, OnyxLang, "onyx", "onyx", crate::managed::GcPolicy::MarkSweep);
-
 // ---------------- Unified lowering: Onyx -> canonical SSA IR ----------------
 //
 // Onyx = actors + supervision + mailbox (send-self / selective recv). All of it is
@@ -521,3 +388,11 @@ pub fn lower_ssa(src: &str) -> Result<SP, String> {
     pb.add(b.finish());
     pb.build()
 }
+
+/// Run on the SSA pipeline (check + lower_ssa + ssa::Interp) — one engine, no private VM.
+pub fn run(src: &str) -> Result<Vec<String>, String> {
+    let prog = lower_ssa(src)?;
+    crate::ssa::Interp::run_program(&prog).map_err(|e| format!("{}", e))
+}
+
+crate::plugin_ssa_lang!(crate::onyx::lower_ssa, crate::onyx::check, crate::onyx::run, OnyxLang, "onyx", "onyx", crate::managed::GcPolicy::MarkSweep);

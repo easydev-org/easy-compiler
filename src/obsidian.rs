@@ -389,99 +389,6 @@ pub fn infer_type_of(src: &str, name: &str) -> Result<String, String> {
     Err(format!("no top-level let `{}`", name))
 }
 
-// ---------------- Evaluation (call-by-value) ----------------
-
-#[derive(Clone, Debug)]
-enum Val { Int(i64), Bool(bool), Str(String), Clo(String, Box<Expr>, BTreeMap<String, Val>), Mod(BTreeMap<String, Val>) }
-
-#[derive(Clone)]
-struct Ev { out: Vec<String>, functors: BTreeMap<String, (String, Vec<Item>)> }
-
-impl Ev {
-    fn eval(&mut self, e: &Expr, env: &BTreeMap<String, Val>) -> Result<Val, String> {
-        match e {
-            Expr::Int(i) => Ok(Val::Int(*i)),
-            Expr::Bool(b) => Ok(Val::Bool(*b)),
-            Expr::Str(s) => Ok(Val::Str(s.clone())),
-            Expr::Var(n) => {
-                match n.as_str() { "__print_int" | "__print" => return Ok(Val::Str("__print_int".into())), "__print_string" => return Ok(Val::Str("__print_string".into())), _ => {} }
-                env.get(n).cloned().ok_or_else(|| format!("unbound `{}`", n))
-            }
-            Expr::Field(m, f) => match env.get(m) { Some(Val::Mod(fields)) => fields.get(f).cloned().ok_or_else(|| format!("no field {}.{}", m, f)), _ => Err(format!("`{}` is not a module", m)) },
-            Expr::Lambda(p, b) => Ok(Val::Clo(p.clone(), b.clone(), env.clone())),
-            Expr::Call(f, a) => {
-                let fv = self.eval(f, env)?;
-                let av = self.eval(a, env)?;
-                // print builtins
-                if let Val::Str(tag) = &fv { if tag == "__print_int" { self.out.push(val_show(&av)); return Ok(Val::Int(0)); } if tag == "__print_string" { self.out.push(val_show(&av)); return Ok(Val::Int(0)); } }
-                match fv { Val::Clo(p, body, cenv) => { let mut e2 = cenv.clone(); e2.insert(p, av); self.eval(&body, &e2) } _ => Err("apply non-function".into()) }
-            }
-            Expr::Bin(op, a, b) => { let x = self.eval(a, env)?; let y = self.eval(b, env)?; bin(op, x, y) }
-            Expr::If(c, t, el) => { let cv = self.eval(c, env)?; match cv { Val::Bool(true) => self.eval(t, env), Val::Bool(false) => self.eval(el, env), _ => Err("if on non-bool".into()) } }
-            Expr::Let(n, v, body) => { let vv = self.eval(v, env)?; let mut e2 = env.clone(); e2.insert(n.clone(), vv); self.eval(body, &e2) }
-        }
-    }
-    fn run_items(&mut self, items: &[Item], env: &mut BTreeMap<String, Val>) -> Result<(), String> {
-        for it in items {
-            match it {
-                Item::Let(n, e) => { let v = self.eval(e, env)?; env.insert(n.clone(), v); }
-                Item::Module(m, sub) => { let mut menv = env.clone(); self.run_items(sub, &mut menv)?; let mut fields = BTreeMap::new(); for s in sub { if let Item::Let(n, _) = s { if let Some(v) = menv.get(n) { fields.insert(n.clone(), v.clone()); } } } env.insert(m.clone(), Val::Mod(fields)); }
-                Item::Functor(f, p, sub) => { self.functors.insert(f.clone(), (p.clone(), sub.clone())); }
-                Item::ModuleApply(n, f, arg) => {
-                    let (p, body) = self.functors.get(f).cloned().ok_or_else(|| format!("unknown functor `{}`", f))?;
-                    let arg_fields = match env.get(arg).cloned() { Some(Val::Mod(m)) => m, _ => return Err(format!("unknown module `{}`", arg)) };
-                    let mut menv = env.clone();
-                    menv.insert(p.clone(), Val::Mod(arg_fields));
-                    self.run_items(&body, &mut menv)?;
-                    let mut fields = BTreeMap::new();
-                    for s in &body { if let Item::Let(nm, _) = s { if let Some(v) = menv.get(nm) { fields.insert(nm.clone(), v.clone()); } } }
-                    env.insert(n.clone(), Val::Mod(fields));
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-fn bin(op: &str, a: Val, b: Val) -> Result<Val, String> {
-    if op == "+" { if let (Val::Str(x), Val::Str(y)) = (&a, &b) { return Ok(Val::Str(format!("{}{}", x, y))); } }
-    match (a, b) {
-        (Val::Int(x), Val::Int(y)) => Ok(Val::Int(match op {
-            "+" => x + y, "-" => x - y, "*" => x * y,
-            "/" => if y == 0 { return Err("div0".into()); } else { x / y },
-            "%" => if y == 0 { return Err("mod0".into()); } else { x % y },
-            "==" => return Ok(Val::Bool(x == y)), "!=" => return Ok(Val::Bool(x != y)),
-            "<" => return Ok(Val::Bool(x < y)), ">" => return Ok(Val::Bool(x > y)),
-            "<=" => return Ok(Val::Bool(x <= y)), ">=" => return Ok(Val::Bool(x >= y)),
-            _ => return Err("bad op".into()),
-        })),
-        (Val::Bool(x), Val::Bool(y)) => Ok(Val::Bool(if op == "==" { x == y } else if op == "!=" { x != y } else { return Err("bad bool".into()) })),
-        (Val::Str(x), Val::Str(y)) => Ok(Val::Bool(if op == "==" { x == y } else if op == "!=" { x != y } else { return Err("bad str".into()) })),
-        _ => Err("type mismatch".into()),
-    }
-}
-fn val_show(v: &Val) -> String { match v { Val::Int(i) => format!("{}", i), Val::Bool(b) => (if *b {"true"} else {"false"}).into(), Val::Str(s) => s.clone(), Val::Clo(..) => "<fun>".into(), Val::Mod(_) => "<module>".into() } }
-
-pub fn run(src: &str) -> Result<Vec<String>, String> {
-    check(src)?;
-    let mut p = P { t: lex(src)?, i: 0 };
-    let items = p.parse_program()?;
-    let mut ev = Ev { out: Vec::new(), functors: BTreeMap::new() };
-    let mut env = BTreeMap::new();
-    ev.run_items(&items, &mut env)?;
-    // run a `main` value if present (a unit-like call)
-    if let Some(m) = env.get("main").cloned() {
-        let f = Expr::Var("main".into());
-        let _ = ev.eval(&Expr::Call(Box::new(f), Box::new(Expr::Int(0))), &env);
-        let _ = m;
-    }
-    Ok(ev.out)
-}
-
-// Language plugin (see src/plugin.rs).
-crate::plugin_ssa_lang!(crate::obsidian::lower_ssa, crate::obsidian::check, crate::obsidian::run, ObsidianLang, "obsidian", "obs", crate::managed::GcPolicy::RefcountCycle);
-
-
 // ---------------- Unified lowering: Obsidian -> canonical SSA IR ----------------
 //
 // Obsidian is a lambda calculus with modules/functors. SSA already supports first-class
@@ -772,3 +679,11 @@ fn lower_ns(b: &mut Sb, ns: &[NS], fns: &mut alloc::collections::BTreeMap<String
     }
     Ok(())
 }
+
+/// Run on the SSA pipeline (check + lower_ssa + ssa::Interp) — one engine, no private VM.
+pub fn run(src: &str) -> Result<Vec<String>, String> {
+    let prog = lower_ssa(src)?;
+    crate::ssa::Interp::run_program(&prog).map_err(|e| format!("{}", e))
+}
+
+crate::plugin_ssa_lang!(crate::obsidian::lower_ssa, crate::obsidian::check, crate::obsidian::run, ObsidianLang, "obsidian", "obs", crate::managed::GcPolicy::RefcountCycle);

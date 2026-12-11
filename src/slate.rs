@@ -215,178 +215,6 @@ impl P {
     }
 }
 
-// ---------------- Persistent values + STM runtime ----------------
-
-/// An immutable map (BTreeMap of i64 colour keyed by i64) — `assoc` clones to a new version.
-#[derive(Clone, Debug, PartialEq)]
-struct PMap(Vec<(i64, i64)>); // persistent (immutable) association list
-
-#[derive(Clone, Debug)]
-enum Val { Int(i64), Bool(bool), Map(PMap), Vec(Vec<i64>), Ref(usize, i64) }
-
-#[derive(Clone, Debug)]
-pub struct SlateErr(pub String);
-impl core::fmt::Display for SlateErr { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { write!(f, "error: {}", self.0) } }
-
-/// STM state: refs with committed values + per-ref version counters for conflict detection.
-struct Stm { vals: Vec<i64>, version: Vec<u64> }
-
-struct Txn { writes: BTreeMap<usize, i64>, reads: BTreeMap<usize, u64>, aborted: bool }
-
-struct Rt { vars: BTreeMap<String, Val>, refs: usize, stm: Stm, out: Vec<String>, txn_log: Vec<String> }
-
-impl Rt {
-    fn eval(&mut self, e: &Expr) -> Result<Val, String> {
-        match e {
-            Expr::Int(i) => Ok(Val::Int(*i)),
-            Expr::Bool(b) => Ok(Val::Bool(*b)),
-            Expr::Str(_) => Ok(Val::Int(0)),
-            Expr::Var(n) => self.vars.get(n).cloned().ok_or_else(|| format!("undefined `{}`", n)),
-            Expr::MapLit(pairs) => {
-                let mut m = PMap(Vec::new());
-                for (k, v) in pairs {
-                    let kk = as_int(self.eval(k)?)?; let vv = as_int(self.eval(v)?)?;
-                    m = assoc(&m, kk, vv);
-                }
-                Ok(Val::Map(m))
-            }
-            Expr::VecLit(items) => {
-                let mut v = Vec::new();
-                for x in items { v.push(as_int(self.eval(x)?)?); }
-                Ok(Val::Vec(v))
-            }
-            Expr::Assoc(m, k, v) => {
-                let mv = self.eval(m)?; let kk = as_int(self.eval(k)?)?; let vv = as_int(self.eval(v)?)?;
-                match mv { Val::Map(pm) => Ok(Val::Map(assoc(&pm, kk, vv))), _ => Err("assoc on non-map".into()) }
-            }
-            Expr::Get(m, k) => {
-                let mv = self.eval(m)?; let kk = as_int(self.eval(k)?)?;
-                match mv { Val::Map(pm) => Ok(Val::Int(pm.0.iter().find(|(k, _)| *k == kk).map(|(_, v)| *v).unwrap_or(0))), Val::Vec(vs) => Ok(Val::Int(vs.get(kk as usize).copied().unwrap_or(0))), _ => Err("get on non-collection".into()) }
-            }
-            Expr::Count(m) => { let mv = self.eval(m)?; match mv { Val::Map(pm) => Ok(Val::Int(pm.0.len() as i64)), Val::Vec(vs) => Ok(Val::Int(vs.len() as i64)), _ => Err("count on non-collection".into()) } }
-            Expr::RefNew(v) => { let val = as_int(self.eval(v)?)?; let ix = self.refs; self.refs += 1; self.stm.vals.push(val); self.stm.version.push(0); Ok(Val::Ref(ix, val)) }
-            Expr::Deref(r) => { let rv = self.eval(r)?; match rv { Val::Ref(ix, _) => Ok(Val::Int(self.stm.vals[ix])), _ => Err("deref non-ref".into()) } }
-            Expr::Bin(op, a, b) => { let x = as_int(self.eval(a)?)?; let y = as_int(self.eval(b)?)?; Ok(Val::Int(match op.as_str() { "+" => x + y, "-" => x - y, "*" => x * y, "/" => if y == 0 { return Err("div0".into()); } else { x / y }, "==" => if x == y { 1 } else { 0 }, "<" => if x < y { 1 } else { 0 }, ">" => if x > y { 1 } else { 0 }, _ => return Err("bad op".into()) })) }
-            Expr::Alter(r, f, a) => {
-                let rv = self.eval(r)?; let arg = as_int(self.eval(a)?)?;
-                match rv { Val::Ref(ix, _) => { let cur = self.stm.vals[ix]; let nv = match f.as_str() { "inc" => cur + arg, "dec" => cur - arg, _ => cur + arg }; Ok(Val::Int(nv)) } _ => Err("alter non-ref".into()) }
-            }
-            Expr::Reset(r, v) => { let rv = self.eval(r)?; let val = as_int(self.eval(v)?)?; match rv { Val::Ref(ix, _) => Ok(Val::Int(val)), _ => Err("reset non-ref".into()) } }
-        }
-    }
-
-    /// Execute a transaction. Returns Ok(committed?) — on a conflict it retries internally.
-    fn dosync(&mut self, body: &[Stmt], attempt: usize) -> Result<bool, String> {
-        let mut txn = Txn { writes: BTreeMap::new(), reads: BTreeMap::new(), aborted: false };
-        let committed_versions = self.stm.version.clone();
-        // Run body against the snapshot; collect reads/writes.
-        let r = self.run_body(body, &mut txn);
-        let aborted = match r { Ok(_) => txn.aborted, Err(e) => return Err(e) };
-        if aborted {
-            self.txn_log.push(format!("txn {} aborted (invariant)", attempt));
-            return Ok(false);
-        }
-        // conflict check: any ref we read whose version advanced since we read it?
-        for (ix, ver) in &txn.reads {
-            if committed_versions.get(*ix).copied().unwrap_or(*ver) != *ver {
-                self.txn_log.push(format!("txn {} retry (conflict on r{})", attempt, ix));
-                return self.dosync(body, attempt + 1);
-            }
-        }
-        // commit atomically
-        for (ix, v) in &txn.writes { self.stm.vals[*ix] = *v; self.stm.version[*ix] += 1; }
-        self.txn_log.push(format!("txn {} committed", attempt));
-        Ok(true)
-    }
-
-    fn run_body(&mut self, stmts: &[Stmt], txn: &mut Txn) -> Result<(), String> {
-        for s in stmts {
-            match s {
-                Stmt::Def { name, init } => { let v = self.eval_txn(init, txn)?; self.vars.insert(name.clone(), v); }
-                Stmt::Print(e) => { let v = self.eval_txn(e, txn)?; self.out.push(val_show(&v)); }
-                Stmt::ExprStmt(e) => { self.eval_txn(e, txn)?; }
-                Stmt::AssertInv(e) => { let v = as_int(self.eval_txn(e, txn)?)?; if v == 0 { txn.aborted = true; return Ok(()); } }
-                Stmt::If { cond, then, els } => { let c = as_int(self.eval_txn(cond, txn)?)?; let br = if c != 0 { then } else { els }; self.run_body(br, txn)?; }
-                Stmt::While { cond, body } => { loop { let c = as_int(self.eval_txn(cond, txn)?)?; if c == 0 { break; } self.run_body(body, txn)?; } }
-                Stmt::Dosync(body) => { /* nested — run inline in same txn for this core */ self.run_body(body, txn)?; }
-            }
-        }
-        Ok(())
-    }
-
-    /// Evaluate inside a transaction: ref reads record version into txn.reads; ref writes go
-    /// into txn.writes (visible to subsequent reads within the txn).
-    fn eval_txn(&mut self, e: &Expr, txn: &mut Txn) -> Result<Val, String> {
-        match e {
-            Expr::Deref(r) => {
-                let ix = match self.eval_txn(r, txn)? { Val::Ref(ix, _) => ix, _ => return Err("deref non-ref".into()) };
-                txn.reads.entry(ix).or_insert(self.stm.version[ix]);
-                let v = txn.writes.get(&ix).copied().unwrap_or(self.stm.vals[ix]);
-                Ok(Val::Int(v))
-            }
-            Expr::Alter(r, f, a) => {
-                let ix = match self.eval_txn(r, txn)? { Val::Ref(ix, _) => ix, _ => return Err("alter non-ref".into()) };
-                txn.reads.entry(ix).or_insert(self.stm.version[ix]);
-                let cur = txn.writes.get(&ix).copied().unwrap_or(self.stm.vals[ix]);
-                let arg = as_int(self.eval_txn(a, txn)?)?;
-                let nv = match f.as_str() { "inc" => cur + arg, "dec" => cur - arg, _ => cur + arg };
-                txn.writes.insert(ix, nv);
-                Ok(Val::Int(nv))
-            }
-            Expr::Reset(r, v) => {
-                let ix = match self.eval_txn(r, txn)? { Val::Ref(ix, _) => ix, _ => return Err("reset non-ref".into()) };
-                let val = as_int(self.eval_txn(v, txn)?)?;
-                txn.writes.insert(ix, val);
-                Ok(Val::Int(val))
-            }
-            Expr::Bin(op, a, b) => { let x = as_int(self.eval_txn(a, txn)?)?; let y = as_int(self.eval_txn(b, txn)?)?; Ok(Val::Int(match op.as_str() { "+" => x + y, "-" => x - y, "*" => x * y, "==" => if x == y { 1 } else { 0 }, "<" => if x < y { 1 } else { 0 }, ">" => if x > y { 1 } else { 0 }, _ => return Err("bad op".into()) })) }
-            // non-ref subtrees handled by the ordinary evaluator
-            other => self.eval(other),
-        }
-    }
-}
-
-fn assoc(m: &PMap, k: i64, v: i64) -> PMap { let mut n = m.clone(); if let Some(e) = n.0.iter_mut().find(|(kk, _)| *kk == k) { e.1 = v; } else { n.0.push((k, v)); } n }
-fn as_int(v: Val) -> Result<i64, String> { match v { Val::Int(i) => Ok(i), Val::Bool(b) => Ok(if b { 1 } else { 0 }), _ => Err("expected int".into()) } }
-fn val_show(v: &Val) -> String { match v { Val::Int(i) => format!("{}", i), Val::Bool(b) => (if *b {"true"} else {"false"}).into(), Val::Map(m) => { let parts: Vec<String> = m.0.iter().map(|(k, v)| format!("{} {}", k, v)).collect(); format!("{{{}}}", parts.join(", ")) }, Val::Vec(vs) => { let parts: Vec<String> = vs.iter().map(|x| format!("{}", x)).collect(); format!("[{}]", parts.join(" ")) }, Val::Ref(ix, _) => format!("ref#{}", ix) } }
-
-/// Check (static) then run `main`. The program is a sequence of top-level forms.
-pub fn check(src: &str) -> Result<(), SlateErr> {
-    let mut p = P { t: lex(src).map_err(SlateErr)?, i: 0 };
-    let _ = p.parse_program().map_err(SlateErr)?;
-    Ok(())
-}
-
-pub fn run(src: &str) -> Result<Vec<String>, String> {
-    check(src).map_err(|e| format!("{}", e))?;
-    let mut p = P { t: lex(src)?, i: 0 };
-    let stmts = p.parse_program()?;
-    let mut rt = Rt { vars: BTreeMap::new(), refs: 0, stm: Stm { vals: Vec::new(), version: Vec::new() }, out: Vec::new(), txn_log: Vec::new() };
-    // Execute non-dosync top-level statements directly; dosync as transactions.
-    for s in &stmts {
-        match s {
-            Stmt::Dosync(body) => { rt.dosync(body, 0)?; }
-            other => { let mut txn = Txn { writes: BTreeMap::new(), reads: BTreeMap::new(), aborted: false }; rt.run_body(core::slice::from_ref(other), &mut txn)?; }
-        }
-    }
-    // Append the transaction log as observable markers.
-    let mut out = rt.out;
-    out.extend(rt.txn_log);
-    Ok(out)
-}
-
-/// Persistent-structure demo helper: evaluate two versions of a map and report both, proving
-/// the original is unchanged by `assoc`.
-pub fn persistent_demo() -> (String, String) {
-    let m = PMap(Vec::new());
-    let m1 = assoc(&m, 1, 10);
-    let m2 = assoc(&m1, 2, 20);
-    (val_show(&Val::Map(m1)), val_show(&Val::Map(m2)))
-}
-
-// Language plugin (see src/plugin.rs).
-crate::plugin_ssa_lang!(crate::slate::lower_ssa, crate::slate::check, crate::slate::run, SlateLang, "slate", "slt", crate::managed::GcPolicy::MarkSweep);
-
 // ---------------- Unified lowering: Slate -> canonical SSA IR ----------------
 //
 // Persistent structures (assoc/get/count/hash-map) map to SSA MapOp (value semantics: assoc
@@ -575,4 +403,28 @@ pub fn lower_ssa(src: &str) -> Result<SP, String> {
     let mut pb = SPB::new();
     pb.add(b.finish());
     pb.build()
+}
+pub struct SlateErr(pub String);
+impl core::fmt::Display for SlateErr { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { write!(f, "error: {}", self.0) } }
+
+pub fn check(src: &str) -> Result<(), SlateErr> {
+    let mut p = P { t: lex(src).map_err(SlateErr)?, i: 0 };
+    let _ = p.parse_program().map_err(SlateErr)?;
+    Ok(())
+}
+
+/// Run on the SSA pipeline (check + lower_ssa + ssa::Interp) — one engine, no private VM.
+pub fn run(src: &str) -> Result<Vec<String>, String> {
+    let prog = lower_ssa(src)?;
+    crate::ssa::Interp::run_program(&prog).map_err(|e| format!("{}", e))
+}
+
+crate::plugin_ssa_lang!(crate::slate::lower_ssa, crate::slate::check, crate::slate::run, SlateLang, "slate", "slt", crate::managed::GcPolicy::MarkSweep);
+
+/// Demonstrate persistence: `assoc` on a map yields a NEW version; the original is unchanged.
+/// Computed through the real program path (SSA pipeline) so there is one engine.
+pub fn persistent_demo() -> (String, String) {
+    let v1 = run("(def m (hash-map 1 10))\n(println m)").unwrap_or_default();
+    let v2 = run("(def m (hash-map 1 10))\n(def m2 (assoc m 2 20))\n(println m2)").unwrap_or_default();
+    (v1.first().cloned().unwrap_or_default(), v2.first().cloned().unwrap_or_default())
 }
