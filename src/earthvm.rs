@@ -27,14 +27,6 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 /// A language frontend registered with the VM: source -> canonical SSA program.
-pub type Frontend = fn(&str) -> Result<crate::ssa::Program, String>;
-
-/// The **go-like language is Basalt**: registered with EarthVm under `basalt`, this
-/// frontend lowers Basalt source straight to SSA (see `crate::basalt::to_ssa`).
-/// Basalt additionally has an AOT path to a standalone ELF (`--basalt`, `Mode::Aot`);
-/// on EarthVm's JIT tier it runs as one more language over the shared runtime.
-fn compile_basalt_ir(src: &str) -> Result<crate::ssa::Program, String> { crate::basalt::to_ssa(src) }
-
 /// EarthVm's execution mode. JIT = development (interpret + jit); AOT = release
 /// (compile to native now). Same codegen underlies both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,8 +34,6 @@ pub enum Mode { Jit, Aot }
 
 /// The external heavy VM: a persistent host for many languages.
 pub struct EarthVm {
-    /// registered languages: name -> frontend
-    frontends: BTreeMap<String, Frontend>,
     /// per-language default GC policy
     policies: BTreeMap<String, GcPolicy>,
     /// plugin registry (Language trait objects) — the plugin seam for self-contained langs
@@ -72,16 +62,10 @@ pub struct Job {
 
 impl EarthVm {
     pub fn new(max_steps: u64) -> Self {
-        EarthVm { frontends: BTreeMap::new(), policies: BTreeMap::new(), plugins: crate::plugin::Registry::new(), rt: crate::nodule::Nodule::new(), jobs: Vec::new(), mode: Mode::Jit }
+        EarthVm { policies: BTreeMap::new(), plugins: crate::plugin::Registry::new(), rt: crate::nodule::Nodule::new(), jobs: Vec::new(), mode: Mode::Jit }
     }
     /// Select execution mode (Jit for dev, Aot for release).
     pub fn set_mode(&mut self, m: Mode) { self.mode = m; }
-
-    /// Register a language frontend under `name` with a default GC policy.
-    pub fn register(&mut self, name: &str, frontend: Frontend, policy: GcPolicy) {
-        self.frontends.insert(name.to_string(), frontend);
-        self.policies.insert(name.to_string(), policy);
-    }
 
     /// Register a self-contained language plugin (Language trait object). Its name, GC
     /// policy and execution kind all come from the plugin itself — the core holds no
@@ -100,8 +84,7 @@ impl EarthVm {
     }
 
     pub fn languages(&self) -> Vec<String> {
-        let mut v: Vec<String> = self.frontends.keys().cloned().collect();
-        for n in self.plugins.names() { if !v.contains(&n) { v.push(n); } }
+        let mut v = self.plugins.names();
         v.sort();
         v
     }
@@ -121,20 +104,10 @@ impl EarthVm {
             self.jobs.push(Job { language: lang.to_string(), name: name.to_string(), native: true, native_bytes: elf.len(), dom, elf });
             return Ok(dom);
         }
-        // Unified SSA pipeline: try the language's DIRECT SSA lowering first. If that
-        // rejects the (simplified) dialect surface, fall back to the registered dialect
-        // frontend (which normalises it to the shared mini-syntax), then to Stack->SSA for
-        // the last few languages with no direct lowering at all.
-        // Every registered frontend emits canonical SSA directly. Prefer it (it also
-        // normalises each language's *dialect surface*); fall back to a plugin's own SSA
-        // lowering for languages that are only registered as plugins.
-        let prog = if let Some(fe) = self.frontends.get(lang).copied() {
-            fe(source)?
-        } else {
-            match lower_ssa_for(lang, source) {
-                Some(r) => r?,
-                None => return Err(format!("unknown language `{}`", lang)),
-            }
+        // Single pipeline: every language is a plugin in one registry; lower via its trait.
+        let prog = match self.plugins.get(lang) {
+            Some(p) => p.lower_ssa(source).map_err(|e| alloc::format!("{}", e))?,
+            None => return Err(format!("unknown language `{}`", lang)),
         };
         let dom = self.rt.spawn(name, policy);
         crate::ssa::Interp::run_program_into(&prog, &mut self.rt, dom).map_err(|e| format!("ssa: {}", e))?;
@@ -184,8 +157,8 @@ impl EarthVm {
         let mut doms = alloc::vec::Vec::new();
         for (lang, name, src) in jobs {
             let policy = *self.policies.get(*lang).unwrap_or(&GcPolicy::MarkSweep);
-            let lowering = lower_ssa_for(lang, src).ok_or_else(|| format!("no SSA lowering for `{}`", lang))?;
-            let prog = lowering?;
+            let plugin = self.plugins.get(lang).ok_or_else(|| format!("no SSA lowering for `{}`", lang))?;
+            let prog = plugin.lower_ssa(src).map_err(|e| alloc::format!("{}", e))?;
             let dom = self.rt.spawn(name, policy);
             progs.push(prog);
             doms.push(dom);
@@ -212,71 +185,23 @@ impl EarthVm {
 /// policy — demonstrating "one VM, many languages, per-language policy".
 /// Lower `lang` source to the canonical SSA IR (the unified pipeline). Returns None for
 /// languages that have no SSA lowering (currently only the script VM, Opal).
-pub fn lower_ssa_for(lang: &str, src: &str) -> Option<Result<crate::ssa::Program, String>> {
-    let r = match lang {
-        "basalt" => crate::basalt::to_ssa(src),
-        "golike" => crate::mini_ssa::golike_with_std(src),
-        "kotlinlike" => crate::mini_ssa::kotlinlike_with_std(src),
-        "dartlike" => crate::mini_ssa::dartlike_with_std(src),
-        "flint" => crate::flint_ssa::lower_ssa(src),
-        "jade" => crate::jade::lower_ssa(src),
-        "quartz" => crate::quartz::lower_ssa(src),
-        "amber" => crate::amber::lower_ssa(src),
-        "graphite" => crate::graphite::lower_ssa(src),
-        "mica" => crate::mica::lower_ssa(src),
-        "spinel" => crate::spinel::lower_ssa(src),
-        "obsidian" => crate::obsidian::lower_ssa(src),
-        "onyx" => crate::onyx::lower_ssa(src),
-        "slate" => crate::slate::lower_ssa(src),
-        "fluorite" => crate::fluorite::lower_ssa(src),
-        "tourmaline" => crate::tourmaline::lower_ssa(src),
-        "diamond" => crate::diamond::lower_ssa(src),
-        "opal" => crate::opal::to_ssa(src),
-        _ => return None,
-    };
-    Some(r)
-}
 
 pub fn default_earthvm(max_steps: u64) -> EarthVm {
     let mut g = EarthVm::new(max_steps);
-    // The go-like language is Basalt (one frontend, not a duplicate): `basalt` lowers to
-    // the shared IR on the JIT tier and also has the AOT-to-ELF path (`Mode::Aot`).
-    g.register("basalt", compile_basalt_ir, GcPolicy::MarkSweep);
-    g.register("golike", crate::mini_ssa::golike_with_std, GcPolicy::MarkSweep);
-    g.register("kotlinlike", crate::mini_ssa::kotlinlike_with_std, GcPolicy::RefcountCycle);
-    g.register("dartlike", crate::mini_ssa::dartlike_with_std, GcPolicy::Generational);
-    // The 15-language family (first batch: flint/basalt/opal; second batch: 12 new).
-    // Each registers its OWN real frontend (`::lower_ssa`) — the language's genuine parser,
-    // type checker and SSA lowering — not a keyword-reskin shell. A language exists here
-    // precisely because it carries distinct semantics (ownership, effects, actors, HM, ...).
-    g.register("flint", crate::flint_ssa::lower_ssa, GcPolicy::MarkSweep);
-    g.register("jade", crate::jade::lower_ssa, GcPolicy::MarkSweep);
-    g.register("quartz", crate::quartz::lower_ssa, GcPolicy::RefcountCycle);
-    g.register("amber", crate::amber::lower_ssa, GcPolicy::Generational);
-    g.register("graphite", crate::graphite::lower_ssa, GcPolicy::MarkSweep);
-    g.register("mica", crate::mica::lower_ssa, GcPolicy::MarkSweep);
-    g.register("spinel", crate::spinel::lower_ssa, GcPolicy::MarkSweep);
-    g.register("obsidian", crate::obsidian::lower_ssa, GcPolicy::MarkSweep);
-    g.register("onyx", crate::onyx::lower_ssa, GcPolicy::MarkSweep);
-    g.register("slate", crate::slate::lower_ssa, GcPolicy::MarkSweep);
-    g.register("fluorite", crate::fluorite::lower_ssa, GcPolicy::MarkSweep);
-    g.register("tourmaline", crate::tourmaline::lower_ssa, GcPolicy::MarkSweep);
-    g.register("diamond", crate::diamond::lower_ssa, GcPolicy::MarkSweep);
-    // Self-contained language PLUGINS (src/plugin.rs): they carry their own parser/checker/
-    // lowering/runtime — the core registers them through the Language trait, no per-language
-    // knowledge here.
-    g.register_plugin(crate::jade::plugin());
-    g.register_plugin(crate::graphite::plugin());
-    g.register_plugin(crate::quartz::plugin());
-    g.register_plugin(crate::diamond::plugin());
-    g.register_plugin(crate::amber::plugin());
-    g.register_plugin(crate::fluorite::plugin());
-    g.register_plugin(crate::onyx::plugin());
-    g.register_plugin(crate::slate::plugin());
-    g.register_plugin(crate::mica::plugin());
-    g.register_plugin(crate::spinel::plugin());
-    g.register_plugin(crate::obsidian::plugin());
-    g.register_plugin(crate::tourmaline::plugin());
+    // ONE registration path: the builtin plugin table is the single source of truth.
+    // Every language (flint/basalt/opal, the 12 paradigm languages, and the go/kotlin/dart
+    // script dialects) is a `Language` registered from `plugin::builtin_by_name`. Adding a
+    // language means one line there — not a second table here.
+    const LANGS: &[&str] = &[
+        "flint", "basalt", "opal", "golike", "kotlinlike", "dartlike",
+        "jade", "quartz", "amber", "graphite", "mica", "spinel",
+        "obsidian", "onyx", "slate", "fluorite", "tourmaline", "diamond",
+    ];
+    for name in LANGS {
+        if let Some(lang) = crate::plugin::builtin_by_name(name) {
+            g.register_plugin(lang);
+        }
+    }
     g
 }
 

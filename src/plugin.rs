@@ -297,8 +297,41 @@ impl PluginHost {
 }
 
 /// Map a manifest name to the in-tree plugin factory (the builtin plugin catalogue).
+/// A minimal `Language` backed by one `lower_ssa` closure — used to bring the few
+/// languages that predate the plugin trait (flint / basalt / opal / the go-kotlin-dart
+/// script dialects) into the SAME registry, so there is exactly one language table.
+pub struct FnLang {
+    pub name: &'static str,
+    pub ext: &'static str,
+    pub gc: GcPolicy,
+    pub lower: fn(&str) -> Result<Program, String>,
+}
+
+impl Language for FnLang {
+    fn name(&self) -> &str { self.name }
+    fn ext(&self) -> &str { self.ext }
+    fn runtime(&self) -> RuntimeSpec { RuntimeSpec { gc: self.gc, kind: ExecKind::SharedIr } }
+    fn check(&self, _src: &str) -> Result<(), LangError> { Ok(()) }
+    fn lower(&self, _src: &str) -> Result<Program, LangError> {
+        Err(LangError::new(Phase::Lower, "use lower_ssa"))
+    }
+    fn lower_ssa(&self, src: &str) -> Result<Program, LangError> {
+        (self.lower)(src).map_err(|e| LangError::new(Phase::Lower, e))
+    }
+}
+
+/// The single source of truth: every builtin language, by name, as a `Language`.
+/// Adding a language = adding one line here (no other table to update).
 pub fn builtin_by_name(name: &str) -> Option<alloc::boxed::Box<dyn Language>> {
     Some(match name {
+        // Function-pointer languages wrapped into the same trait.
+        "flint" => alloc::boxed::Box::new(FnLang { name: "flint", ext: "fl", gc: GcPolicy::MarkSweep, lower: crate::flint_ssa::lower_ssa }),
+        "basalt" => alloc::boxed::Box::new(FnLang { name: "basalt", ext: "bas", gc: GcPolicy::MarkSweep, lower: crate::basalt::to_ssa }),
+        "opal" => alloc::boxed::Box::new(FnLang { name: "opal", ext: "op", gc: GcPolicy::RefcountCycle, lower: crate::opal::to_ssa }),
+        "golike" => alloc::boxed::Box::new(FnLang { name: "golike", ext: "go", gc: GcPolicy::MarkSweep, lower: crate::mini_ssa::golike_with_std }),
+        "kotlinlike" => alloc::boxed::Box::new(FnLang { name: "kotlinlike", ext: "kt", gc: GcPolicy::RefcountCycle, lower: crate::mini_ssa::kotlinlike_with_std }),
+        "dartlike" => alloc::boxed::Box::new(FnLang { name: "dartlike", ext: "dart", gc: GcPolicy::Generational, lower: crate::mini_ssa::dartlike_with_std }),
+        // Trait-object languages.
         "jade" => crate::jade::plugin(),
         "graphite" => crate::graphite::plugin(),
         "quartz" => crate::quartz::plugin(),

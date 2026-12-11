@@ -350,9 +350,8 @@ fn main() {
         // EVERY language lowers directly to SSA via its canonical frontend (no stack IR,
         // no per-language conversion). Opal falls back to its runtime only for the
         // generator/async/network subset that has no SSA model.
-        let ssa = match easy_lang_compiler::earthvm::lower_ssa_for(lang.as_str(), &src) {
-            Some(Ok(p)) => p,
-            Some(Err(e)) => { eprintln!("compile error: {}", e); std::process::exit(1); }
+        let ssa = match easy_lang_compiler::plugin::builtin_by_name(lang.as_str()) {
+            Some(p) => match p.lower_ssa(&src) { Ok(prog) => prog, Err(e) => { eprintln!("compile error: {}", e); std::process::exit(1); } },
             None => { eprintln!("unknown language: {}", lang); std::process::exit(2); }
         };
         match easy_lang_compiler::ssa::Interp::run_program(&ssa) {
@@ -367,27 +366,9 @@ fn main() {
         let lang = argv.get(1).cloned().unwrap_or_default();
         let file = match argv.get(2) { Some(f) => f.clone(), None => { eprintln!("usage: easyc --ssa <spinel|mica|jade|obsidian|diamond|tourmaline|quartz|graphite|amber|onyx|fluorite|slate|basalt|opal> <file>"); std::process::exit(2); } };
         let src = std::fs::read_to_string(&file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
-        let prog = match lang.as_str() {
-            "spinel" => easy_lang_compiler::spinel::lower_ssa(&src),
-            "mica" => easy_lang_compiler::mica::lower_ssa(&src),
-            "jade" => easy_lang_compiler::jade::lower_ssa(&src),
-            "obsidian" => easy_lang_compiler::obsidian::lower_ssa(&src),
-            "diamond" => easy_lang_compiler::diamond::lower_ssa(&src),
-            "tourmaline" => easy_lang_compiler::tourmaline::lower_ssa(&src),
-            "quartz" => easy_lang_compiler::quartz::lower_ssa(&src),
-            "graphite" => easy_lang_compiler::graphite::lower_ssa(&src),
-            "amber" => easy_lang_compiler::amber::lower_ssa(&src),
-            "onyx" => easy_lang_compiler::onyx::lower_ssa(&src),
-            "fluorite" => easy_lang_compiler::fluorite::lower_ssa(&src),
-            "slate" => easy_lang_compiler::slate::lower_ssa(&src),
-            // Basalt and Opal already lower to the stack IR; route them through the shared
-            // stack->SSA converter so they run on the same SSA pipeline.
-            "basalt" => easy_lang_compiler::basalt::to_ssa(&src),
-            "opal" => easy_lang_compiler::opal::to_ssa(&src),
-            "golike" => easy_lang_compiler::mini_ssa::golike_with_std(&src),
-            "kotlinlike" => easy_lang_compiler::mini_ssa::kotlinlike_with_std(&src),
-            "dartlike" => easy_lang_compiler::mini_ssa::dartlike_with_std(&src),
-            other => { eprintln!("--ssa: language `{}` not yet on the SSA pipeline", other); std::process::exit(2); }
+        let prog = match easy_lang_compiler::plugin::builtin_by_name(lang.as_str()) {
+            Some(pl) => pl.lower_ssa(&src).map_err(|e| format!("{}", e)),
+            None => { eprintln!("--ssa: unknown language `{}`", lang); std::process::exit(2); }
         };
         let mut prog = match prog { Ok(p) => p, Err(e) => { eprintln!("{}: {}", lang, e); std::process::exit(1); } };
         // --import <file.fl> ... : link Flint-written modules into this program at the SSA
@@ -425,23 +406,9 @@ fn main() {
         let lang = argv.get(1).cloned().unwrap_or_default();
         let file = match argv.get(2) { Some(f) => f.clone(), None => { eprintln!("usage: easyc --wasm <lang> <file> [-o out.wasm]"); std::process::exit(2); } };
         let src = std::fs::read_to_string(&file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
-        let ssa: Result<easy_lang_compiler::ssa::Program, String> = match lang.as_str() {
-            "basalt" => easy_lang_compiler::basalt::to_ssa(&src),
-            "opal" => easy_lang_compiler::opal::to_ssa(&src),
-            "flint" => easy_lang_compiler::flint_ssa::lower_ssa(&src),
-            "jade" => easy_lang_compiler::jade::lower_ssa(&src),
-            "mica" => easy_lang_compiler::mica::lower_ssa(&src),
-            "spinel" => easy_lang_compiler::spinel::lower_ssa(&src),
-            "obsidian" => easy_lang_compiler::obsidian::lower_ssa(&src),
-            "diamond" => easy_lang_compiler::diamond::lower_ssa(&src),
-            "tourmaline" => easy_lang_compiler::tourmaline::lower_ssa(&src),
-            "quartz" => easy_lang_compiler::quartz::lower_ssa(&src),
-            "graphite" => easy_lang_compiler::graphite::lower_ssa(&src),
-            "amber" => easy_lang_compiler::amber::lower_ssa(&src),
-            "onyx" => easy_lang_compiler::onyx::lower_ssa(&src),
-            "fluorite" => easy_lang_compiler::fluorite::lower_ssa(&src),
-            "slate" => easy_lang_compiler::slate::lower_ssa(&src),
-            other => { eprintln!("unknown language: {}", other); std::process::exit(2); }
+        let ssa: Result<easy_lang_compiler::ssa::Program, String> = match easy_lang_compiler::plugin::builtin_by_name(lang.as_str()) {
+            Some(pl) => pl.lower_ssa(&src).map_err(|e| format!("{}", e)),
+            None => { eprintln!("unknown language: {}", lang); std::process::exit(2); }
         };
         let prog = match ssa { Ok(p) => p, Err(e) => { eprintln!("compile error: {}", e); std::process::exit(1); } };
         let bytes = match easy_lang_compiler::target::compile_to(&prog, easy_lang_compiler::target::Output::Wasm) {
