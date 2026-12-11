@@ -179,6 +179,9 @@ pub enum SVal {
     Agg(alloc::vec::Vec<SVal>),
     /// A named record (object): field name -> value. Value semantics; prints `{k: v, …}`.
     Rec(alloc::vec::Vec<(String, SVal)>),
+    /// `Result<T,E>`: the family error channel. `ok` picks success/failure payload.
+    /// Prints `Ok(v)` / `Err(v)`.
+    Res { ok: bool, payload: alloc::boxed::Box<SVal> },
     Unit,
 }
 
@@ -190,6 +193,7 @@ impl SVal {
             SVal::Str(s) => !s.is_empty(),
             SVal::Agg(v) => !v.is_empty(),
             SVal::Rec(v) => !v.is_empty(),
+            SVal::Res { .. } => true,
             SVal::Unit => false,
         }
     }
@@ -218,6 +222,13 @@ impl SVal {
                     s.push_str(&v.show());
                 }
                 s.push('}');
+                s
+            }
+            SVal::Res { ok, payload } => {
+                let tag = if *ok { "Ok(" } else { "Err(" };
+                let mut s = String::from(tag);
+                s.push_str(&payload.show());
+                s.push(')');
                 s
             }
             SVal::Unit => String::new(),
@@ -466,6 +477,18 @@ fn eval_builtin(b: crate::ir::B, args: &[SVal]) -> Result<SVal, SsaError> {
         Strip => SVal::Str(s(arg(0)).trim().into()),
         Str => SVal::Str(s(arg(0))),
         Abs => SVal::Int(arg(0).as_int()?.abs()),
+        OkNew => SVal::Res { ok: true, payload: alloc::boxed::Box::new(arg(0).clone()) },
+        ErrNew => SVal::Res { ok: false, payload: alloc::boxed::Box::new(arg(0).clone()) },
+        IsOk => SVal::Bool(matches!(arg(0), SVal::Res { ok: true, .. })),
+        IsErr => SVal::Bool(matches!(arg(0), SVal::Res { ok: false, .. })),
+        OkVal | Unwrap => match arg(0) {
+            SVal::Res { ok: true, payload } => (**payload).clone(),
+            _ => SVal::Unit,
+        },
+        ErrVal | UnwrapErr => match arg(0) {
+            SVal::Res { ok: false, payload } => (**payload).clone(),
+            _ => SVal::Unit,
+        },
         _ => return Err(SsaError::Msg(alloc::format!("builtin {:?} not in SSA eval subset", b))),
     })
 }

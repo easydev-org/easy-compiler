@@ -705,3 +705,115 @@ impl crate::plugin::Language for JadeLang {
 
 /// Factory used by the registry.
 pub fn plugin() -> alloc::boxed::Box<dyn crate::plugin::Language> { alloc::boxed::Box::new(JadeLang) }
+
+// ---------------- Unified lowering: Jade AST -> canonical SSA IR ----------------
+//
+// Jade lowers to the ONE SSA IR. Result/`?` is modeled with the family Result builtins:
+// `Ok(e)`/`Err(e)` build a Result value; `expr?` checks `IsErr` and, on Err, returns the
+// Result from the enclosing function (matching the evaluator's propagation), else unwraps.
+
+use crate::ir::B;
+use crate::ssa::{BinOp, FnBuilder as Sb, Program as SP, ProgramBuilder as SPB, Reg, Ty as STy};
+
+fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u16>) -> Result<Reg, String> {
+    Ok(match e {
+        Expr::Int(i) => b.const_i64(*i),
+        Expr::Str(s) => b.const_str(s),
+        Expr::Bool(v) => b.const_bool(*v),
+        Expr::Null => b.const_i64(0),
+        Expr::Var(n) => b.load(n).map_err(|e| format!("{}", e))?,
+        Expr::Neg(x) => { let a = jssa_expr(b, x, fns)?; b.neg(a) }
+        Expr::Ok(x) => { let a = jssa_expr(b, x, fns)?; b.builtin(B::OkNew, &[a], STy::Unit) }
+        Expr::Err(x) => { let a = jssa_expr(b, x, fns)?; b.builtin(B::ErrNew, &[a], STy::Unit) }
+        Expr::Try(x) => {
+            let r = jssa_expr(b, x, fns)?;
+            // if IsErr(r) { return r } else { unwrap(r) }
+            let is_err = b.builtin(B::IsErr, &[r], STy::Bool);
+            // capture r in a slot so both arms see it
+            b.define("__try", r);
+            // We need the value AFTER the branch; use if_else with a merge reg.
+            let is_err2 = is_err;
+            let mut merged: Option<Reg> = None;
+            b.if_else(
+                is_err2,
+                |bb| { let rv = bb.load("__try").map_err(|e| crate::ssa::SsaError::Msg(format!("{}", e)))?; bb.ret(rv); Ok(()) },
+                |bb| { let rv = bb.load("__try").map_err(|e| crate::ssa::SsaError::Msg(format!("{}", e)))?; let u = bb.builtin(B::Unwrap, &[rv], STy::I64); bb.define("__try", u); Ok(()) },
+            ).map_err(|e| format!("{}", e))?;
+            merged = Some(b.load("__try").map_err(|e| format!("{}", e))?);
+            merged.unwrap()
+        }
+        Expr::Bin(op, x, y) => {
+            let a = jssa_expr(b, x, fns)?;
+            let c = jssa_expr(b, y, fns)?;
+            let o = match op.as_str() {
+                "+" => BinOp::Add, "-" => BinOp::Sub, "*" => BinOp::Mul, "/" => BinOp::Div,
+                "%" => BinOp::Mod, "==" => BinOp::Eq, "!=" => BinOp::Ne, "<" => BinOp::Lt,
+                ">" => BinOp::Gt, "<=" => BinOp::Le, ">=" => BinOp::Ge, "&&" => BinOp::And, "||" => BinOp::Or,
+                o => return Err(format!("jade ssa: bad op {}", o)),
+            };
+            b.bin(o, a, c)
+        }
+        Expr::Call(name, args) => {
+            let mut regs = Vec::new();
+            for a in args { regs.push(jssa_expr(b, a, fns)?); }
+            let fi = *fns.get(name).ok_or_else(|| format!("jade ssa: unknown fn {}", name))?;
+            b.call(fi, &regs, STy::I64)
+        }
+    })
+}
+
+fn jssa_stmts(b: &mut Sb, stmts: &[Stmt], fns: &alloc::collections::BTreeMap<String, u16>) -> Result<(), crate::ssa::SsaError> {
+    for s in stmts {
+        match s {
+            Stmt::Val { name, init, .. } => {
+                let r = jssa_expr(b, init, fns).map_err(crate::ssa::SsaError::Msg)?;
+                b.define(name, r);
+            }
+            Stmt::Assign(n, e) => {
+                let r = jssa_expr(b, e, fns).map_err(crate::ssa::SsaError::Msg)?;
+                b.define(n, r);
+            }
+            Stmt::Print(e) => {
+                let r = jssa_expr(b, e, fns).map_err(crate::ssa::SsaError::Msg)?;
+                b.print(r);
+            }
+            Stmt::Return(e) => {
+                let r = jssa_expr(b, e, fns).map_err(crate::ssa::SsaError::Msg)?;
+                b.ret(r);
+            }
+            Stmt::If { cond, then, els } => {
+                let c = jssa_expr(b, cond, fns).map_err(crate::ssa::SsaError::Msg)?;
+                b.if_else(c,
+                    |bb| jssa_stmts(bb, then, fns),
+                    |bb| jssa_stmts(bb, els, fns))?;
+            }
+            Stmt::While { cond, body } => {
+                let cond = cond.clone();
+                let body = body.to_vec();
+                b.while_loop(
+                    |bb| jssa_expr(bb, &cond, fns).map_err(crate::ssa::SsaError::Msg),
+                    |bb| jssa_stmts(bb, &body, fns))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Lower a Jade program to the canonical SSA IR.
+pub fn lower_ssa(src: &str) -> Result<SP, String> {
+    check(src).map_err(|e| format!("{}", e))?;
+    let mut p = P { t: lex(src)?, i: 0 };
+    let funcs = p.parse_program()?;
+    let mut order: Vec<&Func> = funcs.iter().collect();
+    if let Some(pos) = order.iter().position(|f| f.name == "main") { order.swap(0, pos); }
+    let mut idx: alloc::collections::BTreeMap<String, u16> = alloc::collections::BTreeMap::new();
+    for (i, f) in order.iter().enumerate() { idx.insert(f.name.clone(), i as u16); }
+    let mut pb = SPB::new();
+    for f in &order {
+        let params: Vec<(&str, STy)> = f.params.iter().map(|(n, _)| (n.as_str(), STy::I64)).collect();
+        let mut b = Sb::new(&f.name, &params);
+        jssa_stmts(&mut b, &f.body, &idx).map_err(|e| format!("{}", e))?;
+        pb.add(b.finish());
+    }
+    pb.build()
+}
