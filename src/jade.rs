@@ -1725,7 +1725,8 @@ impl Checker {
                     // Bind the lambda parameter to the receiver's type, then check its body.
                     if let Expr::Lambda(params, body) = &args[0] {
                         let mut prevs = alloc::vec::Vec::new();
-                        for p in params.iter() { prevs.push((p.clone(), self.vars.insert(p.clone(), (rt.clone(), false)))); }
+                        let mutable = mname == "also";
+                        for p in params.iter() { prevs.push((p.clone(), self.vars.insert(p.clone(), (rt.clone(), mutable)))); }
                         let bt = self.check_expr(body);
                         for (p, prev) in prevs.into_iter().rev() { match prev { Some(x) => { self.vars.insert(p, x); }, None => { self.vars.remove(&p); } } }
                         return if mname == "let" { bt } else { rt.clone() };
@@ -2780,7 +2781,7 @@ fn infer_recv_ty(e: &Expr, env: &BTreeMap<String, Ty>, structs: &BTreeMap<String
                 }
             }
         }
-        Expr::Method(recv2, m, _) if m == "copy" => infer_recv_ty(recv2, env, structs, gens),
+        Expr::Method(recv2, m, _) if m == "copy" || m == "also" => infer_recv_ty(recv2, env, structs, gens),
         Expr::Method(recv2, m, margs) => {
             if m == "zip" {
                 return Some(Ty::List(Box::new(Ty::Pair(Box::new(Ty::Int), Box::new(Ty::Int)))));
@@ -4252,7 +4253,7 @@ fn collect_vars_stmt(st: &Stmt, out: &mut Vec<String>) {
     match st {
         Stmt::Val { init, .. } => collect_vars_expr(init, out),
         Stmt::Assign(_, e) | Stmt::FieldSet(_, _, e) | Stmt::Return(e) | Stmt::Print(e) | Stmt::ExprStmt(e) | Stmt::Yield(e) => collect_vars_expr(e, out),
-        Stmt::IndexSet(_, a, b) => { collect_vars_expr(a, out); collect_vars_expr(b, out); }
+        Stmt::IndexSet(n, a, b) => { out.push(n.clone()); collect_vars_expr(a, out); collect_vars_expr(b, out); }
         Stmt::If { cond, then, els } => { collect_vars_expr(cond, out); for x in then { collect_vars_stmt(x, out); } for x in els { collect_vars_stmt(x, out); } }
         Stmt::While { cond, body } | Stmt::Repeat { count: cond, body } => { collect_vars_expr(cond, out); for x in body { collect_vars_stmt(x, out); } }
         Stmt::ForIn { list, body, .. } => { collect_vars_expr(list, out); for x in body { collect_vars_stmt(x, out); } }
