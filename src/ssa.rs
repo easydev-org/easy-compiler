@@ -266,6 +266,8 @@ pub enum MapKind {
 pub enum CollOp {
     /// list(v0, v1, …) -> a new list (args are the N elements)
     NewList,
+    /// concat(a, b) -> a new list cell (a ++ b). Produces a mutable cell like NewList.
+    Concat,
     /// dict(k0, v0, k1, v1, …) -> a new dict
     NewDict,
     /// list_get(list, idx) -> element (or unit out of range)
@@ -982,6 +984,15 @@ impl Interp {
             Inst::Bin(r, op, a, b) => {
                 let av = self.deep_resolve(self.get(regs, *a)?);
                 let bv = self.deep_resolve(self.get(regs, *b)?);
+                // List concatenation must yield a fresh, MUTABLE list (a cell), so subsequent
+                // index-writes on the result stick (Kotlin `a + b` returns a new list).
+                if matches!(op, BinOp::Add) {
+                    if let (SVal::List(x), SVal::List(y)) = (&av, &bv) {
+                        let mut v = x.clone(); v.extend(y.iter().cloned());
+                        self.cells.push(SVal::List(v));
+                        return self.set(regs, *r, SVal::Cell(self.cells.len() - 1));
+                    }
+                }
                 let out = eval_bin(*op, av, bv)?;
                 self.set(regs, *r, out)
             }
@@ -1441,6 +1452,16 @@ impl Interp {
                     NewList => {
                         let mut v = alloc::vec::Vec::with_capacity(args.len());
                         for a in args { v.push(self.get(regs, *a)?.clone()); }
+                        self.cells.push(SVal::List(v));
+                        SVal::Cell(self.cells.len() - 1)
+                    }
+                    Concat => {
+                        let resolve = |this: &Self, v: &SVal| -> SVal { match v { SVal::Cell(i) => this.cells.get(*i).cloned().unwrap_or(SVal::Unit), o => o.clone() } };
+                        let av = self.get(regs, args[0])?.clone();
+                        let bv = self.get(regs, args[1])?.clone();
+                        let a = resolve(self, &av); let b = resolve(self, &bv);
+                        let mut v: alloc::vec::Vec<SVal> = match a { SVal::List(l) | SVal::Tuple(l) => l, _ => alloc::vec::Vec::new() };
+                        match b { SVal::List(l) | SVal::Tuple(l) => v.extend(l), SVal::Unit => {}, other => v.push(other) }
                         self.cells.push(SVal::List(v));
                         SVal::Cell(self.cells.len() - 1)
                     }
@@ -2115,12 +2136,6 @@ fn eval_bin(op: BinOp, a: SVal, b: SVal) -> Result<SVal, SsaError> {
     if op == Mul {
         if let SVal::Str(x) = &a { if let Ok(n) = b.as_int() { return Ok(SVal::Str(x.repeat(n.max(0) as usize))); } }
         if let SVal::Str(y) = &b { if let Ok(n) = a.as_int() { return Ok(SVal::Str(y.repeat(n.max(0) as usize))); } }
-    }
-    // list concatenation: [a,b] + [c,d] -> [a,b,c,d]
-    if op == Add {
-        if let (SVal::List(x), SVal::List(y)) = (&a, &b) {
-            let mut v = x.clone(); v.extend(y.iter().cloned()); return Ok(SVal::List(v));
-        }
     }
     // string concatenation
     if op == Add {
