@@ -81,6 +81,8 @@ enum Expr {
     Field(Box<Expr>, String),
     /// `expr.method(args)` — call a (string) method on a value.
     Method(Box<Expr>, String, Vec<Expr>),
+    /// An interpolated string `"a $x b ${e}"`; parts are literal / name / expr.
+    Interp(Vec<StrPart>),
     Ok(Box<Expr>),
     Err(Box<Expr>),
     Try(Box<Expr>),
@@ -122,14 +124,20 @@ pub struct StructDef {
 
 // ---------------- Lexer ----------------
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 enum T {
     Id(String),
     Num(i64),
     Str(String),
+    /// A string literal with interpolation parts.
+    StrI(Vec<StrPart>),
     Sym(String),
     Kw(String),
 }
+
+/// A piece of an interpolated string: literal text or an embedded `$name` / `${expr}`.
+#[derive(Clone, Debug)]
+pub enum StrPart { Lit(String), Name(String), Expr(Box<Expr>) }
 
 fn lex(src: &str) -> Result<Vec<T>, String> {
     let b = src.as_bytes();
@@ -140,7 +148,40 @@ fn lex(src: &str) -> Result<Vec<T>, String> {
         if c == b'\n' || c.is_ascii_whitespace() { i += 1; continue; }
         if c == b'/' && i + 1 < b.len() && b[i + 1] == b'/' { while i < b.len() && b[i] != b'\n' { i += 1; } continue; }
         if c == b'#' { while i < b.len() && b[i] != b'\n' { i += 1; } continue; }
-        if c == b'"' { i += 1; let s = i; while i < b.len() && b[i] != b'"' { i += 1; } o.push(T::Str(core::str::from_utf8(&b[s..i]).unwrap_or("").to_string())); if i < b.len() { i += 1; } continue; }
+        if c == b'"' {
+            i += 1;
+            let mut parts: Vec<StrPart> = Vec::new();
+            let mut lit = String::new();
+            let mut has_interp = false;
+            while i < b.len() && b[i] != b'"' {
+                if b[i] == b'$' && i + 1 < b.len() {
+                    has_interp = true;
+                    if !lit.is_empty() { parts.push(StrPart::Lit(core::mem::take(&mut lit))); }
+                    i += 1;
+                    if b[i] == b'{' {
+                        // ${ expr } -- lex the inner text recursively as a token stream
+                        i += 1; let es = i;
+                        let mut depth = 1;
+                        while i < b.len() && depth > 0 { if b[i] == b'{' { depth += 1; } else if b[i] == b'}' { depth -= 1; if depth == 0 { break; } } i += 1; }
+                        let inner = core::str::from_utf8(&b[es..i]).unwrap_or("");
+                        let mut sub = P { t: lex(inner)?, i: 0 };
+                        let e = sub.parse_expr()?;
+                        parts.push(StrPart::Expr(Box::new(e)));
+                        i += 1; // consume '}'
+                    } else if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+                        let ns = i; while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
+                        parts.push(StrPart::Name(core::str::from_utf8(&b[ns..i]).unwrap_or("").to_string()));
+                    } else { lit.push('$'); }
+                } else { lit.push(b[i] as char); i += 1; }
+            }
+            if !lit.is_empty() { parts.push(StrPart::Lit(lit)); }
+            if i < b.len() { i += 1; }
+            if has_interp { o.push(T::StrI(parts)); } else {
+                let s0 = match parts.into_iter().next() { Some(StrPart::Lit(x)) => x, _ => String::new() };
+                o.push(T::Str(s0));
+            }
+            continue;
+        }
         if c.is_ascii_digit() { let s = i; while i < b.len() && b[i].is_ascii_digit() { i += 1; } o.push(T::Num(core::str::from_utf8(&b[s..i]).unwrap_or("0").parse().unwrap_or(0))); continue; }
         if c.is_ascii_alphabetic() || c == b'_' {
             let s = i; while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
@@ -446,6 +487,7 @@ impl P {
         match self.bump() {
             Some(T::Num(n)) => Ok(Expr::Int(n)),
             Some(T::Str(s)) => Ok(Expr::Str(s)),
+            Some(T::StrI(parts)) => Ok(Expr::Interp(parts)),
             Some(T::Kw(k)) if k == "true" => Ok(Expr::Bool(true)),
             Some(T::Kw(k)) if k == "false" => Ok(Expr::Bool(false)),
             Some(T::Kw(k)) if k == "null" => Ok(Expr::Null),
@@ -675,7 +717,7 @@ impl Checker {
                 for (n, e) in fields { if !def.iter().any(|(d, _)| d == n) { self.fail(format!("unknown field `{}` in `{}`", n, name)); } self.check_expr(e); }
                 Ty::Struct(name.clone())
             }
-            Expr::Method(recv, mname, args) => {
+        Expr::Method(recv, mname, args) => {
                 let rt = self.check_expr(recv);
                 // String methods (receiver must be str). Return types per method.
                 if rt != Ty::Str {
@@ -699,6 +741,24 @@ impl Checker {
                     }
                     other => { self.fail(format!("unknown string method `{}`", other)); Ty::Int }
                 }
+            }
+            Expr::Interp(parts) => {
+                for part in parts {
+                    match part {
+                        StrPart::Lit(_) => {}
+                        StrPart::Name(n) => {
+                            match self.vars.get(n).cloned() {
+                                Some((t, _)) => { if !matches!(t, Ty::Int | Ty::Bool | Ty::Str) { self.fail(format!("cannot interpolate `{}` of type `{}`", n, t.show())); } }
+                                None => self.fail(format!("unknown variable `{}` in string", n)),
+                            }
+                        }
+                        StrPart::Expr(e) => {
+                            let t = self.check_expr(e);
+                            if !matches!(t, Ty::Int | Ty::Bool | Ty::Str) { self.fail(format!("cannot interpolate a `{}` value", t.show())); }
+                        }
+                    }
+                }
+                Ty::Str
             }
             Expr::Field(recv, fname) => {
                 let rt = self.check_expr(recv);
@@ -1005,6 +1065,18 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
                 "substring" => { let a = jssa_expr(b, &args[0], fns)?; let c = jssa_expr(b, &args[1], fns)?; b.coll_op(CollOp::Slice, &[r, a, c]) }
                 other => return Err(format!("jade ssa: unknown method {}", other)),
             }
+        }
+        Expr::Interp(parts) => {
+            let mut acc: Option<Reg> = None;
+            for part in parts {
+                let piece = match part {
+                    StrPart::Lit(s) => b.const_str(s),
+                    StrPart::Name(n) => { let r = b.load(n).map_err(|e| format!("{}", e))?; b.builtin(B::Str, &[r], STy::Str) }
+                    StrPart::Expr(e) => { let r = jssa_expr(b, e, fns)?; b.builtin(B::Str, &[r], STy::Str) }
+                };
+                acc = Some(match acc { None => piece, Some(prev) => b.bin(BinOp::Add, prev, piece) });
+            }
+            acc.unwrap_or_else(|| b.const_str(""))
         }
         Expr::ListLit(items) => {
             let mut regs = Vec::new();
