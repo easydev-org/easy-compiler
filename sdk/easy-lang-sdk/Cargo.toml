@@ -1,0 +1,18 @@
+[package]
+name = "easy-lang-sdk"
+version = "0.1.0"
+edition = "2021"
+description = "SDK for writing easy-compiler language plugins (compiled to wasm32)"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+# no_std, no external deps: the SDK only needs core + a tiny allocator for wasm.
+[dependencies]
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true

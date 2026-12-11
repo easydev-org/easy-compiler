@@ -233,6 +233,23 @@ impl PluginHost {
     /// The manifest for a language name.
     pub fn find(&self, name: &str) -> Option<&PluginManifest> { self.manifests.iter().find(|m| m.name == name) }
 
+    /// Register every manifest into the registry. Builtin entries bind the in-tree plugin;
+    /// `entry` ending in `.wasm` binds a WASM plugin loaded from the supplied byte map
+    /// (name -> wasm bytes). ABI is already validated for all manifests at `from_manifests`.
+    pub fn register_all(&self, reg: &mut Registry, wasm: &[(String, alloc::vec::Vec<u8>)]) {
+        for m in &self.manifests {
+            if m.entry == "builtin" {
+                if let Some(lang) = builtin_by_name(&m.name) { reg.add(lang); }
+            } else if m.entry.ends_with(".wasm") {
+                if let Some((_, bytes)) = wasm.iter().find(|(n, _)| n == &m.name) {
+                    if let Ok(p) = crate::wasm::WasmLangPlugin::load(bytes, &m.name, &m.ext, m.gc) {
+                        reg.add(alloc::boxed::Box::new(p));
+                    }
+                }
+            }
+        }
+    }
+
     /// Register every builtin manifest's plugin into a registry (dynamic `entry` skipped/future).
     pub fn register_builtins(&self, reg: &mut Registry) {
         for m in &self.manifests {
@@ -285,5 +302,31 @@ mod manifest_tests {
     fn rejects_abi_mismatch() {
         let files = vec![("p.toml".to_string(), "name = x\next = y\nabi = 999".to_string())];
         assert!(PluginHost::from_manifests(&files).is_err(), "ABI mismatch must be rejected");
+    }
+}
+
+#[cfg(test)]
+mod wasm_host_tests {
+    use super::*;
+    use alloc::vec;
+    use alloc::string::{String, ToString};
+
+    #[test]
+    fn host_registers_wasm_plugin_from_manifest() {
+        // A manifest whose entry is a .wasm file, plus the wasm bytes, yields a working plugin
+        // in the registry (same interface as a builtin).
+        let manifests = vec![("demo.toml".to_string(), "name = demo\next = dm\nabi = 1\ngc = mark-sweep\nkind = shared-ir\nentry = demo.wasm".to_string())];
+        let host = PluginHost::from_manifests(&manifests).unwrap();
+        // reuse the hand-assembled demo wasm from the wasm module tests
+        let bytes = crate::wasm::tests::build_demo_plugin_public();
+        let mut reg = Registry::new();
+        host.register_all(&mut reg, &[("demo".to_string(), bytes)]);
+        let p = reg.get("demo").expect("wasm plugin registered via manifest");
+        assert!(p.check("").is_err());
+        let prog = p.lower("whatever").expect("lower via wasm");
+        let mut it = crate::ir::Interp::new(100_000);
+        let id = it.spawn_program("demo", crate::managed::GcPolicy::MarkSweep, prog);
+        it.run().unwrap();
+        assert_eq!(it.output(id), vec!["42".to_string()]);
     }
 }

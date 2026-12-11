@@ -1207,6 +1207,16 @@ jobs:
           cargo test --lib wasm::adapter_tests -- --exact
           echo "OK: .wasm plugin loads (easy_abi/easy_check/easy_lower), lowers IR, runs on shared runtime"
 
+      - name: WASM plugin SDK + disk loading
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --lib plugin::wasm_host_tests -- --exact
+          cargo test --lib wasm:: -- --exact
+          (cd sdk/easy-lang-sdk && cargo test --offline) || exit 1
+          (cd sdk/example-calc && cargo build --offline) || exit 1
+          ./target/debug/easyc --plugins | grep -q "from plugins/"
+          echo "OK: SDK builds; example plugin builds; wasm plugin loads from manifest on disk"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

@@ -445,12 +445,21 @@ fn main() {
         }
         match host {
             Some(h) => {
+                // Load any wasm plugin bytes referenced by a manifest with entry = *.wasm.
+                let mut wasm_bytes: Vec<(String, Vec<u8>)> = Vec::new();
+                for m in &h.manifests {
+                    if m.entry.ends_with(".wasm") {
+                        let path = format!("plugins/{}/{}", m.name, m.entry);
+                        match std::fs::read(&path) { Ok(b) => wasm_bytes.push((m.name.clone(), b)), Err(e) => eprintln!("wasm {}: {}", path, e) }
+                    }
+                }
                 let mut reg = easy_compiler::plugin::Registry::new();
-                h.register_builtins(&mut reg);
+                h.register_all(&mut reg, &wasm_bytes);
                 println!("language plugins from plugins/ ({}):", reg.count());
                 for n in reg.names() {
                     let l = reg.get(&n).unwrap(); let r = l.runtime();
-                    println!("  {:<10} .{}  gc={}  kind={:?}", l.name(), l.ext(), r.gc.name(), r.kind);
+                    let m = h.find(&n).map(|m| m.entry.as_str()).unwrap_or("?");
+                    println!("  {:<10} .{}  gc={}  kind={:?}  entry={}", l.name(), l.ext(), r.gc.name(), r.kind, m);
                 }
             }
             None => {
