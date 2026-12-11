@@ -39,6 +39,8 @@ pub enum Ty {
     Struct(String),
     Nullable(Box<Ty>),
     Result(Box<Ty>, Box<Ty>),
+    /// A function value: `Fn(arg) -> ret`. (single argument, matching CallInd)
+    Fn(Box<Ty>, Box<Ty>),
     Void,
 }
 
@@ -52,6 +54,7 @@ impl Ty {
             Ty::Struct(n) => n.clone(),
             Ty::Nullable(t) => format!("{}?", t.show()),
             Ty::Result(a, b) => format!("Result<{}, {}>", a.show(), b.show()),
+            Ty::Fn(a, b) => format!("({}) -> {}", a.show(), b.show()),
             Ty::Void => "void".into(),
         }
     }
@@ -93,6 +96,10 @@ enum Expr {
     Ok(Box<Expr>),
     Err(Box<Expr>),
     Try(Box<Expr>),
+    /// `{ x -> expr }` — a single-argument lambda.
+    Lambda(String, Box<Expr>),
+    /// Internal (post-lift): a lambda already lifted to SSA function `fidx` (no captures).
+    ClosureFn(u16, Vec<String>),
 }
 
 #[derive(Clone, Debug)]
@@ -621,6 +628,15 @@ impl P {
                 self.eat_sym("]")?;
                 Ok(Expr::ListLit(items))
             }
+            Some(T::Sym(s)) if s == "{" => {
+                // lambda: `{ x -> expr }`
+                let param = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("lambda param, got {:?}", o)) };
+                if !self.at_sym("->") { return Err("expected `->` in lambda".into()); }
+                self.bump();
+                let body = self.parse_expr()?;
+                self.eat_sym("}")?;
+                Ok(Expr::Lambda(param, Box::new(body)))
+            }
             o => Err(format!("unexpected in expression: {:?}", o)),
         }
     }
@@ -736,6 +752,12 @@ impl Checker {
                 Ty::Int
             }
             Expr::Call(name, args) => {
+                // Calling a function-valued variable?  f(arg)
+                if let Some((Ty::Fn(pty, rty), _)) = self.vars.get(name).cloned() {
+                    if args.len() != 1 { self.fail(format!("`{}` is a function value; call it with 1 arg", name)); }
+                    for a in args { let at = self.check_expr(a); if !self.assignable(&at, &pty) { self.fail(format!("arg to `{}`: expected `{}`, got `{}`", name, pty.show(), at.show())); } }
+                    return *rty;
+                }
                 let (ps, ret) = match self.sigs.get(name).cloned() {
                     Some(x) => x,
                     // unknown => external (linked module)
@@ -874,6 +896,13 @@ impl Checker {
                     },
                     other => { self.fail(format!("field access on non-struct `{}`", other.show())); Ty::Int }
                 }
+            }
+            Expr::ClosureFn(..) => Ty::Fn(Box::new(Ty::Int), Box::new(Ty::Int)),
+            Expr::Lambda(param, body) => {
+                let prev = self.vars.insert(param.clone(), (Ty::Int, false));
+                let bt = self.check_expr(body);
+                match prev { Some(p) => { self.vars.insert(param.clone(), p); }, None => { self.vars.remove(param); } }
+                Ty::Fn(Box::new(Ty::Int), Box::new(bt))
             }
             Expr::Ok(x) => { let t = self.check_expr(x); Ty::Result(Box::new(t), Box::new(Ty::Str)) }
             Expr::Err(x) => { let t = self.check_expr(x); Ty::Result(Box::new(Ty::Int), Box::new(t)) }
@@ -1091,6 +1120,17 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
         Expr::Var(n) => b.load(n).map_err(|e| format!("{}", e))?,
         Expr::Neg(x) => { let a = jssa_expr(b, x, fns)?; b.neg(a) }
         Expr::Not(x) => { let a = jssa_expr(b, x, fns)?; b.not(a) }
+        Expr::ClosureFn(fi, caps) => {
+            let mut cregs = Vec::new();
+            for c in caps { cregs.push(b.load(c).map_err(|e| format!("{}", e))?); }
+            b.make_closure(*fi, &cregs)
+        }
+        Expr::Lambda(param, body) => {
+            // Fallback: a lambda that reached lowering un-lifted is lowered inline as a
+            // no-capture closure is impossible without a lift pass; error clearly.
+            let _ = (param, body);
+            return Err("jade ssa: lambda not lifted (internal)".into());
+        }
         Expr::Ok(x) => { let a = jssa_expr(b, x, fns)?; b.builtin(B::OkNew, &[a], STy::Unit) }
         Expr::Err(x) => { let a = jssa_expr(b, x, fns)?; b.builtin(B::ErrNew, &[a], STy::Unit) }
         Expr::Try(x) => {
@@ -1240,9 +1280,13 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
         Expr::Call(name, args) => {
             let mut regs = Vec::new();
             for a in args { regs.push(jssa_expr(b, a, fns)?); }
-            match fns.get(name) {
-                Some(fi) => b.call(*fi, &regs, STy::I64),
-                None => b.call_extern(name, &regs, STy::I64),
+            if let Some(fi) = fns.get(name) {
+                b.call(*fi, &regs, STy::I64)
+            } else if let Ok(fv) = b.load(name) {
+                // function-valued variable: f(arg) via indirect call (1 arg)
+                if regs.len() == 1 { b.call_ind(fv, regs[0]) } else { b.call_extern(name, &regs, STy::I64) }
+            } else {
+                b.call_extern(name, &regs, STy::I64)
             }
         }
     })
@@ -1347,10 +1391,23 @@ pub fn lower_ssa(src: &str) -> Result<SP, String> {
     check(src).map_err(|e| format!("{}", e))?;
     let mut p = P { t: lex(src)?, i: 0 };
     let (_structs, funcs) = p.parse_program()?;
-    let mut order: Vec<&Func> = funcs.iter().collect();
-    if let Some(pos) = order.iter().position(|f| f.name == "main") { order.swap(0, pos); }
+    // Own the funcs so we can rewrite lambda nodes in place.
+    let mut funcs: Vec<Func> = funcs.into_iter().collect();
+    // Pre-lift: every Expr::Lambda becomes a synthesized 1-arg function + Expr::ClosureFn(idx).
+    // A lifted lambda's final SSA index = (number of named funcs) + (its position in `lifted`).
+    let base = funcs.len() as u16;
+    let mut lifted: Vec<Func> = Vec::new();
+    for f in funcs.iter_mut() {
+        let mut env: Vec<String> = f.params.iter().map(|(n, _)| n.clone()).collect();
+        lift_stmts(&mut f.body, base, &mut env, &mut lifted);
+    }
+    // Order: main first, then the other named funcs, then lifted lambdas.
+    let mut order: Vec<Func> = Vec::new();
+    if let Some(pos) = funcs.iter().position(|f| f.name == "main") { order.push(funcs.remove(pos)); }
+    order.extend(funcs.into_iter());
+    order.extend(lifted.into_iter());
     let mut idx: alloc::collections::BTreeMap<String, u16> = alloc::collections::BTreeMap::new();
-    for (i, f) in order.iter().enumerate() { idx.insert(f.name.clone(), i as u16); }
+    for (i, f) in order.iter().enumerate() { if !f.name.starts_with("__lambda") { idx.insert(f.name.clone(), i as u16); } }
     let mut pb = SPB::new();
     for f in &order {
         let params: Vec<(&str, STy)> = f.params.iter().map(|(n, _)| (n.as_str(), STy::I64)).collect();
@@ -1438,4 +1495,86 @@ fn jssa_method(b: &mut Sb, r: Reg, mname: &str, args: &[Expr], fns: &alloc::coll
         "substring" => { let a = jssa_expr(b, &args[0], fns)?; let c = jssa_expr(b, &args[1], fns)?; b.coll_op(CollOp::Slice, &[r, a, c]) }
         other => return Err(format!("jade ssa: unknown method {}", other)),
     })
+}
+
+/// Recursively replace `Expr::Lambda` with `Expr::ClosureFn(id, captures)`, pushing the
+/// synthesized function (params = captures ++ [param]) onto `lifted`. `env` is the set of
+/// variable names visible at this point (for free-variable capture).
+fn lift_stmts(stmts: &mut Vec<Stmt>, base: u16, env: &mut Vec<String>, lifted: &mut Vec<Func>) {
+    for st in stmts.iter_mut() { lift_stmt(st, base, env, lifted); }
+}
+fn lift_stmt(st: &mut Stmt, base: u16, env: &mut Vec<String>, lifted: &mut Vec<Func>) {
+    match st {
+        Stmt::Val { name, init, .. } => { lift_expr(init, base, env, lifted); if !env.contains(name) { env.push(name.clone()); } }
+        Stmt::Assign(_, e) => lift_expr(e, base, env, lifted),
+        Stmt::IndexSet(_, a, b) => { lift_expr(a, base, env, lifted); lift_expr(b, base, env, lifted); }
+        Stmt::FieldSet(_, _, e) => lift_expr(e, base, env, lifted),
+        Stmt::Return(e) | Stmt::Print(e) => lift_expr(e, base, env, lifted),
+        Stmt::If { cond, then, els } => { lift_expr(cond, base, env, lifted);
+            let mut e2 = env.clone(); lift_stmts(then, base, &mut e2, lifted);
+            let mut e3 = env.clone(); lift_stmts(els, base, &mut e3, lifted); }
+        Stmt::While { cond, body } => { lift_expr(cond, base, env, lifted); let mut e2 = env.clone(); lift_stmts(body, base, &mut e2, lifted); }
+        Stmt::ForIn { var, list, body } => { lift_expr(list, base, env, lifted); let mut e2 = env.clone(); e2.push(var.clone()); lift_stmts(body, base, &mut e2, lifted); }
+        Stmt::ForRange { var, lo, hi, body, .. } => { lift_expr(lo, base, env, lifted); lift_expr(hi, base, env, lifted); let mut e2 = env.clone(); e2.push(var.clone()); lift_stmts(body, base, &mut e2, lifted); }
+        Stmt::Break | Stmt::Continue => {}
+    }
+}
+fn lift_expr(e: &mut Expr, base: u16, env: &mut Vec<String>, lifted: &mut Vec<Func>) {
+    match e {
+        Expr::Lambda(param, body) => {
+            let id = base + lifted.len() as u16;
+            let param = param.clone();
+            // inner env = outer env + the lambda param + any lets inside its body
+            let mut inner_env = env.clone();
+            inner_env.push(param.clone());
+            let mut body_expr = (**body).clone();
+            lift_expr(&mut body_expr, base, &mut inner_env, lifted);
+            // free variables: used in body but not the param and not locally bound
+            let mut used: Vec<String> = Vec::new();
+            collect_vars_expr(&body_expr, &mut used);
+            let mut caps: Vec<String> = Vec::new();
+            for u in used {
+                if u != param && env.contains(&u) && !caps.contains(&u) { caps.push(u); }
+            }
+            // synthesized params: captures first, then the lambda arg (CallInd appends it).
+            let mut params: Vec<(String, Ty)> = caps.iter().map(|c| (c.clone(), Ty::Int)).collect();
+            params.push((param.clone(), Ty::Int));
+            lifted.push(Func { name: alloc::format!("__lambda{}", id), params, ret: Ty::Int, body: alloc::vec![Stmt::Return(body_expr)] });
+            *e = Expr::ClosureFn(id, caps);
+        }
+        Expr::Bin(_, a, b) => { lift_expr(a, base, env, lifted); lift_expr(b, base, env, lifted); }
+        Expr::Neg(a) | Expr::Not(a) | Expr::Ok(a) | Expr::Err(a) | Expr::Try(a) => lift_expr(a, base, env, lifted),
+        Expr::Elvis(a, b) => { lift_expr(a, base, env, lifted); lift_expr(b, base, env, lifted); }
+        Expr::Call(_, args) => { for a in args { lift_expr(a, base, env, lifted); } }
+        Expr::ListLit(items) => { for a in items { lift_expr(a, base, env, lifted); } }
+        Expr::Index(a, b) => { lift_expr(a, base, env, lifted); lift_expr(b, base, env, lifted); }
+        Expr::If(c, a, b) => { lift_expr(c, base, env, lifted); lift_expr(a, base, env, lifted); lift_expr(b, base, env, lifted); }
+        Expr::When(subj, arms) => { lift_expr(subj, base, env, lifted); for (c, b) in arms { if let Some(c) = c { lift_expr(c, base, env, lifted); } lift_expr(b, base, env, lifted); } }
+        Expr::WhenCond(arms, els) => { for (c, b) in arms { lift_expr(c, base, env, lifted); lift_expr(b, base, env, lifted); } lift_expr(els, base, env, lifted); }
+        Expr::StructLit(_, fields) => { for (_, v) in fields { lift_expr(v, base, env, lifted); } }
+        Expr::Field(a, _) => lift_expr(a, base, env, lifted),
+        Expr::Method(a, _, args) | Expr::SafeMethod(a, _, args) => { lift_expr(a, base, env, lifted); for x in args { lift_expr(x, base, env, lifted); } }
+        Expr::Interp(parts) => { for p in parts { if let StrPart::Expr(x) = p { lift_expr(x, base, env, lifted); } } }
+        Expr::Int(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Null | Expr::Var(_) | Expr::ClosureFn(..) => {}
+    }
+}
+
+/// Collect variable names referenced in an expression (for free-variable analysis).
+fn collect_vars_expr(e: &Expr, out: &mut Vec<String>) {
+    match e {
+        Expr::Var(n) => out.push(n.clone()),
+        Expr::Bin(_, a, b) => { collect_vars_expr(a, out); collect_vars_expr(b, out); }
+        Expr::Neg(a) | Expr::Not(a) | Expr::Ok(a) | Expr::Err(a) | Expr::Try(a) | Expr::Field(a, _) => collect_vars_expr(a, out),
+        Expr::Elvis(a, b) => { collect_vars_expr(a, out); collect_vars_expr(b, out); }
+        Expr::Call(n, args) => { out.push(n.clone()); for a in args { collect_vars_expr(a, out); } }
+        Expr::ListLit(items) => { for a in items { collect_vars_expr(a, out); } }
+        Expr::Index(a, b) => { collect_vars_expr(a, out); collect_vars_expr(b, out); }
+        Expr::If(c, a, b) => { collect_vars_expr(c, out); collect_vars_expr(a, out); collect_vars_expr(b, out); }
+        Expr::When(subj, arms) => { collect_vars_expr(subj, out); for (c, b) in arms { if let Some(c) = c { collect_vars_expr(c, out); } collect_vars_expr(b, out); } }
+        Expr::WhenCond(arms, els) => { for (c, b) in arms { collect_vars_expr(c, out); collect_vars_expr(b, out); } collect_vars_expr(els, out); }
+        Expr::StructLit(_, fields) => { for (_, v) in fields { collect_vars_expr(v, out); } }
+        Expr::Method(a, _, args) | Expr::SafeMethod(a, _, args) => { collect_vars_expr(a, out); for x in args { collect_vars_expr(x, out); } }
+        Expr::Interp(parts) => { for p in parts { if let StrPart::Expr(x) = p { collect_vars_expr(x, out); } if let StrPart::Name(n) = p { out.push(n.clone()); } } }
+        _ => {}
+    }
 }
