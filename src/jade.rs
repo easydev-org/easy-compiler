@@ -1052,8 +1052,15 @@ impl P {
                     let mut args = Vec::new();
                     while !self.at_sym(")") { args.push(self.parse_call_arg()?); if self.at_sym(",") { self.bump(); } }
                     self.eat_sym(")")?;
-                    // trailing lambda after parens: `xs.fold(0) { acc, x -> ... }`
-                    if self.at_sym("{") {
+                    // trailing lambda after parens: `xs.fold(0) { acc, x -> ... }`.
+                    // Only when `{` starts a lambda (an identifier param), NOT a block whose
+                    // first token is a keyword (so `while c.len() { var x = .. }` parses as a loop).
+                    let lambda_follows = match self.t.get(self.i + 1) {
+                        Some(T::Id(_)) => true,
+                        Some(T::Sym(x)) => x == "}",
+                        _ => false,
+                    };
+                    if self.at_sym("{") && lambda_follows {
                         let lam = self.parse_primary()?;
                         args.push(lam);
                     }
@@ -2374,11 +2381,10 @@ fun [i64].sorted() -> [i64] { var r = [] + self
   var n = r.len()
   var i = 1
   while i < n { var j = i
-    var go = true
-    while go { if j <= 0 { go = false } else { if r[j-1] > r[j] { val tmp = r[j-1]
+    while j > 0 && r[j-1] > r[j] { val tmp = r[j-1]
       r[j-1] = r[j]
       r[j] = tmp
-      j = j - 1 } else { go = false } } }
+      j = j - 1 }
     i = i + 1 }
   return r }
 fun [i64].reversed() -> [i64] { var r: [i64] = []
@@ -2566,12 +2572,41 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
             merged.unwrap()
         }
         Expr::Bin(op, x, y) => {
+            // Short-circuit `&&`/`||`: evaluate the left operand first, then branch and only
+            // evaluate the right operand when needed (Kotlin/Java semantics). The result is
+            // held in a ref cell so both branches agree on one value.
+            if op == "&&" || op == "||" {
+                let is_and = op == "&&";
+                let a = jssa_expr(b, x, fns)?;
+                let init = b.const_bool(!is_and);
+                let out = b.ref_new(init);
+                let x2 = (**x).clone(); let _ = x2;
+                let y2 = (**y).clone();
+                let a2 = a;
+                b.if_else(a2,
+                    |br| {
+                        // left TRUTHY: && -> evaluate right; || -> true (short-circuit, skip right)
+                        if is_and {
+                            let r = jssa_expr(br, &y2, fns).map_err(crate::ssa::SsaError::Msg)?;
+                            br.ref_set(out, r); Ok(())
+                        } else { let t = br.const_bool(true); br.ref_set(out, t); Ok(()) }
+                    },
+                    |br| {
+                        // left FALSY: && -> false (short-circuit, skip right); || -> evaluate right
+                        if is_and { let f = br.const_bool(false); br.ref_set(out, f); Ok(()) }
+                        else {
+                            let r = jssa_expr(br, &y2, fns).map_err(crate::ssa::SsaError::Msg)?;
+                            br.ref_set(out, r); Ok(())
+                        }
+                    }).map_err(|e| format!("{}", e))?;
+                return Ok(b.ref_get(out));
+            }
             let a = jssa_expr(b, x, fns)?;
             let c = jssa_expr(b, y, fns)?;
             let o = match op.as_str() {
                 "+" => BinOp::Add, "-" => BinOp::Sub, "*" => BinOp::Mul, "/" => BinOp::Div,
                 "%" => BinOp::Mod, "==" => BinOp::Eq, "!=" => BinOp::Ne, "<" => BinOp::Lt,
-                ">" => BinOp::Gt, "<=" => BinOp::Le, ">=" => BinOp::Ge, "&&" => BinOp::And, "||" => BinOp::Or,
+                ">" => BinOp::Gt, "<=" => BinOp::Le, ">=" => BinOp::Ge,
                 o => return Err(format!("jade ssa: bad op {}", o)),
             };
             b.bin(o, a, c)
