@@ -367,7 +367,7 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, i
         }
         Inst::NewAgg(r, _) | Inst::AggGet(r, _, _) | Inst::AggSet(r, _, _, _)
         | Inst::NewRec(r, _) | Inst::FieldGet(r, _, _) | Inst::FieldSet(r, _, _, _)
-        | Inst::MakeClosure(r, _, _) | Inst::CallInd(r, _, _) | Inst::CallInd2(r, _, _, _)
+        | Inst::MakeClosure(r, _, _) | Inst::CallInd(r, _, _) | Inst::CallInd2(r, _, _, _) | Inst::Apply(r, _, _)
         | Inst::MakeThunk(r, _, _) | Inst::Force(r, _)
         | Inst::RefNew(r, _) | Inst::RefGet(r, _)
         | Inst::NewObj(r, _) | Inst::ObjGet(r, _, _) => {
@@ -459,7 +459,7 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, i
             reg_val.insert(*r, x);
         }
         Inst::RecvTag(r, _) | Inst::RecvAny(r) | Inst::MapOp(r, _, _)
-        | Inst::MakeClosure(r, _, _) | Inst::CallInd(r, _, _) | Inst::CallInd2(r, _, _, _)
+        | Inst::MakeClosure(r, _, _) | Inst::CallInd(r, _, _) | Inst::CallInd2(r, _, _, _) | Inst::Apply(r, _, _)
         | Inst::MakeThunk(r, _, _) | Inst::Force(r, _) | Inst::RefNew(r, _) | Inst::RefGet(r, _)
         | Inst::ArrOp(r, _, _) | Inst::NewObj(r, _) | Inst::ObjGet(r, _, _) | Inst::NewAgg(r, _)
         | Inst::AggGet(r, _, _) | Inst::AggSet(r, _, _, _) | Inst::NewRec(r, _)

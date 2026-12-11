@@ -45,6 +45,8 @@ pub enum Ty {
     Fn2(Box<Ty>, Box<Ty>, Box<Ty>),
     /// A pair `(A, B)` produced by `zip`. Fields: `.first` / `.second`.
     Pair(Box<Ty>, Box<Ty>),
+    /// An N-argument function value (N > 2): `FnN([a,b,c]) -> ret`.
+    FnN(alloc::vec::Vec<Ty>, Box<Ty>),
     /// A map `K -> V`. `m[k]` lookup, `m.keys`/`m.values`.
     Map(Box<Ty>, Box<Ty>),
     /// A generic type parameter (`T` in `fun id<T>(x: T) -> T`). Erased at runtime; the
@@ -66,6 +68,7 @@ impl Ty {
             Ty::Fn(a, b) => format!("({}) -> {}", a.show(), b.show()),
             Ty::Fn2(a, b, r) => format!("({}, {}) -> {}", a.show(), b.show(), r.show()),
             Ty::Pair(a, b) => format!("({}, {})", a.show(), b.show()),
+            Ty::FnN(ps, r) => { let mut s = String::from("("); for (i,p) in ps.iter().enumerate() { if i>0 { s.push_str(", "); } s.push_str(&p.show()); } s.push_str(") -> "); s.push_str(&r.show()); s }
             Ty::Map(k, v) => format!("Map<{}, {}>", k.show(), v.show()),
             Ty::Param(n) => n.clone(),
             Ty::Void => "void".into(),
@@ -725,8 +728,11 @@ impl P {
                     // next token is `.`. (`fun name(...)` has an `Id` then `(`.)
                     let mut ext_recv: Option<Ty> = None;
                     let mut name = String::new();
-                    // Peek: Id/Kw-type followed by `.`
-                    let is_ext = matches!(self.peek(), Some(T::Id(_))) && matches!(self.t.get(self.i + 1), Some(T::Sym(x)) if x == ".");
+                    // Peek: a type followed by `.` marks an extension receiver. This includes a bare
+                    // `Id` (`fun String.x`) or a bracketed list type (`fun [i64].x`).
+                    let is_ext = (matches!(self.peek(), Some(T::Id(_))) || matches!(self.peek(), Some(T::Sym(x)) if x == "["))
+                        && (matches!(self.t.get(self.i + 1), Some(T::Sym(x)) if x == ".")
+                            || matches!(self.peek(), Some(T::Sym(x)) if x == "["));
                     if is_ext {
                         let rt = self.parse_type()?;
                         self.eat_sym(".")?;
@@ -1383,10 +1389,26 @@ impl Checker {
                     return Ty::Struct(name.clone());
                 }
                 // Calling a function-valued variable?  f(arg)
-                if let Some((Ty::Fn(pty, rty), _)) = self.vars.get(name).cloned() {
-                    if args.len() != 1 { self.fail(format!("`{}` is a function value; call it with 1 arg", name)); }
-                    for a in args { let at = self.check_expr(a); if !self.assignable(&at, &pty) { self.fail(format!("arg to `{}`: expected `{}`, got `{}`", name, pty.show(), at.show())); } }
-                    return *rty;
+                if let Some((fty, _)) = self.vars.get(name).cloned() {
+                    match &fty {
+                        Ty::Fn(pty, rty) => {
+                            if args.len() != 1 { self.fail(format!("`{}` is a function value; call it with 1 arg", name)); }
+                            let at = self.check_expr(&args[0]);
+                            if !self.assignable(&at, pty) { self.fail(format!("arg to `{}`: expected `{}`, got `{}`", name, pty.show(), at.show())); }
+                            return (**rty).clone();
+                        }
+                        Ty::Fn2(pa, pb, rty) => {
+                            if args.len() != 2 { self.fail(format!("`{}` is a 2-arg function value; call it with 2 args", name)); }
+                            for (i, pt) in [pa, pb].iter().enumerate() { let at = self.check_expr(&args[i]); if !self.assignable(&at, pt) { self.fail(format!("arg to `{}` type mismatch", name)); } }
+                            return (**rty).clone();
+                        }
+                        Ty::FnN(ps, rty) => {
+                            if args.len() != ps.len() { self.fail(format!("`{}` expects {} arg(s)", name, ps.len())); }
+                            for (i, a) in args.iter().enumerate() { let at = self.check_expr(a); if !self.assignable(&at, &ps[i]) { self.fail(format!("arg to `{}` type mismatch", name)); } }
+                            return (**rty).clone();
+                        }
+                        _ => {}
+                    }
                 }
                 let (ps, ret) = match self.sigs.get(name).cloned() {
                     Some(x) => x,
@@ -1789,8 +1811,9 @@ impl Checker {
                 let bt = self.check_expr(body);
                 for (p, prev) in prevs.into_iter().rev() { match prev { Some(x) => { self.vars.insert(p, x); }, None => { self.vars.remove(&p); } } }
                 match params.len() {
+                    1 => Ty::Fn(Box::new(Ty::Int), Box::new(bt)),
                     2 => Ty::Fn2(Box::new(Ty::Int), Box::new(Ty::Int), Box::new(bt)),
-                    _ => Ty::Fn(Box::new(Ty::Int), Box::new(bt)),
+                    n => Ty::FnN(alloc::vec![Ty::Int; n], Box::new(bt)),
                 }
             }
             Expr::Ok(x) => { let t = self.check_expr(x); Ty::Result(Box::new(t), Box::new(Ty::Str)) }
@@ -2302,10 +2325,30 @@ fn normalize_calls_stmts(stmts: &mut Vec<Stmt>, defs: &BTreeMap<String, (Vec<Str
     Ok(())
 }
 
+
+/// Implicit std source, parsed ahead of every program. Collection/utility functions that CAN
+/// be written in Jade live here (industrial-grade: the std is language-level, not VM builtins).
+/// Only container primitives (len/index/get/set/append/slice) stay as compiler intrinsics.
+const PRELUDE: &str = r#"
+fun [i64].total() -> i64 { return self.fold(0) { acc, x -> acc + x } }
+fun [i64].average() -> i64 { val n = self.len()
+  if n == 0 { return 0 } else { return self.total() / n } }
+fun [i64].product() -> i64 { return self.fold(1) { acc, x -> acc * x } }
+"#;
+
 /// Type-check a Jade program. Returns `Err(TypeError)` if any rule is violated.
 pub fn check(src: &str) -> Result<(), TypeError> {
     let mut p = P { t: lex(src).map_err(TypeError)?, i: 0, type_params: Vec::new(), type_bounds: BTreeMap::new(), no_is: false };
-    let (enum_defs, interface_defs, struct_defs, object_defs, funcs) = p.parse_program().map_err(TypeError)?;
+    let (enum_defs, interface_defs, struct_defs, object_defs, mut funcs) = p.parse_program().map_err(TypeError)?;
+    // Inject std prelude (parsed from Jade source).
+    {
+        let mut pp = P { t: lex(PRELUDE).map_err(TypeError)?, i: 0, type_params: Vec::new(), type_bounds: BTreeMap::new(), no_is: false };
+        let (_e, _i, _s, _o, mut pfuncs) = pp.parse_program().map_err(TypeError)?;
+        let user_names: alloc::vec::Vec<String> = funcs.iter().map(|f| f.name.clone()).collect();
+        pfuncs.retain(|f| !user_names.contains(&f.name));
+        pfuncs.append(&mut funcs);
+        funcs = pfuncs;
+    }
     let iface_names: BTreeMap<String, ()> = interface_defs.iter().map(|i| (i.name.clone(), ())).collect();
     let parents = classify_parents(&struct_defs, &iface_names).map_err(TypeError)?;
     let structs = effective_fields(&struct_defs, &parents).map_err(TypeError)?;
@@ -2981,8 +3024,8 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
             if let Some(fi) = fns.get(name) {
                 b.call(*fi, &regs, STy::I64)
             } else if let Ok(fv) = b.load(name) {
-                // function-valued variable: f(arg) via indirect call (1 arg)
-                if regs.len() == 1 { b.call_ind(fv, regs[0]) } else { b.call_extern(name, &regs, STy::I64) }
+                // function-valued variable: apply the closure to all args (any arity)
+                b.apply(fv, &regs)
             } else {
                 b.call_extern(name, &regs, STy::I64)
             }
@@ -3102,7 +3145,16 @@ fn jssa_stmts(b: &mut Sb, stmts: &[Stmt], fns: &alloc::collections::BTreeMap<Str
 pub fn lower_ssa(src: &str) -> Result<SP, String> {
     check(src).map_err(|e| format!("{}", e))?;
     let mut p = P { t: lex(src)?, i: 0, type_params: Vec::new(), type_bounds: BTreeMap::new(), no_is: false };
-    let (enums, interfaces, structs, object_defs, funcs) = p.parse_program()?;
+    let (enums, interfaces, structs, object_defs, mut funcs) = p.parse_program()?;
+    // Inject std prelude (parsed from Jade source), skipping names the user defines.
+    {
+        let mut pp = P { t: lex(PRELUDE)?, i: 0, type_params: Vec::new(), type_bounds: BTreeMap::new(), no_is: false };
+        let (_e, _i, _s, _o, mut pfuncs) = pp.parse_program()?;
+        let user_names: Vec<String> = funcs.iter().map(|f| f.name.clone()).collect();
+        pfuncs.retain(|f| !user_names.contains(&f.name));
+        pfuncs.append(&mut funcs);
+        funcs = pfuncs;
+    }
     // Own the funcs so we can rewrite lambda nodes in place.
     let mut funcs: Vec<Func> = funcs.into_iter().collect();
     // Object singleton rewrite: `Config.x`/`Config.m()` -> inlined val / `Call(__obj_Config_m,..)`.
