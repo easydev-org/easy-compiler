@@ -1601,7 +1601,6 @@ impl Checker {
                             }
                         }
                         "len" => { if !args.is_empty() { self.fail("`len()` takes no args".into()); } return Ty::Int; }
-                        "sum" => { if !args.is_empty() { self.fail("`sum()` takes no args".into()); } if elem != Ty::Int { self.fail("`sum()` needs a [i64]".into()); } return Ty::Int; }
                         "first" | "last" => { if !args.is_empty() { self.fail(format!("`{}()` takes no args", mname)); } return Ty::Nullable(Box::new(elem)); }
                         "isEmpty" | "is_empty" => { if !args.is_empty() { self.fail(format!("`{}()` takes no args", mname)); } return Ty::Bool; }
                         "any" | "all" => {
@@ -2167,7 +2166,7 @@ fn data_copy(name: &str, fields: &[(String, Ty)]) -> Func {
 /// Set of names that resolve to builtin/struct methods and must take priority over extensions.
 fn is_builtin_method(name: &str) -> bool {
     matches!(name,
-        "len" | "sum" | "first" | "last"
+        "len" | "first" | "last"
         | "isEmpty" | "is_empty" | "count" | "map" | "filter" | "forEach"
         | "upper" | "lower" | "trim" | "uppercase" | "lowercase" | "find" | "replace"
         | "split" | "starts_with" | "ends_with" | "substring" | "to_int" | "toString" | "to_string")
@@ -2365,6 +2364,9 @@ fn normalize_calls_stmts(stmts: &mut Vec<Stmt>, defs: &BTreeMap<String, (Vec<Str
 /// Only container primitives (len/index/get/set/append/slice) stay as compiler intrinsics.
 const PRELUDE: &str = r#"
 fun [i64].total() -> i64 { return self.fold(0) { acc, x -> acc + x } }
+fun [i64].sum() -> i64 { var out = 0
+  for x in self { out = out + x }
+  return out }
 fun [i64].average() -> i64 { val n = self.len()
   if n == 0 { return 0 } else { return self.total() / n } }
 fun [i64].product() -> i64 { return self.fold(1) { acc, x -> acc * x } }
@@ -2997,13 +2999,8 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
                         }).map_err(|e| format!("{}", e))?;
                     b.ref_get(cnt)
                 }
-            } else if matches!(mname.as_str(), "len" | "sum") {
-                let out = match mname.as_str() {
-                    "len" => b.coll_op(CollOp::Len, &[r]),
-                    "sum" => b.builtin(B::Sum, &[r], STy::I64),
-                    _ => unreachable!(),
-                };
-                out
+            } else if mname == "len" {
+                b.coll_op(CollOp::Len, &[r])
             } else if mname == "zip" {
                 let other = jssa_expr(b, &args[0], fns)?;
                 let len_a = b.coll_op(CollOp::Len, &[r]);
