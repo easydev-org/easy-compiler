@@ -14,8 +14,10 @@
 //! performs real propagation — on an `Err` it unwinds to the enclosing function, returning
 //! `Err(e)` from that function.
 //!
-//! **Focused design — one canonical form.** `fun` (not `fn`); `val` only (bindings are
-//! immutable, there is no `var`); `print(...)`; `Ok`/`Err` + `?` are the only error channel.
+//! **Focused design — one canonical form.** `fun` (not `fn`); `val` only — bindings are
+//! truly immutable (reassignment is a type error); no `var`, no `while` (control flow is
+//! `if` + recursion, since loops would need mutable state); `print(...)`; `Ok`/`Err` + `?`
+//! are the only error channel.
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -71,7 +73,6 @@ enum Stmt {
     Return(Expr),
     Print(Expr),
     If { cond: Expr, then: Vec<Stmt>, els: Vec<Stmt> },
-    While { cond: Expr, body: Vec<Stmt> },
 }
 
 #[derive(Clone, Debug)]
@@ -107,7 +108,7 @@ fn lex(src: &str) -> Result<Vec<T>, String> {
         if c.is_ascii_alphabetic() || c == b'_' {
             let s = i; while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
             let w = core::str::from_utf8(&b[s..i]).unwrap_or("").to_string();
-            let kw = matches!(w.as_str(), "fun" | "val" | "var" | "return" | "if" | "else" | "while" | "null" | "true" | "false" | "Ok" | "Err");
+            let kw = matches!(w.as_str(), "fun" | "val" | "var" | "return" | "if" | "else" | "null" | "true" | "false" | "Ok" | "Err");
             o.push(if kw { T::Kw(w) } else { T::Id(w) });
             continue;
         }
@@ -221,11 +222,7 @@ impl P {
                 Ok(Some(Stmt::If { cond, then, els }))
             }
             Some(T::Kw(k)) if k == "while" => {
-                self.bump();
-                let cond = self.parse_expr()?;
-                self.eat_sym("{")?;
-                let body = self.parse_block()?;
-                Ok(Some(Stmt::While { cond, body }))
+                return Err("Jade has no `while`: use `if` + recursion (loops need mutable state, which Jade forbids)".into());
             }
             Some(T::Id(n)) if n == "print" => {
                 self.bump();
@@ -439,13 +436,9 @@ impl Checker {
                 }
                 self.vars.insert(name.clone(), ty.clone());
             }
-            Stmt::Assign(name, e) => {
-                let t = self.check_expr(e);
-                match self.vars.get(name).cloned() {
-                    Some(decl) if self.assignable(&t, &decl) => {}
-                    Some(decl) => self.fail(format!("cannot assign `{}` to `{}` of type `{}`", t.show(), name, decl.show())),
-                    None => self.fail(format!("assignment to unknown variable `{}`", name)),
-                }
+            Stmt::Assign(name, _) => {
+                // `val` bindings are immutable: there is no reassignment in Jade.
+                self.fail(format!("cannot reassign `{}`: `val` bindings are immutable (use a new `val`)", name));
             }
             Stmt::Return(e) => {
                 let t = self.check_expr(e);
@@ -477,11 +470,6 @@ impl Checker {
                 // restore narrowing before checking else
                 for (v, orig) in narrowed.drain(..).rev() { if let Some(t) = orig { self.vars.insert(v, t); } }
                 self.check_stmts(els);
-            }
-            Stmt::While { cond, body } => {
-                let ct = self.check_expr(cond);
-                if ct != Ty::Bool { self.fail(format!("`while` condition must be bool, got `{}`", ct.show())); }
-                self.check_stmts(body);
             }
         }
     }
@@ -628,13 +616,6 @@ fn jssa_stmts(b: &mut Sb, stmts: &[Stmt], fns: &alloc::collections::BTreeMap<Str
                 b.if_else(c,
                     |bb| jssa_stmts(bb, then, fns),
                     |bb| jssa_stmts(bb, els, fns))?;
-            }
-            Stmt::While { cond, body } => {
-                let cond = cond.clone();
-                let body = body.to_vec();
-                b.while_loop(
-                    |bb| jssa_expr(bb, &cond, fns).map_err(crate::ssa::SsaError::Msg),
-                    |bb| jssa_stmts(bb, &body, fns))?;
             }
         }
     }
