@@ -1,0 +1,871 @@
+//! **The canonical mid-end IR: SSA** (Static Single Assignment).
+//!
+//! This is the *single* representation every family language lowers to, and the *single*
+//! thing the backends consume:
+//!
+//! ```text
+//! language AST ──check──▶ lower() ──▶ ssa::Program ──┬─▶ ssa::Interp   (interpret)
+//!                                                    ├─▶ ssa→cranelift (native, optimizable)
+//!                                                    └─▶ ssa→wasm      (portable)
+//! ```
+//!
+//! Design (the modern-compiler standard, not a stack machine):
+//!   * **Virtual registers**: every instruction names its operands and its result
+//!     (`r3 = add r1, r2`). No implicit operand stack — this is what makes optimization
+//!     (const-fold, CSE, DCE, inline, escape analysis) *possible*.
+//!   * **Basic blocks** with an explicit terminator.
+//!   * **SSA form**: each register is assigned exactly once, textually. Control-flow joins
+//!     are represented with **block parameters** (a phi: a jump passes the values the
+//!     target block's parameters should take). This is exactly Cranelift's / LLVM's model,
+//!     so lowering to either is 1:1 — no "reconstruct SSA by guessing stack heights".
+//!
+//! Values are dynamically typed at runtime (`SVal`) to serve the gradually/statically typed
+//! family uniformly, but the IR is *explicit and structured* so a static-typed frontend can
+//! annotate types and optimize strongly. Stack-machine tricks (implicit push/pop) are gone.
+
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+/// A virtual register id.
+pub type Reg = u32;
+/// A basic-block id (index into `Func::blocks`).
+pub type BlockId = u32;
+
+/// Static type a register carries (drives the verifier and typed codegen).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ty {
+    I64,
+    Bool,
+    Str,
+    Unit,
+}
+
+/// Binary operators (pure, register→register).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Eq,
+    Ne,
+    Lt,
+    Gt,
+    Le,
+    Ge,
+    And,
+    Or,
+}
+
+impl BinOp {
+    pub fn is_compare(self) -> bool {
+        matches!(self, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge)
+    }
+}
+
+/// A single SSA instruction: it produces `dst` (except the terminators live in `Term`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Inst {
+    /// `dst = const i64`
+    I64(Reg, i64),
+    /// `dst = const bool`
+    Bool(Reg, bool),
+    /// `dst = const str`
+    Str(Reg, String),
+    /// `dst = a <op> b`
+    Bin(Reg, BinOp, Reg, Reg),
+    /// `dst = -a`
+    Neg(Reg, Reg),
+    /// `dst = !a`
+    Not(Reg, Reg),
+    /// `dst = copy a`
+    Copy(Reg, Reg),
+    /// `dst = builtin b(args)`
+    Builtin(Reg, crate::ir::B, Vec<Reg>),
+    /// `dst = call func(args)`
+    Call(Reg, u16, Vec<Reg>),
+    /// `print a` (no result)
+    Print(Reg),
+}
+
+impl Inst {
+    /// The register this instruction defines, if any.
+    pub fn dst(&self) -> Option<Reg> {
+        match self {
+            Inst::Print(_) => None,
+            Inst::I64(r, _) | Inst::Bool(r, _) | Inst::Str(r, _)
+            | Inst::Bin(r, _, _, _) | Inst::Neg(r, _) | Inst::Not(r, _)
+            | Inst::Copy(r, _) | Inst::Builtin(r, _, _) | Inst::Call(r, _, _) => Some(*r),
+        }
+    }
+}
+
+/// Block terminator (control flow).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Term {
+    /// Unconditional jump; `args` bind the destination block's parameters.
+    Jmp(BlockId, Vec<Reg>),
+    /// If `cond` then jump `t` (with args) else jump `f` (with args).
+    Br(Reg, BlockId, Vec<Reg>, BlockId, Vec<Reg>),
+    /// Return `reg`.
+    Ret(Reg),
+    /// End of the entry function (program halt); value is ignored.
+    Halt,
+}
+
+/// A basic block: parameters (phi inputs), straight-line instructions, a terminator.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Block {
+    /// Block parameters — the SSA phi. A jump into this block supplies their values.
+    pub params: Vec<Reg>,
+    pub insts: Vec<Inst>,
+    pub term: Term,
+}
+
+/// A function in SSA form. `blocks[0]` is the entry (its `params` are the function params).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Func {
+    pub name: String,
+    pub blocks: Vec<Block>,
+    /// Static type of every register (indexed by `Reg`); length == number of registers.
+    pub types: Vec<Ty>,
+}
+
+impl Func {
+    pub fn nregs(&self) -> usize {
+        self.types.len()
+    }
+}
+
+/// A whole program: functions (index 0 = entry/main).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Program {
+    pub funcs: Vec<Func>,
+}
+
+impl Program {
+    pub fn find(&self, name: &str) -> Option<u16> {
+        self.funcs.iter().position(|f| f.name == name).map(|i| i as u16)
+    }
+}
+
+// =====================================================================================
+// Interpreter (the reference semantics for the SSA IR)
+// =====================================================================================
+
+/// A runtime value. Dynamic to serve the whole family; typed frontends just use one variant.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SVal {
+    Int(i64),
+    Bool(bool),
+    Str(String),
+    Unit,
+}
+
+impl SVal {
+    pub fn truthy(&self) -> bool {
+        match self {
+            SVal::Bool(b) => *b,
+            SVal::Int(i) => *i != 0,
+            SVal::Str(s) => !s.is_empty(),
+            SVal::Unit => false,
+        }
+    }
+    fn as_int(&self) -> Result<i64, String> {
+        match self {
+            SVal::Int(i) => Ok(*i),
+            SVal::Bool(b) => Ok(if *b { 1 } else { 0 }),
+            _ => Err("expected integer".into()),
+        }
+    }
+    fn show(&self) -> String {
+        match self {
+            SVal::Int(i) => alloc::format!("{}", i),
+            SVal::Bool(b) => String::from(if *b { "true" } else { "false" }),
+            SVal::Str(s) => s.clone(),
+            SVal::Unit => String::new(),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SsaError {
+    BadReg(Reg),
+    BadBlock(BlockId),
+    Type(String),
+    DivZero,
+    Arity(String),
+    Msg(String),
+}
+
+impl core::fmt::Display for SsaError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            SsaError::BadReg(r) => write!(f, "bad reg {}", r),
+            SsaError::BadBlock(b) => write!(f, "bad block {}", b),
+            SsaError::Type(m) => write!(f, "type: {}", m),
+            SsaError::DivZero => write!(f, "division by zero"),
+            SsaError::Arity(m) => write!(f, "arity: {}", m),
+            SsaError::Msg(m) => write!(f, "{}", m),
+        }
+    }
+}
+
+impl From<String> for SsaError {
+    fn from(m: String) -> Self {
+        SsaError::Msg(m)
+    }
+}
+
+/// Maximum instructions executed (deterministic termination).
+pub struct Interp {
+    pub output: Vec<String>,
+    budget: u64,
+}
+
+impl Interp {
+    pub fn new(budget: u64) -> Self {
+        Interp { output: Vec::new(), budget }
+    }
+
+    /// Run a whole program (entry = func 0, called with no args). Returns printed output.
+    pub fn run_program(prog: &Program) -> Result<Vec<String>, SsaError> {
+        let mut it = Interp::new(50_000_000);
+        it.call(prog, 0, &[])?;
+        Ok(it.output)
+    }
+
+    fn call(&mut self, prog: &Program, fidx: u16, args: &[SVal]) -> Result<SVal, SsaError> {
+        let f = prog.funcs.get(fidx as usize).ok_or(SsaError::BadBlock(fidx as u32))?;
+        let mut regs: Vec<SVal> = alloc::vec![SVal::Unit; f.nregs()];
+        // entry block params = function params
+        let entry = f.blocks.get(0).ok_or(SsaError::BadBlock(0))?;
+        if entry.params.len() != args.len() {
+            return Err(SsaError::Arity(alloc::format!(
+                "func {} expects {} args, got {}",
+                f.name, entry.params.len(), args.len()
+            )));
+        }
+        for (p, a) in entry.params.iter().zip(args) {
+            self.set(&mut regs, *p, a.clone())?;
+        }
+        let mut cur: BlockId = 0;
+        loop {
+            if self.budget == 0 {
+                return Err(SsaError::Msg("step budget exhausted".into()));
+            }
+            self.budget -= 1;
+            let blk = f.blocks.get(cur as usize).ok_or(SsaError::BadBlock(cur))?;
+            for ins in &blk.insts {
+                self.exec_inst(prog, &mut regs, ins)?;
+            }
+            match &blk.term {
+                Term::Jmp(t, a) => {
+                    self.bind_params(f, &mut regs, *t, a)?;
+                    cur = *t;
+                }
+                Term::Br(c, t, ta, fblk, fa) => {
+                    let cv = self.get(&regs, *c)?;
+                    let (dst, dargs) = if cv.truthy() { (*t, ta) } else { (*fblk, fa) };
+                    self.bind_params(f, &mut regs, dst, dargs)?;
+                    cur = dst;
+                }
+                Term::Ret(r) => return self.get(&regs, *r).cloned(),
+                Term::Halt => {
+                    return Ok(regs.last().cloned().unwrap_or(SVal::Unit));
+                }
+            }
+        }
+    }
+
+    fn bind_params(&self, f: &Func, regs: &mut [SVal], target: BlockId, args: &[Reg]) -> Result<(), SsaError> {
+        let blk = f.blocks.get(target as usize).ok_or(SsaError::BadBlock(target))?;
+        if blk.params.len() != args.len() {
+            return Err(SsaError::Arity(alloc::format!(
+                "block {} expects {} params, got {}",
+                target, blk.params.len(), args.len()
+            )));
+        }
+        // read all sources first (they may alias params being written)
+        let mut vals = Vec::with_capacity(args.len());
+        for a in args {
+            vals.push(self.get(regs, *a)?.clone());
+        }
+        for (p, v) in blk.params.iter().zip(vals) {
+            self.set(regs, *p, v)?;
+        }
+        Ok(())
+    }
+
+    fn get<'a>(&self, regs: &'a [SVal], r: Reg) -> Result<&'a SVal, SsaError> {
+        regs.get(r as usize).ok_or(SsaError::BadReg(r))
+    }
+    fn set(&self, regs: &mut [SVal], r: Reg, v: SVal) -> Result<(), SsaError> {
+        match regs.get_mut(r as usize) {
+            Some(slot) => {
+                *slot = v;
+                Ok(())
+            }
+            None => Err(SsaError::BadReg(r)),
+        }
+    }
+
+    fn exec_inst(&mut self, prog: &Program, regs: &mut [SVal], ins: &Inst) -> Result<(), SsaError> {
+        match ins {
+            Inst::I64(r, v) => self.set(regs, *r, SVal::Int(*v)),
+            Inst::Bool(r, v) => self.set(regs, *r, SVal::Bool(*v)),
+            Inst::Str(r, s) => self.set(regs, *r, SVal::Str(s.clone())),
+            Inst::Copy(r, a) => {
+                let v = self.get(regs, *a)?.clone();
+                self.set(regs, *r, v)
+            }
+            Inst::Neg(r, a) => {
+                let v = self.get(regs, *a)?.as_int()?;
+                self.set(regs, *r, SVal::Int(-v))
+            }
+            Inst::Not(r, a) => {
+                let v = self.get(regs, *a)?.truthy();
+                self.set(regs, *r, SVal::Bool(!v))
+            }
+            Inst::Bin(r, op, a, b) => {
+                let av = self.get(regs, *a)?.clone();
+                let bv = self.get(regs, *b)?.clone();
+                let out = eval_bin(*op, av, bv)?;
+                self.set(regs, *r, out)
+            }
+            Inst::Builtin(r, b, args) => {
+                let mut vals = Vec::with_capacity(args.len());
+                for a in args {
+                    vals.push(self.get(regs, *a)?.clone());
+                }
+                let out = eval_builtin(*b, &vals)?;
+                self.set(regs, *r, out)
+            }
+            Inst::Call(r, fidx, args) => {
+                let mut vals = Vec::with_capacity(args.len());
+                for a in args {
+                    vals.push(self.get(regs, *a)?.clone());
+                }
+                let out = self.call(prog, *fidx, &vals)?;
+                self.set(regs, *r, out)
+            }
+            Inst::Print(a) => {
+                let s = self.get(regs, *a)?.show();
+                self.output.push(s);
+                Ok(())
+            }
+        }
+    }
+}
+
+fn eval_builtin(b: crate::ir::B, args: &[SVal]) -> Result<SVal, SsaError> {
+    use crate::ir::B::*;
+    let arg = |i: usize| -> &SVal { args.get(i).unwrap_or(&SVal::Int(0)) };
+    let s = |v: &SVal| -> String { v.show() };
+    Ok(match b {
+        Upper => SVal::Str(s(arg(0)).to_uppercase()),
+        Lower => SVal::Str(s(arg(0)).to_lowercase()),
+        Strip => SVal::Str(s(arg(0)).trim().into()),
+        Str => SVal::Str(s(arg(0))),
+        Abs => SVal::Int(arg(0).as_int()?.abs()),
+        _ => return Err(SsaError::Msg(alloc::format!("builtin {:?} not in SSA eval subset", b))),
+    })
+}
+
+fn eval_bin(op: BinOp, a: SVal, b: SVal) -> Result<SVal, SsaError> {
+    use BinOp::*;
+    // string concatenation
+    if op == Add {
+        if let (SVal::Str(x), SVal::Str(y)) = (&a, &b) {
+            let mut s = x.clone();
+            s.push_str(y);
+            return Ok(SVal::Str(s));
+        }
+    }
+    match op {
+        Eq | Ne | Lt | Gt | Le | Ge => {
+            let ord = match (&a, &b) {
+                (SVal::Str(x), SVal::Str(y)) => x.cmp(y) as i8,
+                _ => {
+                    let x = a.as_int()?;
+                    let y = b.as_int()?;
+                    match x.cmp(&y) {
+                        core::cmp::Ordering::Less => -1,
+                        core::cmp::Ordering::Equal => 0,
+                        core::cmp::Ordering::Greater => 1,
+                    }
+                }
+            };
+            let r = match op {
+                Eq => ord == 0,
+                Ne => ord != 0,
+                Lt => ord < 0,
+                Gt => ord > 0,
+                Le => ord <= 0,
+                Ge => ord >= 0,
+                _ => unreachable!(),
+            };
+            Ok(SVal::Bool(r))
+        }
+        And => Ok(SVal::Bool(a.truthy() && b.truthy())),
+        Or => Ok(SVal::Bool(a.truthy() || b.truthy())),
+        Add | Sub | Mul | Div | Mod => {
+            let x = a.as_int()?;
+            let y = b.as_int()?;
+            let v = match op {
+                Add => x.wrapping_add(y),
+                Sub => x.wrapping_sub(y),
+                Mul => x.wrapping_mul(y),
+                Div => {
+                    if y == 0 {
+                        return Err(SsaError::DivZero);
+                    }
+                    x / y
+                }
+                Mod => {
+                    if y == 0 {
+                        return Err(SsaError::DivZero);
+                    }
+                    x % y
+                }
+                _ => unreachable!(),
+            };
+            Ok(SVal::Int(v))
+        }
+    }
+}
+
+// =====================================================================================
+// Builder — a structured, environment-based SSA constructor
+// =====================================================================================
+//
+// A frontend keeps a variable environment (`name -> current Reg`) and builds straight-line
+// code with `const`/`bin`/`load`/`define`/`call`/`print`. Structured `if_else` / `while_`
+// create blocks and thread the live variables through **block parameters** (phi), so the
+// result is well-formed SSA with no reconstruction guesswork.
+
+pub struct FnBuilder {
+    name: String,
+    types: Vec<Ty>,
+    blocks: Vec<Block>,
+    /// Current block being filled.
+    cur: BlockId,
+    /// Current variable environment: name -> Reg.
+    env: BTreeMap<String, Reg>,
+    /// Whether the current block already has a terminator.
+    terminated: bool,
+}
+
+impl FnBuilder {
+    /// Start a function. `params` are the entry block's parameters (the function args).
+    pub fn new(name: &str, params: &[(&str, Ty)]) -> Self {
+        let mut types = Vec::new();
+        let mut pregs = Vec::new();
+        let mut env = BTreeMap::new();
+        for (pname, ty) in params {
+            let r = types.len() as Reg;
+            types.push(*ty);
+            pregs.push(r);
+            env.insert(String::from(*pname), r);
+        }
+        let blocks = alloc::vec![Block { params: pregs, insts: Vec::new(), term: Term::Halt }];
+        FnBuilder { name: String::from(name), types, blocks, cur: 0, env, terminated: false }
+    }
+
+    fn fresh(&mut self, ty: Ty) -> Reg {
+        let r = self.types.len() as Reg;
+        self.types.push(ty);
+        r
+    }
+
+    fn new_block(&mut self, params: &[(String, Ty)]) -> (BlockId, Vec<Reg>) {
+        // allocate param registers first (types), then the block.
+        let mut pregs = Vec::with_capacity(params.len());
+        for (_, ty) in params {
+            pregs.push(self.fresh(*ty));
+        }
+        let id = self.blocks.len() as BlockId;
+        self.blocks.push(Block { params: pregs.clone(), insts: Vec::new(), term: Term::Halt });
+        (id, pregs)
+    }
+
+    fn snapshot_env(&self) -> Vec<(String, Ty, Reg)> {
+        self.env.iter().map(|(k, r)| (k.clone(), self.types[*r as usize], *r)).collect()
+    }
+
+    fn set_env_regs(&mut self, names: &[(String, Ty)], regs: &[Reg]) {
+        for ((n, _), r) in names.iter().zip(regs) {
+            self.env.insert(n.clone(), *r);
+        }
+    }
+
+    // ---- values ----
+
+    pub fn const_i64(&mut self, v: i64) -> Reg {
+        let r = self.fresh(Ty::I64);
+        self.push(Inst::I64(r, v));
+        r
+    }
+    pub fn const_bool(&mut self, v: bool) -> Reg {
+        let r = self.fresh(Ty::Bool);
+        self.push(Inst::Bool(r, v));
+        r
+    }
+    pub fn const_str(&mut self, s: &str) -> Reg {
+        let r = self.fresh(Ty::Str);
+        self.push(Inst::Str(r, String::from(s)));
+        r
+    }
+    pub fn bin(&mut self, op: BinOp, a: Reg, b: Reg) -> Reg {
+        let ty = if op.is_compare() || matches!(op, BinOp::And | BinOp::Or) { Ty::Bool } else { self.types[a as usize] };
+        let r = self.fresh(ty);
+        self.push(Inst::Bin(r, op, a, b));
+        r
+    }
+    pub fn neg(&mut self, a: Reg) -> Reg {
+        let r = self.fresh(Ty::I64);
+        self.push(Inst::Neg(r, a));
+        r
+    }
+    pub fn not(&mut self, a: Reg) -> Reg {
+        let r = self.fresh(Ty::Bool);
+        self.push(Inst::Not(r, a));
+        r
+    }
+    pub fn builtin(&mut self, b: crate::ir::B, args: &[Reg], ty: Ty) -> Reg {
+        let r = self.fresh(ty);
+        self.push(Inst::Builtin(r, b, args.to_vec()));
+        r
+    }
+    pub fn call(&mut self, fidx: u16, args: &[Reg], ty: Ty) -> Reg {
+        let r = self.fresh(ty);
+        self.push(Inst::Call(r, fidx, args.to_vec()));
+        r
+    }
+    pub fn print(&mut self, a: Reg) {
+        self.push(Inst::Print(a));
+    }
+
+    /// Define a named variable as `reg` (straight-line SSA rename).
+    pub fn define(&mut self, name: &str, reg: Reg) {
+        self.env.insert(String::from(name), reg);
+    }
+    /// Read a named variable.
+    pub fn load(&self, name: &str) -> Result<Reg, SsaError> {
+        self.env.get(name).copied().ok_or_else(|| SsaError::Msg(alloc::format!("undefined var `{}`", name)))
+    }
+    pub fn ty_of(&self, r: Reg) -> Ty {
+        self.types[r as usize]
+    }
+
+    fn push(&mut self, i: Inst) {
+        self.blocks[self.cur as usize].insts.push(i);
+    }
+
+    // ---- control flow ----
+
+    /// `if cond { then } else { else }`. Variables live before the branch are threaded
+    /// through block parameters so definitions inside either arm merge at the join.
+    pub fn if_else<FT, FE>(&mut self, cond: Reg, then_f: FT, else_f: FE) -> Result<(), SsaError>
+    where
+        FT: FnOnce(&mut FnBuilder) -> Result<(), SsaError>,
+        FE: FnOnce(&mut FnBuilder) -> Result<(), SsaError>,
+    {
+        let pre = self.snapshot_env();
+        let pre_regs: Vec<Reg> = pre.iter().map(|(_, _, r)| *r).collect();
+        let pre_names: Vec<(String, Ty)> = pre.iter().map(|(n, t, _)| (n.clone(), *t)).collect();
+
+        let (then_id, then_params) = self.new_block(&pre_names);
+        let (else_id, else_params) = self.new_block(&pre_names);
+        let (join_id, join_params) = self.new_block(&pre_names);
+
+        // terminate the current block with a branch
+        self.set_term(Term::Br(cond, then_id, pre_regs.clone(), else_id, pre_regs));
+
+        // then arm
+        self.enter_block(then_id, &pre_names, &then_params);
+        then_f(self)?;
+        if !self.terminated {
+            let then_out = self.snapshot_env();
+            let then_regs: Vec<Reg> = then_out.iter().map(|(_, _, r)| *r).collect();
+            self.set_term(Term::Jmp(join_id, then_regs));
+        }
+
+        // else arm (reset env to pre-branch state)
+        self.enter_block(else_id, &pre_names, &else_params);
+        else_f(self)?;
+        if !self.terminated {
+            let else_out = self.snapshot_env();
+            let else_regs: Vec<Reg> = else_out.iter().map(|(_, _, r)| *r).collect();
+            self.set_term(Term::Jmp(join_id, else_regs));
+        }
+
+        // join
+        self.enter_block(join_id, &pre_names, &join_params);
+        Ok(())
+    }
+
+    /// `while cond { body }`.
+    pub fn while_loop<FC, FB>(&mut self, mut cond_f: FC, mut body_f: FB) -> Result<(), SsaError>
+    where
+        FC: FnMut(&mut FnBuilder) -> Result<Reg, SsaError>,
+        FB: FnMut(&mut FnBuilder) -> Result<(), SsaError>,
+    {
+        let pre = self.snapshot_env();
+        let pre_regs: Vec<Reg> = pre.iter().map(|(_, _, r)| *r).collect();
+        let pre_names: Vec<(String, Ty)> = pre.iter().map(|(n, t, _)| (n.clone(), *t)).collect();
+
+        let (head_id, head_params) = self.new_block(&pre_names);
+        let (body_id, body_params) = self.new_block(&pre_names);
+        let (exit_id, exit_params) = self.new_block(&pre_names);
+
+        // jump into head with current env
+        self.set_term(Term::Jmp(head_id, pre_regs));
+
+        // head: evaluate condition, branch to body or exit
+        self.enter_block(head_id, &pre_names, &head_params);
+        let cond = cond_f(self)?;
+        let head_env = self.snapshot_env();
+        let head_regs: Vec<Reg> = head_env.iter().map(|(_, _, r)| *r).collect();
+        self.set_term(Term::Br(cond, body_id, head_regs.clone(), exit_id, head_regs));
+
+        // body: run, then jump back to head
+        self.enter_block(body_id, &pre_names, &body_params);
+        body_f(self)?;
+        if !self.terminated {
+            let body_env = self.snapshot_env();
+            let body_regs: Vec<Reg> = body_env.iter().map(|(_, _, r)| *r).collect();
+            self.set_term(Term::Jmp(head_id, body_regs));
+        }
+
+        // exit
+        self.enter_block(exit_id, &pre_names, &exit_params);
+        Ok(())
+    }
+
+    /// Emit a `return` of `reg`, finishing `cur` and marking it terminated.
+    pub fn ret(&mut self, reg: Reg) {
+        self.set_term(Term::Ret(reg));
+    }
+
+    fn enter_block(&mut self, id: BlockId, names: &[(String, Ty)], params: &[Reg]) {
+        self.cur = id;
+        self.terminated = false;
+        self.set_env_regs(names, params);
+    }
+
+    /// Set the terminator of `cur` (replacing the placeholder `Halt`). Panics in debug if
+    /// already terminated (a frontend bug).
+    fn set_term(&mut self, t: Term) {
+        debug_assert!(!self.terminated, "block already terminated");
+        self.blocks[self.cur as usize].term = t;
+        self.terminated = true;
+    }
+
+    /// Finish: ensure the last block ends in `Halt` if it fell through, and return the Func.
+    pub fn finish(mut self) -> Func {
+        if !self.terminated {
+            // fell through: return unit (`Halt`)
+            self.blocks[self.cur as usize].term = Term::Halt;
+        }
+        Func { name: self.name, blocks: self.blocks, types: self.types }
+    }
+}
+
+/// Declare + define functions in order (entry `main` becomes index 0).
+pub struct ProgramBuilder {
+    funcs: Vec<Func>,
+}
+
+impl ProgramBuilder {
+    pub fn new() -> Self {
+        ProgramBuilder { funcs: Vec::new() }
+    }
+    pub fn add(&mut self, f: Func) -> u16 {
+        let i = self.funcs.len() as u16;
+        self.funcs.push(f);
+        i
+    }
+    /// Reorder so `main` (or 0) is func 0 and remap call targets.
+    pub fn build(mut self) -> Result<Program, String> {
+        if self.funcs.is_empty() {
+            return Err("no functions".into());
+        }
+        let main_pos = self.funcs.iter().position(|f| f.name == "main").unwrap_or(0);
+        if main_pos != 0 {
+            let mut order: Vec<usize> = Vec::with_capacity(self.funcs.len());
+            order.push(main_pos);
+            for i in 0..self.funcs.len() {
+                if i != main_pos {
+                    order.push(i);
+                }
+            }
+            let mut remap = alloc::vec![0u16; self.funcs.len()];
+            for (new_i, &old_i) in order.iter().enumerate() {
+                remap[old_i] = new_i as u16;
+            }
+            let mut reordered = Vec::with_capacity(self.funcs.len());
+            for &old_i in &order {
+                let mut f = self.funcs[old_i].clone();
+                for b in &mut f.blocks {
+                    for ins in &mut b.insts {
+                        if let Inst::Call(_, t, _) = ins {
+                            *t = remap[*t as usize];
+                        }
+                    }
+                }
+                reordered.push(f);
+            }
+            self.funcs = reordered;
+        }
+        Ok(Program { funcs: self.funcs })
+    }
+}
+
+impl Default for ProgramBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::string::ToString;
+    use super::*;
+
+    #[test]
+    fn straight_line_arithmetic() {
+        // func main() { print(1 + 2 * 3) }
+        let mut f = FnBuilder::new("main", &[]);
+        let one = f.const_i64(1);
+        let two = f.const_i64(2);
+        let three = f.const_i64(3);
+        let m = f.bin(BinOp::Mul, two, three);
+        let s = f.bin(BinOp::Add, one, m);
+        f.print(s);
+        let func = f.finish();
+        let mut pb = ProgramBuilder::new();
+        pb.add(func);
+        let prog = pb.build().unwrap();
+        assert_eq!(Interp::run_program(&prog).unwrap(), alloc::vec!["7".to_string()]);
+    }
+
+    #[test]
+    fn if_else_merges_via_block_params() {
+        // func main() { let s = 0; if 1 < 2 { s = 10 } else { s = 20 } print(s) }
+        let mut f = FnBuilder::new("main", &[]);
+        let zero = f.const_i64(0);
+        f.define("s", zero);
+        let one = f.const_i64(1);
+        let two = f.const_i64(2);
+        let cond = f.bin(BinOp::Lt, one, two);
+        f.if_else(
+            cond,
+            |b| {
+                let v = b.const_i64(10);
+                b.define("s", v);
+                Ok(())
+            },
+            |b| {
+                let v = b.const_i64(20);
+                b.define("s", v);
+                Ok(())
+            },
+        )
+        .unwrap();
+        let s = f.load("s").unwrap();
+        f.print(s);
+        let func = f.finish();
+        let mut pb = ProgramBuilder::new();
+        pb.add(func);
+        let prog = pb.build().unwrap();
+        assert_eq!(Interp::run_program(&prog).unwrap(), alloc::vec!["10".to_string()]);
+    }
+
+    #[test]
+    fn while_loop_sums() {
+        // func main() { let s = 0; let i = 1; while i <= 10 { s = s + i; i = i + 1 } print(s) }
+        let mut f = FnBuilder::new("main", &[]);
+        let zero = f.const_i64(0);
+        f.define("s", zero);
+        let one = f.const_i64(1);
+        f.define("i", one);
+        f.while_loop(
+            |b| {
+                let i = b.load("i")?;
+                let ten = b.const_i64(10);
+                Ok(b.bin(BinOp::Le, i, ten))
+            },
+            |b| {
+                let s = b.load("s")?;
+                let i = b.load("i")?;
+                let ns = b.bin(BinOp::Add, s, i);
+                b.define("s", ns);
+                let i2 = b.load("i")?;
+                let one = b.const_i64(1);
+                let ni = b.bin(BinOp::Add, i2, one);
+                b.define("i", ni);
+                Ok(())
+            },
+        )
+        .unwrap();
+        let s = f.load("s").unwrap();
+        f.print(s);
+        let func = f.finish();
+        let mut pb = ProgramBuilder::new();
+        pb.add(func);
+        let prog = pb.build().unwrap();
+        assert_eq!(Interp::run_program(&prog).unwrap(), alloc::vec!["55".to_string()]);
+    }
+
+    #[test]
+    fn recursion_via_calls() {
+        // func fact(n) { if n <= 1 { return 1 } return n * fact(n-1) }
+        // func main() { print(fact(6)) }
+        // declare fact first
+        let mut pb = ProgramBuilder::new();
+        // build fact with an assumed index 0; we'll place main after but build() reorders.
+        // Build: fact at index 0, main at index 1 (call target 0).
+        let mut f = FnBuilder::new("fact", &[("n", Ty::I64)]);
+        let n = f.load("n").unwrap();
+        let one = f.const_i64(1);
+        let cond = f.bin(BinOp::Le, n, one);
+        // if n<=1 { ret 1 } else { }  -> use if_else with early returns is awkward; instead
+        // build a plain `if` by branching manually:
+        // We'll use if_else with then=ret 1, else=compute. But join still needs a term.
+        f.if_else(
+            cond,
+            |b| {
+                let one = b.const_i64(1);
+                b.ret(one);
+                Ok(())
+            },
+            |b| {
+                let n = b.load("n")?;
+                let one = b.const_i64(1);
+                let nm1 = b.bin(BinOp::Sub, n, one);
+                let r = b.call(0, &[nm1], Ty::I64);
+                let n2 = b.load("n")?;
+                let prod = b.bin(BinOp::Mul, n2, r);
+                b.ret(prod);
+                Ok(())
+            },
+        )
+        .unwrap();
+        // join block is unreachable (both arms return); give it a Halt term via finish.
+        let fact = f.finish();
+        pb.add(fact); // index 0
+
+        let mut m = FnBuilder::new("main", &[]);
+        let six = m.const_i64(6);
+        let r = m.call(0, &[six], Ty::I64);
+        m.print(r);
+        pb.add(m.finish()); // index 1 -> build() makes main index 0, remaps call to fact
+
+        let prog = pb.build().unwrap();
+        assert_eq!(prog.funcs[0].name, "main");
+        assert_eq!(Interp::run_program(&prog).unwrap(), alloc::vec!["720".to_string()]);
+    }
+}

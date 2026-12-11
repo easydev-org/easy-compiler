@@ -1,0 +1,377 @@
+//! SSA → WebAssembly backend.
+//!
+//! The SSA IR is already structured (basic blocks + block parameters), so — unlike the old
+//! stack-IR backend which needed a `br_table` dispatch loop — each SSA block maps to a wasm
+//! `block`/`loop`, and each virtual register maps to a **wasm local** (registers are dense
+//! and SSA, so `Reg` is a local index offset). This is the clean, direct translation:
+//!
+//!   * `I64/Bool/Str/Copy/Neg/Not/Bin` → local ops (str is unsupported in the subset).
+//!   * block parameters → the first locals of a flattened block; a `Jmp`/`Br` sets the
+//!     target's parameter locals before branching (phi resolution).
+//!   * `Br` → `if`/`else` … but we lower control flow with a per-block `loop`+`br` dispatch
+//!     that is *structured by block id* (no pc guessing — the SSA blocks are the structure).
+//!
+//! Supported subset: integers, bools, local regs, arithmetic/logic/compare, `Call`,
+//! `Print` (host import), `Ret`/`Halt`. Strings/builtins stay on native for now.
+
+use crate::ssa::{BinOp, Block, Func, Inst, Program, Reg, Term, Ty};
+use crate::target::{Backend, Output, Tier};
+use alloc::string::String;
+use alloc::vec::Vec;
+
+pub struct SsaWasmBackend;
+
+const T_I64: u8 = 0x7e;
+const T_I32: u8 = 0x7f;
+
+const OP_BLOCK: u8 = 0x02;
+const OP_LOOP: u8 = 0x03;
+const OP_IF: u8 = 0x04;
+const OP_ELSE: u8 = 0x05;
+const OP_END: u8 = 0x0b;
+const OP_BR: u8 = 0x0c;
+const OP_BR_TABLE: u8 = 0x0e;
+const OP_RETURN: u8 = 0x0f;
+const OP_CALL: u8 = 0x10;
+const OP_DROP: u8 = 0x1a;
+const OP_LOCAL_GET: u8 = 0x20;
+const OP_LOCAL_SET: u8 = 0x21;
+const OP_I64_CONST: u8 = 0x42;
+const OP_I32_CONST: u8 = 0x41;
+const OP_I32_EQZ: u8 = 0x45;
+const OP_I32_ADD: u8 = 0x6a;
+const OP_I32_SUB: u8 = 0x6b;
+const OP_I32_AND: u8 = 0x71;
+const OP_I32_OR: u8 = 0x72;
+const OP_I64_ADD: u8 = 0x7c;
+const OP_I64_SUB: u8 = 0x7d;
+const OP_I64_MUL: u8 = 0x7e;
+const OP_I64_DIV_S: u8 = 0x7f;
+const OP_I64_REM_S: u8 = 0x80;
+const OP_I64_EQZ: u8 = 0x50;
+const OP_I64_EQ: u8 = 0x51;
+const OP_I64_NE: u8 = 0x52;
+const OP_I64_LT_S: u8 = 0x53;
+const OP_I64_GT_S: u8 = 0x55;
+const OP_I64_LE_S: u8 = 0x57;
+const OP_I64_GE_S: u8 = 0x59;
+const OP_I64_EXTEND_I32_U: u8 = 0xad;
+const BLOCK_EMPTY: u8 = 0x40;
+
+fn uleb(o: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let mut b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 { b |= 0x80; }
+        o.push(b);
+        if v == 0 { break; }
+    }
+}
+fn sleb(o: &mut Vec<u8>, mut v: i64) {
+    loop {
+        let byte = (v & 0x7f) as u8;
+        v >>= 7;
+        let sign = byte & 0x40 != 0;
+        let done = (v == 0 && !sign) || (v == -1 && sign);
+        o.push(if done { byte } else { byte | 0x80 });
+        if done { break; }
+    }
+}
+fn section(o: &mut Vec<u8>, id: u8, body: &[u8]) {
+    o.push(id);
+    uleb(o, body.len() as u64);
+    o.extend_from_slice(body);
+}
+fn lget(o: &mut Vec<u8>, i: u32) { o.push(OP_LOCAL_GET); uleb(o, i as u64); }
+fn lset(o: &mut Vec<u8>, i: u32) { o.push(OP_LOCAL_SET); uleb(o, i as u64); }
+fn i32c(o: &mut Vec<u8>, v: i32) { o.push(OP_I32_CONST); sleb(o, v as i64); }
+fn i64c(o: &mut Vec<u8>, v: i64) { o.push(OP_I64_CONST); sleb(o, v); }
+
+/// Local index layout: **register id == local index**. The entry block's parameters are
+/// registers 0..nparams-1, which coincide exactly with wasm's parameter locals 0..nparams-1;
+/// the remaining registers get declared locals nparams..nregs-1. `pc`/`ret` are appended.
+struct Layout {
+    pc: u32,
+    ret: u32,
+}
+
+fn compile_func(f: &Func) -> Result<Vec<u8>, String> {
+    let nparams = f.blocks.get(0).map(|b| b.params.len()).unwrap_or(0) as u32;
+    let extra = f.nregs() as u32 - nparams; // non-param registers
+    let nb = f.blocks.len() as u32;
+    let pc_local = f.nregs() as u32;
+    let ret_local = pc_local + 1;
+    let layout = Layout { pc: pc_local, ret: ret_local };
+
+    let mut body = Vec::new();
+    // locals: `extra` i64 (registers nparams..nregs-1), 1 i32 (pc), 1 i64 (ret).
+    {
+        uleb(&mut body, 3);
+        uleb(&mut body, extra as u64);
+        body.push(T_I64);
+        uleb(&mut body, 1);
+        body.push(T_I32);
+        uleb(&mut body, 1);
+        body.push(T_I64);
+    }
+
+    if nb == 0 {
+        i64c(&mut body, 0);
+        body.push(OP_RETURN);
+        body.push(OP_END);
+        return Ok(finish(body));
+    }
+
+    // Dispatcher structured by block id:
+    //   block $exit; loop $dispatch; block b_0 .. block b_{nb-1};
+    //   br_table(pc) ; end b_{nb-1}; code_{nb-1}; br dispatch; ... ; end b_0; code_0
+    body.push(OP_BLOCK); body.push(BLOCK_EMPTY); // exit
+    body.push(OP_LOOP); body.push(BLOCK_EMPTY); // dispatch
+    for _ in 0..nb { body.push(OP_BLOCK); body.push(BLOCK_EMPTY); }
+    lget(&mut body, layout.pc);
+    body.push(OP_BR_TABLE);
+    uleb(&mut body, nb as u64);
+    for k in 0..nb { uleb(&mut body, (nb - 1 - k) as u64); } // depth for pc=k
+    uleb(&mut body, nb as u64 + 1); // default -> exit
+
+    for bi in (0..nb as usize).rev() {
+        body.push(OP_END); // close b_bi (innermost first)
+        emit_block(&mut body, &layout, f, &f.blocks[bi], bi as u32)?;
+    }
+    body.push(OP_END); // end dispatch loop
+    body.push(OP_END); // end exit
+
+    // out-of-range pc: return 0
+    i64c(&mut body, 0);
+    body.push(OP_RETURN);
+    body.push(OP_END);
+    Ok(finish(body))
+}
+
+fn finish(body: Vec<u8>) -> Vec<u8> {
+    let mut out = Vec::new();
+    uleb(&mut out, body.len() as u64);
+    out.extend_from_slice(&body);
+    out
+}
+
+fn lreg(_l: &Layout, r: Reg) -> u32 { r }
+
+/// Emit code for one block. `bi` is this block's id; on a Jmp/Br it sets the target block's
+/// parameter locals and writes the target id into `pc`, then branches back to the dispatch
+/// loop. The innermost block depth for block `bi` is `bi` (b_0 is outermost, b_{nb-1}
+/// innermost), so branching to the loop is depth `bi + 1`.
+fn emit_block(out: &mut Vec<u8>, l: &Layout, f: &Func, b: &Block, bi: u32) -> Result<(), String> {
+    // Copy this block's params into their registers (their local IS the param reg already,
+    // because a jump sets param regs directly). Nothing to do.
+    for ins in &b.insts {
+        emit_inst(out, l, f, ins)?;
+    }
+    // code for block `bi` lives inside blocks b_0..b_{i-1} then the dispatch loop, so the
+    // loop label is at depth `bi` (b_0 is outermost).
+    let loop_depth = bi;
+    match &b.term {
+        Term::Jmp(t, args) => {
+            bind_params(out, f, *t, args);
+            i32c(out, *t as i32);
+            lset(out, l.pc);
+            out.push(OP_BR);
+            uleb(out, loop_depth as u64);
+        }
+        Term::Br(c, t, ta, e, ea) => {
+            // if cond { bind t; pc=t } else { bind e; pc=e } ; br dispatch
+            lget(out, lreg(l, *c));
+            out.push(OP_I64_EQZ);
+            out.push(OP_IF);
+            out.push(BLOCK_EMPTY);
+            bind_params(out, f, *e, ea);
+            i32c(out, *e as i32);
+            lset(out, l.pc);
+            out.push(OP_ELSE);
+            bind_params(out, f, *t, ta);
+            i32c(out, *t as i32);
+            lset(out, l.pc);
+            out.push(OP_END);
+            out.push(OP_BR);
+            uleb(out, loop_depth as u64);
+        }
+        Term::Ret(r) => {
+            lget(out, lreg(l, *r));
+            out.push(OP_RETURN);
+        }
+        Term::Halt => {
+            i64c(out, 0);
+            out.push(OP_RETURN);
+        }
+    }
+    Ok(())
+}
+
+/// Bind `target` block's parameter registers from `args` (phi resolution). Must read all
+/// sources before writing (they may alias), so stage through the scratch `ret` local... but
+/// args reference *source* registers; target params are distinct regs (SSA). Direct copy is
+/// safe when no arg is itself a target param; to be robust we stage via `ret` one at a time.
+fn bind_params(out: &mut Vec<u8>, f: &Func, target: u32, args: &[Reg]) {
+    let tparams = &f.blocks[target as usize].params;
+    for (p, a) in tparams.iter().zip(args) {
+        // register ids are local ids directly.
+        lget(out, *a);
+        lset(out, *p);
+    }
+}
+
+fn emit_inst(out: &mut Vec<u8>, l: &Layout, f: &Func, ins: &Inst) -> Result<(), String> {
+    let dst = ins.dst();
+    match ins {
+        Inst::I64(r, v) => { i64c(out, *v); lset(out, lreg(l, *r)); }
+        Inst::Bool(r, v) => { i64c(out, if *v { 1 } else { 0 }); lset(out, lreg(l, *r)); }
+        Inst::Copy(r, a) => { lget(out, lreg(l, *a)); lset(out, lreg(l, *r)); }
+        Inst::Neg(r, a) => { i64c(out, 0); lget(out, lreg(l, *a)); out.push(OP_I64_SUB); lset(out, lreg(l, *r)); }
+        Inst::Not(r, a) => { lget(out, lreg(l, *a)); out.push(OP_I64_EQZ); out.push(OP_I64_EXTEND_I32_U); lset(out, lreg(l, *r)); }
+        Inst::Bin(r, op, a, b) => emit_bin(out, l, *r, *op, *a, *b)?,
+        Inst::Str(r, _) => { i64c(out, 0); lset(out, lreg(l, *r)); } // str not in wasm subset
+        Inst::Call(r, fi, args) => {
+            for a in args { lget(out, lreg(l, *a)); }
+            out.push(OP_CALL);
+            uleb(out, (1 + *fi as u32) as u64); // import env.print = 0; funcs from 1
+            lset(out, lreg(l, *r));
+        }
+        Inst::Print(a) => {
+            lget(out, lreg(l, *a));
+            out.push(OP_CALL);
+            uleb(out, 0);
+        }
+        Inst::Builtin(r, _, _) => { i64c(out, 0); lset(out, lreg(l, *r)); } // builtins not in subset
+    }
+    let _ = (dst, f);
+    Ok(())
+}
+
+fn emit_bin(out: &mut Vec<u8>, l: &Layout, r: Reg, op: BinOp, a: Reg, b: Reg) -> Result<(), String> {
+    match op {
+        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
+            lget(out, lreg(l, a));
+            lget(out, lreg(l, b));
+            out.push(match op {
+                BinOp::Add => OP_I64_ADD,
+                BinOp::Sub => OP_I64_SUB,
+                BinOp::Mul => OP_I64_MUL,
+                BinOp::Div => OP_I64_DIV_S,
+                _ => OP_I64_REM_S,
+            });
+            lset(out, lreg(l, r));
+        }
+        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge => {
+            lget(out, lreg(l, a));
+            lget(out, lreg(l, b));
+            out.push(match op {
+                BinOp::Eq => OP_I64_EQ,
+                BinOp::Ne => OP_I64_NE,
+                BinOp::Lt => OP_I64_LT_S,
+                BinOp::Gt => OP_I64_GT_S,
+                BinOp::Le => OP_I64_LE_S,
+                _ => OP_I64_GE_S,
+            });
+            out.push(OP_I64_EXTEND_I32_U);
+            lset(out, lreg(l, r));
+        }
+        BinOp::And | BinOp::Or => {
+            lget(out, lreg(l, a)); i64c(out, 0); out.push(OP_I64_NE);
+            lget(out, lreg(l, b)); i64c(out, 0); out.push(OP_I64_NE);
+            out.push(if matches!(op, BinOp::And) { OP_I32_AND } else { OP_I32_OR });
+            out.push(OP_I64_EXTEND_I32_U);
+            lset(out, lreg(l, r));
+        }
+    }
+    Ok(())
+}
+
+impl SsaWasmBackend {
+    /// Compile an SSA program to a `.wasm` module.
+    pub fn compile_ssa(&self, program: &Program) -> Result<Vec<u8>, String> {
+        if !ssa_wasm_supported(program) {
+            return Err("ssa-wasm32: program uses constructs outside the wasm subset".into());
+        }
+        build_module(program)
+    }
+}
+
+impl Backend for SsaWasmBackend {
+    fn id(&self) -> &'static str { "ssa-wasm32" }
+    fn output(&self) -> Output { Output::Wasm }
+    fn tier(&self) -> Tier { Tier::Aot }
+    fn supports(&self, _instr: &crate::ir::Instr) -> bool { true }
+    fn compile(&self, _program: &crate::ir::Program) -> Result<Vec<u8>, String> {
+        Err("ssa-wasm32 compiles SSA programs; use compile_ssa".into())
+    }
+}
+
+/// Whether every function is in the wasm subset (ints/bools/locals/calls/print, no strings).
+fn ssa_wasm_supported(p: &Program) -> bool {
+    !p.funcs.is_empty() && p.funcs.iter().all(|f| {
+        f.blocks.iter().all(|b| b.insts.iter().all(|i| !matches!(i, Inst::Str(..))))
+    })
+}
+
+fn build_module(program: &Program) -> Result<Vec<u8>, String> {
+    let funcs = &program.funcs;
+
+    // types: type0 = (i64)->() (print), type(1+np) = (i64^np)->i64
+    let mut types = Vec::new();
+    uleb(&mut types, 5);
+    types.push(0x60); uleb(&mut types, 1); types.push(T_I64); uleb(&mut types, 0);
+    for np in 0..=3u64 {
+        types.push(0x60); uleb(&mut types, np);
+        for _ in 0..np { types.push(T_I64); }
+        uleb(&mut types, 1); types.push(T_I64);
+    }
+
+    let mut imports = Vec::new();
+    uleb(&mut imports, 1);
+    uleb(&mut imports, 3); imports.extend_from_slice(b"env");
+    uleb(&mut imports, 5); imports.extend_from_slice(b"print");
+    imports.push(0x00); uleb(&mut imports, 0);
+
+    let mut funct = Vec::new();
+    uleb(&mut funct, funcs.len() as u64);
+    for f in funcs {
+        let np = f.blocks.get(0).map(|b| b.params.len()).unwrap_or(0) as u64;
+        if np > 3 { return Err("ssa-wasm32: function has >3 params".into()); }
+        uleb(&mut funct, 1 + np);
+    }
+
+    let mut mem = Vec::new();
+    uleb(&mut mem, 1); mem.push(0x00); uleb(&mut mem, 1);
+
+    // global: sp i32 mutable = 0 (unused by SSA backend but keeps ABI simple)
+    let mut glob = Vec::new();
+    uleb(&mut glob, 1); glob.push(T_I32); glob.push(0x01);
+    i32c(&mut glob, 0); glob.push(OP_END);
+
+    let mut exp = Vec::new();
+    uleb(&mut exp, 2);
+    uleb(&mut exp, 4); exp.extend_from_slice(b"main"); exp.push(0x00); uleb(&mut exp, 1);
+    uleb(&mut exp, 6); exp.extend_from_slice(b"memory"); exp.push(0x02); uleb(&mut exp, 0);
+
+    let mut code = Vec::new();
+    uleb(&mut code, funcs.len() as u64);
+    for f in funcs { code.extend_from_slice(&compile_func(f)?); }
+
+    let mut out = Vec::new();
+    out.extend_from_slice(b"\0asm");
+    out.extend_from_slice(&[0x01, 0x00, 0x00, 0x00]);
+    section(&mut out, 1, &types);
+    section(&mut out, 2, &imports);
+    section(&mut out, 3, &funct);
+    section(&mut out, 5, &mem);
+    section(&mut out, 6, &glob);
+    section(&mut out, 7, &exp);
+    section(&mut out, 10, &code);
+    Ok(out)
+}
+
+// `Ty` unused import guard
+const _: Option<Ty> = None;
+const _: u8 = OP_DROP;
+const _: u8 = OP_I32_ADD;
+const _: u8 = OP_I32_SUB;

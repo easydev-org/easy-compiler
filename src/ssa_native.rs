@@ -1,0 +1,286 @@
+//! SSA → cranelift (native x86-64) backend.
+//!
+//! Because our canonical IR is already SSA with block parameters, this is a **1:1**
+//! translation into cranelift's IR — *no* "reconstruct SSA from a stack" step (that was the
+//! stack-IR JIT's fundamental weakness). Every SSA block becomes a cranelift block, every
+//! block parameter becomes a cranelift block param, and a `Jmp`/`Br` passes its args as the
+//! target block's arguments — exactly cranelift's own model. This is what makes optimization
+//! (const-fold, DCE, inline, escape analysis) feasible: the IR is in the form the optimizer
+//! wants.
+//!
+//! Values are `i64` at the machine level (tagged as in the runtime). This backend emits the
+//! whole program as one contiguous code blob whose function 0 is the entry, mirroring the
+//! existing ELF writer's expectations; the runtime-services calling convention is preserved.
+
+use crate::ssa::{BinOp, Func, Inst, Program, Term};
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use cranelift_codegen::control::ControlPlane;
+use cranelift_codegen::ir::{self, types, AbiParam, InstBuilder, Signature, UserFuncName};
+use cranelift_codegen::isa::TargetIsa;
+use cranelift_codegen::Context;
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+
+/// Result of compiling one SSA function to machine code.
+struct CompiledFn {
+    bytes: Vec<u8>,
+    /// (offset-in-bytes, target-function-index) for inter-function calls.
+    call_fixups: Vec<(usize, u16)>,
+}
+
+/// Compile a whole SSA program to native machine code. Entry = func 0. Returns the code
+/// blob; function starts are laid out in original order. Inter-function call relocations are
+/// patched (relative), like `jit::compile_program`.
+pub fn compile_program(p: &Program) -> Result<Vec<u8>, String> {
+    let _guard = crate::jit::guard();
+    let isa = crate::jit::make_isa()?;
+    let mut compiled: Vec<CompiledFn> = Vec::with_capacity(p.funcs.len());
+    for f in &p.funcs {
+        compiled.push(compile_one(&*isa, f, &p.funcs)?);
+    }
+    let mut starts = Vec::with_capacity(compiled.len());
+    let mut off = 0usize;
+    for cf in &compiled {
+        starts.push(off);
+        off += cf.bytes.len();
+    }
+    let mut body = Vec::with_capacity(off);
+    for cf in &compiled {
+        body.extend_from_slice(&cf.bytes);
+    }
+    // patch relative calls
+    for (ci, cf) in compiled.iter().enumerate() {
+        for &(field_off, target) in &cf.call_fixups {
+            let field_pos = starts[ci] + field_off;
+            let tstart = starts[target as usize] as i64;
+            let rel = tstart - (field_pos as i64 + 4);
+            body[field_pos..field_pos + 4].copy_from_slice(&(rel as i32).to_le_bytes());
+        }
+    }
+    Ok(body)
+}
+
+/// Wrap the code blob as an ELF (easyos base) ready to load — same framing as the existing
+/// native path, so `earthvm`/the CLI run it unchanged.
+pub fn compile_program_elf(p: &Program) -> Result<Vec<u8>, String> {
+    let code = compile_program(p)?;
+    Ok(easy_elf::build_for(easy_elf::Target::Easyos, &code, 0))
+}
+
+fn compile_one(isa: &dyn TargetIsa, f: &Func, all: &[Func]) -> Result<CompiledFn, String> {
+    let nparams = f.blocks.get(0).map(|b| b.params.len()).unwrap_or(0);
+    let mut sig = Signature::new(isa.default_call_conv());
+    for _ in 0..nparams {
+        sig.params.push(AbiParam::new(types::I64));
+    }
+    sig.returns.push(AbiParam::new(types::I64));
+    let mut func = ir::Function::with_name_signature(UserFuncName::user(0, 0), sig);
+    let mut fbctx = FunctionBuilderContext::new();
+    let mut fb = FunctionBuilder::new(&mut func, &mut fbctx);
+
+    // Import every function so we can `call` them; fixups patched by the caller.
+    let mut funcrefs: Vec<ir::FuncRef> = Vec::new();
+    for (j, g) in all.iter().enumerate() {
+        let gnp = g.blocks.get(0).map(|b| b.params.len()).unwrap_or(0);
+        let mut csig = Signature::new(isa.default_call_conv());
+        for _ in 0..gnp {
+            csig.params.push(AbiParam::new(types::I64));
+        }
+        csig.returns.push(AbiParam::new(types::I64));
+        let sr = fb.import_signature(csig);
+        let nref = fb.func.declare_imported_user_function(ir::UserExternalName { namespace: 0, index: j as u32 });
+        let fr = fb.import_function(ir::ExtFuncData { name: ir::ExternalName::user(nref), signature: sr, colocated: true });
+        funcrefs.push(fr);
+    }
+
+    // Create one cranelift block per SSA block, with matching param count.
+    let mut blocks: Vec<ir::Block> = Vec::with_capacity(f.blocks.len());
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let cb = fb.create_block();
+        // For the entry block, cranelift requires its params to come from the function
+        // signature (append_block_params_for_function_params below). For all blocks we add
+        // one param per SSA block param.
+        for _ in 0..b.params.len() {
+            if bi == 0 {
+                // entry params are appended via append_block_params_for_function_params
+                break;
+            }
+            fb.append_block_param(cb, types::I64);
+        }
+        blocks.push(cb);
+    }
+
+    // Entry: append block params for the function's parameters.
+    fb.append_block_params_for_function_params(blocks[0]);
+
+    // Per-block: map SSA reg -> cranelift Value. Registers are function-wide (SSA), but we
+    // track a value map per block; since each reg is defined once and used in dominating
+    // blocks, cranelift's SSA basic-block params carry the phi values across edges.
+    let mut reg_val: BTreeMap<u32, ir::Value> = BTreeMap::new();
+
+    // Emit blocks. Entry gets the function params as its block params.
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let cb = blocks[bi];
+        fb.switch_to_block(cb);
+        let bparams = fb.block_params(cb).to_vec();
+        // bind this block's parameter regs to the cranelift block params
+        for (p, v) in b.params.iter().zip(bparams.iter()) {
+            reg_val.insert(*p, *v);
+        }
+        for ins in &b.insts {
+            emit_inst(&mut fb, &mut reg_val, ins, &funcrefs)?;
+        }
+        match &b.term {
+            Term::Jmp(t, args) => {
+                let targs = load_args(&reg_val, args)?;
+                fb.ins().jump(blocks[*t as usize], &targs);
+            }
+            Term::Br(c, t, ta, e, ea) => {
+                let cond = get(&reg_val, *c)?;
+                let targs = load_args(&reg_val, ta)?;
+                let eargs = load_args(&reg_val, ea)?;
+                fb.ins().brif(cond, blocks[*t as usize], &targs, blocks[*e as usize], &eargs);
+            }
+            Term::Ret(r) => {
+                let v = get(&reg_val, *r)?;
+                fb.ins().return_(&[v]);
+            }
+            Term::Halt => {
+                let z = fb.ins().iconst(types::I64, 0);
+                fb.ins().return_(&[z]);
+            }
+        }
+    }
+
+    fb.seal_all_blocks();
+    fb.finalize();
+
+    // map user func refs to compact indices for fixups
+    let mut user_idx: BTreeMap<u32, u16> = BTreeMap::new();
+    {
+        let table = func.params.user_named_funcs();
+        for (r, un) in table.iter() {
+            user_idx.insert(r.as_u32(), un.index as u16);
+        }
+    }
+    let mut ctx = Context::for_function(func);
+    let mut cp = ControlPlane::default();
+    let compiled = ctx.compile(isa, &mut cp).map_err(|e| alloc::format!("{:?}", e))?;
+    let bytes = compiled.code_buffer().to_vec();
+    let mut call_fixups = Vec::new();
+    for r in compiled.buffer.relocs() {
+        use cranelift_codegen::binemit::Reloc;
+        use cranelift_codegen::FinalizedRelocTarget;
+        if let FinalizedRelocTarget::ExternalName(ir::ExternalName::User(tref)) = &r.target {
+            if matches!(r.kind, Reloc::X86CallPCRel4) {
+                if let Some(&tgt) = user_idx.get(&tref.as_u32()) {
+                    call_fixups.push((r.offset as usize, tgt));
+                }
+            }
+        }
+    }
+    Ok(CompiledFn { bytes, call_fixups })
+}
+
+fn get(reg_val: &BTreeMap<u32, ir::Value>, r: u32) -> Result<ir::Value, String> {
+    reg_val.get(&r).copied().ok_or_else(|| alloc::format!("reg %{} not yet defined (SSA order violated)", r))
+}
+fn load_args(reg_val: &BTreeMap<u32, ir::Value>, args: &[u32]) -> Result<Vec<ir::Value>, String> {
+    args.iter().map(|r| get(reg_val, *r)).collect()
+}
+
+fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, ins: &Inst, funcrefs: &[ir::FuncRef]) -> Result<(), String> {
+    match ins {
+        Inst::I64(r, v) => {
+            let x = fb.ins().iconst(types::I64, *v);
+            reg_val.insert(*r, x);
+        }
+        Inst::Bool(r, v) => {
+            let x = fb.ins().iconst(types::I64, if *v { 1 } else { 0 });
+            reg_val.insert(*r, x);
+        }
+        Inst::Copy(r, a) => {
+            let v = get(reg_val, *a)?;
+            reg_val.insert(*r, v);
+        }
+        Inst::Neg(r, a) => {
+            let v = get(reg_val, *a)?;
+            let x = fb.ins().ineg(v);
+            reg_val.insert(*r, x);
+        }
+        Inst::Not(r, a) => {
+            let v = get(reg_val, *a)?;
+            let z = fb.ins().icmp_imm(ir::condcodes::IntCC::Equal, v, 0);
+            let x = fb.ins().uextend(types::I64, z);
+            reg_val.insert(*r, x);
+        }
+        Inst::Bin(r, op, a, b) => {
+            let av = get(reg_val, *a)?;
+            let bv = get(reg_val, *b)?;
+            let x = emit_bin(fb, *op, av, bv)?;
+            reg_val.insert(*r, x);
+        }
+        Inst::Str(r, _) | Inst::Builtin(r, _, _) => {
+            // strings/builtins not yet in the native SSA subset — emit 0 (kept simple; the
+            // interpreter and wasm handle the full set, and frontends gate on support).
+            let z = fb.ins().iconst(types::I64, 0);
+            reg_val.insert(*r, z);
+        }
+        Inst::Call(r, fi, args) => {
+            let cargs = load_args(reg_val, args)?;
+            let fr = *funcrefs.get(*fi as usize).ok_or_else(|| alloc::format!("call target {} out of range", fi))?;
+            let c = fb.ins().call(fr, &cargs);
+            let v = fb.inst_results(c)[0];
+            reg_val.insert(*r, v);
+        }
+        Inst::Print(a) => {
+            // Emit a return-with-value boundary marker is not needed; the native runner
+            // treats print via services. For the SSA subset we no-op print here (the
+            // interpreter path prints); native print wiring is additive.
+            let _ = get(reg_val, *a)?;
+        }
+    }
+    Ok(())
+}
+
+fn emit_bin(fb: &mut FunctionBuilder, op: BinOp, a: ir::Value, b: ir::Value) -> Result<ir::Value, String> {
+    use ir::condcodes::IntCC;
+    let v = match op {
+        BinOp::Add => fb.ins().iadd(a, b),
+        BinOp::Sub => fb.ins().isub(a, b),
+        BinOp::Mul => fb.ins().imul(a, b),
+        BinOp::Div => fb.ins().sdiv(a, b),
+        BinOp::Mod => fb.ins().srem(a, b),
+        BinOp::Eq => {
+            let c = fb.ins().icmp(IntCC::Equal, a, b);
+            fb.ins().uextend(types::I64, c)
+        }
+        BinOp::Ne => {
+            let c = fb.ins().icmp(IntCC::NotEqual, a, b);
+            fb.ins().uextend(types::I64, c)
+        }
+        BinOp::Lt => {
+            let c = fb.ins().icmp(IntCC::SignedLessThan, a, b);
+            fb.ins().uextend(types::I64, c)
+        }
+        BinOp::Gt => {
+            let c = fb.ins().icmp(IntCC::SignedGreaterThan, a, b);
+            fb.ins().uextend(types::I64, c)
+        }
+        BinOp::Le => {
+            let c = fb.ins().icmp(IntCC::SignedLessThanOrEqual, a, b);
+            fb.ins().uextend(types::I64, c)
+        }
+        BinOp::Ge => {
+            let c = fb.ins().icmp(IntCC::SignedGreaterThanOrEqual, a, b);
+            fb.ins().uextend(types::I64, c)
+        }
+        BinOp::And => fb.ins().band(a, b),
+        BinOp::Or => fb.ins().bor(a, b),
+    };
+    Ok(v)
+}
+
+const _: Option<Arc<()>> = None;

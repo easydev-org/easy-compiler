@@ -224,6 +224,16 @@ impl Interp {
         self.spawn_program_on(dom, prog)
     }
 
+    /// Run a whole [`Program`] to completion on a fresh domain and return its printed
+    /// output. This is the **single canonical interpreter entry** used by every language
+    /// that lowers to the shared IR (the unified execution path).
+    pub fn run_program(name: &str, policy: GcPolicy, prog: Program) -> Result<Vec<String>, ExecError> {
+        let mut it = Interp::new(10_000_000);
+        let id = it.spawn_program(name, policy, prog);
+        it.run()?;
+        Ok(it.output(id))
+    }
+
     /// Spawn a program onto an EXISTING domain id (shared runtime; used when a host like
     /// EarthVm already created the domain, e.g. for a script language on the shared Nodule).
     pub fn spawn_program_on(&mut self, dom: usize, prog: Program) -> usize {

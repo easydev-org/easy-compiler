@@ -74,6 +74,10 @@ pub mod backend;
 pub mod backend_native;
 pub mod backend_wasm;
 pub mod target;
+pub mod lower;
+pub mod ssa;
+pub mod ssa_wasm;
+pub mod ssa_native;
 
 use alloc::string::String;
 use alloc::vec::Vec;

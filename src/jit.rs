@@ -29,7 +29,13 @@ use crate::ir::Instr;
 struct JitGuard(crate::backend::CompileGuard);
 impl JitGuard { fn acquire() -> JitGuard { JitGuard(crate::backend::CompileGuard::acquire()) } }
 
-fn make_isa() -> Result<Arc<dyn TargetIsa>, String> {
+/// Public RAII guard so other cranelift-using backend modules (ssa_native) serialize on
+/// the same process-global lock as the stack-IR JIT and the Flint AOT backend.
+pub fn guard() -> crate::backend::CompileGuard {
+    crate::backend::CompileGuard::acquire()
+}
+
+pub fn make_isa() -> Result<Arc<dyn TargetIsa>, String> {
     let mut b = settings::builder();
     b.set("is_pic", "false").map_err(|e| alloc::format!("{}", e))?;
     let flags = settings::Flags::new(b);
