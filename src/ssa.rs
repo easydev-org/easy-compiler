@@ -190,6 +190,20 @@ pub enum Inst {
     LocalSet(Reg, Reg, Reg),
     /// `print a` (no result)
     Print(Reg),
+    /// `dst = gen_new(func, args…)` — create a suspended generator (coroutine) over `func`.
+    GenNew(Reg, u16, Vec<Reg>),
+    /// `gen_step(gen)` — resume the generator to its next `Yield`. Sets `value` to the
+    /// yielded value (or 0) and `found` to 1 if a value was yielded, 0 when exhausted.
+    GenStep(Reg, Reg, Reg),
+    /// Suspend the current generator, yielding `val` (only valid inside a generator).
+    Yield(Reg),
+    /// `dst = spawn(func, args…)` — schedule a task; pushes its handle.
+    SpawnTask(Reg, u16, Vec<Reg>),
+    /// `dst = await(handle)` — run the task to completion, pushing its result.
+    Await(Reg, Reg),
+    /// `dst = spawn_dyn(fidx_reg, args…)` — schedule the function whose index is the runtime
+    /// value in `fidx_reg` (Opal pushes the target index as a value before `Spawn(argc)`).
+    SpawnDyn(Reg, Reg, Vec<Reg>),
 }
 
 /// Growable-vector operations (the stack IR's Vec*), stored in the cell arena as `SVal::Vec`.
@@ -299,6 +313,10 @@ impl Inst {
             | Inst::Bin(r, _, _, _) | Inst::Neg(r, _) | Inst::Not(r, _)
             | Inst::Copy(r, _) | Inst::Builtin(r, _, _) | Inst::Call(r, _, _) | Inst::CallExtern(r, _, _) | Inst::RecvMsg(r) => Some(*r),
             Inst::SendMsgTo(_, _) => None,
+            Inst::Yield(_) => None,
+            Inst::GenNew(r, _, _) | Inst::SpawnTask(r, _, _) | Inst::Await(r, _) => Some(*r),
+            Inst::GenStep(v, _, _) => Some(*v),
+            Inst::SpawnDyn(r, _, _) => Some(*r),
         }
     }
 }
@@ -600,11 +618,28 @@ pub struct Interp {
     /// pointer to the Nodule so `send`/`recv` reach other domains' mailboxes.
     pub domain: Option<usize>,
     pub nodule: Option<*mut crate::nodule::Nodule>,
+    /// Suspended generators/tasks (coroutines): each holds a paused SSA activation.
+    tasks: alloc::vec::Vec<Task>,
+}
+
+/// A resumable activation of an SSA function (a generator/coroutine). Running it to a
+/// `Yield` suspends here, capturing `regs` and the current block so it can resume later.
+struct Task {
+    func: u16,
+    regs: alloc::vec::Vec<SVal>,
+    cur: BlockId,
+    /// Next instruction index within `cur` to execute (resume point after a `Yield`).
+    pc: usize,
+    started: bool,
+    done: bool,
+    /// value passed out by the last `Yield`, and the value passed back in on resume.
+    yielded: Option<SVal>,
+    result: SVal,
 }
 
 impl Interp {
     pub fn new(budget: u64) -> Self {
-        Interp { output: Vec::new(), budget, cells: Vec::new(), objs: Vec::new(), obj_live: Vec::new(), obj_old: Vec::new(), obj_roots: Vec::new(), microtasks: Vec::new(), mailbox: Vec::new(), mem: alloc::vec::Vec::new(), domain: None, nodule: None }
+        Interp { output: Vec::new(), budget, cells: Vec::new(), objs: Vec::new(), obj_live: Vec::new(), obj_old: Vec::new(), obj_roots: Vec::new(), microtasks: Vec::new(), mailbox: Vec::new(), mem: alloc::vec::Vec::new(), domain: None, nodule: None, tasks: Vec::new() }
     }
     /// Number of live identity objects (for ARC-style observability).
     pub fn live_objects(&self) -> usize {
@@ -747,11 +782,7 @@ impl Interp {
     fn call(&mut self, prog: &Program, fidx: u16, args: &[SVal]) -> Result<SVal, SsaError> {
         let f = prog.funcs.get(fidx as usize).ok_or(SsaError::BadBlock(fidx as u32))?;
         let mut regs: Vec<SVal> = alloc::vec![SVal::Unit; f.nregs()];
-        // entry block params = function params
         let entry = f.blocks.get(0).ok_or(SsaError::BadBlock(0))?;
-        // Be lenient on arity: pad missing args with 0 and ignore extras. This matches the
-        // stack-IR backends (which pass a fixed arg window) and the stack->SSA converter,
-        // where a function's declared param count may exceed the call site's arg count.
         for (i, p) in entry.params.iter().enumerate() {
             let a = args.get(i).cloned().unwrap_or(SVal::Int(0));
             self.set(&mut regs, *p, a)?;
@@ -781,6 +812,61 @@ impl Interp {
                 Term::Halt => {
                     return Ok(regs.last().cloned().unwrap_or(SVal::Unit));
                 }
+            }
+        }
+    }
+
+    /// Create a suspended generator over `fidx` with `args` (seed the entry params). Returns
+    /// the task handle (index into `self.tasks`).
+    fn start_task(&mut self, prog: &Program, fidx: u16, args: &[SVal]) -> Result<usize, SsaError> {
+        let f = prog.funcs.get(fidx as usize).ok_or(SsaError::BadBlock(fidx as u32))?;
+        let mut regs: Vec<SVal> = alloc::vec![SVal::Unit; f.nregs()];
+        let entry = f.blocks.get(0).ok_or(SsaError::BadBlock(0))?;
+        for (i, p) in entry.params.iter().enumerate() {
+            let a = args.get(i).cloned().unwrap_or(SVal::Int(0));
+            self.set(&mut regs, *p, a)?;
+        }
+        self.tasks.push(Task { func: fidx, regs, cur: 0, pc: 0, started: false, done: false, yielded: None, result: SVal::Unit });
+        Ok(self.tasks.len() - 1)
+    }
+
+    /// Resume task `tid`, running until it `Yield`s (returns `Ok(true)` with the value in
+    /// `task.yielded`) or completes (returns `Ok(false)` with the result in `task.result`).
+    fn resume_task(&mut self, prog: &Program, tid: usize) -> Result<bool, SsaError> {
+        let func = self.tasks[tid].func;
+        let mut regs = core::mem::take(&mut self.tasks[tid].regs);
+        let mut cur = self.tasks[tid].cur;
+        let mut pc = self.tasks[tid].pc;
+        loop {
+            if self.budget == 0 { self.tasks[tid].regs = regs; self.tasks[tid].cur = cur; self.tasks[tid].pc = pc; return Err(SsaError::Msg("step budget exhausted".into())); }
+            self.budget -= 1;
+            let f = prog.funcs.get(func as usize).ok_or(SsaError::BadBlock(func as u32))?.clone();
+            let blk = f.blocks.get(cur as usize).ok_or(SsaError::BadBlock(cur))?.clone();
+            while pc < blk.insts.len() {
+                let ins = &blk.insts[pc];
+                if let Inst::Yield(vr) = ins {
+                    let v = self.get(&regs, *vr)?.clone();
+                    self.tasks[tid].regs = regs;
+                    self.tasks[tid].cur = cur;
+                    self.tasks[tid].pc = pc + 1; // resume after the Yield
+                    self.tasks[tid].started = true;
+                    self.tasks[tid].yielded = Some(v);
+                    return Ok(true);
+                }
+                self.exec_inst(prog, &mut regs, ins)?;
+                pc += 1;
+            }
+            // end of block: follow terminator
+            let next_term = blk.term.clone();
+            match &next_term {
+                Term::Jmp(t, a) => { self.bind_params(&f, &mut regs, *t, a)?; cur = *t; pc = 0; }
+                Term::Br(c, t, ta, fblk, fa) => {
+                    let cv = self.get(&regs, *c)?.clone();
+                    let (dst, dargs) = if cv.truthy() { (*t, ta.clone()) } else { (*fblk, fa.clone()) };
+                    self.bind_params(&f, &mut regs, dst, &dargs)?; cur = dst; pc = 0;
+                }
+                Term::Ret(r) => { let v = self.get(&regs, *r)?.clone(); self.tasks[tid].regs = regs; self.tasks[tid].done = true; self.tasks[tid].result = v; return Ok(false); }
+                Term::Halt => { let v = regs.last().cloned().unwrap_or(SVal::Unit); self.tasks[tid].regs = regs; self.tasks[tid].done = true; self.tasks[tid].result = v; return Ok(false); }
             }
         }
     }
@@ -1256,6 +1342,40 @@ impl Interp {
                         }
                     }
                 };
+                self.set(regs, *r, out)
+            }
+            Inst::GenNew(r, fidx, args) => {
+                let mut vals = Vec::with_capacity(args.len());
+                for a in args { vals.push(self.get(regs, *a)?.clone()); }
+                let tid = self.start_task(prog, *fidx, &vals)?;
+                self.set(regs, *r, SVal::Int(tid as i64))
+            }
+            Inst::GenStep(vr, found, gen) => {
+                let tid = self.get(regs, *gen)?.as_int()? as usize;
+                let (val, has) = if tid >= self.tasks.len() || self.tasks[tid].done { (SVal::Int(0), false) }
+                    else { match self.resume_task(prog, tid)? { true => (self.tasks[tid].yielded.take().unwrap_or(SVal::Int(0)), true), false => (SVal::Int(0), false) } };
+                self.set(regs, *vr, val)?;
+                self.set(regs, *found, SVal::Int(if has { 1 } else { 0 }))
+            }
+            Inst::SpawnDyn(r, fidx, args) => {
+                // The runtime value is the Opal proto index; SSA function = proto + 1.
+                let fi = self.get(regs, *fidx)?.as_int()? as u16 + 1;
+                let mut vals = Vec::with_capacity(args.len());
+                for a in args { vals.push(self.get(regs, *a)?.clone()); }
+                let tid = self.start_task(prog, fi, &vals)?;
+                self.set(regs, *r, SVal::Int(tid as i64))
+            }
+            Inst::Yield(_) => { Ok(()) }
+            Inst::SpawnTask(r, fidx, args) => {
+                let mut vals = Vec::with_capacity(args.len());
+                for a in args { vals.push(self.get(regs, *a)?.clone()); }
+                let tid = self.start_task(prog, *fidx, &vals)?;
+                self.set(regs, *r, SVal::Int(tid as i64))
+            }
+            Inst::Await(r, h) => {
+                let tid = self.get(regs, *h)?.as_int()? as usize;
+                let out = if tid >= self.tasks.len() { SVal::Unit }
+                    else { while !self.tasks[tid].done { if !self.resume_task(prog, tid)? { break; } } self.tasks[tid].result.clone() };
                 self.set(regs, *r, out)
             }
             Inst::ObjGet(r, obj, name) => {
@@ -2057,6 +2177,36 @@ impl FnBuilder {
     pub fn recv_msg(&mut self) -> Reg {
         let r = self.fresh(Ty::Unit);
         self.push(Inst::RecvMsg(r));
+        r
+    }
+    /// `dst = gen_new(func, args…)` — a suspended generator over `func`.
+    pub fn gen_new(&mut self, fidx: u16, args: &[Reg]) -> Reg {
+        let r = self.fresh(Ty::I64);
+        self.push(Inst::GenNew(r, fidx, args.to_vec()));
+        r
+    }
+    /// `(dst, found) = gen_step(gen)` — resume a generator: `dst` is the yielded value,
+    /// `found` is 1 if it yielded or 0 when exhausted.
+    pub fn gen_step(&mut self, gen: Reg) -> (Reg, Reg) {
+        let v = self.fresh(Ty::Unit);
+        let f = self.fresh(Ty::I64);
+        self.push(Inst::GenStep(v, f, gen));
+        (v, f)
+    }
+    /// Suspend the current generator, yielding `val`.
+    pub fn yield_val(&mut self, val: Reg) {
+        self.push(Inst::Yield(val));
+    }
+    /// `dst = spawn(func, args…)` — schedule a task; yields its handle.
+    pub fn spawn_task(&mut self, fidx: u16, args: &[Reg]) -> Reg {
+        let r = self.fresh(Ty::I64);
+        self.push(Inst::SpawnTask(r, fidx, args.to_vec()));
+        r
+    }
+    /// `dst = await(handle)` — run a task to completion, producing its result.
+    pub fn await_task(&mut self, handle: Reg) -> Reg {
+        let r = self.fresh(Ty::Unit);
+        self.push(Inst::Await(r, handle));
         r
     }
     pub fn send_msg(&mut self, tag: Reg, val: Reg) {

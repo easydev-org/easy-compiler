@@ -537,6 +537,10 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, i
             reg_val.insert(*r, z);
         }
         Inst::CollOp(r, _, _) => { let z = fb.ins().iconst(types::I64, 0); reg_val.insert(*r, z); }
+        Inst::GenNew(r, _, _) | Inst::SpawnTask(r, _, _) | Inst::Await(r, _) => { let z = fb.ins().iconst(types::I64, 0); reg_val.insert(*r, z); }
+        Inst::GenStep(v, f, _) => { let z = fb.ins().iconst(types::I64, 0); reg_val.insert(*v, z); reg_val.insert(*f, z); }
+        Inst::SpawnDyn(r, _, _) => { let z = fb.ins().iconst(types::I64, 0); reg_val.insert(*r, z); }
+        Inst::Yield(_) => { }
         Inst::SendMsgTo(_, _) => { }
         Inst::RecvMsg(r) => { let z = fb.ins().iconst(types::I64, 0); reg_val.insert(*r, z); }
         Inst::CallExtern(_, _, _) => { return Err("ssa: unresolved extern call (link before codegen)".into()); }

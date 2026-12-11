@@ -241,6 +241,9 @@ fn emit_inst(out: &mut Vec<u8>, l: &Layout, f: &Func, ins: &Inst) -> Result<(), 
         Inst::CtxSwitch(_, _) => {}
         Inst::MemStore(_, _) => {}
         Inst::CollOp(r, _, _) => { i64c(out, 0); lset(out, lreg(l, *r)); }
+        Inst::GenNew(r, _, _) | Inst::SpawnTask(r, _, _) | Inst::Await(r, _) => { i64c(out, 0); lset(out, lreg(l, *r)); }
+        Inst::GenStep(v, f, _) | Inst::SpawnDyn(v, f, _) => { i64c(out, 0); lset(out, lreg(l, *v)); lset(out, lreg(l, *f)); }
+        Inst::Yield(_) => { }
         Inst::SendMsgTo(_, _) => { }
         Inst::RecvMsg(r) => { i64c(out, 0); lset(out, lreg(l, *r)); }
         Inst::CallExtern(_, _, _) => { return Err("ssa: unresolved extern call (link before codegen)".into()); }

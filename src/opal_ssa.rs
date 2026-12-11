@@ -132,6 +132,7 @@ pub fn supported(code: &[P]) -> bool {
                 | P::List(_) | P::Dict(_) | P::IndexGet | P::IndexSet | P::Slice
                 | P::StrFormat | P::DictGet
                 | P::CallUser(_, _) | P::Return | P::Print | P::Halt | P::Pop
+                | P::GenNew(_, _) | P::GenNext | P::Yield | P::Spawn(_) | P::Await
         )
     })
 }
@@ -163,6 +164,11 @@ fn effect(ins: &P, hi: i32, pc: usize) -> Result<Vec<(usize, i32)>, String> {
         // *Keep forks: fall-through pops the TOS; the jump keeps it (one more on the stack).
         P::JzKeep(t) | P::JnzKeep(t) => alloc::vec![(pc + 1, hi - 1), (*t as usize, hi)],
         P::CallUser(_, argc) => alloc::vec![(pc + 1, hi - *argc as i32 + 1)],
+        P::GenNew(_, argc) => alloc::vec![(pc + 1, hi - *argc as i32 + 1)],
+        P::GenNext => alloc::vec![(pc + 1, hi + 1)], // pop gen, push value+found
+        P::Yield => alloc::vec![(pc + 1, hi - 1)],
+        P::Spawn(argc) => alloc::vec![(pc + 1, hi - *argc as i32)],
+        P::Await => alloc::vec![(pc + 1, hi)], // pop handle, push result
         P::Return => Vec::new(),
         P::Print => alloc::vec![(pc + 1, hi - 1)],
         P::Halt => Vec::new(),
@@ -475,6 +481,48 @@ fn convert(code: &[P], nslots: u16, nparams: usize, name: &str) -> Result<Func, 
                     args.reverse();
                     let r = fresh!(Ty::I64);
                     insts.push(S::Call(r, *idx + 1, args)); // proto i -> program func i+1
+                    stack.push(r);
+                }
+                P::GenNew(idx, argc) => {
+                    let mut args = Vec::with_capacity(*argc as usize);
+                    for _ in 0..*argc { args.push(stack.pop().ok_or("gen args underflow")?); }
+                    args.reverse();
+                    let r = fresh!(Ty::I64);
+                    insts.push(S::GenNew(r, *idx + 1, args)); // proto i -> func i+1
+                    stack.push(r);
+                }
+                P::GenNext => {
+                    let gen = stack.pop().ok_or("gennext underflow")?;
+                    // resume -> (value, found); push value then found (found on top).
+                    let v = fresh!(Ty::I64);
+                    let f = fresh!(Ty::I64);
+                    insts.push(S::GenStep(v, f, gen));
+                    stack.push(v);
+                    stack.push(f);
+                }
+                P::Yield => {
+                    let v = stack.pop().ok_or("yield underflow")?;
+                    insts.push(S::Yield(v));
+                }
+                P::Spawn(argc) => {
+                    // Opal: `spawn(fn())` — the target fn index was pushed before args; but the
+                    // bytecode pops argc args and the function index is on the stack top below.
+                    // Simplify: the fn index is the literal pushed just before (handled by the
+                    // compiler as Spawn(argc) with idx pushed on stack). Pop idx then args.
+                    let idx = stack.pop().ok_or("spawn idx underflow")?;
+                    let mut args = Vec::with_capacity(*argc as usize);
+                    for _ in 0..*argc { args.push(stack.pop().ok_or("spawn args underflow")?); }
+                    args.reverse();
+                    // idx is a runtime value; we require it to be a constant literal — look it up.
+                    // Fall back: treat idx reg as unrepresentable; use a dynamic spawn.
+                    let h = fresh!(Ty::I64);
+                    insts.push(S::SpawnDyn(h, idx, args));
+                    stack.push(h);
+                }
+                P::Await => {
+                    let h = stack.pop().ok_or("await underflow")?;
+                    let r = fresh!(Ty::Unit);
+                    insts.push(S::Await(r, h));
                     stack.push(r);
                 }
                 P::Print => {
