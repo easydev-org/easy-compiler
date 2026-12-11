@@ -100,10 +100,17 @@ fn coroutine_rejected_natively() {
 }
 
 #[test]
-fn collections_rejected_natively() {
-    // Lists/maps (CollOp) are outside the native subset: a reachable list program must ERROR
-    // natively (so callers use the interpreter), not silently return 0.
-    let src = "fun main() -> i64 { val xs = [1,2,3]\nreturn xs.sum() }";
-    let e = compile_native(src).unwrap_err();
-    assert!(e.contains("collection"), "got: {}", e);
+fn list_index_len_native() {
+    // Native list model: a list is a heap block [len, e0, ...]; index-get + len work natively.
+    let src = "fun main() -> i64 { var xs = [10,20,30]\nreturn xs[0] + xs[1] + xs[2] }";
+    assert_eq!(run_native(src), 60);
+    let src2 = "fun main() -> i64 { var xs = [1,2,3,4,5]\nreturn xs.len() }";
+    assert_eq!(run_native(src2), 5);
+}
+
+#[test]
+fn list_loop_sum_native() {
+    // Sum a list with a while loop over index-get + len (no .sum(), which uses CollOp::Sum).
+    let src = "fun main() -> i64 { var xs = [1,2,3,4]\nvar s = 0\nvar i = 0\nwhile i < xs.len() { s = s + xs[i]\ni = i + 1 }\nreturn s }";
+    assert_eq!(run_native(src), 10);
 }

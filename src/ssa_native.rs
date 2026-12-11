@@ -17,6 +17,8 @@
 //! - control flow (blocks, `Jmp/Br/Ret/Halt`) and `Call` to other functions
 //! - ref cells (`RefNew/RefGet/RefSet`) via cranelift stack slots — used by `for..range` counters
 //! - records (`NewRec/FieldGet/FieldSet`) via a program-wide field layout + stack slots
+//! - lists (`NewList/ListGet/DictGet/Len`) via an mmap heap: a list is a block [len, e0, e1, ...];
+//!   index-get loads element at base+8*(idx+1), len loads word 0 (Concat/Dict ops still interpreter)
 //!
 //! Anything else (closures `MakeClosure/CallInd/Apply`, coroutines `GenNew/Yield/SpawnTask/Await`,
 //! dynamic objects/aggregates, string builtins) currently emits a 0 stub here. Such programs are
@@ -683,8 +685,52 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, s
             let z = fb.ins().iconst(types::I64, 0);
             reg_val.insert(*r, z);
         }
-        Inst::CollOp(_, _, _) => {
-            return Err(String::from("native backend: collections (list/map) are not yet in the native subset; use the interpreter"));
+        Inst::CollOp(r, op, args) => {
+            use crate::ssa::CollOp;
+            match op {
+                // Bounded list model in native: a list is a heap block [len, e0, e1, ...] (i64 words).
+                CollOp::NewList => {
+                    let n = args.len() as i64;
+                    // allocate (n+1) words via mmap (syscall stub, same as MemAlloc)
+                    let nf = funcrefs.len();
+                    let fr = funcrefs[nf - 2];
+                    let nr = fb.ins().iconst(types::I64, 9);
+                    let addr0 = fb.ins().iconst(types::I64, 0);
+                    let len_b = fb.ins().iconst(types::I64, ((n + 1) * 8).max(8));
+                    let prot = fb.ins().iconst(types::I64, 3);
+                    let flags = fb.ins().iconst(types::I64, 34);
+                    let fd = fb.ins().iconst(types::I64, -1);
+                    let off = fb.ins().iconst(types::I64, 0);
+                    let c = fb.ins().call(fr, &[nr, addr0, len_b, prot, flags, fd, off]);
+                    let base = fb.inst_results(c)[0];
+                    // store len at offset 0
+                    let nval = fb.ins().iconst(types::I64, n);
+                    fb.ins().store(ir::MemFlags::new(), nval, base, 0);
+                    for (i, a) in args.iter().enumerate() {
+                        let v = get(reg_val, *a)?;
+                        fb.ins().store(ir::MemFlags::new(), v, base, ((i as i32) + 1) * 8);
+                    }
+                    reg_val.insert(*r, base);
+                }
+                CollOp::Len => {
+                    let base = get(reg_val, args[0])?;
+                    let v = fb.ins().load(types::I64, ir::MemFlags::new(), base, 0);
+                    reg_val.insert(*r, v);
+                }
+                CollOp::ListGet | CollOp::DictGet => {
+                    // list index: load element at [base + 8*(idx+1)]
+                    let base = get(reg_val, args[0])?;
+                    let idx = get(reg_val, args[1])?;
+                    let byteoff = fb.ins().imul_imm(idx, 8);
+                    let plus8 = fb.ins().iadd_imm(byteoff, 8);
+                    let addr = fb.ins().iadd(base, plus8);
+                    let v = fb.ins().load(types::I64, ir::MemFlags::new(), addr, 0);
+                    reg_val.insert(*r, v);
+                }
+                _ => {
+                    return Err(String::from("native backend: this collection op is outside the native subset; use the interpreter"));
+                }
+            }
         }
         Inst::GenNew(_, _, _) | Inst::SpawnTask(_, _, _) | Inst::Await(_, _)
         | Inst::GenStep(_, _, _) | Inst::SpawnDyn(_, _, _) => {
