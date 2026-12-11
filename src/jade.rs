@@ -160,6 +160,15 @@ pub struct StructDef {
     pub is_data: bool,
 }
 
+/// An `object` singleton: members are accessed statically (`Config.x`, `Config.f()`).
+/// `val` members have their initializer inlined at each use; `fun`s become top-level funcs
+/// named `__obj_<obj>_<name>`.
+#[derive(Clone, Debug)]
+pub struct ObjectDef {
+    pub name: String,
+    pub vals: Vec<(String, Option<Ty>, Expr)>,
+}
+
 /// An enum declaration: `enum Color { RED, GREEN, BLUE }`.
 #[derive(Clone, Debug)]
 pub struct EnumDef {
@@ -239,7 +248,7 @@ fn lex(src: &str) -> Result<Vec<T>, String> {
         if c.is_ascii_alphabetic() || c == b'_' {
             let s = i; while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
             let w = core::str::from_utf8(&b[s..i]).unwrap_or("").to_string();
-            let kw = matches!(w.as_str(), "fun" | "val" | "var" | "return" | "if" | "else" | "while" | "for" | "in" | "break" | "continue" | "until" | "downTo" | "step" | "when" | "struct" | "interface" | "enum" | "class" | "data" | "null" | "true" | "false" | "Ok" | "Err");
+            let kw = matches!(w.as_str(), "fun" | "val" | "var" | "return" | "if" | "else" | "while" | "for" | "in" | "break" | "continue" | "until" | "downTo" | "step" | "when" | "struct" | "interface" | "enum" | "class" | "data" | "object" | "null" | "true" | "false" | "Ok" | "Err");
             o.push(if kw { T::Kw(w) } else { T::Id(w) });
             continue;
         }
@@ -343,13 +352,61 @@ impl P {
         })
     }
 
-    fn parse_program(&mut self) -> Result<(Vec<EnumDef>, Vec<InterfaceDef>, Vec<StructDef>, Vec<Func>), String> {
+    fn parse_program(&mut self) -> Result<(Vec<EnumDef>, Vec<InterfaceDef>, Vec<StructDef>, Vec<ObjectDef>, Vec<Func>), String> {
         let mut funcs = Vec::new();
         let mut structs: Vec<StructDef> = Vec::new();
         let mut interfaces: Vec<InterfaceDef> = Vec::new();
         let mut enums: Vec<EnumDef> = Vec::new();
+        let mut objects: Vec<ObjectDef> = Vec::new();
         while self.peek().is_some() {
             match self.bump() {
+                Some(T::Kw(k)) if k == "object" => {
+                    let name = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("object name, got {:?}", o)) };
+                    self.eat_sym("{")?;
+                    let mut vals: alloc::vec::Vec<(String, Option<Ty>, Expr)> = alloc::vec::Vec::new();
+                    while !self.at_sym("}") {
+                        if self.at_kw("fun") {
+                            // method (no receiver): compiled to a top-level `__obj_<obj>_<name>` fn.
+                            self.bump();
+                            let mname = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("method name, got {:?}", o)) };
+                            let (tparams, tbounds) = self.parse_type_params()?;
+                            let saved_tp = core::mem::replace(&mut self.type_params, tparams);
+                            let saved_b = core::mem::replace(&mut self.type_bounds, tbounds.clone());
+                            self.eat_sym("(")?;
+                            let mut params = Vec::new();
+                            let mut defaults: Vec<Option<Expr>> = Vec::new();
+                            while !self.at_sym(")") {
+                                let pn = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("param name, got {:?}", o)) };
+                                self.eat_sym(":")?;
+                                let pt = self.parse_type()?;
+                                let d = if self.at_sym("=") { self.bump(); Some(self.parse_expr()?) } else { None };
+                                params.push((pn, pt)); defaults.push(d);
+                                if self.at_sym(",") { self.bump(); }
+                            }
+                            self.eat_sym(")")?;
+                            let ret = if self.at_sym("->") { self.bump(); self.parse_type()? } else { Ty::Void };
+                            self.eat_sym("{")?;
+                            let body = self.parse_block()?;
+                            self.type_params = saved_tp;
+                            self.type_bounds = saved_b;
+                            funcs.push(Func { name: alloc::format!("__obj_{}_{}", name, mname), params, ret, body, bounds: tbounds, defaults, ext_recv: None });
+                            continue;
+                        }
+                        if self.at_kw("val") || self.at_kw("var") {
+                            self.bump();
+                            let vn = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("object member name, got {:?}", o)) };
+                            let vty = if self.at_sym(":") { self.bump(); Some(self.parse_type()?) } else { None };
+                            self.eat_sym("=")?;
+                            let e = self.parse_expr()?;
+                            vals.push((vn, vty, e));
+                            continue;
+                        }
+                        return Err(format!("unexpected token in object `{}`", name));
+                    }
+                    self.eat_sym("}")?;
+                    if objects.iter().any(|o| o.name == name) { return Err(format!("duplicate object `{}`", name)); }
+                    objects.push(ObjectDef { name, vals });
+                }
                 Some(T::Kw(k)) if k == "enum" => {
                     let name = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("enum name, got {:?}", o)) };
                     self.eat_sym("{")?;
@@ -544,7 +601,7 @@ impl P {
                 other => return Err(format!("unexpected at top level: {:?}", other)),
             }
         }
-        Ok((enums, interfaces, structs, funcs))
+        Ok((enums, interfaces, structs, objects, funcs))
     }
 
     fn parse_block(&mut self) -> Result<Vec<Stmt>, String> {
@@ -1707,6 +1764,81 @@ fn build_ext_map(funcs: &[Func]) -> BTreeMap<String, (Ty, Ty, String)> {
     m
 }
 
+
+/// Object member map: object name -> (val members by name -> (declared type?, init expr)).
+fn build_object_map(objects: &[ObjectDef]) -> BTreeMap<String, BTreeMap<String, (Option<Ty>, Expr)>> {
+    let mut m = BTreeMap::new();
+    for o in objects {
+        let mut vals = BTreeMap::new();
+        for (n, t, e) in &o.vals { vals.insert(n.clone(), (t.clone(), e.clone())); }
+        m.insert(o.name.clone(), vals);
+    }
+    m
+}
+
+/// Rewrite `Config.x` / `Config.m(...)` for object singletons:
+/// `Config.val` -> the val's initializer expression (inlined);
+/// `Config.method(args)` -> `Call(__obj_Config_method, args)`;
+/// `Config.other(...)` with unknown member is left to the checker to error.
+fn rewrite_object_expr(e: &mut Expr, objs: &BTreeMap<String, BTreeMap<String, (Option<Ty>, Expr)>>) {
+    // Recurse first (bottom-up).
+    match e {
+        Expr::Bin(_, a, b) => { rewrite_object_expr(a, objs); rewrite_object_expr(b, objs); }
+        Expr::Neg(a) | Expr::Not(a) | Expr::Ok(a) | Expr::Err(a) | Expr::Try(a) => rewrite_object_expr(a, objs),
+        Expr::Elvis(a, b) => { rewrite_object_expr(a, objs); rewrite_object_expr(b, objs); }
+        Expr::Call(_, args) => { for a in args { rewrite_object_expr(a, objs); } }
+        Expr::ListLit(items) => { for a in items { rewrite_object_expr(a, objs); } }
+        Expr::Index(a, b) => { rewrite_object_expr(a, objs); rewrite_object_expr(b, objs); }
+        Expr::If(c, a, b) => { rewrite_object_expr(c, objs); rewrite_object_expr(a, objs); rewrite_object_expr(b, objs); }
+        Expr::When(subj, arms) => { rewrite_object_expr(subj, objs); for (c, b) in arms { if let Some(c) = c { rewrite_object_expr(c, objs); } rewrite_object_expr(b, objs); } }
+        Expr::WhenCond(arms, els) => { for (c, b) in arms { rewrite_object_expr(c, objs); rewrite_object_expr(b, objs); } rewrite_object_expr(els, objs); }
+        Expr::StructLit(_, fields) => { for (_, v) in fields { rewrite_object_expr(v, objs); } }
+        Expr::Field(a, _) => rewrite_object_expr(a, objs),
+        Expr::Method(a, _, args) | Expr::SafeMethod(a, _, args) => { rewrite_object_expr(a, objs); for x in args { rewrite_object_expr(x, objs); } }
+        Expr::Interp(parts) => { for p in parts { if let StrPart::Expr(x) = p { rewrite_object_expr(x, objs); } } }
+        Expr::Lambda(_, body) => rewrite_object_expr(body, objs),
+        Expr::NamedArg(_, inner) => rewrite_object_expr(inner, objs),
+        _ => {}
+    }
+    // Now rewrite object member access at this node.
+    let obj_name = match e {
+        Expr::Field(recv, _) => match &**recv { Expr::Var(n) if objs.contains_key(n) => Some(n.clone()), _ => None },
+        Expr::Method(recv, _, _) => match &**recv { Expr::Var(n) if objs.contains_key(n) => Some(n.clone()), _ => None },
+        _ => None,
+    };
+    if let Some(on) = obj_name {
+        let members = objs.get(&on).cloned().unwrap_or_default();
+        match e {
+            Expr::Field(_, fname) => {
+                if let Some((_, init)) = members.get(fname).cloned() {
+                    *e = init;
+                }
+            }
+            Expr::Method(_, mname, args) => {
+                let mangled = alloc::format!("__obj_{}_{}", on, mname);
+                let callargs = args.clone();
+                *e = Expr::Call(mangled, callargs);
+            }
+            _ => {}
+        }
+    }
+}
+fn rewrite_object_stmts(stmts: &mut Vec<Stmt>, objs: &BTreeMap<String, BTreeMap<String, (Option<Ty>, Expr)>>) {
+    for st in stmts.iter_mut() {
+        match st {
+            Stmt::Val { init, .. } => rewrite_object_expr(init, objs),
+            Stmt::Assign(_, e) | Stmt::FieldSet(_, _, e) | Stmt::Return(e) | Stmt::Print(e) | Stmt::ExprStmt(e) => rewrite_object_expr(e, objs),
+            Stmt::IndexSet(_, a, b) => { rewrite_object_expr(a, objs); rewrite_object_expr(b, objs); }
+            Stmt::If { cond, then, els } => { rewrite_object_expr(cond, objs); rewrite_object_stmts(then, objs); rewrite_object_stmts(els, objs); }
+            Stmt::While { cond, body } => { rewrite_object_expr(cond, objs); rewrite_object_stmts(body, objs); }
+            Stmt::Repeat { count, body } => { rewrite_object_expr(count, objs); rewrite_object_stmts(body, objs); }
+            Stmt::ForIn { list, body, .. } => { rewrite_object_expr(list, objs); rewrite_object_stmts(body, objs); }
+            Stmt::ForRange { lo, hi, step, body, .. } => { rewrite_object_expr(lo, objs); rewrite_object_expr(hi, objs); if let Some(s) = step { rewrite_object_expr(s, objs); } rewrite_object_stmts(body, objs); }
+            Stmt::Break | Stmt::Continue => {}
+        }
+    }
+}
+
 /// Map of function name -> (param names, per-param defaults) for default/named-arg filling.
 fn build_defaults(funcs: &[Func]) -> BTreeMap<String, (Vec<String>, Vec<Option<Expr>>)> {
     let mut m = BTreeMap::new();
@@ -1808,7 +1940,7 @@ fn normalize_calls_stmts(stmts: &mut Vec<Stmt>, defs: &BTreeMap<String, (Vec<Str
 /// Type-check a Jade program. Returns `Err(TypeError)` if any rule is violated.
 pub fn check(src: &str) -> Result<(), TypeError> {
     let mut p = P { t: lex(src).map_err(TypeError)?, i: 0, type_params: Vec::new(), type_bounds: BTreeMap::new() };
-    let (enum_defs, interface_defs, struct_defs, funcs) = p.parse_program().map_err(TypeError)?;
+    let (enum_defs, interface_defs, struct_defs, object_defs, funcs) = p.parse_program().map_err(TypeError)?;
     let iface_names: BTreeMap<String, ()> = interface_defs.iter().map(|i| (i.name.clone(), ())).collect();
     let parents = classify_parents(&struct_defs, &iface_names).map_err(TypeError)?;
     let structs = effective_fields(&struct_defs, &parents).map_err(TypeError)?;
@@ -1830,6 +1962,10 @@ pub fn check(src: &str) -> Result<(), TypeError> {
     // Mirror the lowering rewrites so the checker sees the same Call forms: extension calls
     // become `Call(__ext_name, ...)`, then defaults/named args are normalized into positional.
     let mut funcs = funcs;
+    {
+        let objs = build_object_map(&object_defs);
+        if !objs.is_empty() { for f in funcs.iter_mut() { rewrite_object_stmts(&mut f.body, &objs); } }
+    }
     {
         let exts = build_ext_map(&funcs);
         if !exts.is_empty() { for f in funcs.iter_mut() { rewrite_ext_calls_stmts(&mut f.body, &exts); } }
@@ -2324,9 +2460,14 @@ fn jssa_stmts(b: &mut Sb, stmts: &[Stmt], fns: &alloc::collections::BTreeMap<Str
 pub fn lower_ssa(src: &str) -> Result<SP, String> {
     check(src).map_err(|e| format!("{}", e))?;
     let mut p = P { t: lex(src)?, i: 0, type_params: Vec::new(), type_bounds: BTreeMap::new() };
-    let (enums, interfaces, structs, funcs) = p.parse_program()?;
+    let (enums, interfaces, structs, object_defs, funcs) = p.parse_program()?;
     // Own the funcs so we can rewrite lambda nodes in place.
     let mut funcs: Vec<Func> = funcs.into_iter().collect();
+    // Object singleton rewrite: `Config.x`/`Config.m()` -> inlined val / `Call(__obj_Config_m,..)`.
+    {
+        let objs = build_object_map(&object_defs);
+        if !objs.is_empty() { for f in funcs.iter_mut() { rewrite_object_stmts(&mut f.body, &objs); } }
+    }
     // Extension rewrite: `recv.name(args)` -> `Call(__ext_name, [recv, args...])` for names
     // declared as extension functions and not shadowed by a builtin/struct method.
     {
