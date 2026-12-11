@@ -6,7 +6,7 @@ description = "easyos compiler: frontend + cranelift (no_std) backend emitting e
 license = "MIT"
 
 [lib]
-name = "easy_compiler"
+name = "easy_lang_compiler"
 path = "src/lib.rs"
 
 [[bin]]

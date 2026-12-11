@@ -23,8 +23,8 @@ It contains, in one Cargo workspace:
 
 ## Naming rules inside the repo
 
-* Crate/package name: **`easy-lang-compiler`**; library crate name stays `easy_compiler`
-  (so `easy_compiler::…` paths are stable); CLI binary: **`easyc`**.
+* Crate/package name: **`easy-lang-compiler`**; library crate name: **`easy_lang_compiler`**
+  (paths are `easy_lang_compiler::…`); CLI binary: **`easyc`**.
 * Host VM: **`earthvm`** (module `src/earthvm.rs`, type `EarthVm`, flags `--earthvm-*`).
 * Every language is a **plugin** (`plugins/<name>/plugin.toml`), not a separate repo.
 
