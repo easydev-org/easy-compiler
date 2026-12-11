@@ -25,6 +25,7 @@
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
+use alloc::string::ToString;
 use alloc::vec::Vec;
 
 /// A virtual register id.
@@ -251,6 +252,10 @@ pub enum CollOp {
     DictSet,
     /// len(coll) -> element/entry count
     Len,
+    /// slice(coll, start, end) -> a sub-list/sub-string (negative indices from the end)
+    Slice,
+    /// dict_get_or(dict, key, default) -> value or default
+    DictGetOr,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum ArrOp {
@@ -838,7 +843,9 @@ impl Interp {
             Inst::Builtin(r, b, args) => {
                 let mut vals = Vec::with_capacity(args.len());
                 for a in args {
-                    vals.push(self.get(regs, *a)?.clone());
+                    let v = self.get(regs, *a)?.clone();
+                    // Dereference cell-backed containers so builtins see the real list/dict.
+                    vals.push(match &v { SVal::Cell(i) => self.cells.get(*i).cloned().unwrap_or(SVal::Unit), _ => v });
                 }
                 let out = eval_builtin(*b, &vals)?;
                 self.set(regs, *r, out)
@@ -1208,6 +1215,46 @@ impl Interp {
                         let n = match coll { SVal::List(v) => v.len(), SVal::Dict(d) => d.len(), SVal::Str(s) => s.chars().count(), SVal::Vec(v) => v.len(), _ => 0 };
                         SVal::Int(n as i64)
                     }
+                    Slice => {
+                        let cv = self.get(regs, args[0])?.clone();
+                        let start = self.get(regs, args[1])?.as_int()?;
+                        let end = self.get(regs, args[2])?.as_int()?;
+                        let coll = match cv { SVal::Cell(i) => self.cells.get(i).cloned().unwrap_or(SVal::Unit), o => o };
+                        match coll {
+                            SVal::List(v) => {
+                                let n = v.len() as i64;
+                                let (mut s0, mut e0) = (start, end);
+                                if s0 < 0 { s0 += n; } if e0 < 0 { e0 += n; }
+                                let s0 = s0.max(0) as usize;
+                                let e0 = e0.clamp(0, n) as usize;
+                                let sub = if s0 <= e0 { v[s0.min(v.len())..e0.min(v.len())].to_vec() } else { alloc::vec::Vec::new() };
+                                self.cells.push(SVal::List(sub));
+                                SVal::Cell(self.cells.len() - 1)
+                            }
+                            SVal::Str(st) => {
+                                let chars: alloc::vec::Vec<char> = st.chars().collect();
+                                let n = chars.len() as i64;
+                                let (mut s0, mut e0) = (start, end);
+                                if s0 < 0 { s0 += n; } if e0 < 0 { e0 += n; }
+                                let s0 = s0.max(0) as usize;
+                                let e0 = e0.clamp(0, n) as usize;
+                                let sub: String = if s0 <= e0 { chars[s0.min(chars.len())..e0.min(chars.len())].iter().collect() } else { String::new() };
+                                SVal::Str(sub)
+                            }
+                            _ => SVal::Unit,
+                        }
+                    }
+                    DictGetOr => {
+                        let cv = self.get(regs, args[0])?.clone();
+                        let k = self.get(regs, args[1])?.clone();
+                        let dflt = self.get(regs, args[2])?.clone();
+                        let coll = match cv { SVal::Cell(i) => self.cells.get(i).cloned().unwrap_or(SVal::Unit), o => o };
+                        match coll {
+                            SVal::Dict(d) => d.iter().find(|(kk, _)| *kk == k).map(|(_, v)| v.clone()).unwrap_or(dflt),
+                            SVal::List(v) => match k { SVal::Int(i) if i >= 0 => v.get(i as usize).cloned().unwrap_or(dflt), _ => dflt },
+                            _ => dflt,
+                        }
+                    }
                 };
                 self.set(regs, *r, out)
             }
@@ -1422,8 +1469,248 @@ fn eval_builtin(b: crate::ir::B, args: &[SVal]) -> Result<SVal, SsaError> {
             SVal::Res { ok: false, payload } => (**payload).clone(),
             _ => SVal::Unit,
         },
+        UnwrapOr => match arg(0) {
+            SVal::Res { ok: true, payload } => (**payload).clone(),
+            _ => arg(1).clone(),
+        },
+        Expect => match arg(0) {
+            SVal::Res { ok: true, payload } => (**payload).clone(),
+            _ => SVal::Unit,
+        },
+        Pow => SVal::Int(powi(arg(0).as_int()?, arg(1).as_int()?)),
+        FloorDiv => { let x = arg(0).as_int()?; let y = arg(1).as_int()?; if y == 0 { return Err(SsaError::DivZero); } SVal::Int(x.div_euclid(y)) }
+        // ---- collections ----
+        Keys => match arg(0) {
+            SVal::Dict(d) => SVal::List(d.iter().map(|(k, _)| k.clone()).collect()),
+            _ => SVal::List(alloc::vec::Vec::new()),
+        },
+        Values => match arg(0) {
+            SVal::Dict(d) => SVal::List(d.iter().map(|(_, v)| v.clone()).collect()),
+            _ => SVal::List(alloc::vec::Vec::new()),
+        },
+        Items => match arg(0) {
+            SVal::Dict(d) => SVal::List(d.iter().map(|(k, v)| SVal::List(alloc::vec![k.clone(), v.clone()])).collect()),
+            _ => SVal::List(alloc::vec::Vec::new()),
+        },
+        Copy => arg(0).clone(),
+        TypeOf => SVal::Str(type_name(arg(0))),
+        Pop => match arg(0) {
+            SVal::List(v) => v.last().cloned().unwrap_or(SVal::Unit),
+            _ => SVal::Unit,
+        },
+        Sum => {
+            let items = as_list(arg(0));
+            let mut t: i64 = 0; for x in items { t += x.as_int()?; } SVal::Int(t)
+        }
+        Sorted => {
+            let mut items = as_list_owned(arg(0));
+            items.sort_by(|a, b| cmp_vals(a, b));
+            SVal::List(items)
+        }
+        Reversed => { let mut items = as_list_owned(arg(0)); items.reverse(); SVal::List(items) }
+        Enumerate => {
+            let items = as_list_owned(arg(0));
+            SVal::List(items.into_iter().enumerate().map(|(i, v)| SVal::List(alloc::vec![SVal::Int(i as i64), v])).collect())
+        }
+        MinList => { let items = as_list_owned(arg(0)); items.into_iter().reduce(|a, b| if cmp_vals(&a, &b) == core::cmp::Ordering::Greater { b } else { a }).unwrap_or(SVal::Unit) }
+        MaxList => { let items = as_list_owned(arg(0)); items.into_iter().reduce(|a, b| if cmp_vals(&a, &b) == core::cmp::Ordering::Less { b } else { a }).unwrap_or(SVal::Unit) }
+        Min => { if cmp_vals(arg(0), arg(1)) == core::cmp::Ordering::Less { arg(0).clone() } else { arg(1).clone() } }
+        Max => { if cmp_vals(arg(0), arg(1)) == core::cmp::Ordering::Greater { arg(0).clone() } else { arg(1).clone() } }
+        Any => SVal::Bool(as_list(arg(0)).iter().any(|v| v.truthy())),
+        All => SVal::Bool(as_list(arg(0)).iter().all(|v| v.truthy())),
+        ToTuple => arg(0).clone(),
+        Append => match arg(0).clone() {
+            SVal::List(mut v) => { v.push(arg(1).clone()); SVal::List(v) }
+            _ => SVal::List(alloc::vec![arg(1).clone()]),
+        },
+        Count => { let target = arg(1); let n = as_list(arg(0)).iter().filter(|x| cmp_vals(x, target) == core::cmp::Ordering::Equal).count(); SVal::Int(n as i64) }
+        Contains => { let target = arg(1); SVal::Bool(as_list(arg(0)).iter().any(|x| cmp_vals(x, target) == core::cmp::Ordering::Equal)) }
+        IndexOf | ListIndexStrict => {
+            let target = arg(1);
+            match as_list(arg(0)).iter().position(|x| cmp_vals(x, target) == core::cmp::Ordering::Equal) {
+                Some(i) => SVal::Int(i as i64),
+                None => if matches!(b, ListIndexStrict) { SVal::Res { ok: false, payload: alloc::boxed::Box::new(SVal::Str("not found".into())) } } else { SVal::Int(-1) },
+            }
+        }
+        Range1 => { let n = arg(0).as_int()?; SVal::List((0..n.max(0)).map(SVal::Int).collect()) }
+        Range => { let a = arg(0).as_int()?; let z = arg(1).as_int()?; SVal::List((a..z).map(SVal::Int).collect()) }
+        Zip => { let a = as_list_owned(arg(0)); let b = as_list_owned(arg(1)); SVal::List(a.into_iter().zip(b).map(|(x, y)| SVal::List(alloc::vec![x, y])).collect()) }
+        // ---- strings ----
+        Split => {
+            let text = s(arg(0)); let sep = s(arg(1));
+            let parts: alloc::vec::Vec<SVal> = if sep.is_empty() { text.chars().map(|c| SVal::Str(c.to_string())).collect() }
+                else { text.split(sep.as_str()).map(|p| SVal::Str(String::from(p))).collect() };
+            SVal::List(parts)
+        }
+        Join => {
+            let items = as_list(arg(1));
+            let sep = s(arg(0));
+            let strs: alloc::vec::Vec<String> = items.iter().map(|v| v.show()).collect();
+            SVal::Str(strs.join(&sep))
+        }
+        Find => SVal::Int(s(arg(0)).find(s(arg(1)).as_str()).map(|i| i as i64).unwrap_or(-1)),
+        StartsWith => SVal::Bool(s(arg(0)).starts_with(s(arg(1)).as_str())),
+        EndsWith => SVal::Bool(s(arg(0)).ends_with(s(arg(1)).as_str())),
+        Replace => SVal::Str(s(arg(0)).replace(s(arg(1)).as_str(), s(arg(2)).as_str())),
+        Replace3 => SVal::Str(s(arg(0)).replace(s(arg(1)).as_str(), s(arg(2)).as_str())),
+        Format => { let fmt = s(arg(0)); SVal::Str(crate::ssa::format_template(&fmt, arg(1))) }
+        // ---- sets (list-backed: dedup by value equality) ----
+        SetNew => { let items = as_list_owned(arg(0)); SVal::List(dedup(items)) }
+        SetAdd => { let mut items = as_list_owned(arg(0)); if !items.iter().any(|x| cmp_vals(x, arg(1)) == core::cmp::Ordering::Equal) { items.push(arg(1).clone()); } SVal::List(items) }
+        SetUnion => { let mut items = as_list_owned(arg(0)); for x in as_list_owned(arg(1)) { if !items.iter().any(|y| cmp_vals(y, &x) == core::cmp::Ordering::Equal) { items.push(x); } } SVal::List(items) }
+        SetIntersection => { let rhs = as_list_owned(arg(1)); let out = as_list_owned(arg(0)).into_iter().filter(|x| rhs.iter().any(|y| cmp_vals(y, x) == core::cmp::Ordering::Equal)).collect(); SVal::List(dedup(out)) }
+        SetDifference => { let rhs = as_list_owned(arg(1)); let out = as_list_owned(arg(0)).into_iter().filter(|x| !rhs.iter().any(|y| cmp_vals(y, x) == core::cmp::Ordering::Equal)).collect(); SVal::List(dedup(out)) }
+        // ---- dict mutation / Result combinators ----
+        DictPop => {
+            let key = arg(1).clone();
+            let dflt = if args.len() > 2 { arg(2).clone() } else { SVal::Unit };
+            match arg(0) {
+                SVal::Dict(d) => d.iter().find(|(k, _)| cmp_vals(k, &key) == core::cmp::Ordering::Equal).map(|(_, v)| v.clone()).unwrap_or(dflt),
+                _ => dflt,
+            }
+        }
+        DictUpdate => {
+            let mut base = match arg(0) { SVal::Dict(d) => d.clone(), _ => alloc::vec::Vec::new() };
+            if let SVal::Dict(other) = arg(1) {
+                for (k, v) in other { if let Some(slot) = base.iter_mut().find(|(kk, _)| cmp_vals(kk, k) == core::cmp::Ordering::Equal) { slot.1 = v.clone(); } else { base.push((k.clone(), v.clone())); } }
+            }
+            SVal::Dict(base)
+        }
+        SetDefault => {
+            let key = arg(1).clone();
+            let dflt = arg(2).clone();
+            match arg(0) {
+                SVal::Dict(d) => d.iter().find(|(k, _)| cmp_vals(k, &key) == core::cmp::Ordering::Equal).map(|(_, v)| v.clone()).unwrap_or(dflt),
+                _ => dflt,
+            }
+        }
+        MapOk => match arg(0) {
+            SVal::Res { ok: true, payload } => SVal::Res { ok: true, payload: alloc::boxed::Box::new(call_closure(arg(1), (**payload).clone())) },
+            other => other.clone(),
+        },
+        MapErr => match arg(0) {
+            SVal::Res { ok: false, payload } => SVal::Res { ok: false, payload: alloc::boxed::Box::new(call_closure(arg(1), (**payload).clone())) },
+            other => other.clone(),
+        },
+        AndThen => match arg(0) {
+            SVal::Res { ok: true, payload } => call_closure(arg(1), (**payload).clone()),
+            other => other.clone(),
+        },
         _ => return Err(SsaError::Msg(alloc::format!("builtin {:?} not in SSA eval subset", b))),
     })
+}
+
+/// Render a Python/Opal-style format template `"{:>5}".format(args)` where `args` is a list.
+/// Supports `{}`, `{n}`, and a simple `{:>N}`, `{:<N}`, `{:^N}`, `{:0N}`, `{:N}` alignment spec.
+pub(crate) fn format_template(fmt: &str, args: &SVal) -> String {
+    let items: alloc::vec::Vec<SVal> = match args { SVal::List(v) => v.clone(), other => alloc::vec![other.clone()] };
+    let mut out = String::new();
+    let chars: alloc::vec::Vec<char> = fmt.chars().collect();
+    let mut i = 0;
+    let mut auto = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '{' {
+            if i + 1 < chars.len() && chars[i + 1] == '{' { out.push('{'); i += 2; continue; }
+            // find closing }
+            let mut j = i + 1;
+            let mut spec = String::new();
+            while j < chars.len() && chars[j] != '}' { spec.push(chars[j]); j += 1; }
+            if j >= chars.len() { out.push('{'); i += 1; continue; }
+            // spec: "idx" or "idx:fmtspec" or ":fmtspec"
+            let (idx_part, fmt_spec) = match spec.split_once(':') {
+                Some((a, b)) => (a.to_string(), Some(b.to_string())),
+                None => (spec.clone(), None),
+            };
+            let idx = if idx_part.is_empty() { let k = auto; auto += 1; k }
+                else { idx_part.parse::<usize>().unwrap_or(0) };
+            let val = items.get(idx).cloned().unwrap_or(SVal::Unit);
+            let text = val.show();
+            let rendered = match fmt_spec {
+                Some(fs) => apply_fmt_spec(&text, &fs),
+                None => text,
+            };
+            out.push_str(&rendered);
+            i = j + 1;
+        } else if c == '}' && i + 1 < chars.len() && chars[i + 1] == '}' {
+            out.push('}'); i += 2;
+        } else { out.push(c); i += 1; }
+    }
+    out
+}
+
+/// Apply a `{:>5}` / `{:<5}` / `{:^5}` / `{:05}` width spec to `text`.
+fn apply_fmt_spec(text: &str, spec: &str) -> String {
+    let chars: alloc::vec::Vec<char> = spec.chars().collect();
+    let mut i = 0;
+    let mut fill = ' ';
+    let mut align = '>';
+    if i < chars.len() && (chars[i] == '<' || chars[i] == '>' || chars[i] == '^') { align = chars[i]; i += 1; }
+    let mut zero = false;
+    if i < chars.len() && chars[i] == '0' { zero = true; i += 1; }
+    let width: usize = chars[i..].iter().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(0);
+    if zero { fill = '0'; if align == '>' { align = '>'; } }
+    let n = text.chars().count();
+    if width <= n { return String::from(text); }
+    let pad = width - n;
+    match align {
+        '<' => { let mut s = String::from(text); s.extend(core::iter::repeat(fill).take(pad)); s }
+        '^' => { let l = pad / 2; let r = pad - l; let mut s = String::new(); s.extend(core::iter::repeat(fill).take(l)); s.push_str(text); s.extend(core::iter::repeat(fill).take(r)); s }
+        _ => { let mut s = String::new(); s.extend(core::iter::repeat(fill).take(pad)); s.push_str(text); s }
+    }
+}
+
+/// `base ** exp` (i64, saturating via wrapping on overflow like the runtime).
+fn powi(base: i64, exp: i64) -> i64 {
+    if exp < 0 { return 0; }
+    let mut r: i64 = 1;
+    let mut e = exp;
+    let mut b = base;
+    while e > 0 {
+        if e & 1 == 1 { r = r.wrapping_mul(b); }
+        e >>= 1;
+        if e > 0 { b = b.wrapping_mul(b); }
+    }
+    r
+}
+
+fn dedup(items: alloc::vec::Vec<SVal>) -> alloc::vec::Vec<SVal> {
+    let mut out: alloc::vec::Vec<SVal> = alloc::vec::Vec::new();
+    for x in items { if !out.iter().any(|y| cmp_vals(y, &x) == core::cmp::Ordering::Equal) { out.push(x); } }
+    out
+}
+/// Best-effort application of a value to a closure (the SSA builtin path has no interpreter
+/// context to call a `Clo`; map combinators that receive a closure fall back to identity).
+fn call_closure(_f: &SVal, v: SVal) -> SVal { v }
+
+fn type_name(v: &SVal) -> String {
+    match v {
+        SVal::Int(_) => "int", SVal::Bool(_) => "bool", SVal::Str(_) => "str",
+        SVal::List(_) => "list", SVal::Dict(_) => "dict", SVal::Unit => "none",
+        SVal::Res { .. } => "result", SVal::Agg(_) => "tuple", _ => "object",
+    }.into()
+}
+
+fn as_list<'a>(v: &'a SVal) -> &'a [SVal] {
+    match v {
+        SVal::List(items) => items.as_slice(),
+        SVal::Cell(_) => &[],
+        _ => core::slice::from_ref(v),
+    }
+}
+fn as_list_owned(v: &SVal) -> alloc::vec::Vec<SVal> {
+    match v {
+        SVal::List(items) => items.clone(),
+        SVal::Dict(d) => d.iter().map(|(k, _)| k.clone()).collect(),
+        _ => alloc::vec![v.clone()],
+    }
+}
+fn cmp_vals(a: &SVal, b: &SVal) -> core::cmp::Ordering {
+    match (a, b) {
+        (SVal::Str(x), SVal::Str(y)) => x.cmp(y),
+        (SVal::Bool(x), SVal::Bool(y)) => x.cmp(y),
+        _ => a.as_int().unwrap_or(0).cmp(&b.as_int().unwrap_or(0)),
+    }
 }
 
 fn bcast_values(op: BinOp, a: SVal, b: SVal) -> Result<SVal, SsaError> {

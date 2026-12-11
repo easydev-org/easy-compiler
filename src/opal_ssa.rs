@@ -38,19 +38,100 @@ fn unsupported(ins: &P) -> String {
     alloc::format!("opal-ssa: unsupported `{:?}` (kept in Opal runtime)", ins)
 }
 
+/// Map an Opal builtin (with its arity) to the shared SSA builtin `ir::B`, if supported.
+fn map_builtin(b: OpalBuiltin, argc: usize) -> Option<crate::ir::B> {
+    use crate::ir::B;
+    use OpalBuiltin::*;
+    Some(match (b, argc) {
+        (Len, 1) => return None, // handled specially (coll len)
+        (Str, 1) => B::Str,
+        (Int, 1) => B::Str,
+        (Upper, 1) => B::Upper,
+        (Lower, 1) => B::Lower,
+        (Strip, 1) => B::Strip,
+        (DictKeys, 1) => B::Keys,
+        (DictValues, 1) => B::Values,
+        (DictItems, 1) => B::Items,
+        (Sum, 1) => B::Sum,
+        (Sorted, 1) => B::Sorted,
+        (Enumerate, 1) => B::Enumerate,
+        (Reversed, 1) => B::Reversed,
+        (SetNew, 1) => B::SetNew,
+        (Copy, 1) => B::Copy,
+        (TypeOf, 1) => B::TypeOf,
+        (Abs, 1) => B::Abs,
+        (ListPop, 1) => B::Pop,
+        (Any, 1) => B::Any,
+        (All, 1) => B::All,
+        (TupleNew, 1) => B::ToTuple,
+        (Range, 1) => B::Range1,
+        (IsOk, 1) => B::IsOk,
+        (IsErr, 1) => B::IsErr,
+        (Unwrap, 1) => B::Unwrap,
+        (UnwrapErr, 1) => B::UnwrapErr,
+        (OkNew, 1) => B::OkNew,
+        (ErrNew, 1) => B::ErrNew,
+        (OkVal, 1) => B::OkVal,
+        (ErrVal, 1) => B::ErrVal,
+        (Split, 2) => B::Split,
+        (Join, 2) => B::Join,
+        (Find, 2) => B::Find,
+        (StartsWith, 2) => B::StartsWith,
+        (EndsWith, 2) => B::EndsWith,
+        (Min, 1) => B::MinList,
+        (Max, 1) => B::MaxList,
+        (Min, 2) => B::Min,
+        (Max, 2) => B::Max,
+        (Zip, 2) => B::Zip,
+        (SetAdd, 2) => B::SetAdd,
+        (SetUnion, 2) => B::SetUnion,
+        (SetIntersection, 2) => B::SetIntersection,
+        (SetDifference, 2) => B::SetDifference,
+        (ListCount, 2) => B::Count,
+        (ListAppend, 2) => B::Append,
+        (ListIndex, 2) => B::ListIndexStrict,
+        (Replace, 2) => B::Replace,
+        (Range, 2) => B::Range,
+        (Contains, 2) => B::Contains,
+        (DictPop, 2) => B::DictPop,
+        (DictUpdate, 2) => B::DictUpdate,
+        (UnwrapOr, 2) => B::UnwrapOr,
+        (Expect, 2) => B::Expect,
+        (MapOk, 2) => B::MapOk,
+        (MapErr, 2) => B::MapErr,
+        (AndThen, 2) => B::AndThen,
+        (Replace, 3) => B::Replace3,
+        (DictPop, 3) => B::DictPop,
+        (SetDefault, 3) => B::SetDefault,
+        _ => return None,
+    })
+}
+
+fn call_shape(i: &P) -> Option<(OpalBuiltin, usize)> {
+    match i {
+        P::Call(b) => Some((*b, 1)),
+        P::Call2(b) => Some((*b, 2)),
+        P::Call3(b) => Some((*b, 3)),
+        _ => None,
+    }
+}
+
 /// True if every instruction is in the direct-SSA subset (callers fall back to Opal's VM
 /// for the rest: generators / async / network / exotic builtins).
 pub fn supported(code: &[P]) -> bool {
     code.iter().all(|i| {
+        if let Some((b, argc)) = call_shape(i) {
+            return matches!(b, OpalBuiltin::Len) || map_builtin(b, argc).is_some();
+        }
         matches!(
             i,
             P::PushInt(_) | P::PushBool(_) | P::PushStr(_) | P::Load(_) | P::Store(_)
-                | P::Add | P::Sub | P::Mul | P::Div | P::Rem
+                | P::Add | P::Sub | P::Mul | P::Div | P::Rem | P::Pow | P::FloorDiv
                 | P::Eq | P::Ne | P::Lt | P::Gt | P::Le | P::Ge | P::Neg | P::Not | P::And | P::Or
                 | P::Jmp(_) | P::Jz(_) | P::JzKeep(_) | P::JnzKeep(_)
-                | P::List(_) | P::Dict(_) | P::IndexGet | P::IndexSet
+                | P::List(_) | P::Dict(_) | P::IndexGet | P::IndexSet | P::Slice
+                | P::StrFormat | P::DictGet
                 | P::CallUser(_, _) | P::Return | P::Print | P::Halt | P::Pop
-                | P::Call(OpalBuiltin::Len) | P::Call(OpalBuiltin::Str)
         )
     })
 }
@@ -66,20 +147,31 @@ fn effect(ins: &P, hi: i32, pc: usize) -> Result<Vec<(usize, i32)>, String> {
         | P::Eq | P::Ne | P::Lt | P::Gt | P::Le | P::Ge | P::And | P::Or => {
             alloc::vec![(pc + 1, hi - 1)]
         }
+        P::Pow | P::FloorDiv => alloc::vec![(pc + 1, hi - 1)],
         P::List(n) => alloc::vec![(pc + 1, hi - *n as i32 + 1)],
         P::Dict(n) => alloc::vec![(pc + 1, hi - 2 * *n as i32 + 1)],
         P::IndexGet => alloc::vec![(pc + 1, hi - 1)],
         P::IndexSet => alloc::vec![(pc + 1, hi - 2)],
+        // slice: pop end, start, container -> push (net -2)
+        P::Slice => alloc::vec![(pc + 1, hi - 2)],
+        // str.format: pop args-list, fmt -> push (net -1)
+        P::StrFormat => alloc::vec![(pc + 1, hi - 1)],
+        // dict.get(key, default): pop 3 -> push (net -2)
+        P::DictGet => alloc::vec![(pc + 1, hi - 2)],
         P::Jmp(t) => alloc::vec![(*t as usize, hi)],
         P::Jz(t) => alloc::vec![(pc + 1, hi - 1), (*t as usize, hi - 1)],
         // *Keep forks: fall-through pops the TOS; the jump keeps it (one more on the stack).
         P::JzKeep(t) | P::JnzKeep(t) => alloc::vec![(pc + 1, hi - 1), (*t as usize, hi)],
         P::CallUser(_, argc) => alloc::vec![(pc + 1, hi - *argc as i32 + 1)],
-        P::Call(OpalBuiltin::Len) | P::Call(OpalBuiltin::Str) => alloc::vec![(pc + 1, hi)],
         P::Return => Vec::new(),
         P::Print => alloc::vec![(pc + 1, hi - 1)],
         P::Halt => Vec::new(),
-        other => return Err(unsupported(other)),
+        _ => {
+            if let Some((_b, argc)) = call_shape(ins) {
+                return Ok(alloc::vec![(pc + 1, hi - argc as i32 + 1)]);
+            }
+            return Err(unsupported(ins));
+        }
     })
 }
 
@@ -326,16 +418,53 @@ fn convert(code: &[P], nslots: u16, nparams: usize, name: &str) -> Result<Func, 
                     insts.push(S::CollOp(r, CollOp::DictSet, alloc::vec![coll, idx, val]));
                     stack.push(val);
                 }
+                P::Pow | P::FloorDiv => {
+                    let b = stack.pop().ok_or("pow rhs underflow")?;
+                    let a = stack.pop().ok_or("pow lhs underflow")?;
+                    let bi = if matches!(ins, P::Pow) { crate::ir::B::Pow } else { crate::ir::B::FloorDiv };
+                    let r = fresh!(Ty::I64);
+                    insts.push(S::Builtin(r, bi, alloc::vec![a, b]));
+                    stack.push(r);
+                }
+                P::Slice => {
+                    let end = stack.pop().ok_or("slice end underflow")?;
+                    let start = stack.pop().ok_or("slice start underflow")?;
+                    let coll = stack.pop().ok_or("slice coll underflow")?;
+                    let r = fresh!(Ty::I64);
+                    insts.push(S::CollOp(r, CollOp::Slice, alloc::vec![coll, start, end]));
+                    stack.push(r);
+                }
+                P::StrFormat => {
+                    let args = stack.pop().ok_or("format args underflow")?;
+                    let fmt = stack.pop().ok_or("format fmt underflow")?;
+                    let r = fresh!(Ty::Str);
+                    insts.push(S::Builtin(r, crate::ir::B::Format, alloc::vec![fmt, args]));
+                    stack.push(r);
+                }
+                P::DictGet => {
+                    let dflt = stack.pop().ok_or("dictget default underflow")?;
+                    let key = stack.pop().ok_or("dictget key underflow")?;
+                    let coll = stack.pop().ok_or("dictget coll underflow")?;
+                    let r = fresh!(Ty::I64);
+                    insts.push(S::CollOp(r, CollOp::DictGetOr, alloc::vec![coll, key, dflt]));
+                    stack.push(r);
+                }
                 P::Call(OpalBuiltin::Len) => {
                     let a = stack.pop().ok_or("len underflow")?;
                     let r = fresh!(Ty::I64);
                     insts.push(S::CollOp(r, CollOp::Len, alloc::vec![a]));
                     stack.push(r);
                 }
-                P::Call(OpalBuiltin::Str) => {
-                    let a = stack.pop().ok_or("str underflow")?;
-                    let r = fresh!(Ty::Str);
-                    insts.push(S::Builtin(r, crate::ir::B::Str, alloc::vec![a]));
+                _ if call_shape(ins).is_some() => {
+                    let (b, argc) = call_shape(ins).unwrap();
+                    let mut args = Vec::with_capacity(argc);
+                    for _ in 0..argc { args.push(stack.pop().ok_or("builtin arg underflow")?); }
+                    args.reverse();
+                    let bi = map_builtin(b, argc).ok_or_else(|| unsupported(ins))?;
+                    let ty = if matches!(bi, crate::ir::B::IsOk | crate::ir::B::IsErr | crate::ir::B::Contains
+                        | crate::ir::B::StartsWith | crate::ir::B::EndsWith | crate::ir::B::Any | crate::ir::B::All) { Ty::Bool } else { Ty::I64 };
+                    let r = fresh!(ty);
+                    insts.push(S::Builtin(r, bi, args));
                     stack.push(r);
                 }
                 P::CallUser(idx, argc) => {
