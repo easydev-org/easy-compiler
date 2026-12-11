@@ -248,7 +248,7 @@ fn lex(src: &str) -> Result<Vec<T>, String> {
         if c.is_ascii_alphabetic() || c == b'_' {
             let s = i; while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
             let w = core::str::from_utf8(&b[s..i]).unwrap_or("").to_string();
-            let kw = matches!(w.as_str(), "fun" | "val" | "var" | "return" | "if" | "else" | "while" | "for" | "in" | "break" | "continue" | "until" | "downTo" | "step" | "when" | "struct" | "interface" | "enum" | "class" | "data" | "object" | "null" | "true" | "false" | "Ok" | "Err");
+            let kw = matches!(w.as_str(), "fun" | "val" | "var" | "return" | "if" | "else" | "while" | "for" | "in" | "break" | "continue" | "until" | "downTo" | "step" | "when" | "struct" | "interface" | "enum" | "class" | "data" | "object" | "companion" | "null" | "true" | "false" | "Ok" | "Err");
             o.push(if kw { T::Kw(w) } else { T::Id(w) });
             continue;
         }
@@ -284,6 +284,51 @@ impl P {
 
 
     /// Parse an optional `<T, U, ...>` type-parameter list. Returns the names.
+    /// Parse a `companion object { val x = ..; fun f().. }` body (the `companion` keyword has
+    /// already been consumed). Vals are returned (to become object members of `owner`); funcs are
+    /// pushed as top-level `__obj_<owner>_<name>` functions.
+    fn parse_companion(&mut self, owner: &str, funcs: &mut Vec<Func>) -> Result<alloc::vec::Vec<(String, Option<Ty>, Expr)>, String> {
+        if !self.at_kw("object") { return Err("expected `object` after `companion`".into()); }
+        self.bump();
+        self.eat_sym("{")?;
+        let mut vals: alloc::vec::Vec<(String, Option<Ty>, Expr)> = alloc::vec::Vec::new();
+        while !self.at_sym("}") {
+            if self.at_kw("fun") {
+                self.bump();
+                let mname = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("method name, got {:?}", o)) };
+                self.eat_sym("(")?;
+                let mut params = Vec::new();
+                let mut defaults: Vec<Option<Expr>> = Vec::new();
+                while !self.at_sym(")") {
+                    let pn = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("param name, got {:?}", o)) };
+                    self.eat_sym(":")?;
+                    let pt = self.parse_type()?;
+                    let d = if self.at_sym("=") { self.bump(); Some(self.parse_expr()?) } else { None };
+                    params.push((pn, pt)); defaults.push(d);
+                    if self.at_sym(",") { self.bump(); }
+                }
+                self.eat_sym(")")?;
+                let ret = if self.at_sym("->") { self.bump(); self.parse_type()? } else { Ty::Void };
+                self.eat_sym("{")?;
+                let body = self.parse_block()?;
+                funcs.push(Func { name: alloc::format!("__obj_{}_{}", owner, mname), params, ret, body, bounds: BTreeMap::new(), defaults, ext_recv: None });
+                continue;
+            }
+            if self.at_kw("val") || self.at_kw("var") {
+                self.bump();
+                let vn = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("companion member name, got {:?}", o)) };
+                let vty = if self.at_sym(":") { self.bump(); Some(self.parse_type()?) } else { None };
+                self.eat_sym("=")?;
+                let e = self.parse_expr()?;
+                vals.push((vn, vty, e));
+                continue;
+            }
+            return Err(format!("unexpected token in companion of `{}`", owner));
+        }
+        self.eat_sym("}")?;
+        Ok(vals)
+    }
+
     fn parse_type_params(&mut self) -> Result<(alloc::vec::Vec<String>, BTreeMap<String, String>), String> {
         let mut names = alloc::vec::Vec::new();
         let mut bounds: BTreeMap<String, String> = BTreeMap::new();
@@ -468,6 +513,12 @@ impl P {
                     if self.at_sym("{") {
                         self.bump();
                         while !self.at_sym("}") {
+                            if self.at_kw("companion") {
+                                self.bump();
+                                let cvals = self.parse_companion(&name, &mut funcs)?;
+                                objects.push(ObjectDef { name: name.clone(), vals: cvals });
+                                continue;
+                            }
                             if self.at_kw("fun") {
                                 self.bump();
                                 let mname = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("method name, got {:?}", o)) };
@@ -518,6 +569,12 @@ impl P {
                     self.eat_sym("{")?;
                     let mut fields = Vec::new();
                     while !self.at_sym("}") {
+                        if self.at_kw("companion") {
+                            self.bump();
+                            let cvals = self.parse_companion(&name, &mut funcs)?;
+                            objects.push(ObjectDef { name: name.clone(), vals: cvals });
+                            continue;
+                        }
                         if self.at_kw("fun") {
                             // method: `fun m(a: T, ...) -> R { ... }`; lowered to `Name_m(self, a, ...)`.
                             self.bump();
