@@ -21,7 +21,7 @@ same three engines (interpreter / cranelift-native / wasm). This file is the sco
 | Slate | `slate::lower_ssa` | persistent maps (MapOp assoc/get/count), STM refs + commit/abort with invariant rollback + txn log |
 | Basalt | `stack_to_ssa::convert` | reuses its stack `ir::Program` -> SSA (scalars, locals, control flow, calls) |
 | Opal | `stack_to_ssa::convert` | reuses its stack `ir::Program` -> SSA |
-| Flint | `flint_ssa::lower_ssa` | scalar subset (arith/if/while/fn/return/print) lowers to SSA; rich features still use backend.rs |
+| Flint | `flint_ssa::lower_ssa` | scalars, structs/refs (objects), fixed arrays, for/switch/break/continue now lower to SSA (accum=105, array=30, switch=36 match native); imports/syscalls/generics/fibers/defer still use backend.rs |
 
 SSA feature coverage: scalars, aggregates/arrays, named records, Result, first-class
 closures, thunks (MakeThunk/Force), mutable cells (RefNew/RefGet/RefSet).

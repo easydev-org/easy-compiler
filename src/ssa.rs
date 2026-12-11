@@ -478,6 +478,14 @@ impl Interp {
         Ok(it)
     }
 
+    /// Run a program and return `(printed output, entry return value as i64)`.
+    pub fn run_program_ret(prog: &Program) -> Result<(Vec<String>, i64), SsaError> {
+        let mut it = Interp::new(50_000_000);
+        let v = it.call(prog, 0, &[])?;
+        let r = match v { SVal::Int(i) => i, SVal::Bool(b) => if b { 1 } else { 0 }, _ => 0 };
+        Ok((it.output, r))
+    }
+
     /// Run a program on the event loop: main, then drain microtasks, then a minor GC.
     /// Returns the interpreter so the caller can read young/old generation counts.
     pub fn run_event_loop(prog: &Program) -> Result<Interp, SsaError> {
@@ -1044,6 +1052,8 @@ pub struct FnBuilder {
     env: BTreeMap<String, Reg>,
     /// Whether the current block already has a terminator.
     terminated: bool,
+    /// Loop context stack for break/continue: (loop head id, exit id, param names).
+    loops: Vec<(BlockId, BlockId, Vec<(String, Ty)>)>,
 }
 
 impl FnBuilder {
@@ -1059,7 +1069,7 @@ impl FnBuilder {
             env.insert(String::from(*pname), r);
         }
         let blocks = alloc::vec![Block { params: pregs, insts: Vec::new(), term: Term::Halt }];
-        FnBuilder { name: String::from(name), types, blocks, cur: 0, env, terminated: false }
+        FnBuilder { name: String::from(name), types, blocks, cur: 0, env, terminated: false, loops: Vec::new() }
     }
 
     fn fresh(&mut self, ty: Ty) -> Reg {
@@ -1385,9 +1395,12 @@ impl FnBuilder {
         let head_regs: Vec<Reg> = head_env.iter().map(|(_, _, r)| *r).collect();
         self.set_term(Term::Br(cond, body_id, head_regs.clone(), exit_id, head_regs));
 
-        // body: run, then jump back to head
+        // body: run, then jump back to head. break/continue target head/exit.
         self.enter_block(body_id, &pre_names, &body_params);
-        body_f(self)?;
+        self.loops.push((head_id, exit_id, pre_names.clone()));
+        let r = body_f(self);
+        self.loops.pop();
+        r?;
         if !self.terminated {
             let body_env = self.snapshot_env();
             let body_regs: Vec<Reg> = body_env.iter().map(|(_, _, r)| *r).collect();
@@ -1399,9 +1412,86 @@ impl FnBuilder {
         Ok(())
     }
 
+    /// `for var in start..end { body }` with correct `continue` semantics: a `continue` jumps
+    /// to a *latch* block that performs `var = var + 1`, then re-tests at the head. `break`
+    /// jumps to the exit. Threads the whole env through head/latch/exit block params.
+    pub fn for_range<FC, FB>(&mut self, var: &str, start: Reg, mut cond_f: FC, mut body_f: FB) -> Result<(), SsaError>
+    where
+        FC: FnMut(&mut FnBuilder) -> Result<Reg, SsaError>,
+        FB: FnMut(&mut FnBuilder) -> Result<(), SsaError>,
+    {
+        self.env.insert(String::from(var), start);
+        let pre = self.snapshot_env();
+        let pre_regs: Vec<Reg> = pre.iter().map(|(_, _, r)| *r).collect();
+        let pre_names: Vec<(String, Ty)> = pre.iter().map(|(n, t, _)| (n.clone(), *t)).collect();
+
+        let (head_id, head_params) = self.new_block(&pre_names);
+        let (body_id, body_params) = self.new_block(&pre_names);
+        let (latch_id, latch_params) = self.new_block(&pre_names);
+        let (exit_id, exit_params) = self.new_block(&pre_names);
+
+        self.set_term(Term::Jmp(head_id, pre_regs));
+
+        self.enter_block(head_id, &pre_names, &head_params);
+        let cond = cond_f(self)?;
+        let head_env = self.snapshot_env();
+        let head_regs: Vec<Reg> = head_env.iter().map(|(_, _, r)| *r).collect();
+        self.set_term(Term::Br(cond, body_id, head_regs.clone(), exit_id, head_regs));
+
+        // body: run; at end (and on `continue`) fall into latch.
+        self.enter_block(body_id, &pre_names, &body_params);
+        self.loops.push((latch_id, exit_id, pre_names.clone()));
+        let r = body_f(self);
+        self.loops.pop();
+        r?;
+        if !self.terminated {
+            let body_env = self.snapshot_env();
+            let body_regs: Vec<Reg> = body_env.iter().map(|(_, _, r)| *r).collect();
+            self.set_term(Term::Jmp(latch_id, body_regs));
+        }
+
+        // latch: var = var + 1; jump head
+        self.enter_block(latch_id, &pre_names, &latch_params);
+        let cur = *self.env.get(var).ok_or_else(|| SsaError::Msg(alloc::format!("for: missing `{}`", var)))?;
+        let one = self.fresh(Ty::I64);
+        self.push(Inst::I64(one, 1));
+        let ni = self.fresh(Ty::I64);
+        self.push(Inst::Bin(ni, BinOp::Add, cur, one));
+        self.env.insert(String::from(var), ni);
+        let latch_env = self.snapshot_env();
+        let latch_regs: Vec<Reg> = latch_env.iter().map(|(_, _, r)| *r).collect();
+        self.set_term(Term::Jmp(head_id, latch_regs));
+
+        self.enter_block(exit_id, &pre_names, &exit_params);
+        Ok(())
+    }
+
     /// Emit a `return` of `reg`, finishing `cur` and marking it terminated.
     pub fn ret(&mut self, reg: Reg) {
         self.set_term(Term::Ret(reg));
+    }
+
+    /// Whether the current block already has a terminator.
+    pub fn is_terminated(&self) -> bool {
+        self.terminated
+    }
+
+    /// Emit `break`: jump to the innermost loop's exit block (threading current env).
+    pub fn break_loop(&mut self) -> Result<(), SsaError> {
+        let (_, exit, names) = self.loops.last().cloned().ok_or_else(|| SsaError::Msg("break outside loop".into()))?;
+        let mut regs = Vec::with_capacity(names.len());
+        for (n, _) in &names { regs.push(*self.env.get(n).ok_or_else(|| SsaError::Msg(alloc::format!("break: missing `{}`", n)))?); }
+        self.set_term(Term::Jmp(exit, regs));
+        Ok(())
+    }
+
+    /// Emit `continue`: jump back to the innermost loop's head (threading current env).
+    pub fn continue_loop(&mut self) -> Result<(), SsaError> {
+        let (head, _, names) = self.loops.last().cloned().ok_or_else(|| SsaError::Msg("continue outside loop".into()))?;
+        let mut regs = Vec::with_capacity(names.len());
+        for (n, _) in &names { regs.push(*self.env.get(n).ok_or_else(|| SsaError::Msg(alloc::format!("continue: missing `{}`", n)))?); }
+        self.set_term(Term::Jmp(head, regs));
+        Ok(())
     }
 
     fn enter_block(&mut self, id: BlockId, names: &[(String, Ty)], params: &[Reg]) {

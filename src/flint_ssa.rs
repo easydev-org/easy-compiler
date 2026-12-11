@@ -1,14 +1,17 @@
 //! Lower the Flint AST ([`crate::frontend`]) to the canonical SSA IR.
 //!
-//! On-ramp for retiring Flint's dedicated `backend.rs` (AST→cranelift). This module covers
-//! the **scalar subset** — ints/bools, arithmetic/compare, locals, `if`/`while`, function
-//! calls, `return`, and `print` — and returns `Err` for the rich features (structs, refs,
-//! arrays, switch, defer, imports, fibers, atomics) so callers keep using `backend.rs` for
-//! those. It proves Flint's front-end can produce SSA and wires the scalar path into the one
-//! pipeline. Variables use the `FnBuilder`'s own environment so `if`/`while` thread live
-//! values through block parameters automatically.
+//! On-ramp for retiring Flint's dedicated `backend.rs` (AST→cranelift). Coverage:
+//!   * scalars: int/bool, arithmetic/compare, locals, `if`/`while`, fn calls, `return`, `print`;
+//!   * **structs/refs**: a struct value is an SSA identity object (mutable fields); `let x: S`
+//!     allocates, `x.f` / `x.f = v` are ObjGet/ObjSet, `&x` is `x` (objects are references);
+//!   * **fixed arrays** `[T; N]`: an SSA numeric array (ArrOp zeros + index get/set).
+//!
+//! Scalar variables live in the `FnBuilder`'s environment (so `if`/`while` thread them through
+//! block parameters); aggregate (struct/array) variables are identity values whose register is
+//! stable, tracked in a side map. Unsupported: generics, switch, defer, imports, fibers,
+//! atomics, dynamic `Vec`, module path-calls (those keep using `backend.rs`).
 
-use crate::frontend::{BinOp, Block, Expr, Func, Program, Stmt};
+use crate::frontend::{BinOp, Block, Expr, Func, Program, Stmt, SwitchArm, SwitchPat};
 use crate::ssa::{BinOp as SBin, FnBuilder as Sb, Program as SP, ProgramBuilder as SPB, Reg, Ty as STy};
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -17,107 +20,254 @@ use alloc::vec::Vec;
 
 fn sbin(op: &BinOp) -> SBin {
     match op {
-        BinOp::Add => SBin::Add,
-        BinOp::Sub => SBin::Sub,
-        BinOp::Mul => SBin::Mul,
-        BinOp::Div => SBin::Div,
-        BinOp::Rem => SBin::Mod,
-        BinOp::Eq => SBin::Eq,
-        BinOp::Ne => SBin::Ne,
-        BinOp::Lt => SBin::Lt,
-        BinOp::Gt => SBin::Gt,
-        BinOp::Le => SBin::Le,
-        BinOp::Ge => SBin::Ge,
+        BinOp::Add => SBin::Add, BinOp::Sub => SBin::Sub, BinOp::Mul => SBin::Mul,
+        BinOp::Div => SBin::Div, BinOp::Rem => SBin::Mod,
+        BinOp::Eq => SBin::Eq, BinOp::Ne => SBin::Ne, BinOp::Lt => SBin::Lt,
+        BinOp::Gt => SBin::Gt, BinOp::Le => SBin::Le, BinOp::Ge => SBin::Ge,
     }
 }
 
-fn lower_expr(b: &mut Sb, e: &Expr, fns: &BTreeMap<String, u16>) -> Result<Reg, String> {
+#[derive(Clone, Copy, PartialEq)]
+enum Kind { Struct, Array }
+
+/// Aggregates (struct/array) are identity values with a stable register; tracked here.
+struct Agg { kinds: BTreeMap<String, (Reg, Kind)> }
+
+struct Cx<'a> {
+    fns: &'a BTreeMap<String, u16>,
+    structs: &'a BTreeMap<String, Vec<String>>,
+    aggs: Agg,
+}
+
+fn lower_expr(b: &mut Sb, e: &Expr, cx: &mut Cx) -> Result<Reg, String> {
     Ok(match e {
         Expr::Int(i) => b.const_i64(*i),
         Expr::Bool(v) => b.const_bool(*v),
-        Expr::Var(n) => b.load(n).map_err(|x| format!("flint ssa: {}", x))?,
-        Expr::Unary { neg, e } => {
-            let a = lower_expr(b, e, fns)?;
-            if *neg { b.neg(a) } else { a }
+        Expr::Var(n) => {
+            if let Some((r, _)) = cx.aggs.kinds.get(n) {
+                *r
+            } else {
+                b.load(n).map_err(|x| format!("flint ssa: {}", x))?
+            }
         }
+        Expr::Unary { neg, e } => { let a = lower_expr(b, e, cx)?; if *neg { b.neg(a) } else { a } }
         Expr::Binary { op, lhs, rhs } => {
-            let a = lower_expr(b, lhs, fns)?;
-            let c = lower_expr(b, rhs, fns)?;
+            let a = lower_expr(b, lhs, cx)?;
+            let c = lower_expr(b, rhs, cx)?;
             b.bin(sbin(op), a, c)
         }
+        Expr::AddrOf(inner) => lower_expr(b, inner, cx)?, // objects/arrays already references
+        Expr::Field { base, field } => match &**base {
+            Expr::Var(n) => {
+                let (r, k) = *cx.aggs.kinds.get(n).ok_or_else(|| format!("field on unknown `{}`", n))?;
+                if k != Kind::Struct { return Err("flint ssa: field on non-struct".into()); }
+                b.obj_get(r, field)
+            }
+            _ => return Err("flint ssa: nested field base not in subset".into()),
+        },
+        Expr::Index { base, idx } => match &**base {
+            Expr::Var(n) => {
+                let (r, k) = *cx.aggs.kinds.get(n).ok_or_else(|| format!("index on unknown `{}`", n))?;
+                if k != Kind::Array { return Err("flint ssa: index on non-array".into()); }
+                let ir = lower_expr(b, idx, cx)?;
+                // Flint arrays are 0-based; ArrOp is 1-based -> shift
+                let one = b.const_i64(1);
+                let ir1 = b.bin(SBin::Add, ir, one);
+                b.arr_index(&[r, ir1])
+            }
+            _ => return Err("flint ssa: nested index base not in subset".into()),
+        },
         Expr::Call { name, args } => {
             if name == "print" {
-                let a = lower_expr(b, args.get(0).ok_or("print needs an arg")?, fns)?;
+                let a = lower_expr(b, args.get(0).ok_or("print needs an arg")?, cx)?;
                 b.print(a);
                 b.const_i64(0)
-            } else if let Some(fi) = fns.get(name) {
+            } else if let Some(fi) = cx.fns.get(name) {
                 let mut regs = Vec::new();
-                for a in args { regs.push(lower_expr(b, a, fns)?); }
+                for a in args { regs.push(lower_expr(b, a, cx)?); }
                 b.call(*fi, &regs, STy::I64)
             } else {
                 return Err(format!("flint ssa: unknown function `{}`", name));
             }
         }
-        Expr::Field { .. } | Expr::AddrOf(_) | Expr::Index { .. } | Expr::PathCall { .. } =>
-            return Err("flint ssa: non-scalar expr (struct/ref/array/module) not in subset".into()),
+        Expr::PathCall { .. } => return Err("flint ssa: module path-call not in subset".into()),
     })
 }
 
-fn lower_block(b: &mut Sb, blk: &Block, fns: &BTreeMap<String, u16>) -> Result<(), String> {
-    for s in &blk.stmts { lower_stmt(b, s, fns)?; }
+fn lower_block(b: &mut Sb, blk: &Block, cx: &mut Cx) -> Result<(), String> {
+    for s in &blk.stmts { lower_stmt(b, s, cx)?; }
     Ok(())
 }
 
-fn lower_stmt(b: &mut Sb, s: &Stmt, fns: &BTreeMap<String, u16>) -> Result<(), String> {
+fn struct_fields_for_ty(ty: &str, cx: &Cx) -> Option<Vec<String>> {
+    cx.structs.get(ty.trim_start_matches("ref ").trim()).cloned()
+}
+
+fn lower_stmt(b: &mut Sb, s: &Stmt, cx: &mut Cx) -> Result<(), String> {
     match s {
         Stmt::Let { name, init, .. } => {
-            let r = lower_expr(b, init, fns)?;
-            b.define(name, r);
+            // If init is an aggregate (var pointing to agg), alias the reg; else scalar define.
+            let is_agg = matches!(init, Expr::AddrOf(_)) || matches!(init, Expr::Var(n) if cx.aggs.kinds.contains_key(n));
+            let r = lower_expr(b, init, cx)?;
+            if is_agg {
+                let k = match init { Expr::Var(n) => cx.aggs.kinds.get(n).map(|(_, k)| *k).unwrap_or(Kind::Struct), _ => Kind::Struct };
+                cx.aggs.kinds.insert(name.clone(), (r, k));
+            } else {
+                b.define(name, r);
+            }
         }
         Stmt::LetDecl { name, ty } => {
-            if ty.contains("ref") || ty.contains('[') || ty.chars().next().map(|c| c.is_uppercase()).unwrap_or(false) {
-                return Err("flint ssa: declared non-scalar local not in subset".into());
+            if let Some(fields) = struct_fields_for_ty(ty, cx) {
+                let refs: Vec<&str> = fields.iter().map(|s| s.as_str()).collect();
+                let obj = b.new_obj(&refs);
+                cx.aggs.kinds.insert(name.clone(), (obj, Kind::Struct));
+            } else if ty.trim().starts_with('[') {
+                let inner = ty.trim().trim_start_matches('[').trim_end_matches(']');
+                let n: i64 = inner.split(';').nth(1).and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+                let nr = b.const_i64(n);
+                let arr = b.zeros(&[nr]);
+                cx.aggs.kinds.insert(name.clone(), (arr, Kind::Array));
+            } else {
+                let z = b.const_i64(0);
+                b.define(name, z);
             }
-            let r = b.const_i64(0);
-            b.define(name, r);
         }
         Stmt::Assign { name, value } => {
-            let r = lower_expr(b, value, fns)?;
-            b.define(name, r);
+            let r = lower_expr(b, value, cx)?;
+            if cx.aggs.kinds.contains_key(name) { /* aggregate assign: rebind reg */ cx.aggs.kinds.insert(name.clone(), (r, Kind::Struct)); }
+            else { b.define(name, r); }
+        }
+        Stmt::FieldAssign { base, field, value } => {
+            let n = match base { Expr::Var(n) => n.clone(), _ => return Err("flint ssa: fieldset base not a var".into()) };
+            let (r, k) = *cx.aggs.kinds.get(&n).ok_or_else(|| format!("fieldset on unknown `{}`", n))?;
+            if k != Kind::Struct { return Err("flint ssa: fieldset on non-struct".into()); }
+            let v = lower_expr(b, value, cx)?;
+            b.obj_set(r, field, v);
+        }
+        Stmt::IndexAssign { base, idx, value } => {
+            let n = match base { Expr::Var(n) => n.clone(), _ => return Err("flint ssa: indexset base not a var".into()) };
+            let (r, k) = *cx.aggs.kinds.get(&n).ok_or_else(|| format!("indexset on unknown `{}`", n))?;
+            if k != Kind::Array { return Err("flint ssa: indexset on non-array".into()); }
+            let ir = lower_expr(b, idx, cx)?;
+            let v = lower_expr(b, value, cx)?;
+            let one = b.const_i64(1);
+            let ir1 = b.bin(SBin::Add, ir, one);
+            b.arr_set(&[r, ir1, v]);
         }
         Stmt::If { cond, then, els } => {
-            let c = lower_expr(b, cond, fns)?;
+            let c = lower_expr(b, cond, cx)?;
             let then_b = then.clone();
             let els_b = els.clone();
+            // aggregates are identity (shared), so both branches can use the same agg map.
+            let mut then_cx = Cx { fns: cx.fns, structs: cx.structs, aggs: Agg { kinds: cx.aggs.kinds.clone() } };
+            let mut els_cx = Cx { fns: cx.fns, structs: cx.structs, aggs: Agg { kinds: cx.aggs.kinds.clone() } };
             b.if_else(c,
-                |bb| lower_block(bb, &then_b, fns).map_err(crate::ssa::SsaError::Msg),
-                |bb| match &els_b { Some(e) => lower_block(bb, e, fns).map_err(crate::ssa::SsaError::Msg), None => Ok(()) },
+                |bb| lower_block(bb, &then_b, &mut then_cx).map_err(crate::ssa::SsaError::Msg),
+                |bb| match &els_b { Some(e) => lower_block(bb, e, &mut els_cx).map_err(crate::ssa::SsaError::Msg), None => Ok(()) },
             ).map_err(|e| format!("{}", e))?;
         }
         Stmt::While { cond, body } => {
             let cond2 = cond.clone();
             let body2 = body.clone();
+            // scalars thread via the builder env; aggregates are identity regs (stable), so
+            // each closure can hold its own copy of the (stable) agg map.
+            let kinds = cx.aggs.kinds.clone();
+            let mut cond_cx = Cx { fns: cx.fns, structs: cx.structs, aggs: Agg { kinds: kinds.clone() } };
+            let mut body_cx = Cx { fns: cx.fns, structs: cx.structs, aggs: Agg { kinds } };
             b.while_loop(
-                |bb| lower_expr(bb, &cond2, fns).map_err(crate::ssa::SsaError::Msg),
-                |bb| lower_block(bb, &body2, fns).map_err(crate::ssa::SsaError::Msg),
+                |bb| lower_expr(bb, &cond2, &mut cond_cx).map_err(crate::ssa::SsaError::Msg),
+                |bb| lower_block(bb, &body2, &mut body_cx).map_err(crate::ssa::SsaError::Msg),
             ).map_err(|e| format!("{}", e))?;
+            cx.aggs = cond_cx.aggs;
         }
         Stmt::Return(e) => {
-            let r = match e { Some(x) => lower_expr(b, x, fns)?, None => b.const_i64(0) };
+            let r = match e { Some(x) => lower_expr(b, x, cx)?, None => b.const_i64(0) };
             b.ret(r);
         }
-        Stmt::Expr(e) => { let _ = lower_expr(b, e, fns)?; }
-        Stmt::Break | Stmt::Continue => return Err("flint ssa: break/continue not in subset".into()),
-        Stmt::Defer(_) | Stmt::Switch { .. } | Stmt::For { .. } | Stmt::Import { .. }
-        | Stmt::FieldAssign { .. } | Stmt::IndexAssign { .. } =>
-            return Err("flint ssa: statement not in scalar subset".into()),
+        Stmt::Expr(e) => { let _ = lower_expr(b, e, cx)?; }
+        Stmt::For { var, start, end, inclusive, body } => {
+            let start_r = lower_expr(b, start, cx)?;
+            let end_r = lower_expr(b, end, cx)?;
+            b.define("__for_end", end_r);
+            let body2 = body.clone();
+            let incl = *inclusive;
+            let kinds = cx.aggs.kinds.clone();
+            let mut body_cx = Cx { fns: cx.fns, structs: cx.structs, aggs: Agg { kinds } };
+            b.for_range(var, start_r,
+                |bb| {
+                    let i = bb.load(var)?;
+                    let e = bb.load("__for_end")?;
+                    let op = if incl { SBin::Le } else { SBin::Lt };
+                    Ok(bb.bin(op, i, e))
+                },
+                |bb| lower_block(bb, &body2, &mut body_cx).map_err(crate::ssa::SsaError::Msg),
+            ).map_err(|e| format!("{}", e))?;
+            cx.aggs = body_cx.aggs;
+        }
+        Stmt::Switch { subject, arms } => {
+            // desugar to an if/else-if chain: each arm's condition tests subject against its pat
+            let subj = lower_expr(b, subject, cx)?;
+            b.define("__sw", subj);
+            lower_switch_arms(b, subject, arms, 0, cx)?;
+        }
+        Stmt::Import { .. } =>
+            return Err("flint ssa: imports not in subset yet".into()),
+        Stmt::Break => { b.break_loop().map_err(|e| format!("{}", e))?; }
+        Stmt::Continue => { b.continue_loop().map_err(|e| format!("{}", e))?; }
+        Stmt::Defer(_) => return Err("flint ssa: defer not in subset yet".into()),
     }
     Ok(())
 }
 
-/// Lower a Flint program to the canonical SSA IR (scalar subset).
+/// Lower switch arms as an if/else-if chain against `subject` (already stored in `__sw`).
+fn lower_switch_arms(b: &mut Sb, subject: &Expr, arms: &[SwitchArm], i: usize, cx: &mut Cx) -> Result<(), String> {
+    if i >= arms.len() { return Ok(()); }
+    let arm = &arms[i];
+    let matches: Option<Reg> = match &arm.pat {
+        None => None, // default
+        Some(SwitchPat::One(e)) => {
+            let v = lower_expr(b, e, cx)?;
+            let s = b.load("__sw").map_err(|x| format!("{}", x))?;
+            Some(b.bin(SBin::Eq, s, v))
+        }
+        Some(SwitchPat::Range { lo, hi, inclusive }) => {
+            let l = lower_expr(b, lo, cx)?;
+            let h = lower_expr(b, hi, cx)?;
+            let s = b.load("__sw").map_err(|x| format!("{}", x))?;
+            let ge = b.bin(SBin::Ge, s, l);
+            let op = if *inclusive { SBin::Le } else { SBin::Lt };
+            let le = b.bin(op, s, h);
+            Some(b.bin(SBin::And, ge, le))
+        }
+    };
+    match matches {
+        None => {
+            // default arm: unconditional body then stop
+            let body = arm.body.clone();
+            lower_block(b, &body, cx)?;
+            Ok(())
+        }
+        Some(cond) => {
+            let body = arm.body.clone();
+            let subject2 = subject.clone();
+            let arms2: Vec<SwitchArm> = arms.to_vec();
+            let kinds = cx.aggs.kinds.clone();
+            let mut then_cx = Cx { fns: cx.fns, structs: cx.structs, aggs: Agg { kinds: kinds.clone() } };
+            let mut els_cx = Cx { fns: cx.fns, structs: cx.structs, aggs: Agg { kinds } };
+            b.if_else(cond,
+                |bb| lower_block(bb, &body, &mut then_cx).map_err(crate::ssa::SsaError::Msg),
+                |bb| lower_switch_arms(bb, &subject2, &arms2, i + 1, &mut els_cx).map_err(crate::ssa::SsaError::Msg),
+            ).map_err(|e| format!("{}", e))?;
+            Ok(())
+        }
+    }
+}
+
+/// Lower a Flint program to the canonical SSA IR.
 pub fn lower_ssa(src: &str) -> Result<SP, String> {
     let prog: Program = crate::frontend::parse(src)?;
+    let structs: BTreeMap<String, Vec<String>> =
+        prog.structs.iter().map(|s| (s.name.clone(), s.fields.iter().map(|(f, _)| f.clone()).collect())).collect();
     let mut order: Vec<&Func> = prog.funcs.iter().collect();
     if let Some(pos) = order.iter().position(|f| f.name == "main") { order.swap(0, pos); }
     let mut idx: BTreeMap<String, u16> = BTreeMap::new();
@@ -129,7 +279,16 @@ pub fn lower_ssa(src: &str) -> Result<SP, String> {
     for f in &order {
         let params: Vec<(&str, STy)> = f.params.iter().map(|(n, _)| (n.as_str(), STy::I64)).collect();
         let mut b = Sb::new(&f.name, &params);
-        lower_block(&mut b, &f.body, &idx)?;
+        let mut cx = Cx { fns: &idx, structs: &structs, aggs: Agg { kinds: BTreeMap::new() } };
+        // bind params: struct/ref params are objects (identity regs); scalars are ints
+        for (i, (n, ty)) in f.params.iter().enumerate() {
+            if ty.contains("ref") || structs.contains_key(ty.trim_start_matches("ref ").trim()) {
+                cx.aggs.kinds.insert(n.clone(), (i as Reg, Kind::Struct));
+            } else {
+                b.define(n, i as Reg);
+            }
+        }
+        lower_block(&mut b, &f.body, &mut cx)?;
         pb.add(b.finish());
     }
     pb.build()
