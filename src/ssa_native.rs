@@ -28,6 +28,8 @@ struct CompiledFn {
     bytes: Vec<u8>,
     /// (offset-in-bytes, target-function-index) for inter-function calls.
     call_fixups: Vec<(usize, u16)>,
+    /// (offset-in-bytes, target-function-index) absolute 8-byte addresses (func_addr / FnAddr).
+    abs_fixups: Vec<(usize, u16)>,
 }
 
 /// x86-64 syscall trampoline: SysV in (rdi=nr,rsi=a,rdx=b,rcx=c,r8=d,r9=e,stack=f) ->
@@ -58,6 +60,12 @@ const CTX_SWITCH_STUB: &[u8] = &[
 /// blob; function starts are laid out in original order. Inter-function call relocations are
 /// patched (relative), like `jit::compile_program`.
 pub fn compile_program(p: &Program) -> Result<Vec<u8>, String> {
+    compile_program_at_base(p, 0)
+}
+
+/// Compile with absolute addresses (func_addr/FnAddr) patched to `base + starts[target]`.
+/// `base` is the runtime address where the blob is loaded.
+pub fn compile_program_at_base(p: &Program, base: u64) -> Result<Vec<u8>, String> {
     let _guard = crate::jit::guard();
     let isa = crate::jit::make_isa()?;
     let mut compiled: Vec<CompiledFn> = Vec::with_capacity(p.funcs.len());
@@ -82,13 +90,18 @@ pub fn compile_program(p: &Program) -> Result<Vec<u8>, String> {
     let ctx_off = body.len();
     starts.push(ctx_off);
     body.extend_from_slice(CTX_SWITCH_STUB);
-    // patch relative calls (target indices include the stubs)
+    // patch relative calls + absolute func addresses (target indices include the stubs)
     for (ci, cf) in compiled.iter().enumerate() {
         for &(field_off, target) in &cf.call_fixups {
             let field_pos = starts[ci] + field_off;
             let tstart = starts[target as usize] as i64;
             let rel = tstart - (field_pos as i64 + 4);
             body[field_pos..field_pos + 4].copy_from_slice(&(rel as i32).to_le_bytes());
+        }
+        for &(field_off, target) in &cf.abs_fixups {
+            let field_pos = starts[ci] + field_off;
+            let va = base + starts[target as usize] as u64;
+            body[field_pos..field_pos + 8].copy_from_slice(&va.to_le_bytes());
         }
     }
     Ok(body)
@@ -97,7 +110,9 @@ pub fn compile_program(p: &Program) -> Result<Vec<u8>, String> {
 /// Wrap the code blob as an ELF (easyos base) ready to load — same framing as the existing
 /// native path, so `earthvm`/the CLI run it unchanged.
 pub fn compile_program_elf(p: &Program) -> Result<Vec<u8>, String> {
-    let code = compile_program(p)?;
+    // easy_elf places the code blob at base + 120 (after the ELF header).
+    let base = easy_elf::Target::Easyos.base() + 120;
+    let code = compile_program_at_base(p, base)?;
     Ok(easy_elf::build_for(easy_elf::Target::Easyos, &code, 0))
 }
 
@@ -222,6 +237,7 @@ fn compile_one(isa: &dyn TargetIsa, f: &Func, all: &[Func]) -> Result<CompiledFn
     let compiled = ctx.compile(isa, &mut cp).map_err(|e| alloc::format!("{:?}", e))?;
     let bytes = compiled.code_buffer().to_vec();
     let mut call_fixups = Vec::new();
+    let mut abs_fixups = Vec::new();
     for r in compiled.buffer.relocs() {
         use cranelift_codegen::binemit::Reloc;
         use cranelift_codegen::FinalizedRelocTarget;
@@ -230,10 +246,14 @@ fn compile_one(isa: &dyn TargetIsa, f: &Func, all: &[Func]) -> Result<CompiledFn
                 if let Some(&tgt) = user_idx.get(&tref.as_u32()) {
                     call_fixups.push((r.offset as usize, tgt));
                 }
+            } else if matches!(r.kind, Reloc::Abs8) {
+                if let Some(&tgt) = user_idx.get(&tref.as_u32()) {
+                    abs_fixups.push((r.offset as usize, tgt));
+                }
             }
         }
     }
-    Ok(CompiledFn { bytes, call_fixups })
+    Ok(CompiledFn { bytes, call_fixups, abs_fixups })
 }
 
 fn get(reg_val: &BTreeMap<u32, ir::Value>, r: u32) -> Result<ir::Value, String> {
@@ -298,7 +318,12 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, i
         }
         Inst::RefSet(_, _) | Inst::ObjSet(_, _, _) | Inst::ObjRelease(_)
         | Inst::ObjRoot(_) | Inst::Schedule(_) | Inst::SendMsg(_, _) => { /* gated out of native subset */ }
-        Inst::RecvTag(r, _) | Inst::RecvAny(r) | Inst::MapOp(r, _, _) | Inst::FnAddr(r, _)
+        Inst::FnAddr(r, fi) => {
+            let fr = *funcrefs.get(*fi as usize).ok_or_else(|| alloc::format!("fn_addr target {} out of range", fi))?;
+            let x = fb.ins().func_addr(types::I64, fr);
+            reg_val.insert(*r, x);
+        }
+        Inst::RecvTag(r, _) | Inst::RecvAny(r) | Inst::MapOp(r, _, _)
         | Inst::MakeClosure(r, _, _) | Inst::CallInd(r, _, _)
         | Inst::MakeThunk(r, _, _) | Inst::Force(r, _) | Inst::RefNew(r, _) | Inst::RefGet(r, _)
         | Inst::ArrOp(r, _, _) | Inst::NewObj(r, _) | Inst::ObjGet(r, _, _) | Inst::NewAgg(r, _)
