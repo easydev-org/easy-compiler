@@ -1744,6 +1744,7 @@ fn eval_builtin(b: crate::ir::B, args: &[SVal]) -> Result<SVal, SsaError> {
         Lower => SVal::Str(s(arg(0)).to_lowercase()),
         Strip => SVal::Str(s(arg(0)).trim().into()),
         Str => SVal::Str(s(arg(0))),
+        StrToInt => { let text = s(arg(0)); SVal::Int(text.trim().parse::<i64>().unwrap_or(0)) }
         Abs => SVal::Int(arg(0).as_int()?.abs()),
         OkNew => SVal::Res { ok: true, payload: alloc::boxed::Box::new(arg(0).clone()) },
         ErrNew => SVal::Res { ok: false, payload: alloc::boxed::Box::new(arg(0).clone()) },

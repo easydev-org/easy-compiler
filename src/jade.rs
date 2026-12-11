@@ -704,7 +704,8 @@ impl Checker {
         };
         match mname {
             "len" => { if !args.is_empty() { self.fail("`len()` takes no args".into()); } Ty::Int }
-            "upper" | "lower" | "trim" => { if !args.is_empty() { self.fail(format!("`{}()` takes no args", mname)); } Ty::Str }
+            "upper" | "lower" | "trim" | "uppercase" | "lowercase" => { if !args.is_empty() { self.fail(format!("`{}()` takes no args", mname)); } Ty::Str }
+            "to_int" | "toInt" => { if !args.is_empty() { self.fail(format!("`{}()` takes no args", mname)); } Ty::Int }
             "contains" | "starts_with" | "ends_with" => { if args.len() != 1 { self.fail(format!("`{}` takes 1 arg", mname)); } want_str1(self, &args[0], mname); Ty::Bool }
             "find" => { if args.len() != 1 { self.fail("`find` takes 1 arg".into()); } want_str1(self, &args[0], mname); Ty::Int }
             "replace" => { if args.len() != 2 { self.fail("`replace` takes 2 args".into()); } want_str1(self, &args[0], mname); want_str1(self, &args[1], mname); Ty::Str }
@@ -926,6 +927,10 @@ impl Checker {
                         "join" => { if args.len() != 1 { self.fail("`join(sep)` takes 1 arg".into()); } let at = self.check_expr(&args[0]); if at != Ty::Str { self.fail("`join` needs a str separator".into()); } return Ty::Str; }
                         _ => { self.fail(format!("unknown list method `{}`", mname)); return Ty::Int; }
                     }
+                }
+                if matches!(rt, Ty::Int | Ty::Bool) && (mname == "toString" || mname == "to_string") {
+                    if !args.is_empty() { self.fail(format!("`{}()` takes no args", mname)); }
+                    return Ty::Str;
                 }
                 if rt != Ty::Str {
                     self.fail(format!("method `{}` is only defined on str or list, got `{}`", mname, rt.show()));
@@ -1294,6 +1299,8 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
         }
         Expr::Method(recv, mname, args) => {
             let r = jssa_expr(b, recv, fns)?;
+            if mname == "toString" || mname == "to_string" { return Ok(b.builtin(B::Str, &[r], STy::Str)); }
+            if mname == "to_int" { return Ok(b.builtin(B::StrToInt, &[r], STy::I64)); }
             // List higher-order methods: map/filter/forEach over a lambda.
             if matches!(mname.as_str(), "len" | "sum" | "sorted" | "reversed" | "contains" | "join") {
                 let out = match mname.as_str() {
@@ -1339,8 +1346,10 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
             } else {
             match mname.as_str() {
                 "len" => b.coll_op(CollOp::Len, &[r]),
-                "upper" => b.builtin(B::Upper, &[r], STy::Str),
-                "lower" => b.builtin(B::Lower, &[r], STy::Str),
+                "to_int" => b.builtin(B::StrToInt, &[r], STy::I64),
+        "to_string" | "toString" => b.builtin(B::Str, &[r], STy::Str),
+        "upper" | "uppercase" => b.builtin(B::Upper, &[r], STy::Str),
+                "lower" | "lowercase" => b.builtin(B::Lower, &[r], STy::Str),
                 "trim" => b.builtin(B::Strip, &[r], STy::Str),
                 "find" => { let a = jssa_expr(b, &args[0], fns)?; b.builtin(B::Find, &[r, a], STy::I64) }
                 "replace" => { let a = jssa_expr(b, &args[0], fns)?; let c = jssa_expr(b, &args[1], fns)?; b.builtin(B::Replace, &[r, a, c], STy::Str) }
@@ -1603,8 +1612,8 @@ fn jssa_whencond(
 fn jssa_method(b: &mut Sb, r: Reg, mname: &str, args: &[Expr], fns: &alloc::collections::BTreeMap<String, u16>) -> Result<Reg, String> {
     Ok(match mname {
         "len" => b.coll_op(CollOp::Len, &[r]),
-        "upper" => b.builtin(B::Upper, &[r], STy::Str),
-        "lower" => b.builtin(B::Lower, &[r], STy::Str),
+        "upper" | "uppercase" => b.builtin(B::Upper, &[r], STy::Str),
+        "lower" | "lowercase" => b.builtin(B::Lower, &[r], STy::Str),
         "trim" => b.builtin(B::Strip, &[r], STy::Str),
         "find" => { let a = jssa_expr(b, &args[0], fns)?; b.builtin(B::Find, &[r, a], STy::I64) }
         "replace" => { let a = jssa_expr(b, &args[0], fns)?; let c = jssa_expr(b, &args[1], fns)?; b.builtin(B::Replace, &[r, a, c], STy::Str) }

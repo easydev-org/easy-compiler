@@ -29,6 +29,7 @@ pub enum B {
     Expect, // 2: (result, msg)
     MapOk, MapErr, AndThen, // 2
     Str, // 1: stringify a value (Opal `str(x)`)
+    StrToInt, // 1: parse a str as i64 (0 on failure) — `"123".to_int()`
     ToTuple, // 1: retag a list as a tuple (distinct kind)
     Pow, FloorDiv, // 2: integer ** and // (Python semantics)
     ListIndexStrict, // 2: list.index(x) -> index or Err
