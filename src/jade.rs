@@ -1477,6 +1477,27 @@ impl Checker {
                         "join" => { if args.len() != 1 { self.fail("`join(sep)` takes 1 arg".into()); } let at = self.check_expr(&args[0]); if at != Ty::Str { self.fail("`join` needs a str separator".into()); } return Ty::Str; }
                         "first" | "last" => { if !args.is_empty() { self.fail(format!("`{}()` takes no args", mname)); } return Ty::Nullable(Box::new(elem)); }
                         "isEmpty" | "is_empty" => { if !args.is_empty() { self.fail(format!("`{}()` takes no args", mname)); } return Ty::Bool; }
+                        "any" | "all" => {
+                            if args.len() != 1 { self.fail(format!("`{}` takes 1 lambda", mname)); }
+                            let at = self.check_expr(&args[0]);
+                            match &at {
+                                Ty::Fn(a, r) => { if **a != elem { self.fail(format!("`{}` lambda must take `{}`", mname, elem.show())); } if **r != Ty::Bool { self.fail(format!("`{}` lambda must return bool", mname)); } }
+                                other => self.fail(format!("`{}` needs a lambda, got `{}`", mname, other.show())),
+                            }
+                            return Ty::Bool;
+                        }
+                        "flatMap" => {
+                            if args.len() != 1 { self.fail("`flatMap` takes 1 lambda".into()); }
+                            let at = self.check_expr(&args[0]);
+                            match &at {
+                                Ty::Fn(a, r) => { if **a != elem { self.fail(format!("`flatMap` lambda must take `{}`", elem.show())); }
+                                    match &**r { Ty::List(inner) => return Ty::List(inner.clone()), other => { self.fail(format!("`flatMap` lambda must return a list, got `{}`", other.show())); return Ty::List(Box::new(elem)); } } }
+                                other => { self.fail(format!("`flatMap` needs a lambda, got `{}`", other.show())); return Ty::Int; }
+                            }
+                        }
+                        "distinct" => { if !args.is_empty() { self.fail("`distinct()` takes no args".into()); } return Ty::List(Box::new(elem)); }
+                        "indexOf" => { if args.len() != 1 { self.fail("`indexOf(x)` takes 1 arg".into()); } let at = self.check_expr(&args[0]); if !self.assignable(&at, &elem) { self.fail(format!("`indexOf` arg `{}` vs [{}]", at.show(), elem.show())); } return Ty::Int; }
+                        "take" | "drop" => { if args.len() != 1 { self.fail(format!("`{}`(n) takes 1 arg", mname)); } let at = self.check_expr(&args[0]); if at != Ty::Int { self.fail(format!("`{}` needs an i64", mname)); } return Ty::List(Box::new(elem)); }
                         "count" => {
                             if args.is_empty() { return Ty::Int; } // count() = len
                             if args.len() != 1 { self.fail("`count(pred)` takes 0 or 1 lambda".into()); }
@@ -2482,6 +2503,130 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
                     _ => unreachable!(),
                 };
                 out
+            } else if matches!(mname.as_str(), "any" | "all") {
+                // any/all: short-circuit loop with CallInd predicate.
+                let fv = jssa_expr(b, &args[0], fns)?;
+                let len = b.coll_op(CollOp::Len, &[r]);
+                let zero = b.const_i64(0);
+                let icell = b.ref_new(zero);
+                let is_any = mname == "any";
+                // result cell: for any -> false, all -> true
+                let init = b.const_bool(!is_any);
+                let out = b.ref_new(init);
+                let r2 = b.coll_op(CollOp::Len, &[r]); let _ = r2;
+                let list = r;
+                b.while_loop(
+                    |bb| {
+                        let i = bb.ref_get(icell);
+                        let cond = bb.bin(BinOp::Lt, i, len);
+                        // stop early if result already decided
+                        let cur = bb.ref_get(out);
+                        let bool_init = bb.const_bool(!is_any);
+                        let still = bb.bin(BinOp::Eq, cur, bool_init);
+                        Ok(bb.bin(BinOp::And, cond, still))
+                    },
+                    |bb| {
+                        let i = bb.ref_get(icell);
+                        let elem = bb.coll_op(CollOp::ListGet, &[list, i]);
+                        let res = bb.call_ind(fv, elem);
+                        // any: out = out || res ; all: out = out && res
+                        let cur = bb.ref_get(out);
+                        let nv = if is_any { bb.bin(BinOp::Or, cur, res) } else { bb.bin(BinOp::And, cur, res) };
+                        bb.ref_set(out, nv);
+                        let one = bb.const_i64(1);
+                        let ni = bb.bin(BinOp::Add, i, one);
+                        bb.ref_set(icell, ni);
+                        Ok(())
+                    }).map_err(|e| format!("{}", e))?;
+                b.ref_get(out)
+            } else if mname == "flatMap" {
+                let fv = jssa_expr(b, &args[0], fns)?;
+                let len = b.coll_op(CollOp::Len, &[r]);
+                let zero = b.const_i64(0);
+                let icell = b.ref_new(zero);
+                let acc = b.coll_op(CollOp::NewList, &[]);
+                let list = r;
+                b.while_loop(
+                    |bb| { let i = bb.ref_get(icell); Ok(bb.bin(BinOp::Lt, i, len)) },
+                    |bb| {
+                        let i = bb.ref_get(icell);
+                        let elem = bb.coll_op(CollOp::ListGet, &[list, i]);
+                        let sub = bb.call_ind(fv, elem); // a list cell
+                        // append each element of sub to acc
+                        let slen = bb.coll_op(CollOp::Len, &[sub]);
+                        let z1 = bb.const_i64(0);
+                        let jc = bb.ref_new(z1);
+                        bb.while_loop(
+                            |c| { let j = c.ref_get(jc); Ok(c.bin(BinOp::Lt, j, slen)) },
+                            |c| {
+                                let j = c.ref_get(jc);
+                                let e2 = c.coll_op(CollOp::ListGet, &[sub, j]);
+                                c.builtin(B::Append, &[acc, e2], STy::Unit);
+                                let one = c.const_i64(1);
+                                let nj = c.bin(BinOp::Add, j, one);
+                                c.ref_set(jc, nj);
+                                Ok(())
+                            })?;
+                        let one = bb.const_i64(1);
+                        let ni = bb.bin(BinOp::Add, i, one);
+                        bb.ref_set(icell, ni);
+                        Ok(())
+                    }).map_err(|e| format!("{}", e))?;
+                acc
+            } else if mname == "distinct" {
+                let len = b.coll_op(CollOp::Len, &[r]);
+                let zero = b.const_i64(0);
+                let icell = b.ref_new(zero);
+                let acc = b.coll_op(CollOp::NewList, &[]);
+                let list = r;
+                b.while_loop(
+                    |bb| { let i = bb.ref_get(icell); Ok(bb.bin(BinOp::Lt, i, len)) },
+                    |bb| {
+                        let i = bb.ref_get(icell);
+                        let elem = bb.coll_op(CollOp::ListGet, &[list, i]);
+                        let idx = bb.builtin(B::IndexOf, &[acc, elem], STy::I64);
+                        let zero = bb.const_i64(0);
+                        let present = bb.bin(BinOp::Ge, idx, zero);
+                        bb.if_else(present, |_| Ok(()), |c| { c.builtin(B::Append, &[acc, elem], STy::Unit); Ok(()) })?;
+                        let one = bb.const_i64(1);
+                        let ni = bb.bin(BinOp::Add, i, one);
+                        bb.ref_set(icell, ni);
+                        Ok(())
+                    }).map_err(|e| format!("{}", e))?;
+                acc
+            } else if mname == "indexOf" {
+                let a = jssa_expr(b, &args[0], fns)?;
+                b.builtin(B::IndexOf, &[r, a], STy::I64)
+            } else if mname == "take" || mname == "drop" {
+                let n = jssa_expr(b, &args[0], fns)?;
+                let len = b.coll_op(CollOp::Len, &[r]);
+                // take: indices 0..min(n,len); drop: n..len
+                let is_take = mname == "take";
+                let zero = b.const_i64(0);
+                let start = if is_take { zero } else { n };
+                let mut end = if is_take { n } else { len };
+                if is_take {
+                    // end = min(n, len)
+                    let lt = b.bin(BinOp::Lt, n, len);
+                    let endc = b.ref_new(len);
+                    b.if_else(lt, |c| { c.ref_set(endc, n); Ok(()) }, |c| { c.ref_set(endc, len); Ok(()) }).map_err(|e| format!("{}", e))?;
+                    end = b.ref_get(endc);
+                }
+                let icell = b.ref_new(start);
+                let acc = b.coll_op(CollOp::NewList, &[]);
+                let list = r;
+                b.while_loop(
+                    |bb| { let i = bb.ref_get(icell); Ok(bb.bin(BinOp::Lt, i, end)) },
+                    |bb| {
+                        let i = bb.ref_get(icell);
+                        let elem = bb.coll_op(CollOp::ListGet, &[list, i]);
+                        bb.builtin(B::Append, &[acc, elem], STy::Unit);
+                        let one = bb.const_i64(1);
+                        let ni = bb.bin(BinOp::Add, i, one);
+                        bb.ref_set(icell, ni);
+                        Ok(())
+                    }).map_err(|e| format!("{}", e))?;
+                acc
             } else if matches!(mname.as_str(), "map" | "filter" | "forEach") {
                 let fv = jssa_expr(b, &args[0], fns)?;
                 let len = b.coll_op(CollOp::Len, &[r]);
