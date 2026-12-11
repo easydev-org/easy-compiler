@@ -60,9 +60,9 @@ pub enum ExecKind {
 /// languages that (for now) execute on a bespoke evaluator rather than the shared IR.
 pub trait Language {
     /// canonical name used by the registry / CLI (`"jade"`).
-    fn name(&self) -> &'static str;
+    fn name(&self) -> &str;
     /// file extension without the dot (`"jad"`).
-    fn ext(&self) -> &'static str;
+    fn ext(&self) -> &str;
     /// the runtime profile (GC policy + execution kind).
     fn runtime(&self) -> RuntimeSpec;
 

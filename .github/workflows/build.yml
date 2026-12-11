@@ -1199,6 +1199,14 @@ jobs:
           ./target/debug/easyc --plugins | grep -q graphite
           echo "OK: 12 language plugins registered; plugin.toml manifests discovered"
 
+      - name: WASM language plugins (self-contained interpreter + adapter)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --lib wasm::tests -- --exact
+          cargo test --lib wasm::e2e_tests -- --exact
+          cargo test --lib wasm::adapter_tests -- --exact
+          echo "OK: .wasm plugin loads (easy_abi/easy_check/easy_lower), lowers IR, runs on shared runtime"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
