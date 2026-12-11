@@ -51,3 +51,4 @@ fn amber_conforms() {
     assert_eq!(out, vec!["0".to_string(), "young=0 old=2".to_string()]);
 }
 conforms!(onyx, easy_lang_compiler::onyx::lower_ssa, "def main do\nsend(self, (\"hello\", 1))\nsend(self, (\"bye\", 2))\nprint(recv {bye})\nprint(recv {hello})\nprint(recv {missing})\nend", vec!["bye=2".to_string(), "hello=1".to_string(), "none".to_string()]);
+conforms!(fluorite, easy_lang_compiler::fluorite::lower_ssa, "effect Ask { question : Int -> Int }\nfun main() {\nhandle Ask { question(x, k) => { resume k (x + 1) } } in {\nlet a: Int = perform question(41)\nprint(a)\n}\n}", vec!["42".to_string()]);
