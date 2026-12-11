@@ -2546,11 +2546,30 @@ fun [i64].countBy(pred: (i64) -> bool) -> i64 { var c = 0
   return c }
 "#;
 
+
+
+/// The `strings` module (opt-in via `import strings`): extra string helpers in Jade.
+const STRINGS_SRC: &str = r#"
+fun String.isBlank() -> bool { return self.trim() == "" }
+fun String.capitalize() -> str { if self.len() == 0 { return self } else { return self.substring(0, 1).uppercase() + self.substring(1, self.len()) } }
+fun String.repeatTimes(n: i64) -> str { var out = ""
+  var i = 0
+  while i < n { out = out + self
+    i = i + 1 }
+  return out }
+fun String.padStart(width: i64) -> str { var out = self
+  while out.len() < width { out = " " + out }
+  return out }
+fun String.padEnd(width: i64) -> str { var out = self
+  while out.len() < width { out = out + " " }
+  return out }
+"#;
+
 /// The available std modules (name -> Jade source). `std` is imported implicitly; others must
 /// be requested with `import <name>`. This is the language-level standard library: everything a
 /// module provides is ordinary Jade source (extension functions / helpers), not VM builtins.
 fn std_modules() -> alloc::vec::Vec<(&'static str, &'static str)> {
-    alloc::vec![("std", STD_SRC), ("math", MATH_SRC), ("collections", COLLECTIONS_SRC)]
+    alloc::vec![("std", STD_SRC), ("math", MATH_SRC), ("collections", COLLECTIONS_SRC), ("strings", STRINGS_SRC)]
 }
 
 /// Validate requested module names against the known modules.
