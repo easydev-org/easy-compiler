@@ -41,6 +41,9 @@ pub enum Ty {
     Result(Box<Ty>, Box<Ty>),
     /// A function value: `Fn(arg) -> ret`. (single argument, matching CallInd)
     Fn(Box<Ty>, Box<Ty>),
+    /// A generic type parameter (`T` in `fun id<T>(x: T) -> T`). Erased at runtime; the
+    /// checker treats it as a wildcard (assignable both ways).
+    Param(String),
     Void,
 }
 
@@ -55,6 +58,7 @@ impl Ty {
             Ty::Nullable(t) => format!("{}?", t.show()),
             Ty::Result(a, b) => format!("Result<{}, {}>", a.show(), b.show()),
             Ty::Fn(a, b) => format!("({}) -> {}", a.show(), b.show()),
+            Ty::Param(n) => n.clone(),
             Ty::Void => "void".into(),
         }
     }
@@ -194,7 +198,7 @@ fn lex(src: &str) -> Result<Vec<T>, String> {
                         let mut depth = 1;
                         while i < b.len() && depth > 0 { if b[i] == b'{' { depth += 1; } else if b[i] == b'}' { depth -= 1; if depth == 0 { break; } } i += 1; }
                         let inner = core::str::from_utf8(&b[es..i]).unwrap_or("");
-                        let mut sub = P { t: lex(inner)?, i: 0 };
+                        let mut sub = P { t: lex(inner)?, i: 0, type_params: Vec::new() };
                         let e = sub.parse_expr()?;
                         parts.push(StrPart::Expr(Box::new(e)));
                         i += 1; // consume '}'
@@ -230,7 +234,7 @@ fn lex(src: &str) -> Result<Vec<T>, String> {
 
 // ---------------- Parser ----------------
 
-struct P { t: Vec<T>, i: usize }
+struct P { t: Vec<T>, i: usize, type_params: Vec<String> }
 impl P {
     fn peek(&self) -> Option<&T> { self.t.get(self.i) }
     /// `+=` `-=` `*=` `/=` `%=` -> the underlying binary op as a String.
@@ -250,6 +254,21 @@ impl P {
     fn at_sym(&self, s: &str) -> bool { matches!(self.peek(), Some(T::Sym(x)) if x == s) }
     fn at_kw(&self, s: &str) -> bool { matches!(self.peek(), Some(T::Kw(x)) if x == s) }
 
+
+    /// Parse an optional `<T, U, ...>` type-parameter list. Returns the names.
+    fn parse_type_params(&mut self) -> Result<alloc::vec::Vec<String>, String> {
+        let mut names = alloc::vec::Vec::new();
+        if self.at_sym("<") {
+            self.bump();
+            while !self.at_sym(">") {
+                match self.bump() { Some(T::Id(n)) => names.push(n), o => return Err(format!("type parameter, got {:?}", o)) }
+                if self.at_sym(",") { self.bump(); }
+            }
+            self.eat_sym(">")?;
+        }
+        Ok(names)
+    }
+
     fn parse_type(&mut self) -> Result<Ty, String> {
         let mut base = match self.peek().cloned() {
             Some(T::Sym(s)) if s == "[" => {
@@ -260,6 +279,19 @@ impl P {
             }
             _ => self.parse_scalar_type()?,
         };
+        // Generic application on a struct type: `Box<T>`, `Box<i64>` — erased to Box.
+        if self.at_sym("<") {
+            self.bump();
+            let mut depth = 1;
+            while depth > 0 {
+                match self.bump() {
+                    Some(T::Sym(x)) if x == "<" => depth += 1,
+                    Some(T::Sym(x)) if x == ">" => depth -= 1,
+                    Some(_) => {}
+                    None => return Err("unclosed `<` in type".into()),
+                }
+            }
+        }
         if self.at_sym("?") { self.bump(); base = Ty::Nullable(Box::new(base)); }
         return Ok(base);
     }
@@ -277,7 +309,8 @@ impl P {
                 self.eat_sym(">")?;
                 Ty::Result(Box::new(a), Box::new(b))
             }
-            // Any other identifier is a user struct type.
+            // A type parameter (T) shadows a struct name; otherwise a user struct type.
+            Some(T::Id(n)) if self.type_params.contains(&n) => Ty::Param(n),
             Some(T::Id(n)) => Ty::Struct(n),
             o => return Err(format!("expected type, got {:?}", o)),
         })
@@ -314,6 +347,8 @@ impl P {
                 }
                 Some(T::Kw(k)) if k == "struct" => {
                     let name = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("struct name, got {:?}", o)) };
+                    let tparams = self.parse_type_params()?;
+                    let saved_tp = core::mem::replace(&mut self.type_params, tparams);
                     // optional `: I1, I2` implementation list
                     let mut implements: Vec<String> = Vec::new();
                     if self.at_sym(":") {
@@ -355,9 +390,12 @@ impl P {
                     self.eat_sym("}")?;
                     if structs.iter().any(|s| s.name == name) { return Err(format!("duplicate struct `{}`", name)); }
                     structs.push(StructDef { name, fields, implements });
+                    self.type_params = saved_tp;
                 }
                 Some(T::Kw(k)) if k == "fun" => {
                     let name = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("fun name, got {:?}", o)) };
+                    let tparams = self.parse_type_params()?;
+                    let saved = core::mem::replace(&mut self.type_params, tparams);
                     self.eat_sym("(")?;
                     let mut params = Vec::new();
                     while !self.at_sym(")") {
@@ -371,6 +409,7 @@ impl P {
                     let ret = if self.at_sym("->") { self.bump(); self.parse_type()? } else { Ty::Void };
                     self.eat_sym("{")?;
                     let body = self.parse_block()?;
+                    self.type_params = saved;
                     funcs.push(Func { name, params, ret, body });
                 }
                 Some(T::Kw(k)) if k == "val" || k == "var" => {
@@ -763,9 +802,17 @@ impl Checker {
 
     fn assignable(&self, from: &Ty, to: &Ty) -> bool {
         if from == to { return true; }
+        // Erased generics: a type parameter is a wildcard — accepts and is accepted by anything.
+        if matches!(from, Ty::Param(_)) || matches!(to, Ty::Param(_)) { return true; }
+        // Inside a container, a Param element accepts anything: [T] accepts [i64], etc.
+        match (from, to) {
+            (Ty::List(a), Ty::List(b)) => return self.assignable(a, b),
+            (Ty::Fn(a1, r1), Ty::Fn(a2, r2)) => return self.assignable(a1, a2) && self.assignable(r1, r2),
+            _ => {}
+        }
         // T is assignable to T? (a non-null value widens to nullable).
         if let Ty::Nullable(inner) = to {
-            if &**inner == from { return true; }
+            if &**inner == from || self.assignable(from, inner) { return true; }
         }
         false
     }
@@ -877,15 +924,17 @@ impl Checker {
                 if ps.len() != args.len() {
                     self.fail(format!("`{}` expects {} args, got {}", name, ps.len(), args.len()));
                 }
+                let mut sub: BTreeMap<String, Ty> = BTreeMap::new();
                 for (i, a) in args.iter().enumerate() {
                     let at = self.check_expr(a);
                     if let Some(pt) = ps.get(i) {
                         if !self.assignable(&at, pt) {
                             self.fail(format!("arg {} of `{}`: expected `{}`, got `{}`", i + 1, name, pt.show(), at.show()));
                         }
+                        unify_param(pt, &at, &mut sub);
                     }
                 }
-                ret
+                subst_ty(&ret, &sub)
             }
             Expr::If(cond, a, b) => {
                 let ct = self.check_expr(cond);
@@ -1330,9 +1379,35 @@ fn resolve_method_map(struct_defs: &[StructDef], parents: &BTreeMap<String, Stri
     out
 }
 
+
+/// Unify a declared param type (possibly containing `Ty::Param`) against an actual argument
+/// type, recording inferred bindings into `sub`.
+fn unify_param(decl: &Ty, actual: &Ty, sub: &mut BTreeMap<String, Ty>) {
+    match (decl, actual) {
+        (Ty::Param(name), a) => { if !matches!(a, Ty::Param(_)) { sub.entry(name.clone()).or_insert(a.clone()); } }
+        (Ty::List(d), Ty::List(a)) => unify_param(d, a, sub),
+        (Ty::Nullable(d), Ty::Nullable(a)) => unify_param(d, a, sub),
+        (Ty::Nullable(d), a) => unify_param(d, a, sub),
+        (Ty::Fn(d1, d2), Ty::Fn(a1, a2)) => { unify_param(d1, a1, sub); unify_param(d2, a2, sub); }
+        _ => {}
+    }
+}
+
+/// Substitute inferred type bindings into a type (recursively).
+fn subst_ty(t: &Ty, sub: &BTreeMap<String, Ty>) -> Ty {
+    match t {
+        Ty::Param(n) => sub.get(n).cloned().unwrap_or_else(|| t.clone()),
+        Ty::List(x) => Ty::List(Box::new(subst_ty(x, sub))),
+        Ty::Nullable(x) => Ty::Nullable(Box::new(subst_ty(x, sub))),
+        Ty::Result(a, b) => Ty::Result(Box::new(subst_ty(a, sub)), Box::new(subst_ty(b, sub))),
+        Ty::Fn(a, b) => Ty::Fn(Box::new(subst_ty(a, sub)), Box::new(subst_ty(b, sub))),
+        _ => t.clone(),
+    }
+}
+
 /// Type-check a Jade program. Returns `Err(TypeError)` if any rule is violated.
 pub fn check(src: &str) -> Result<(), TypeError> {
-    let mut p = P { t: lex(src).map_err(TypeError)?, i: 0 };
+    let mut p = P { t: lex(src).map_err(TypeError)?, i: 0, type_params: Vec::new() };
     let (interface_defs, struct_defs, funcs) = p.parse_program().map_err(TypeError)?;
     let iface_names: BTreeMap<String, ()> = interface_defs.iter().map(|i| (i.name.clone(), ())).collect();
     let parents = classify_parents(&struct_defs, &iface_names).map_err(TypeError)?;
@@ -1827,7 +1902,7 @@ fn jssa_stmts(b: &mut Sb, stmts: &[Stmt], fns: &alloc::collections::BTreeMap<Str
 /// Lower a Jade program to the canonical SSA IR.
 pub fn lower_ssa(src: &str) -> Result<SP, String> {
     check(src).map_err(|e| format!("{}", e))?;
-    let mut p = P { t: lex(src)?, i: 0 };
+    let mut p = P { t: lex(src)?, i: 0, type_params: Vec::new() };
     let (interfaces, structs, funcs) = p.parse_program()?;
     // Own the funcs so we can rewrite lambda nodes in place.
     let mut funcs: Vec<Func> = funcs.into_iter().collect();
