@@ -2038,13 +2038,13 @@ mod integration_tests {
         // handler, and the handler's `resume k v` continues the suspended computation with v.
         use easy_lang_compiler::fluorite;
         // handler resumes with x+1 -> 41 perform -> 42
-        let resume = "effect Ask { question : Int -> Int }\nfun main() {\nhandle Ask { question(x, k) => { resume k (x + 1) } } in {\nlet a: Int = perform question(41)\nprint(a)\n}\n}";
+        let resume = "effect Ask { question : Int -> Int }\nfn main() {\nhandle Ask { question(x, k) => { resume k (x + 1) } } in {\nlet a: Int = perform question(41)\nprint(a)\n}\n}";
         assert_eq!(fluorite::run(resume).unwrap(), vec!["42".to_string()], "resume continues the computation");
         // unhandled effect is rejected at runtime
-        let unhandled = "effect Ask { question : Int -> Int }\nfun main() {\nlet a: Int = perform question(41)\nprint(a)\n}";
+        let unhandled = "effect Ask { question : Int -> Int }\nfn main() {\nlet a: Int = perform question(41)\nprint(a)\n}";
         assert!(fluorite::run(unhandled).is_err(), "unhandled effect rejected");
         // handler that does NOT resume: the suspended continuation never runs
-        let noresume = "effect Ask { question : Int -> Int }\nfun main() {\nhandle Ask { question(x, k) => { print(x) } } in {\nlet a: Int = perform question(7)\nprint(999)\n}\nprint(0)\n}";
+        let noresume = "effect Ask { question : Int -> Int }\nfn main() {\nhandle Ask { question(x, k) => { print(x) } } in {\nlet a: Int = perform question(7)\nprint(999)\n}\nprint(0)\n}";
         assert_eq!(fluorite::run(noresume).unwrap(), vec!["7".to_string(), "0".to_string()], "no resume discards continuation");
     }
 
@@ -2169,7 +2169,7 @@ mod integration_tests {
             ("obsidian", "let main u = print_int 42", "42"),
             ("onyx", "def main do\nprint(42)\nend", "42"),
             ("slate", "(println 42)", "42"),
-            ("fluorite", "fun main() { print(42) }", "42"),
+            ("fluorite", "fn main() { print(42) }", "42"),
             ("tourmaline", "function main()\n  println(42)\nend", "42"),
             ("diamond", "fn main() { print 42 }", "42"),
         ];

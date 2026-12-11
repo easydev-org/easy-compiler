@@ -5,15 +5,15 @@ use easy_lang_compiler::fluorite;
 
 #[test]
 fn unhandled_perform_in_expression_is_rejected() {
-    let let_init = "effect Ask { question : Int -> Int }\nfun main() {\nlet a: Int = perform question(1)\nprint(a)\n}";
+    let let_init = "effect Ask { question : Int -> Int }\nfn main() {\nlet a: Int = perform question(1)\nprint(a)\n}";
     assert!(fluorite::lower_ssa(let_init).is_err(), "let x = perform op() with no handler must be rejected");
 
-    let ret = "effect Ask { question : Int -> Int }\nfun f() -> Int {\nreturn perform question(1)\n}";
+    let ret = "effect Ask { question : Int -> Int }\nfn f() -> Int {\nreturn perform question(1)\n}";
     assert!(fluorite::lower_ssa(ret).is_err(), "return perform op() with no handler must be rejected");
 }
 
 #[test]
 fn handled_perform_in_expression_is_accepted() {
-    let ok = "effect Ask { question : Int -> Int }\nfun main() {\nhandle Ask { question(x, k) => { resume k (x + 1) } } in {\nlet a: Int = perform question(41)\nprint(a)\n}\n}";
+    let ok = "effect Ask { question : Int -> Int }\nfn main() {\nhandle Ask { question(x, k) => { resume k (x + 1) } } in {\nlet a: Int = perform question(41)\nprint(a)\n}\n}";
     assert!(fluorite::lower_ssa(ok).is_ok(), "handled perform must be accepted");
 }

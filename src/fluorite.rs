@@ -10,6 +10,13 @@
 //!   * performing an effect with **no** matching handler is a *type/runtime error*.
 //!
 //! This is a real (if minimal) delimited-continuation runtime — not a surface translation.
+//!
+//! **Focused design — one canonical form per construct.** Fluorite is deliberately NOT a
+//! general-purpose language: it exists to express algebraic effects. So there is exactly one
+//! way to write each thing — `fn` (not `fun`), `let` (not `val`/`var`), `perform`/`resume` as
+//! expressions, one `handle E { op(x,k) => … } in { … }` shape. Everything lowers to the
+//! shared SSA IR and runs on `ssa::Interp`; the effect checker rejects any `perform` with no
+//! enclosing handler.
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -40,6 +47,8 @@ enum Stmt {
     If { cond: Expr, then: Vec<Stmt>, els: Vec<Stmt> },
     While { cond: Expr, body: Vec<Stmt> },
     Perform(String, Expr),
+    /// `resume k v;` used as a statement (in a handler). Value is discarded (not printed).
+    Resume(String, Expr),
     // handle E { op(x, k) => body }   — for a single operation
     With { effect: String, op: String, x: String, k: String, body: Vec<Stmt>, inner: Vec<Stmt> },
 }
@@ -115,7 +124,9 @@ impl P {
                 }
                 self.eat("}")?;
                 effects.push(Effect { name: ename, ops });
-            } else if self.atkw("fun") || self.atkw("fn") {
+            } else if self.atkw("fun") {
+                return Err("Fluorite uses `fn` only (not `fun`): one canonical form per construct".into());
+            } else if self.atkw("fn") {
                 self.bump();
                 let name = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("fn name, got {:?}", o)) };
                 self.eat("(")?;
@@ -145,7 +156,10 @@ impl P {
 
     fn parse_stmt(&mut self) -> Result<Option<Stmt>, String> {
         match self.peek().cloned() {
-            Some(T::Kw(k)) if k == "val" || k == "var" || k == "let" => {
+            Some(T::Kw(k)) if k == "val" || k == "var" => {
+                return Err(format!("Fluorite uses `let` only (not `{}`): one canonical form per construct", k));
+            }
+            Some(T::Kw(k)) if k == "let" => {
                 self.bump();
                 let name = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("val name, got {:?}", o)) };
                 let ty = if self.at(":") { self.bump(); self.parse_ty()? } else { Ty::Int };
@@ -202,7 +216,7 @@ impl P {
                 let kn = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("resume k, got {:?}", o)) };
                 self.eat("(")?; let v = self.parse_expr()?; self.eat(")")?;
                 if self.at(";") { self.bump(); }
-                Ok(Some(Stmt::Print(Expr::Resume(kn, Box::new(v)))))
+                Ok(Some(Stmt::Resume(kn, v)))
             }
             Some(T::Sym(_)) => { self.bump(); Ok(None) }
             None => Ok(None),
@@ -273,7 +287,7 @@ fn effects_performed(stmts: &[Stmt], handled: &mut Vec<String>, out: &mut Vec<St
             // `perform` may also appear inside an expression position: `let a = perform op(x)`,
             // `return perform op(x)`, `print(perform op())`, assignments, conditions, args.
             Stmt::Var { init, .. } => effects_in_expr(init, out),
-            Stmt::Assign(_, e) | Stmt::Print(e) | Stmt::Return(e) => effects_in_expr(e, out),
+            Stmt::Assign(_, e) | Stmt::Print(e) | Stmt::Return(e) | Stmt::Resume(_, e) => effects_in_expr(e, out),
         }
     }
 }
@@ -330,164 +344,11 @@ fn collect_handlers(stmts: &[Stmt], out: &mut Vec<String>) {
     }
 }
 
-// ---------------- Delimited-continuation interpreter ----------------
-
-#[derive(Clone, Debug)]
-enum Val { Int(i64), Bool(bool), Str(String), Cont(usize) }
-impl Val { fn show(&self) -> String { match self { Val::Int(i)=>format!("{}",i), Val::Bool(b)=>(if *b {"true"} else {"false"}).into(), Val::Str(s)=>s.clone(), Val::Cont(k)=>format!("cont#{}", k) } } }
-
-/// A suspended computation: the remaining statements + the env + the handler frame to
-/// resume into. One-shot, delimited to the handler that caught it.
-#[derive(Clone)]
-struct Cont { rest: Vec<Stmt>, env: BTreeMap<String, Val>, handler: usize }
-
-struct HandlerFrame { effect: String, op: String, x: String, k: String, body: Vec<Stmt> }
-
-/// Control-flow result of running statements.
-enum Flow {
-    Normal(Option<Val>),  // returned a value (or fell through)
-    Performed { op: String, arg: Val, cont: Cont },
-}
-
-struct Ev {
-    funcs: BTreeMap<String, Func>,
-    op_effect: BTreeMap<String, String>,
-    conts: Vec<Cont>,
-    out: Vec<String>,
-}
-
-impl Ev {
-    fn eval(&mut self, e: &Expr, env: &mut BTreeMap<String, Val>) -> Result<Result<Val, (String, Val)>, String> {
-        // Ok(val) normally, Err((op,arg)) when a `perform` expression suspends.
-        match e {
-            Expr::Int(i) => Ok(Ok(Val::Int(*i))),
-            Expr::Bool(b) => Ok(Ok(Val::Bool(*b))),
-            Expr::Str(s) => Ok(Ok(Val::Str(s.clone()))),
-            Expr::Var(n) => Ok(Ok(env.get(n).cloned().ok_or_else(|| format!("undefined `{}`", n))?)),
-            Expr::Perform(op, a) => { let arg = match self.eval(a, env)? { Ok(v) => v, Err(p) => return Ok(Err(p)) }; Ok(Err((op.clone(), arg))) }
-            Expr::Resume(k, v) => {
-                // resume the continuation recorded under name k with value v
-                let kv = env.get(k).cloned();
-                let vv = match self.eval(v, env)? { Ok(v) => v, Err(p) => return Ok(Err(p)) };
-                if let Some(Val::Cont(ix)) = kv {
-                    let cont = self.conts[ix].clone();
-                    // run the suspended computation with the resumed value injected
-                    let res = self.run(cont.rest, &mut cont.env.clone(), Some(vv))?;
-                    return Ok(res);
-                }
-                // not a continuation: just yield v
-                Ok(Ok(vv))
-            }
-            Expr::Bin(op, a, b) => {
-                let x = match self.eval(a, env)? { Ok(v) => v, Err(p) => return Ok(Err(p)) };
-                let y = match self.eval(b, env)? { Ok(v) => v, Err(p) => return Ok(Err(p)) };
-                if op == "+" { if let (Val::Str(m), Val::Str(n)) = (&x, &y) { return Ok(Ok(Val::Str(format!("{}{}", m, n)))); } }
-                match (x, y) {
-                    (Val::Int(m), Val::Int(n)) => Ok(Ok(Val::Int(match op.as_str() {
-                        "+" => m + n, "-" => m - n, "*" => m * n,
-                        "/" => if n == 0 { return Err("div0".into()); } else { m / n },
-                        "%" => if n == 0 { return Err("mod0".into()); } else { m % n },
-                        "==" => return Ok(Ok(Val::Bool(m == n))), "!=" => return Ok(Ok(Val::Bool(m != n))),
-                        "<" => return Ok(Ok(Val::Bool(m < n))), ">" => return Ok(Ok(Val::Bool(m > n))),
-                        "<=" => return Ok(Ok(Val::Bool(m <= n))), ">=" => return Ok(Ok(Val::Bool(m >= n))),
-                        _ => return Err("bad op".into()),
-                    }))),
-                    (Val::Bool(m), Val::Bool(n)) => Ok(Ok(Val::Bool(if op == "==" { m == n } else if op == "!=" { m != n } else { return Err("bad bool".into()) }))),
-                    _ => Err("type mismatch".into()),
-                }
-            }
-            Expr::Call(name, args) => {
-                let mut vals = Vec::new();
-                for a in args { match self.eval(a, env)? { Ok(v) => vals.push(v), Err(p) => return Ok(Err(p)) } }
-                let f = self.funcs.get(name).cloned().ok_or_else(|| format!("no fn `{}`", name))?;
-                let mut env2 = BTreeMap::new();
-                for (i, (n, _)) in f.params.iter().enumerate() { env2.insert(n.clone(), vals.get(i).cloned().unwrap_or(Val::Int(0))); }
-                self.run(f.body, &mut env2, None)
-            }
-            Expr::Handle(..) => Ok(Ok(Val::Int(0))),
-        }
-    }
-
-    /// Run a statement list. `inject` is the value a just-resumed continuation yields.
-    fn run(&mut self, stmts: Vec<Stmt>, env: &mut BTreeMap<String, Val>, inject: Option<Val>) -> Result<Result<Val, (String, Val)>, String> {
-        let mut inject = inject;
-        let mut i = 0;
-        while i < stmts.len() {
-            let s = stmts[i].clone();
-            match s {
-                Stmt::Var { name, init, .. } => { match self.eval(&init, env)? { Ok(v) => { env.insert(name, v); } Err(p) => { return Ok(self.perform_with_rest(&stmts[i + 1..], env, p)); } } }
-                Stmt::Assign(n, e) => { match self.eval(&e, env)? { Ok(v) => { env.insert(n, v); } Err(p) => { return Ok(self.perform_with_rest(&stmts[i + 1..], env, p)); } } }
-                Stmt::Print(e) => { match self.eval(&e, env)? { Ok(v) => { self.out.push(v.show()); } Err(p) => { return Ok(self.perform_with_rest(&stmts[i + 1..], env, p)); } } }
-                Stmt::Return(e) => { match self.eval(&e, env)? { Ok(v) => return Ok(Ok(v)), Err(p) => { return Ok(self.perform_with_rest(&stmts[i + 1..], env, p)); } } }
-                Stmt::Perform(op, a) => { let arg = match self.eval(&a, env)? { Ok(v) => v, Err(p) => return Ok(self.perform_with_rest(&stmts[i + 1..], env, p)) }; return Ok(Err((op, arg))); }
-                Stmt::If { cond, then, els } => {
-                    let c = match self.eval(&cond, env)? { Ok(v) => v, Err(p) => return Ok(self.perform_with_rest(&stmts[i + 1..], env, p)) };
-                    let br = if matches!(c, Val::Bool(true)) { then } else { els };
-                    match self.run(br, env, inject.take())? { Ok(v) => { /* continues */ let _ = v; } Err(p) => return Ok(self.perform_with_rest(&stmts[i + 1..], env, p)) }
-                }
-                Stmt::While { cond, body } => {
-                    loop { let c = match self.eval(&cond, env)? { Ok(v) => v, Err(p) => return Ok(self.perform_with_rest(&stmts[i + 1..], env, p)) }; if !matches!(c, Val::Bool(true)) { break; } match self.run(body.clone(), env, None)? { Ok(_) => {}, Err(p) => return Ok(self.perform_with_rest(&stmts[i + 1..], env, p)) } }
-                }
-                Stmt::With { effect, op, x, k, body, inner } => {
-                    // install the handler, run inner; if it performs `op`, invoke the handler
-                    let res = self.run(inner.clone(), env, inject.take())?;
-                    match res {
-                        Ok(v) => { /* handler not triggered; result is v */ let _ = v; }
-                        Err((p_op, p_arg)) => {
-                            if p_op == op {
-                                // build continuation for the rest of THIS statement list + handler
-                                let cont = self.make_cont(&stmts[i + 1..], env);
-                                let kix = self.conts.len(); self.conts.push(cont);
-                                let mut henv = env.clone();
-                                henv.insert(x.clone(), p_arg);
-                                henv.insert(k.clone(), Val::Cont(kix));
-                                // run handler body; its result is the value of the handled expr
-                                let hr = self.run(body.clone(), &mut henv, None)?;
-                                match hr { Ok(v) => { inject = Some(v); } Err(p2) => return Ok(self.perform_with_rest(&stmts[i + 1..], env, p2)), }
-                                let _ = (effect, p_op);
-                            } else {
-                                return Ok(self.perform_with_rest(&stmts[i + 1..], env, (p_op, p_arg)));
-                            }
-                        }
-                    }
-                }
-            }
-            i += 1;
-        }
-        Ok(Ok(inject.unwrap_or(Val::Int(0))))
-    }
-
-    fn make_cont(&mut self, rest: &[Stmt], env: &BTreeMap<String, Val>) -> Cont {
-        Cont { rest: rest.to_vec(), env: env.clone(), handler: 0 }
-    }
-
-    fn perform_with_rest(&mut self, rest: &[Stmt], env: &BTreeMap<String, Val>, p: (String, Val)) -> Result<Val, (String, Val)> {
-        let _ = (rest, env);
-        Err(p)
-    }
-}
-
-/// Check (unhandled effects rejected) then run `main`.
+/// Check (unhandled effects rejected) then run `main` on the canonical SSA pipeline — the
+/// same engine every language uses, not a private interpreter.
 pub fn run(src: &str) -> Result<Vec<String>, String> {
-    check(src).map_err(|e| format!("{}", e))?;
-    let mut p = P { t: lex(src)?, i: 0 };
-    let (effects, funcs) = p.parse_program()?;
-    let mut op_effect = BTreeMap::new();
-    for e in &effects { for (op, _, _) in &e.ops { op_effect.insert(op.clone(), e.name.clone()); } }
-    let mut map = BTreeMap::new();
-    for f in funcs { map.insert(f.name.clone(), f); }
-    let main = map.get("main").cloned().ok_or_else(|| "no `main`".to_string())?;
-    let mut ev = Ev { funcs: map, op_effect, conts: Vec::new(), out: Vec::new() };
-    let mut env = BTreeMap::new();
-    // run main; an unhandled perform that escapes is an error
-    let res = ev.run(main.body, &mut env, None).map_err(|e| e)?;
-    match res {
-        Ok(_) => Ok(ev.out),
-        Err((op, _)) => {
-            let eff = ev.op_effect.get(&op).cloned().unwrap_or_else(|| "?".into());
-            Err(format!("runtime: unhandled effect `{}` (perform `{}`)", eff, op))
-        }
-    }
+    let prog = lower_ssa(src)?;
+    crate::ssa::Interp::run_program(&prog).map_err(|e| format!("{}", e))
 }
 
 // Language plugin (see src/plugin.rs).
@@ -524,7 +385,7 @@ fn find_perform(stmts: &[Stmt], op: &str) -> Option<usize> {
 /// Does the handler body call `resume k ...`?
 fn handler_resumes(body: &[Stmt], k: &str) -> bool {
     body.iter().any(|s| match s {
-        Stmt::Var { init: Expr::Resume(n, _), .. } | Stmt::Assign(_, Expr::Resume(n, _)) | Stmt::Print(Expr::Resume(n, _)) if n == k => true,
+        Stmt::Var { init: Expr::Resume(n, _), .. } | Stmt::Assign(_, Expr::Resume(n, _)) | Stmt::Print(Expr::Resume(n, _)) | Stmt::Resume(n, _) if n == k => true,
         _ => false,
     })
 }
@@ -572,6 +433,7 @@ fn f_stmts(b: &mut Sb, stmts: &[Stmt], vars: &mut alloc::collections::BTreeMap<S
             Stmt::Print(e) => { let r = match e { Expr::Perform(_, _) => resume_val.unwrap_or_else(|| b.const_i64(0)), _ => ff!(e) }; b.print(r); }
             Stmt::Return(e) => { let r = ff!(e); b.ret(r); }
             Stmt::Perform(_, _) => {}
+            Stmt::Resume(_, _) => {}
             Stmt::If { cond, then, els } => {
                 let c = ff!(cond);
                 let then2 = then.clone(); let els2 = els.clone(); let snap = vars.clone();
@@ -614,6 +476,7 @@ fn f_stmts(b: &mut Sb, stmts: &[Stmt], vars: &mut alloc::collections::BTreeMap<S
                             if let Stmt::Var { init: Expr::Resume(n, v), .. } = hs { if n == k { rv = Some(ff!(v)); } }
                             if let Stmt::Assign(_, Expr::Resume(n, v)) = hs { if n == k { rv = Some(ff!(v)); } }
                             if let Stmt::Print(Expr::Resume(n, v)) = hs { if n == k { rv = Some(ff!(v)); } }
+                            if let Stmt::Resume(n, v) = hs { if n == k { rv = Some(ff!(v)); } }
                         }
                         rv
                     } else { None };
@@ -623,6 +486,7 @@ fn f_stmts(b: &mut Sb, stmts: &[Stmt], vars: &mut alloc::collections::BTreeMap<S
                         match hs {
                             Stmt::Var { init: Expr::Resume(_, _), .. } | Stmt::Assign(_, Expr::Resume(_, _)) => {}
                             Stmt::Print(Expr::Resume(_, _)) => {}
+                            Stmt::Resume(_, _) => {}
                             other => f_stmts(b, core::slice::from_ref(other), vars, resume_val)?,
                         }
                     }
