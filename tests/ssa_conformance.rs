@@ -50,3 +50,4 @@ fn amber_conforms() {
     out.push(format!("young={} old={}", it.young_live(), it.old_live()));
     assert_eq!(out, vec!["0".to_string(), "young=0 old=2".to_string()]);
 }
+conforms!(onyx, easy_lang_compiler::onyx::lower_ssa, "def main do\nsend(self, (\"hello\", 1))\nsend(self, (\"bye\", 2))\nprint(recv {bye})\nprint(recv {hello})\nprint(recv {missing})\nend", vec!["bye=2".to_string(), "hello=1".to_string(), "none".to_string()]);

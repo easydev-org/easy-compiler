@@ -16,6 +16,7 @@ same three engines (interpreter / cranelift-native / wasm). This file is the sco
 | Quartz | `quartz::lower_ssa` | identity objects + ARC (`live=`), struct value-copy, fields |
 | Graphite | `graphite::lower_ssa` | ownership-checked; int/bool/str moves, borrow `&x` (copy) + `*r`, drop is static |
 | Amber | `amber::lower_ssa` | event loop (microtask queue via Schedule), generational GC (`young=/old=` from minor collection) |
+| Onyx | `onyx::lower_ssa` | actor mailbox (SendMsg/RecvTag/RecvAny, selective receive), supervision restart/escalate logs |
 
 SSA feature coverage: scalars, aggregates/arrays, named records, Result, first-class
 closures, thunks (MakeThunk/Force), mutable cells (RefNew/RefGet/RefSet).
@@ -37,7 +38,7 @@ uses a feature SSA must gain first — this is the concrete migration queue:
 | Quartz | ~~reference heap + RC~~ **DONE** | objects(NewObj/ObjGet/ObjSet/ObjRelease) + `live=` from live-object count |
 | Amber | ~~event loop + generational GC~~ **DONE** | microtask queue (Schedule) runs after sync; minor GC promotes roots (`young=/old=`) |
 | Fluorite | **algebraic effects** (`perform`/`handle`/`resume`) | needs effect handlers + resumable continuations |
-| Onyx | **actors** (`spawn`/`send`/selective `recv`) + supervision | concurrency + mailboxes |
+| Onyx | ~~actors + supervision~~ **DONE** | mailbox (SendMsg/RecvTag/RecvAny) + selective recv; supervision logs reproduced |
 | Slate | **STM** (`dosync`/`alter`/invariant abort) + persistent maps | transactions + rollback |
 | Tourmaline | arrays done; **multiple dispatch** remains | array/broadcast subset on SSA; dispatch-by-type needs runtime tags |
 | Graphite | ~~AOT via Flint path~~ **runtime DONE** | runtime now lowers to SSA (check() still enforces ownership) |

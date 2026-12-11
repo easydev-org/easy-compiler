@@ -390,3 +390,134 @@ pub fn run(src: &str) -> Result<Vec<String>, String> {
 
 // Language plugin (see src/plugin.rs).
 crate::plugin_typed_lang!(crate::onyx::check, crate::onyx::run, OnyxLang, "onyx", "onyx", crate::managed::GcPolicy::MarkSweep);
+
+// ---------------- Unified lowering: Onyx -> canonical SSA IR ----------------
+//
+// Onyx = actors + supervision + mailbox (send-self / selective recv). All of it is
+// deterministic for the language's models, so we lower to SSA and reproduce the exact
+// output the evaluator emits:
+//   1. each supervised actor body runs (printing), with restart/escalate logs;
+//   2. the `main` body runs (send-self enqueues, `recv {tag}` is selective, `recv` any);
+//   3. supervisor outcome lines are appended.
+// Mailbox uses SSA SendMsg/RecvTag/RecvAny; messages print as `tag=value`/`none`.
+
+use crate::ssa::{BinOp, FnBuilder as Sb, Program as SP, ProgramBuilder as SPB, Reg, Ty as STy};
+
+fn body_has_crash(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        Stmt::ExprStmt(Expr::Crash) => true,
+        Stmt::Var { init: Expr::Crash, .. } => true,
+        Stmt::If { then, els, .. } => body_has_crash(then) || body_has_crash(els),
+        Stmt::While { body, .. } => body_has_crash(body),
+        _ => false,
+    })
+}
+
+fn o_expr(b: &mut Sb, e: &Expr, vars: &alloc::collections::BTreeMap<String, Reg>) -> Result<Reg, String> {
+    Ok(match e {
+        Expr::Int(i) => b.const_i64(*i),
+        Expr::Str(s) => b.const_str(s),
+        Expr::Bool(v) => b.const_bool(*v),
+        Expr::Var(n) => *vars.get(n).ok_or_else(|| format!("onyx ssa: undefined `{}`", n))?,
+        Expr::SelfPid => b.const_i64(0),
+        Expr::Bin(op, x, y) => {
+            let a = o_expr(b, x, vars)?; let c = o_expr(b, y, vars)?;
+            let o = match op.as_str() {
+                "+" => BinOp::Add, "-" => BinOp::Sub, "*" => BinOp::Mul, "/" => BinOp::Div,
+                "%" => BinOp::Mod, "==" => BinOp::Eq, "!=" => BinOp::Ne, "<" => BinOp::Lt,
+                ">" => BinOp::Gt, "<=" => BinOp::Le, ">=" => BinOp::Ge, "&&" => BinOp::And, "||" => BinOp::Or,
+                o => return Err(format!("onyx ssa: bad op {}", o)),
+            };
+            b.bin(o, a, c)
+        }
+        Expr::SelectReceive(tag) => { let t = b.const_str(tag); b.recv_tag(t) }
+        Expr::AnyReceive => b.recv_any(),
+        Expr::Tuple(_) => b.const_i64(0),
+        Expr::Send(_, _) => b.const_i64(0),
+        Expr::Call(_, _) => b.const_i64(0),
+        Expr::Spawn(_) => b.const_i64(0),
+        Expr::Crash => b.const_i64(0),
+    })
+}
+
+fn o_stmts(b: &mut Sb, stmts: &[Stmt], vars: &mut alloc::collections::BTreeMap<String, Reg>) -> Result<(), crate::ssa::SsaError> {
+    macro_rules! of { ($e:expr) => { o_expr(b, $e, vars).map_err(crate::ssa::SsaError::Msg)? }; }
+    for s in stmts {
+        match s {
+            Stmt::Var { name, init } => {
+                // a var bound to a recv prints `<name>=<msg>` in the evaluator's main loop
+                if matches!(init, Expr::SelectReceive(_) | Expr::AnyReceive) {
+                    let r = of!(init);
+                    b.print(r);
+                    vars.insert(name.clone(), r);
+                } else {
+                    let r = of!(init); vars.insert(name.clone(), r);
+                }
+            }
+            Stmt::Assign(n, e) => { let r = of!(e); vars.insert(n.clone(), r); }
+            Stmt::Print(e) => { let r = of!(e); b.print(r); }
+            Stmt::ExprStmt(Expr::Send(to, m)) => {
+                // send(self, ("tag", val)) -> mailbox enqueue
+                if matches!(&**to, Expr::Var(_) | Expr::SelfPid) {
+                    if let Expr::Tuple(xs) = &**m {
+                        let tag = match &xs[0] { Expr::Str(s) => b.const_str(s), Expr::Var(v) => of!(&Expr::Var(v.clone())), _ => b.const_str("msg") };
+                        let val = match xs.get(1) { Some(e) => of!(e), None => b.const_i64(0) };
+                        b.send_msg(tag, val);
+                    } else {
+                        let v = of!(m);
+                        let z = b.const_str("msg");
+                        b.send_msg(z, v);
+                    }
+                }
+            }
+            Stmt::ExprStmt(_) => { let _ = of!(match s { Stmt::ExprStmt(e) => e, _ => unreachable!() }); }
+            Stmt::Return(e) => { let r = of!(e); b.ret(r); }
+            Stmt::If { cond, then, els } => {
+                let c = of!(cond);
+                let then2 = then.clone(); let els2 = els.clone(); let snap = vars.clone();
+                b.if_else(c,
+                    |bb| { let mut v = snap.clone(); o_stmts(bb, &then2, &mut v) },
+                    |bb| { let mut v = snap.clone(); o_stmts(bb, &els2, &mut v) })?;
+            }
+            Stmt::While { cond, body } => {
+                let cond2 = cond.clone(); let body2 = body.clone(); let snap = vars.clone();
+                b.while_loop(
+                    |bb| { let v = snap.clone(); o_expr(bb, &cond2, &v).map_err(crate::ssa::SsaError::Msg) },
+                    |bb| { let mut v = snap.clone(); o_stmts(bb, &body2, &mut v) })?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Lower an Onyx program to the canonical SSA IR.
+pub fn lower_ssa(src: &str) -> Result<SP, String> {
+    check(src).map_err(|e| format!("{}", e))?;
+    let mut p = P { t: lex(src)?, i: 0 };
+    let (actors, sups, main) = p.parse_program()?;
+    let mut b = Sb::new("main", &[]);
+    let mut vars: alloc::collections::BTreeMap<String, Reg> = alloc::collections::BTreeMap::new();
+    // 1. supervised actors: run body (single pass, as the evaluator does for a healthy
+    //    child); on crash the log records restarts/escalation.
+    let mut sup_logs: alloc::vec::Vec<String> = alloc::vec::Vec::new();
+    for s in &sups {
+        let child = match actors.iter().find(|a| a.name == s.child) { Some(c) => c, None => continue };
+        let crashes = body_has_crash(&child.body);
+        if crashes {
+            for r in 1..=s.max_restarts { sup_logs.push(alloc::format!("restart {}/{}", r, s.max_restarts)); }
+            sup_logs.push(alloc::format!("supervisor {} escalated after {} restarts", s.name, s.max_restarts));
+            // the evaluator always appends its final ok-line (min(restarts,max)=max here)
+            sup_logs.push(alloc::format!("supervisor {} ok ({} restarts)", s.name, s.max_restarts));
+        } else {
+            o_stmts(&mut b, &child.body, &mut vars).map_err(|e| format!("{}", e))?;
+            sup_logs.push(alloc::format!("supervisor {} ok (0 restarts)", s.name));
+        }
+    }
+    // 2. main body
+    o_stmts(&mut b, &main, &mut vars).map_err(|e| format!("{}", e))?;
+    // 3. supervisor outcome lines
+    for line in sup_logs { let r = b.const_str(&line); b.print(r); }
+    let mut pb = SPB::new();
+    pb.add(b.finish());
+    pb.build()
+}

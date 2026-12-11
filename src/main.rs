@@ -20,7 +20,7 @@ fn main() {
         eprintln!("");
         eprintln!("Run / execute:");
         eprintln!("  easyc --run <basalt|golike|kotlinlike|dartlike> <file>   # AOT-first, interp fallback");
-        eprintln!("  easyc --ssa <lang> <file>   # run via the canonical SSA pipeline (spinel|mica|jade|obsidian|diamond|tourmaline|quartz|graphite|amber)");
+        eprintln!("  easyc --ssa <lang> <file>   # run via the canonical SSA pipeline (spinel|mica|jade|obsidian|diamond|tourmaline|quartz|graphite|amber|onyx)");
         eprintln!("  easyc --wasm <lang> <file> [-o out.wasm]   # compile to portable WebAssembly (pluggable backend)");
         eprintln!("  easyc --opal <file.op>              # Python-like script (host networking)");
         eprintln!("  easyc --opal-on-runtime <file.op>   # Opal as a Nodule domain");
@@ -412,7 +412,7 @@ fn main() {
     // ssa::Interp). This is the unified path every migrated language shares.
     if argv[0] == "--ssa" {
         let lang = argv.get(1).cloned().unwrap_or_default();
-        let file = match argv.get(2) { Some(f) => f.clone(), None => { eprintln!("usage: easyc --ssa <spinel|mica|jade|obsidian|diamond|tourmaline|quartz|graphite|amber> <file>"); std::process::exit(2); } };
+        let file = match argv.get(2) { Some(f) => f.clone(), None => { eprintln!("usage: easyc --ssa <spinel|mica|jade|obsidian|diamond|tourmaline|quartz|graphite|amber|onyx> <file>"); std::process::exit(2); } };
         let src = std::fs::read_to_string(&file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
         let prog = match lang.as_str() {
             "spinel" => easy_lang_compiler::spinel::lower_ssa(&src),
@@ -424,6 +424,7 @@ fn main() {
             "quartz" => easy_lang_compiler::quartz::lower_ssa(&src),
             "graphite" => easy_lang_compiler::graphite::lower_ssa(&src),
             "amber" => easy_lang_compiler::amber::lower_ssa(&src),
+            "onyx" => easy_lang_compiler::onyx::lower_ssa(&src),
             other => { eprintln!("--ssa: language `{}` not yet on the SSA pipeline", other); std::process::exit(2); }
         };
         let prog = match prog { Ok(p) => p, Err(e) => { eprintln!("{}: {}", lang, e); std::process::exit(1); } };

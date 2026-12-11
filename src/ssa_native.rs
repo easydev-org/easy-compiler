@@ -245,7 +245,8 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, i
             reg_val.insert(*r, v);
         }
         Inst::RefSet(_, _) | Inst::ObjSet(_, _, _) | Inst::ObjRelease(_)
-        | Inst::ObjRoot(_) | Inst::Schedule(_) => { /* gated out of native subset */ }
+        | Inst::ObjRoot(_) | Inst::Schedule(_) | Inst::SendMsg(_, _) => { /* gated out of native subset */ }
+        Inst::RecvTag(r, _) | Inst::RecvAny(r) => { let z = fb.ins().iconst(types::I64, 0); reg_val.insert(*r, z); }
         Inst::Print(a) => {
             // Emit a return-with-value boundary marker is not needed; the native runner
             // treats print via services. For the SSA subset we no-op print here (the

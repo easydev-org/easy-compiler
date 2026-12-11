@@ -130,6 +130,14 @@ pub enum Inst {
     ObjRoot(Reg),
     /// Enqueue a closure value as a microtask (event-loop scheduling).
     Schedule(Reg),
+    /// Enqueue a tagged message `(tag, val)` into the actor mailbox (tag is a str reg).
+    SendMsg(Reg, Reg),
+    /// `dst = recv {tag}` — pop the first message whose tag == `tag` (selective); if none,
+    /// push the sentinel int 0 and a bool 0 (found). We instead return the value and a found
+    /// flag via two regs? Keep simple: dst = tagged-int value, tag-match first; miss => 0.
+    RecvTag(Reg, Reg),
+    /// `dst = recv` (any) — pop the most recent message value (or 0 if empty).
+    RecvAny(Reg),
     /// `print a` (no result)
     Print(Reg),
 }
@@ -166,6 +174,9 @@ impl Inst {
             Inst::ObjRelease(_) => None,
             Inst::ObjRoot(_) => None,
             Inst::Schedule(_) => None,
+            Inst::SendMsg(_, _) => None,
+            Inst::RecvTag(r, _) => Some(*r),
+            Inst::RecvAny(r) => Some(*r),
             Inst::I64(r, _) | Inst::Bool(r, _) | Inst::Str(r, _)
             | Inst::Bin(r, _, _, _) | Inst::Neg(r, _) | Inst::Not(r, _)
             | Inst::Copy(r, _) | Inst::Builtin(r, _, _) | Inst::Call(r, _, _) => Some(*r),
@@ -251,6 +262,8 @@ pub enum SVal {
     Arr { shape: alloc::vec::Vec<usize>, data: alloc::vec::Vec<i64> },
     /// An identity object (class instance): index into the interpreter's object arena.
     Obj(usize),
+    /// A received message: `Some((tag, value))` shows as `tag=value`, `None` shows as `none`.
+    Msg(Option<(String, i64)>),
     Unit,
 }
 
@@ -268,6 +281,7 @@ impl SVal {
             SVal::Cell(_) => true,
             SVal::Arr { data, .. } => !data.is_empty(),
             SVal::Obj(_) => true,
+            SVal::Msg(m) => m.is_some(),
             SVal::Unit => false,
         }
     }
@@ -329,6 +343,8 @@ impl SVal {
                 }
             }
             SVal::Obj(i) => alloc::format!("obj#{}", i),
+            SVal::Msg(Some((tag, val))) => alloc::format!("{}={}", tag, val),
+            SVal::Msg(None) => String::from("none"),
             SVal::Unit => String::new(),
         }
     }
@@ -376,11 +392,13 @@ pub struct Interp {
     obj_roots: Vec<bool>,
     /// Pending microtasks (scheduled closure bodies), as (func, captured env).
     microtasks: alloc::vec::Vec<SVal>,
+    /// Actor mailbox: messages as (tag, value).
+    mailbox: alloc::vec::Vec<(String, i64)>,
 }
 
 impl Interp {
     pub fn new(budget: u64) -> Self {
-        Interp { output: Vec::new(), budget, cells: Vec::new(), objs: Vec::new(), obj_live: Vec::new(), obj_old: Vec::new(), obj_roots: Vec::new(), microtasks: Vec::new() }
+        Interp { output: Vec::new(), budget, cells: Vec::new(), objs: Vec::new(), obj_live: Vec::new(), obj_old: Vec::new(), obj_roots: Vec::new(), microtasks: Vec::new(), mailbox: Vec::new() }
     }
     /// Number of live identity objects (for ARC-style observability).
     pub fn live_objects(&self) -> usize {
@@ -751,6 +769,31 @@ impl Interp {
                 let cv = self.get(regs, *clo)?.clone();
                 self.microtasks.push(cv);
                 Ok(())
+            }
+            Inst::SendMsg(tag, val) => {
+                let t = self.get(regs, *tag)?.clone();
+                let v = self.get(regs, *val)?.as_int()?;
+                let tag_s = match t { SVal::Str(s) => s, _ => String::from("msg") };
+                self.mailbox.push((tag_s, v));
+                Ok(())
+            }
+            Inst::RecvTag(r, tag) => {
+                let t = self.get(regs, *tag)?.clone();
+                let tag_s = match t { SVal::Str(s) => s, _ => String::new() };
+                let out = if let Some(pos) = self.mailbox.iter().position(|(k, _)| *k == tag_s) {
+                    let (k, v) = self.mailbox.remove(pos);
+                    SVal::Msg(Some((k, v)))
+                } else {
+                    SVal::Msg(None)
+                };
+                self.set(regs, *r, out)
+            }
+            Inst::RecvAny(r) => {
+                let out = match self.mailbox.pop() {
+                    Some((k, v)) => SVal::Msg(Some((k, v))),
+                    None => SVal::Msg(None),
+                };
+                self.set(regs, *r, out)
             }
             Inst::ObjGet(r, obj, name) => {
                 let ov = self.get(regs, *obj)?.clone();
@@ -1156,6 +1199,22 @@ impl FnBuilder {
     /// Enqueue a closure as a microtask.
     pub fn schedule(&mut self, clo: Reg) {
         self.push(Inst::Schedule(clo));
+    }
+    /// Enqueue a tagged message (tag is a str reg, val an int reg).
+    pub fn send_msg(&mut self, tag: Reg, val: Reg) {
+        self.push(Inst::SendMsg(tag, val));
+    }
+    /// `dst = recv {tag}`.
+    pub fn recv_tag(&mut self, tag: Reg) -> Reg {
+        let r = self.fresh(Ty::Unit);
+        self.push(Inst::RecvTag(r, tag));
+        r
+    }
+    /// `dst = recv` (any).
+    pub fn recv_any(&mut self) -> Reg {
+        let r = self.fresh(Ty::Unit);
+        self.push(Inst::RecvAny(r));
+        r
     }
 
     /// Define a named variable as `reg` (straight-line SSA rename).

@@ -9,7 +9,7 @@ fn run(p: Program) -> Vec<String> {
 }
 
 #[test]
-fn nine_languages_one_ssa_pipeline() {
+fn ten_languages_one_ssa_pipeline() {
     // Spinel (given language): scalar arithmetic + given resolution.
     let spinel = easy_lang_compiler::spinel::lower_ssa("fn main() {\nval x = 6 * 7\nprintln(x)\n}").unwrap();
     assert_eq!(run(spinel), vec!["42".to_string()]);
@@ -49,11 +49,15 @@ fn nine_languages_one_ssa_pipeline() {
     let ait = easy_lang_compiler::ssa::Interp::run_event_loop(&ap).unwrap();
     assert_eq!(ait.output, vec!["1".to_string(), "3".to_string(), "2".to_string()]);
 
-    // All nine produced programs of the SAME IR type and ran on the SAME interpreter.
+    // Onyx (actors): self-send + selective receive.
+    let on = easy_lang_compiler::onyx::lower_ssa("def main do\nsend(self, (\"hi\", 5))\nprint(recv {hi})\nend").unwrap();
+    assert_eq!(run(on), vec!["hi=5".to_string()]);
+
+    // All ten produced programs of the SAME IR type and ran on the SAME interpreter.
 }
 
 #[test]
-fn nine_languages_compile_to_native_and_wasm() {
+fn ten_languages_compile_to_native_and_wasm() {
     // The plain-scalar programs also compile through the shared native + wasm backends.
     let p = easy_lang_compiler::spinel::lower_ssa("fn main() {\nval x = 6 * 7\nprintln(x)\n}").unwrap();
     // (wasm/native subsets reject records/closures; scalar spinel is in-subset for wasm)
