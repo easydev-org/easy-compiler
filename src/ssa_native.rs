@@ -116,9 +116,33 @@ pub fn compile_program_elf(p: &Program) -> Result<Vec<u8>, String> {
 /// Compile to an ELF for a specific target (Easyos or Linux). Code is placed at
 /// `target.base() + 120`; rows that use `func_addr`/fibers get correct absolute VAs.
 pub fn compile_program_elf_for(p: &Program, target: easy_elf::Target) -> Result<Vec<u8>, String> {
-    let base = target.base() + 120;
-    let code = compile_program_at_base(p, base)?;
-    Ok(easy_elf::build_for(target, &code, 0))
+    match target {
+        easy_elf::Target::Easyos => {
+            let base = target.base() + 120;
+            let code = compile_program_at_base(p, base)?;
+            Ok(easy_elf::build_for(target, &code, 0))
+        }
+        easy_elf::Target::Linux => {
+            // Prepend a 15-byte `_start` stub: call main; mov rdi,rax; mov rax,60; syscall
+            // (exit). Code (incl. main at offset 0) shifts by 15, so Abs8 base must include it.
+            const STUB: usize = 15;
+            let base = target.base() + 120 + STUB as u64;
+            let body = compile_program_at_base(p, base)?;
+            // entry (main) is at body offset 0 -> after stub at 15. call target computed so
+            // that `call rel32` from offset 0 lands on main at offset 15.
+            let call_target = STUB as i64; // + entry_off(0)
+            let mut code = Vec::with_capacity(STUB + body.len());
+            code.push(0xe8);
+            code.extend_from_slice(&((call_target - 5) as i32).to_le_bytes());
+            code.extend_from_slice(&[0x48, 0x89, 0xc7]); // mov rdi, rax
+            code.extend_from_slice(&[0xb8, 0x3c, 0x00, 0x00, 0x00]); // mov rax, 60
+            code.extend_from_slice(&[0x0f, 0x05]); // syscall
+            debug_assert_eq!(code.len(), STUB);
+            code.extend_from_slice(&body);
+            // entry_off = 0 (the stub), which calls main then exits.
+            Ok(easy_elf::build_for(target, &code, 0))
+        }
+    }
 }
 
 fn compile_one(isa: &dyn TargetIsa, f: &Func, all: &[Func]) -> Result<CompiledFn, String> {

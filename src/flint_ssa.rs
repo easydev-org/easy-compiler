@@ -111,14 +111,14 @@ fn lower_expr(b: &mut Sb, e: &Expr, cx: &mut Cx) -> Result<Reg, String> {
                 for a in args { regs.push(lower_expr(b, a, cx)?); }
                 b.syscall(&regs)
             } else if name == "faddr_of" {
-                return Err("flint ssa: fibers (faddr_of) still require backend.rs".into());
+                return Err("flint ssa: fibers (faddr_of) need func_addr reloc fixup; use backend.rs".into());
             } else if false {
                 // faddr_of(func) -> &func (absolute code address)
                 let fname = match args.get(0) { Some(Expr::Var(n)) => n.clone(), _ => return Err("faddr_of needs a function name".into()) };
                 let fi = *cx.fns.get(&fname).ok_or_else(|| format!("faddr_of unknown fn `{}`", fname))?;
                 b.fn_addr(fi)
             } else if name == "ctx_switch" {
-                return Err("flint ssa: fibers (ctx_switch) still require backend.rs".into());
+                return Err("flint ssa: fibers (ctx_switch) need func_addr reloc fixup; use backend.rs".into());
             } else if false {
                 let save = lower_expr(b, args.get(0).ok_or("ctx_switch needs save slot")?, cx)?;
                 let sp = lower_expr(b, args.get(1).ok_or("ctx_switch needs sp")?, cx)?;
