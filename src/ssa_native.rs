@@ -11,6 +11,18 @@
 //! Values are `i64` at the machine level (tagged as in the runtime). This backend emits the
 //! whole program as one contiguous code blob whose function 0 is the entry, mirroring the
 //! existing ELF writer's expectations; the runtime-services calling convention is preserved.
+//!
+//! ## Native instruction subset (what `emit_inst` fully implements)
+//! - constants/arithmetic/compares (`I64/Bool/Null/Copy/Neg/Not/Bin`), `Print`
+//! - control flow (blocks, `Jmp/Br/Ret/Halt`) and `Call` to other functions
+//! - ref cells (`RefNew/RefGet/RefSet`) via cranelift stack slots — used by `for..range` counters
+//! - records (`NewRec/FieldGet/FieldSet`) via a program-wide field layout + stack slots
+//!
+//! Anything else (closures `MakeClosure/CallInd/Apply`, coroutines `GenNew/Yield/SpawnTask/Await`,
+//! dynamic objects/aggregates, string builtins) currently emits a 0 stub here. Such programs are
+//! meant to run on the shared interpreter (that is what `easyc --jade` uses); the native path is
+//! for the scalar/record AOT subset. A future round should either extend this subset (needs a
+//! closure object ABI + relocation handling) or reject unsupported reachable code.
 
 use crate::ssa::{BinOp, Func, Inst, Program, Term};
 use alloc::collections::BTreeMap;
