@@ -4,7 +4,7 @@
 //! In GraalVM, a value crossing a language boundary keeps its identity; what you can
 //! *do* with it depends on which **capabilities** it advertises (`isNumber`, `hasArrayElements`,
 //! `isExecutable`, ...). Reading a number/string/element is an on-demand *view*, not an
-//! eager clone of the whole object graph. This module gives the easy-compiler family the
+//! eager clone of the whole object graph. This module gives the easy-lang-compiler family the
 //! same shape:
 //!
 //!   * a [`CapSet`] derived from an object's shared `type_tag`,

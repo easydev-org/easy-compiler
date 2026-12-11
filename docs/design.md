@@ -1,4 +1,4 @@
-# easy-compiler design
+# easy-lang-compiler design
 
 Two of the three layers are language-independent and already verified:
 

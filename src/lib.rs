@@ -1,4 +1,4 @@
-//! # easy-compiler
+//! # easy-lang-compiler
 //!
 //! The compiler for the easyos ecosystem: it turns source of *Flint*
 //! into a loadable easyos ELF. Architecture (see docs/):
@@ -53,7 +53,7 @@ pub mod caps;
 pub mod ir;
 pub mod plugin;
 pub mod wasm;
-pub mod geode;
+pub mod earthvm;
 pub mod jit;
 pub mod conformance;
 pub mod typecheck;

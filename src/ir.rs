@@ -1,7 +1,7 @@
-//! The Geode-side execution machinery: the shared `Instr` IR, its **interpreter**,
+//! The EarthVm-side execution machinery: the shared `Instr` IR, its **interpreter**,
 //! and the language frontends that compile to it. NONE of this is in Nodule: Nodule
 //! is only runtime *services* (heaps/GC/mailbox). The interpreter here drives those
-//! services — it is the *dev-mode* engine (Geode). AOT/release mode lowers the same
+//! services — it is the *dev-mode* engine (EarthVm). AOT/release mode lowers the same
 //! IR to native code (`jit::compile`) and calls Nodule's services directly.
 
 use crate::managed::GcPolicy;
@@ -10,7 +10,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-/// The shared core IR every frontend compiles to. Interpreted by Geode (dev) or
+/// The shared core IR every frontend compiles to. Interpreted by EarthVm (dev) or
 /// lowered to native by the JIT/AOT codegen (release).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Instr {
@@ -180,7 +180,7 @@ struct Exec {
     waiting_on: Option<usize>,
 }
 
-/// Geode's interpreter over a set of Nodule domains.
+/// EarthVm's interpreter over a set of Nodule domains.
 pub struct Interp {
     pub rt: Nodule,
     execs: Vec<Exec>,
@@ -200,7 +200,7 @@ impl Interp {
     pub fn count(&self) -> usize { self.execs.len() }
     /// The Nodule domain id backing exec/domain `i`.
     pub fn domain_of(&self, i: usize) -> usize { self.execs[i].dom }
-    /// Clone the program running in exec `i` (for JIT/AOT codegen by a host like Geode).
+    /// Clone the program running in exec `i` (for JIT/AOT codegen by a host like EarthVm).
     pub fn program_of(&self, i: usize) -> Program { self.progs[self.execs[i].prog as usize].clone() }
     /// Mark exec `i` finished (e.g. it already ran via native code), so `run` skips it.
     pub fn mark_done(&mut self, i: usize) { self.execs[i].state = DState::Done; }
@@ -225,7 +225,7 @@ impl Interp {
     }
 
     /// Spawn a program onto an EXISTING domain id (shared runtime; used when a host like
-    /// Geode already created the domain, e.g. for a script language on the shared Nodule).
+    /// EarthVm already created the domain, e.g. for a script language on the shared Nodule).
     pub fn spawn_program_on(&mut self, dom: usize, prog: Program) -> usize {
         let pi = self.progs.len() as u32;
         let nlocals = prog.funcs[0].nlocals as usize;
@@ -1136,7 +1136,7 @@ fn v_equal(a: &V, b: &V) -> bool {
     }
 }
 
-// ---- frontends (Geode/toolchain side) ----
+// ---- frontends (EarthVm/toolchain side) ----
 mod mini {
     use super::{Instr, Program, Func};
     use alloc::string::{String, ToString};

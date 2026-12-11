@@ -1,11 +1,12 @@
 [package]
-name = "easy-compiler"
+name = "easy-lang-compiler"
 version = "0.1.0"
 edition = "2021"
 description = "easyos compiler: frontend + cranelift (no_std) backend emitting easyos ELF"
 license = "MIT"
 
 [lib]
+name = "easy_compiler"
 path = "src/lib.rs"
 
 [[bin]]

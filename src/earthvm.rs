@@ -1,5 +1,5 @@
-//! Geode — the *external* heavy VM (JVM-like tier). Where **Nodule** is embedded
-//! into a user binary (one process, one config), **Geode** is a persistent service
+//! EarthVm — the *external* heavy VM (JVM-like tier). Where **Nodule** is embedded
+//! into a user binary (one process, one config), **EarthVm** is a persistent service
 //! you *connect* to: it hosts many language frontends, compiles their source to the
 //! shared `nodule::Instr` IR, runs them as isolated domains, and offers a JIT tier.
 //! It is the "big crystal cavity you link against", distinct from the small mineral
@@ -12,11 +12,11 @@
 //!     build would emit) and report the emitted size; no interpreter loop for the
 //!     jitted part.
 //! The *same* x86-64 codegen serves both (JIT = call it at run time; AOT = call it
-//! at build time). Nodule is the AOT runtime *services* linked into a binary; Geode
-//! is the dual-mode toolchain/host. Geode reuses Nodule's Domain/IR verbatim.
+//! at build time). Nodule is the AOT runtime *services* linked into a binary; EarthVm
+//! is the dual-mode toolchain/host. EarthVm reuses Nodule's Domain/IR verbatim.
 //!
 //! This is deliberately a skeleton that makes the inner/outer split concrete and
-//! testable; a production Geode would add a wire protocol (connect over IPC/HTTP),
+//! testable; a production EarthVm would add a wire protocol (connect over IPC/HTTP),
 //! JIT code cache, and service lifecycle. Those hang off this same registry/run core.
 
 use crate::managed::GcPolicy;
@@ -31,26 +31,26 @@ use alloc::vec::Vec;
 /// A language frontend registered with the VM: source -> (nlocals, IR).
 pub type Frontend = fn(&str) -> Result<Program, String>;
 
-/// The **go-like language is Basalt**: registered with Geode under `basalt`, this
+/// The **go-like language is Basalt**: registered with EarthVm under `basalt`, this
 /// frontend lowers Basalt source to the shared mini-IR (see `crate::basalt::to_ir_program`).
 /// Basalt additionally has an AOT path to a standalone ELF (`--basalt`, `Mode::Aot`);
-/// on Geode's JIT tier it runs as one more language over the shared runtime.
+/// on EarthVm's JIT tier it runs as one more language over the shared runtime.
 fn compile_basalt_ir(src: &str) -> Result<Program, String> { crate::basalt::to_ir_program(src) }
 
-/// Geode's execution mode. JIT = development (interpret + jit); AOT = release
+/// EarthVm's execution mode. JIT = development (interpret + jit); AOT = release
 /// (compile to native now). Same codegen underlies both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode { Jit, Aot }
 
 /// The external heavy VM: a persistent host for many languages.
-pub struct Geode {
+pub struct EarthVm {
     /// registered languages: name -> frontend
     frontends: BTreeMap<String, Frontend>,
     /// per-language default GC policy
     policies: BTreeMap<String, GcPolicy>,
     /// plugin registry (Language trait objects) — the plugin seam for self-contained langs
     pub plugins: crate::plugin::Registry,
-    /// the running image (Geode's interpreter over Nodule runtime services)
+    /// the running image (EarthVm's interpreter over Nodule runtime services)
     pub vm: Interp,
     /// log of submitted jobs
     pub jobs: Vec<Job>,
@@ -72,9 +72,9 @@ pub struct Job {
     pub elf: alloc::vec::Vec<u8>,
 }
 
-impl Geode {
+impl EarthVm {
     pub fn new(max_steps: u64) -> Self {
-        Geode { frontends: BTreeMap::new(), policies: BTreeMap::new(), plugins: crate::plugin::Registry::new(), vm: Interp::new(max_steps), jobs: Vec::new(), mode: Mode::Jit }
+        EarthVm { frontends: BTreeMap::new(), policies: BTreeMap::new(), plugins: crate::plugin::Registry::new(), vm: Interp::new(max_steps), jobs: Vec::new(), mode: Mode::Jit }
     }
     /// Select execution mode (Jit for dev, Aot for release).
     pub fn set_mode(&mut self, m: Mode) { self.mode = m; }
@@ -144,7 +144,7 @@ impl Geode {
         Ok(self.vm.output(id))
     }
 
-    /// Host a script VM language (Opal) on Geode's SHARED runtime: the program runs
+    /// Host a script VM language (Opal) on EarthVm's SHARED runtime: the program runs
     /// as a domain on the very same `Nodule` the compiled languages use, allocating
     /// its objects on that domain's managed heap. Returns the domain id.
     pub fn submit_opal(&mut self, name: &str, source: &str) -> Result<usize, String> {
@@ -155,7 +155,7 @@ impl Geode {
         Ok(dom)
     }
 
-    /// Output of a domain hosted on Geode's shared runtime (works for both compiled
+    /// Output of a domain hosted on EarthVm's shared runtime (works for both compiled
     /// languages and Opal, since they share the same Nodule).
     pub fn output(&self, dom: usize) -> Vec<String> { self.vm.rt.output(dom) }
 
@@ -163,7 +163,7 @@ impl Geode {
     pub fn live_objects(&self, dom: usize) -> usize { self.vm.rt.live_count(dom) }
 
     /// Run all pending domains. In `Mode::Jit`, whole-jittable jobs execute as NATIVE
-    /// code (Linux) against this Geode's shared Nodule; others use the shared interpreter.
+    /// code (Linux) against this EarthVm's shared Nodule; others use the shared interpreter.
     /// `Mode::Aot` jobs that produced an ELF are "built" (no in-process run needed) but
     /// any non-AOT jobs still run on the interpreter for their captured output.
     pub fn run(&mut self) -> Result<(), String> {
@@ -223,8 +223,8 @@ unsafe fn run_native_bytes(bytes: &[u8], nod: &mut crate::nodule::Nodule, dom: u
 
 /// The default registry: the three frontends we ship, each with a distinct default GC
 /// policy — demonstrating "one VM, many languages, per-language policy".
-pub fn default_geode(max_steps: u64) -> Geode {
-    let mut g = Geode::new(max_steps);
+pub fn default_earthvm(max_steps: u64) -> EarthVm {
+    let mut g = EarthVm::new(max_steps);
     // The go-like language is Basalt (one frontend, not a duplicate): `basalt` lowers to
     // the shared IR on the JIT tier and also has the AOT-to-ELF path (`Mode::Aot`).
     g.register("basalt", compile_basalt_ir, GcPolicy::MarkSweep);
@@ -273,7 +273,7 @@ mod tests {
 
     #[test]
     fn hosts_multiple_languages() {
-        let mut g = default_geode(1_000_000);
+        let mut g = default_earthvm(1_000_000);
         let langs = g.languages();
         for l in ["basalt", "golike", "kotlinlike", "dartlike", "flint", "jade", "quartz", "amber", "graphite", "mica", "spinel", "obsidian", "onyx", "slate", "fluorite", "tourmaline", "diamond"] {
             assert!(langs.iter().any(|x| x == l), "missing language `{}`", l);
@@ -292,8 +292,8 @@ mod tests {
     #[test]
     fn basalt_runs_on_shared_ir_tier() {
         // Basalt is the go-like language and lowers to the shared IR: a multi-function
-        // Basalt program runs on the same Geode JIT/interpreter as every other language.
-        let mut g = default_geode(1_000_000);
+        // Basalt program runs on the same EarthVm JIT/interpreter as every other language.
+        let mut g = default_earthvm(1_000_000);
         let id = g.submit("basalt", "bs", "func sq(x) { return x * x }\nfunc main() { print(sq(7) + sq(3)) }").unwrap();
         g.run().unwrap();
         assert_eq!(g.vm.output(id), vec!["58".to_string()]);
@@ -301,7 +301,7 @@ mod tests {
 
     #[test]
     fn hosts_multifunc_program() {
-        let mut g = default_geode(1_000_000);
+        let mut g = default_earthvm(1_000_000);
         let prog = crate::ir::compile_golike_program("func sq(x) { return x * x }\nfunc main() { print(sq(7) + sq(3)) }").unwrap();
         let id = g.submit_program("golike", "p", prog);
         g.run().unwrap();
@@ -310,16 +310,16 @@ mod tests {
 
     #[test]
     fn unknown_language_rejected() {
-        let mut g = default_geode(1000);
+        let mut g = default_earthvm(1000);
         assert!(g.submit("cobol", "x", "print(1)").is_err());
     }
 
     #[test]
     fn jit_tier_reported() {
-        // Geode reports whether a submitted program can go native (whole-program JIT).
+        // EarthVm reports whether a submitted program can go native (whole-program JIT).
         // A printed program is native now — Print is a runtime service call — so it IS
         // jittable; the job records native=true and a nonzero native size.
-        let mut g = default_geode(1000);
+        let mut g = default_earthvm(1000);
         g.submit("golike", "printed", "print(1 + 2)").unwrap();
         assert!(g.jobs[0].native, "printed program is whole-jittable via the service path");
         assert!(g.jobs[0].native_bytes > 0);
@@ -330,8 +330,8 @@ mod tests {
 
     #[test]
     fn cross_language_service_messaging() {
-        // Two languages hosted by the SAME Geode, passing a message domain->domain.
-        let mut g = default_geode(1_000_000);
+        // Two languages hosted by the SAME EarthVm, passing a message domain->domain.
+        let mut g = default_earthvm(1_000_000);
         let recv_id = g.submit("golike", "recv_side", "recv got\nprint(got + 1)").unwrap();
         g.submit("kotlinlike", "send_side", "send 41 to 0\nprintln(0)").unwrap();
         g.run().unwrap();
@@ -340,9 +340,9 @@ mod tests {
 
     #[test]
     fn opal_runs_on_shared_runtime() {
-        // Opal executes as a domain on Geode's shared Nodule: its lists live on that
-        // domain's managed heap alongside Geode's compiled languages.
-        let mut g = default_geode(5_000_000);
+        // Opal executes as a domain on EarthVm's shared Nodule: its lists live on that
+        // domain's managed heap alongside EarthVm's compiled languages.
+        let mut g = default_earthvm(5_000_000);
         let d = g.submit_opal("py", "let xs = [1, 2, 3]\nprint(len(xs))").unwrap();
         assert_eq!(g.output(d), vec!["3".to_string()]);
         assert!(g.live_objects(d) >= 1, "Opal list lives on the shared domain heap");
@@ -350,9 +350,9 @@ mod tests {
 
     #[test]
     fn three_languages_one_runtime() {
-        // golike + kotlinlike + opal all hosted by ONE Geode / one Nodule, each on its
+        // golike + kotlinlike + opal all hosted by ONE EarthVm / one Nodule, each on its
         // own domain with its own GC policy, objects on the shared runtime.
-        let mut g = default_geode(5_000_000);
+        let mut g = default_earthvm(5_000_000);
         let gd = g.submit("golike", "go", "print(6 * 7)").unwrap();
         let kd = g.submit("kotlinlike", "kt", "println(100 - 1)").unwrap();
         let od = g.submit_opal("py", "let d = {\"a\": 1}\nprint(d[\"a\"])").unwrap();
@@ -368,7 +368,7 @@ mod tests {
 
     #[test]
     fn per_language_gc_policy() {
-        let mut g = default_geode(1000);
+        let mut g = default_earthvm(1000);
         g.submit("golike", "g", "print(1)").unwrap();
         g.submit("kotlinlike", "k", "println(2)").unwrap();
         g.submit("dartlike", "d", "write(3)").unwrap();
@@ -382,7 +382,7 @@ mod tests {
     fn mode_jit_runs_native() {
         // Mode::Jit: a whole-jittable program runs as native code (Linux), producing the
         // same output as the interpreter would.
-        let mut g = default_geode(1_000_000);
+        let mut g = default_earthvm(1_000_000);
         g.set_mode(Mode::Jit);
         let id = g.submit("golike", "n", "print(6 * 7)").unwrap();
         assert!(g.jobs.last().unwrap().native, "print(6*7) is whole-jittable");
@@ -395,7 +395,7 @@ mod tests {
     fn mode_aot_emits_basalt_elf() {
         // Mode::Aot: basalt source emits a real ELF (not just a byte count); the ELF is a
         // proper Linux executable image.
-        let mut g = default_geode(1000);
+        let mut g = default_earthvm(1000);
         g.set_mode(Mode::Aot);
         let id = g.submit("basalt", "b", "func main() -> i64 {\nreturn 40 + 2\n}").unwrap();
         let elf = g.last_elf().expect("AOT produced an ELF").to_vec();
@@ -412,7 +412,7 @@ mod tests {
     fn mode_aot_routes_opal_to_jit() {
         // Opal doesn't support AOT; in Mode::Aot it still runs via JIT/interp on the
         // shared runtime (no ELF), i.e. it is routed to the Jit tier.
-        let mut g = default_geode(5_000_000);
+        let mut g = default_earthvm(5_000_000);
         g.set_mode(Mode::Aot);
         let d = g.submit_opal("py", "let xs = [1,2,3]\nprint(len(xs))").unwrap();
         assert!(g.last_elf().is_none(), "Opal produces no ELF");
@@ -427,10 +427,10 @@ mod plugin_tests {
     use alloc::vec;
 
     #[test]
-    fn geode_drives_plugins_via_trait() {
-        // Geode owns a plugin registry and drives Jade (typed evaluator) and Graphite
+    fn earthvm_drives_plugins_via_trait() {
+        // EarthVm owns a plugin registry and drives Jade (typed evaluator) and Graphite
         // (native AOT) purely through the Language trait.
-        let g = default_geode(1_000_000);
+        let g = default_earthvm(1_000_000);
         let langs = g.languages();
         assert!(langs.contains(&"jade".to_string()));
         assert!(langs.contains(&"graphite".to_string()));

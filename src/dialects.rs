@@ -669,7 +669,7 @@ fn ocaml_body(items: &[Tok], out: &mut Vec<Tok>) {
     }
 }
 
-/// Frontend entry for `Geode::register` (signature `fn(&str) -> Result<Program, String>`).
+/// Frontend entry for `EarthVm::register` (signature `fn(&str) -> Result<Program, String>`).
 pub fn make_frontend(lang: &'static str) -> fn(&str) -> Result<Program, String> {
     fn flint(s: &str) -> Result<Program, String> { compile("flint", s) }
     fn jade(s: &str) -> Result<Program, String> { compile("jade", s) }

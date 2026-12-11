@@ -261,7 +261,7 @@ The family has **four memory tiers**; do not conflate them:
 | **Systems / no-GC** | **Flint** | **No** — manual + `defer`, bump arena (`std/arena.fl`) | none (bare metal / OS syscalls) |
 | **Embedded-managed** | **Basalt** | **Yes** — GC compiled INTO the binary | Nodule-style heap+GC statically linked |
 | **Embedded script VM** | Opal | Yes | Nodule domain, bytecode VM |
-| **External heavy VM** | Geode-hosted frontends | Yes | Geode (JIT/AOT), shared per-domain heap |
+| **External heavy VM** | EarthVm-hosted frontends | Yes | EarthVm (JIT/AOT), shared per-domain heap |
 
 **Basalt is NOT no-GC.** "runtime compiled into the binary" *means* it carries a GC —
 just linked in (like `dart compile exe`), not loaded from a library. Only **Flint** is

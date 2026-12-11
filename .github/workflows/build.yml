@@ -621,15 +621,15 @@ jobs:
           echo "OK: Nodule Instr -> cranelift native code, executes and matches the interpreter"
 
 
-      - name: Geode — external heavy VM hosting multiple languages
+      - name: EarthVm — external heavy VM hosting multiple languages
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           cargo build --bin easyc
-          cargo test --lib geode:: | grep -E "test result"
-          ./target/debug/easyc --geode-demo | tee /tmp/geode.txt
-          grep -q "golike (recv 41 +1): \[\"42\"\]" /tmp/geode.txt
-          grep -q "kotlinlike (100-1): \[\"99\"\]" /tmp/geode.txt
-          echo "OK: Geode hosts golike/kotlinlike/dartlike; cross-language messaging on one VM"
+          cargo test --lib earthvm:: | grep -E "test result"
+          ./target/debug/easyc --earthvm-demo | tee /tmp/earthvm.txt
+          grep -q "golike (recv 41 +1): \[\"42\"\]" /tmp/earthvm.txt
+          grep -q "kotlinlike (100-1): \[\"99\"\]" /tmp/earthvm.txt
+          echo "OK: EarthVm hosts golike/kotlinlike/dartlike; cross-language messaging on one VM"
 
 
       - name: AOT native code calls Nodule services (release path)
@@ -659,8 +659,8 @@ jobs:
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           cargo test --lib ir::tests::functions_and_recursion -- --exact
-          cargo test --lib geode::tests::hosts_multifunc_program -- --exact
-          echo "OK: func/return/call + recursion (fact(5)=120) via frames; Geode hosts multifunc"
+          cargo test --lib earthvm::tests::hosts_multifunc_program -- --exact
+          echo "OK: func/return/call + recursion (fact(5)=120) via frames; EarthVm hosts multifunc"
 
 
       - name: Run a real multi-function program (recursion) via CLI
@@ -828,16 +828,16 @@ jobs:
           echo "OK: strings and >32-bit ints run as native tagged-value code"
 
 
-      - name: Geode hosts compiled languages + Opal on one shared runtime
+      - name: EarthVm hosts compiled languages + Opal on one shared runtime
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
-          cargo test --lib geode::tests::opal_runs_on_shared_runtime -- --exact
-          cargo test --lib geode::tests::three_languages_one_runtime -- --exact
+          cargo test --lib earthvm::tests::opal_runs_on_shared_runtime -- --exact
+          cargo test --lib earthvm::tests::three_languages_one_runtime -- --exact
           cargo test --lib opal::tests::containers_live_on_nodule_domain_heap -- --exact
           cargo build --bin easyc
-          ./target/debug/easyc --geode-all > /tmp/ga.out 2>/dev/null
+          ./target/debug/easyc --earthvm-all > /tmp/ga.out 2>/dev/null
           grep -q "42" /tmp/ga.out && grep -q "21" /tmp/ga.out && grep -q "5" /tmp/ga.out && grep -q "13" /tmp/ga.out
-          echo "OK: Geode runs golike/kotlinlike/dartlike/opal as domains on one Nodule"
+          echo "OK: EarthVm runs golike/kotlinlike/dartlike/opal as domains on one Nodule"
 
 
       - name: Basalt managed (GC) Vec vs Flint no-GC value Vec — two tiers, two impls
@@ -990,11 +990,11 @@ jobs:
           echo "OK: Opal loop runs [aot] via shared JIT; fact via shared ir::Interp"
 
 
-      - name: Geode Mode wiring (Jit runs native; Aot emits a runnable Basalt ELF)
+      - name: EarthVm Mode wiring (Jit runs native; Aot emits a runnable Basalt ELF)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
-          cargo test --bin easyc geode_modes_jit_and_aot -- --exact
-          cargo test --lib geode::tests::mode_ -- --nocapture
+          cargo test --bin easyc earthvm_modes_jit_and_aot -- --exact
+          cargo test --lib earthvm::tests::mode_ -- --nocapture
           echo "OK: Mode::Jit executes native code; Mode::Aot emits an ELF that runs (40+2=42)"
 
       - name: Interop capability protocol (zero-copy refs, capability views)
@@ -1007,8 +1007,8 @@ jobs:
       - name: Basalt is the go-like language (merged), runs on shared IR + AOT
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
-          cargo test --lib geode::tests::basalt_runs_on_shared_ir_tier -- --exact
-          cargo test --bin easyc basalt_merged_into_geode_ir_tier -- --exact
+          cargo test --lib earthvm::tests::basalt_runs_on_shared_ir_tier -- --exact
+          cargo test --bin easyc basalt_merged_into_earthvm_ir_tier -- --exact
           printf 'func sq(x) { return x * x }\nfunc main() { print(sq(7) + sq(3)) }\n' > /tmp/bs.bas
           ./target/debug/easyc --run basalt /tmp/bs.bas 2>/dev/null | grep -qx 58
           echo "OK: Basalt (go-like) runs via --run on the shared JIT tier (58)"
@@ -1185,7 +1185,7 @@ jobs:
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           cargo test --lib plugin::tests -- --exact
-          cargo test --lib geode::plugin_tests -- --exact
+          cargo test --lib earthvm::plugin_tests -- --exact
           ./target/debug/easyc --plugins | grep -q jade
           ./target/debug/easyc --plugins | grep -q graphite
           echo "OK: Jade + Graphite are Language-trait plugins driven by the core registry"

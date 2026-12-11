@@ -9,8 +9,8 @@
 //!   * the runtime-service API: `spawn / alloc / collect / send / recv / emit`.
 //!
 //! It deliberately has **NO** bytecode IR, **NO** interpreter, **NO** parser, **NO**
-//! JIT. Those live in **Geode** (the external toolchain / host), which *drives* these
-//! services. This is the `dart compile exe` (→ Nodule) vs `dart run` (→ Geode) split:
+//! JIT. Those live in **EarthVm** (the external toolchain / host), which *drives* these
+//! services. This is the `dart compile exe` (→ Nodule) vs `dart run` (→ EarthVm) split:
 //! one runtime-service core, two very different front ends (AOT-linked vs JIT-hosted).
 
 use crate::managed::{GcPolicy, Handle, Heap};
@@ -79,7 +79,7 @@ impl V {
 }
 
 /// One runtime domain: its heap, GC policy, mailbox, and captured output. NO program
-/// or interpreter state — the *driver* (Geode's interpreter, or AOT native code)
+/// or interpreter state — the *driver* (EarthVm's interpreter, or AOT native code)
 /// owns execution; Nodule owns the resources.
 pub struct Domain {
     pub name: String,
@@ -131,7 +131,7 @@ impl Nodule {
 
     pub fn count(&self) -> usize { self.domains.len() }
 
-    // ---- runtime services the driver calls (AOT native code or Geode's interpreter) ----
+    // ---- runtime services the driver calls (AOT native code or EarthVm's interpreter) ----
 
     /// Allocate a heap object with `tag` and child handles. Returns its handle.
     pub fn alloc(&mut self, id: usize, tag: u32, children: Vec<Handle>) -> Option<Handle> {

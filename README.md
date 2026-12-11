@@ -1,4 +1,4 @@
-# easy-compiler
+# easy-lang-compiler
 
 The **compiler and toolchain for the "easy" language family** — a family of
 languages that **share one type IR, one module IR, one family ABI, and one cranelift
@@ -18,7 +18,7 @@ builds `no_std` so it can eventually run *on* easyos.
 | **Basalt** `.bas` | embedded-managed / AOT | **GC compiled into the binary** (mark-sweep + free-list) | Go-like: `func`, `for`, goroutine `go` |
 | **Opal** `.op` | embedded script VM | GC (shared domain heap) | Python-like, async/await, lists/dicts |
 | (golike/kotlinlike/dartlike) | IR-tier demos | GC | tiny dialects over the shared int63 IR VM |
-| **Geode** | external heavy VM | per-domain GC | hosts many frontends on one runtime |
+| **EarthVm** | external heavy VM | per-domain GC | hosts many frontends on one runtime |
 
 See `docs/` for the charter, tiers, runtime design, and ABI.
 
@@ -38,7 +38,7 @@ See `docs/` for the charter, tiers, runtime design, and ABI.
   strings, GC stats. **One collector per heap.**
 - **Whole-program JIT** with **int63 tagged values** (strings/vectors run native),
   reachable-function compilation, bounds-checked array indexing, div-by-zero safe.
-- **Geode**: one heavy VM hosting golike/kotlinlike/dartlike **and Opal** on one
+- **EarthVm**: one heavy VM hosting golike/kotlinlike/dartlike **and Opal** on one
   shared runtime, each domain its own GC policy.
 - **Shared standard library**: core algorithms written **once** (abs/min/max/gcd/pow/
   fib/clamp/sort/vec/string helpers) prepended to every IR dialect; Flint-tier value
@@ -69,14 +69,14 @@ Run on the toolchain (AOT-first, interpreter fallback):
 ./target/debug/easyc --run golike      examples/fact.golike
 ./target/debug/easyc --basalt-jit      examples/basalt_jit.bas
 ./target/debug/easyc --opal            examples/fizz.op
-./target/debug/easyc --geode-all        # 4 languages, one runtime
+./target/debug/easyc --earthvm-all        # 4 languages, one runtime
 EASYC_GC_STATS=1 ./target/debug/easyc --opal examples/fizz.op   # heap counters
 ```
 
 ## Tests
 
 ```
-cargo test --offline --lib                    # library (IR, runtime, JIT, Opal, Geode, ...)
+cargo test --offline --lib                    # library (IR, runtime, JIT, Opal, EarthVm, ...)
 cargo test --offline --bin easyc              # integration (compiles+runs real ELFs)
 cargo build --offline --lib --target x86_64-unknown-none   # no_std self-host build
 ```
@@ -93,7 +93,7 @@ src/nodule.rs     embedded runtime services (domain heap/GC/mailbox, vec, str)
 src/managed.rs    Heap + Gc policies (mark-sweep/refcount/moving)
 src/basalt.rs     Basalt->Flint lowering + in-binary managed runtime
 src/opal.rs       Opal bytecode VM (heap objects, async, cross-domain messaging)
-src/geode.rs      external heavy VM (multi-language registry, JIT/AOT)
+src/earthvm.rs      external heavy VM (multi-language registry, JIT/AOT)
 std/              Flint-written shared stdlib (vec/strvec/hashmap/strmap/result/...)
 examples/         programs across the family
 docs/             design, tiers, runtime, ABI, stdlib

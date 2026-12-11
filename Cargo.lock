@@ -106,7 +106,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ca20d576e5070044d0a72a9effc2deacf4d6aa650403189d8ea50126483944d"
 
 [[package]]
-name = "easy-compiler"
+name = "easy-elf"
+version = "0.1.0"
+
+[[package]]
+name = "easy-lang-compiler"
 version = "0.1.0"
 dependencies = [
  "cranelift-codegen",
@@ -115,10 +119,6 @@ dependencies = [
  "libm",
  "target-lexicon",
 ]
-
-[[package]]
-name = "easy-elf"
-version = "0.1.0"
 
 [[package]]
 name = "hashbrown"

@@ -917,7 +917,7 @@ pub fn to_ir_src(src: &str) -> Result<String, String> {
 /// The **go-like language is Basalt**: this is its IR-tier frontend. It lowers Basalt
 /// source into the shared mini-IR (dropping `-> T` return annotations, which the untyped
 /// IR has no notion of) and compiles it to a shared `ir::Program` — so a Basalt program
-/// runs on the SAME Geode JIT/interpreter as every other family language. Constructs the
+/// runs on the SAME EarthVm JIT/interpreter as every other family language. Constructs the
 /// IR can't yet express (structs/refs/arrays/vec/str) are routed to the Flint backend
 /// (`--basalt`) by the caller when this returns `Err`.
 pub fn to_ir_program(src: &str) -> Result<crate::ir::Program, String> {

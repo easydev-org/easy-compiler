@@ -1,5 +1,5 @@
 //! Language plugin contract — the seam that turns every family language into a
-//! **self-contained, separately-maintainable unit** that the core (easyc / Geode) drives.
+//! **self-contained, separately-maintainable unit** that the core (easyc / EarthVm) drives.
 //!
 //! Design: the *core* keeps only the foundation that other languages lower/compile onto:
 //! the shared IR (`ir::Instr`), the backend/ELF writer, the `Nodule` runtime (per-domain
@@ -88,7 +88,7 @@ pub trait Language {
     fn is_jittable(&self, _src: &str) -> bool { false }
 }
 
-/// The registered language plugins, owned by the host (Geode / CLI). Replaces the old
+/// The registered language plugins, owned by the host (EarthVm / CLI). Replaces the old
 /// `BTreeMap<String, fn>` with a map of boxed trait objects, so a plugin can carry state.
 pub struct Registry {
     langs: alloc::collections::BTreeMap<String, alloc::boxed::Box<dyn Language>>,

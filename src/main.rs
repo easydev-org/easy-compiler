@@ -25,7 +25,7 @@ fn main() {
         eprintln!("  easyc --opal-bc <file.op>           # disassemble Opal bytecode");
         eprintln!("");
         eprintln!("VMs / demos:");
-        eprintln!("  easyc --interp-demo | --geode-demo | --geode-all | --gc-stats");
+        eprintln!("  easyc --interp-demo | --earthvm-demo | --earthvm-all | --gc-stats");
         eprintln!("");
         eprintln!("Schema / boundary (shared Type IR):");
         eprintln!("  easyc --check-schema <schema> | --layout <schema> <type>");
@@ -406,15 +406,15 @@ fn main() {
         }
     }
 
-    // --geode-demo: the EXTERNAL heavy VM hosting multiple language frontends as a
+    // --earthvm-demo: the EXTERNAL heavy VM hosting multiple language frontends as a
     // service (connect-once, run-many), distinct from the embedded Nodule.
-    // --geode-all: ONE heavy VM hosting the compiled languages (golike/kotlinlike/
+    // --earthvm-all: ONE heavy VM hosting the compiled languages (golike/kotlinlike/
     // dartlike) AND the script VM (Opal) on a SINGLE shared runtime (one Nodule,
     // per-domain heaps). Proves "one runtime, many languages" end to end.
     // --gc-stats: run a multi-language workload on one shared runtime and print each
     // domain's GC counters (live/alloc/freed/gc-runs/policy) — unified observability.
     if argv[0] == "--gc-stats" {
-        let mut g = easy_compiler::geode::default_geode(5_000_000);
+        let mut g = easy_compiler::earthvm::default_earthvm(5_000_000);
         let gd = g.submit("golike", "go", "print(6 * 7)").unwrap();
         let od = g.submit_opal("py", "let xs = [1,2,3,4,5]\nlet i = 0\nwhile i < 50 { let t = [i]\ni = i + 1 }\nprint(len(xs))").unwrap();
         g.run().unwrap();
@@ -463,7 +463,7 @@ fn main() {
                 }
             }
             None => {
-                let g = easy_compiler::geode::default_geode(1_000_000);
+                let g = easy_compiler::earthvm::default_earthvm(1_000_000);
                 println!("language plugins builtin ({}):", g.plugins.count());
                 for n in g.plugins.names() { let l = g.plugins.get(&n).unwrap(); let r = l.runtime(); println!("  {:<10} .{}  gc={}  kind={:?}", l.name(), l.ext(), r.gc.name(), r.kind); }
             }
@@ -495,7 +495,7 @@ fn main() {
                 }
             }
         }
-        if !loaded_from_disk { let g = easy_compiler::geode::default_geode(1_000_000); for n in g.plugins.names() { if let Some(p) = easy_compiler::plugin::builtin_by_name(&n) { reg.add(p); } } }
+        if !loaded_from_disk { let g = easy_compiler::earthvm::default_earthvm(1_000_000); for n in g.plugins.names() { if let Some(p) = easy_compiler::plugin::builtin_by_name(&n) { reg.add(p); } } }
         let plugin = match reg.get(&name) { Some(p) => p, None => { eprintln!("no plugin `{}`", name); std::process::exit(2); } };
         if let Err(e) = plugin.check(&src) { eprintln!("{} rejected: {}", name, e); std::process::exit(1); }
         let prog = match plugin.lower(&src) { Ok(p) => p, Err(e) => { // typed-evaluator plugins: fall back to run_typed
@@ -524,14 +524,14 @@ fn main() {
         std::process::exit(0);
     }
 
-    if argv[0] == "--geode-all" {
-        let mut g = easy_compiler::geode::default_geode(5_000_000);
+    if argv[0] == "--earthvm-all" {
+        let mut g = easy_compiler::earthvm::default_earthvm(5_000_000);
         let gd = g.submit("basalt", "go", "print(6 * 7)").unwrap();
         let kd = g.submit("kotlinlike", "kt", "println((1 + 2) * (3 + 4))").unwrap();
         let dd = g.submit("dartlike", "dart", "write(2 + 3)").unwrap();
         let od = g.submit_opal("py", "let xs = [1, 2, 3]\nxs[0] = 10\nprint(len(xs) + xs[0])").unwrap();
         g.run().unwrap();
-        println!("Geode: one runtime, {} domains across {} languages", g.vm.rt.count(),
+        println!("EarthVm: one runtime, {} domains across {} languages", g.vm.rt.count(),
             g.languages().len() + 1);
         println!("  basalt  6*7      = {:?}", g.output(gd));
         println!("  kotlin  (1+2)*(3+4) = {:?}", g.output(kd));
@@ -540,9 +540,9 @@ fn main() {
         return;
     }
 
-    if argv[0] == "--geode-demo" {
-        let mut g = easy_compiler::geode::default_geode(1_000_000);
-        println!("Geode hosts: {:?}", g.languages());
+    if argv[0] == "--earthvm-demo" {
+        let mut g = easy_compiler::earthvm::default_earthvm(1_000_000);
+        println!("EarthVm hosts: {:?}", g.languages());
         // submit ALL jobs, then run once (the VM sees them together; messaging works)
         let gid = g.submit("golike", "go", "recv got\nprint(got + 1)").unwrap(); // domain 0
         let kid = g.submit("kotlinlike", "kt", "send 41 to 0\nprintln(100 - 1)").unwrap(); // domain 1
@@ -555,7 +555,7 @@ fn main() {
     }
 
     // --interp-demo: three language frontends running on the interpreter over the
-    // shared runtime services (this is Geode's dev-mode execution engine; Nodule
+    // shared runtime services (this is EarthVm's dev-mode execution engine; Nodule
     // itself has no interpreter — only heaps/GC/mailbox).
     if argv[0] == "--interp-demo" {
         use easy_compiler::ir::{Interp, compile_golike, compile_kotlinlike, compile_dartlike};
@@ -1836,41 +1836,41 @@ mod integration_tests {
     }
 
     #[test]
-    fn geode_modes_jit_and_aot() {
-        use easy_compiler::geode::{default_geode, Mode};
+    fn earthvm_modes_jit_and_aot() {
+        use easy_compiler::earthvm::{default_earthvm, Mode};
         // Mode::Jit: whole-jittable program runs native, output captured.
-        let mut g = default_geode(1_000_000);
+        let mut g = default_earthvm(1_000_000);
         g.set_mode(Mode::Jit);
         let id = g.submit("golike", "n", "print(6 * 7)").unwrap();
         assert!(g.jobs.last().unwrap().native);
         g.run().unwrap();
-        assert_eq!(g.output(id), vec!["42".to_string()], "JIT native ran via Geode");
+        assert_eq!(g.output(id), vec!["42".to_string()], "JIT native ran via EarthVm");
         // Mode::Aot: basalt emits a real ELF that executes and returns 42.
-        let mut g = default_geode(1000);
+        let mut g = default_earthvm(1000);
         g.set_mode(Mode::Aot);
         let _ = g.submit("basalt", "b", "func main() -> i64 {\nreturn 40 + 2\n}").unwrap();
         let elf = g.last_elf().expect("AOT ELF").to_vec();
         assert_eq!(&elf[0..4], b"\x7fELF");
-        let path = format!("/tmp/easyc_geode_aot_{}.elf", elf.len());
+        let path = format!("/tmp/easyc_earthvm_aot_{}.elf", elf.len());
         std::fs::write(&path, &elf).unwrap();
         std::process::Command::new("chmod").arg("+x").arg(&path).status().unwrap();
         let code = std::process::Command::new(&path).status().unwrap().code().unwrap_or(-1);
         let _ = std::fs::remove_file(&path);
-        assert_eq!(code, 42, "Geode AOT-emitted ELF runs and returns 40+2");
+        assert_eq!(code, 42, "EarthVm AOT-emitted ELF runs and returns 40+2");
     }
 
     #[test]
-    fn basalt_merged_into_geode_ir_tier() {
-        // golike is merged into Basalt: Basalt registers as a Geode language and runs on
+    fn basalt_merged_into_earthvm_ir_tier() {
+        // golike is merged into Basalt: Basalt registers as a EarthVm language and runs on
         // the shared IR/JIT tier, AND keeps its AOT-to-ELF path.
-        use easy_compiler::geode::{default_geode, Mode};
+        use easy_compiler::earthvm::{default_earthvm, Mode};
         // JIT tier: multi-function Basalt program runs via the shared IR.
-        let mut g = default_geode(1_000_000);
+        let mut g = default_earthvm(1_000_000);
         let id = g.submit("basalt", "bs", "func sq(x) { return x * x }\nfunc main() { print(sq(7) + sq(3)) }").unwrap();
         g.run().unwrap();
-        assert_eq!(g.vm.output(id), vec!["58".to_string()], "Basalt runs on Geode's shared IR tier");
+        assert_eq!(g.vm.output(id), vec!["58".to_string()], "Basalt runs on EarthVm's shared IR tier");
         // AOT tier: the same language also emits a standalone ELF.
-        let mut g2 = default_geode(1000);
+        let mut g2 = default_earthvm(1000);
         g2.set_mode(Mode::Aot);
         let _ = g2.submit("basalt", "b", "func main() -> i64 {\nreturn 40 + 2\n}").unwrap();
         let elf = g2.last_elf().expect("Basalt AOT ELF").to_vec();
@@ -2579,8 +2579,8 @@ mod integration_tests {
     fn all_fifteen_languages_run() {
         // The full family: first batch (flint/basalt/opal) + the 12 new languages. Each is
         // a real frontend with its own surface that lowers to the shared IR and runs on
-        // Geode's shared runtime, producing 42 (or the language's own equivalent).
-        use easy_compiler::geode::default_geode;
+        // EarthVm's shared runtime, producing 42 (or the language's own equivalent).
+        use easy_compiler::earthvm::default_earthvm;
         let cases: &[(&str, &str, &str)] = &[
             ("flint", "fn main() { let x = 6 * 7\nprint(x) }", "42"),
             ("basalt", "func main() { print(6*7) }", "42"),
@@ -2598,7 +2598,7 @@ mod integration_tests {
             ("diamond", "main = do putStrLn (6 * 7)", "42"),
         ];
         for (lang, src, want) in cases {
-            let mut g = default_geode(1_000_000);
+            let mut g = default_earthvm(1_000_000);
             let id = g.submit(lang, "m", src).unwrap_or_else(|e| panic!("{} failed to compile: {}", lang, e));
             g.run().unwrap_or_else(|e| panic!("{} failed to run: {:?}", lang, e));
             assert_eq!(g.vm.output(id), vec![want.to_string()], "language `{}` produced wrong output", lang);

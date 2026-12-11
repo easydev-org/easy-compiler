@@ -2,11 +2,11 @@
 
 - **Nodule** — the *embedded* runtime (`src/nodule.rs`): baked into the user binary,
   one process one config. Named for the small mineral body *inside* host rock.
-- **Geode** — the future *external heavy* VM (JVM-like tier): a big crystal-lined
+- **EarthVm** — the future *external heavy* VM (JVM-like tier): a big crystal-lined
   cavity you connect to, hosting many languages with a JIT. Reserved name.
 
 This doc describes the multi-domain model that BOTH share; the concrete v0 in
-`src/nodule.rs` is the Nodule (embedded) instance. Geode (external, JIT-served)
+`src/nodule.rs` is the Nodule (embedded) instance. EarthVm (external, JIT-served)
 reuses the same Domain/IR model.
 
 # A multi-domain heavy VM — one runtime for JVM-like, CLR-like, BEAM-like, Dart-like
@@ -164,45 +164,45 @@ This is the R3 "heavy runtime" foundation: one Domain/IR model, two execution
 tiers (bytecode interpreter + native JIT). The multi-domain/messaging/per-domain-GC
 work already done sits underneath, unchanged.
 
-## Two runtimes, one model: Nodule (embedded) vs Geode (external) — `src/geode.rs`
+## Two runtimes, one model: Nodule (embedded) vs EarthVm (external) — `src/earthvm.rs`
 
 The naming now maps to deployment:
 
 - **Nodule** (`src/nodule.rs`) — *embedded*: the multi-domain engine (interpreter +
   JIT tier) compiled into a user binary. One process, one configuration.
-- **Geode** (`src/geode.rs`) — *external heavy service*: a persistent host you
+- **EarthVm** (`src/earthvm.rs`) — *external heavy service*: a persistent host you
   connect to that **registers many language frontends**, compiles their source to
   the shared `nodule::Instr` IR, runs them as isolated domains in one VM, and reports
   JIT eligibility. It **reuses Nodule's Domain/IR verbatim** — the difference is role
   (multi-tenant service) and lifecycle, not the object model.
 
-Geode v0 API:
+EarthVm v0 API:
 ```
-let mut g = default_geode(max_steps);   // registers golike/kotlinlike/dartlike
+let mut g = default_earthvm(max_steps);   // registers golike/kotlinlike/dartlike
 g.languages();                            // ["dartlike","golike","kotlinlike"]
 let id = g.submit("golike", "job", src)?; // compile + spawn a domain; records a Job
 g.run()?;                                 // run all hosted domains (messaging works)
 g.vm.domains[id].out                      // per-domain output
 ```
 - `submit` picks the language's **default GC policy** (MarkSweep / RefcountCycle /
-  Generational), so one Geode hosts languages with *different* GC choices — each in
+  Generational), so one EarthVm hosts languages with *different* GC choices — each in
   its own domain/heap.
 - `Job.jitted` reports whether the program is in the numeric JIT subset.
-- Verified (`easyc --geode-demo`): three languages hosted, ran in one VM, and a
+- Verified (`easyc --earthvm-demo`): three languages hosted, ran in one VM, and a
   Kotlin-like job sends 41 to a Go-like job which prints 42 — **cross-language
   service messaging on the shared hosted VM**.
 
 So the inner/outer split is real and shares one Domain/IR core:
 - pick **Nodule** to bake the runtime into your binary;
-- pick **Geode** to centralize many languages/services behind one VM.
+- pick **EarthVm** to centralize many languages/services behind one VM.
 
-## Final allocation: Nodule = services (tiny), Geode = toolchain (full)
+## Final allocation: Nodule = services (tiny), EarthVm = toolchain (full)
 
 The right split is **"what ships in the user's binary" vs "what lives in the tool"**,
 i.e. Dart's `dart compile exe` vs `dart run`, Go's `go build` (runtime linked) vs a
 debug tool.
 
-| mechanism | Nodule (linked INTO user binary, tiny) | Geode (the tool / host, full) |
+| mechanism | Nodule (linked INTO user binary, tiny) | EarthVm (the tool / host, full) |
 |---|---|---|
 | Heap + GC policies (`managed.rs`) | ✅ core | uses it |
 | Domain resources (heap, GC, mailbox, output) | ✅ core | drives it |
@@ -211,21 +211,21 @@ debug tool.
 | bytecode interpreter | ❌ | ✅ (dev mode) |
 | JIT / AOT codegen | ❌ (build-time) | ✅ (`src/jit.rs`) |
 | language frontends / parsers | ❌ (build-time) | ✅ (`src/ir.rs` mini) |
-| language registry / hosting | ❌ | ✅ (`src/geode.rs`) |
+| language registry / hosting | ❌ | ✅ (`src/earthvm.rs`) |
 
 - **Nodule** (`src/nodule.rs`) is now ONLY runtime services (~140 lines): per-domain
   heap+GC, mailbox, output, and the `alloc/collect/send/recv/emit` API. **No IR, no
   interpreter, no parser, no JIT.** It links into the AOT-produced binary; native
   code calls these service functions.
-- **Geode** owns everything dev-facing: the `Instr` IR, the interpreter (`ir::Interp`,
+- **EarthVm** owns everything dev-facing: the `Instr` IR, the interpreter (`ir::Interp`,
   which *drives* Nodule services), the frontends, the JIT/AOT codegen, and the
-  registry/hosting (`geode::Geode`).
-- **Dual mode** (`geode::Mode`): `Jit` (dev — interpret + jit the numeric subset) vs
+  registry/hosting (`earthvm::EarthVm`).
+- **Dual mode** (`earthvm::Mode`): `Jit` (dev — interpret + jit the numeric subset) vs
   `Aot` (release — lower to native now). Same codegen under both.
 
-So the answer to "Nodule 轻量、Geode 全面": **Nodule keeps only the runtime services
-(nothing dev-facing); Geode keeps the whole toolchain (IR/interp/JIT/AOT/frontends/
-registry).** They share one runtime-service core — Geode *drives* Nodule.
+So the answer to "Nodule 轻量、EarthVm 全面": **Nodule keeps only the runtime services
+(nothing dev-facing); EarthVm keeps the whole toolchain (IR/interp/JIT/AOT/frontends/
+registry).** They share one runtime-service core — EarthVm *drives* Nodule.
 
 ## AOT native code calls Nodule services (release path, end-to-end)
 
@@ -245,7 +245,7 @@ Nodule's runtime services** through a flat C-ABI function-pointer table.
   Nodule's allocator/GC/emit**, exactly the "release links Nodule services" model.
 
 So the full picture:
-- **Geode (dev, JIT)**: interpret + JIT, in-process, drives Nodule services.
+- **EarthVm (dev, JIT)**: interpret + JIT, in-process, drives Nodule services.
 - **AOT/release**: `jit::compile_services` → native code that calls Nodule services.
 - **Nodule**: unchanged — just the services (heap/GC/mailbox/emit), ~services only.
 
@@ -290,7 +290,7 @@ The mini frontends parse `func name(params) { body }` and **call expressions**
 
 Verified: `func fact(n) { if n <= 1 { return 1 } return n * fact(n-1) }
 func main() { print(fact(5)) }` → **120** (recursion works, `ir::tests::functions_and_recursion`);
-Geode hosts a multi-func program `sq(7)+sq(3)` → **58** (`geode::hosts_multifunc_program`).
+EarthVm hosts a multi-func program `sq(7)+sq(3)` → **58** (`earthvm::hosts_multifunc_program`).
 
 (The JIT still covers the numeric/service subset; whole multi-func programs run on
 the interpreter, with the JIT available for jittable inner code. A function-call JIT
@@ -517,20 +517,20 @@ String/vector bytes live on the same managed heap as before; the JIT just carrie
 their handles as tagged refs. Verified natively: `"hel"+"lo"="hello"`,
 `len=5`, `==`/`<`, `greet("X")="Hello, X!"`, and `5000000000` — all `[aot]`.
 
-## Geode hosting many languages on ONE shared runtime
+## EarthVm hosting many languages on ONE shared runtime
 
-Geode is the external heavy VM; the remaining gap was that Opal (the script VM) ran on
-its own private `Nodule`. Now Opal executes as a **domain on Geode's shared runtime**:
+EarthVm is the external heavy VM; the remaining gap was that Opal (the script VM) ran on
+its own private `Nodule`. Now Opal executes as a **domain on EarthVm's shared runtime**:
 
 - `opal::run_in_nodule(&mut Nodule, dom, ...)` / `run_source_in_nodule(...)` run an
   Opal program on a caller-supplied runtime — allocating lists/dicts on that domain's
   managed heap and emitting into that domain's output buffer.
-- `Geode::submit_opal(name, src)` spawns an Opal domain on `vm.rt` (the same `Nodule`
+- `EarthVm::submit_opal(name, src)` spawns an Opal domain on `vm.rt` (the same `Nodule`
   the compiled languages use) and runs it there.
-- `Geode::output(dom)` / `Geode::live_objects(dom)` read any domain — compiled or
+- `EarthVm::output(dom)` / `EarthVm::live_objects(dom)` read any domain — compiled or
   script — because they share one runtime.
 
-`easyc --geode-all` demonstrates it: ONE Geode / one `Nodule` hosting four domains —
+`easyc --earthvm-all` demonstrates it: ONE EarthVm / one `Nodule` hosting four domains —
 golike (`6*7=42`), kotlinlike (`(1+2)*(3+4)=21`), dartlike (`2+3=5`), and Opal
 (`len([1,2,3])+[0]=13`, with its list living on the shared heap). Each domain keeps its
 own `GcPolicy` (MarkSweep / RefcountCycle / Generational). So the family's claim "one
@@ -670,17 +670,17 @@ Three more reductions of duplication and gaps:
    does `basalt_containers.bmap_put(m, k, v)` while the algorithm stays written-once in
    Flint (`examples/basalt_hashmap.bas`). Demonstrates the per-language thin-wrap layer.
 
-## Geode frontends carry the shared stdlib (multi-function)
+## EarthVm frontends carry the shared stdlib (multi-function)
 
-Geode's `Frontend` was `fn(&str) -> (nlocals, Instr)` — single-function, so hosted
+EarthVm's `Frontend` was `fn(&str) -> (nlocals, Instr)` — single-function, so hosted
 languages silently had no `abs/min/max/gcd/pow/fib/...`. It's now
-`fn(&str) -> Program`, and `default_geode` registers the `*_with_std` variants
+`fn(&str) -> Program`, and `default_earthvm` registers the `*_with_std` variants
 (golike/kotlinlike/dartlike). `submit` uses `spawn_program` + whole-program JIT, so a
 hosted program has the full core stdlib and is native when reachable funcs are
 jittable. `ensure_main` wraps bare script bodies (source with no `func`) into
 `func main { ... }` so script-style submissions (`print(1+2)`) get the stdlib entry
-too. Verified: `--geode-all` → golike 42, kotlinlike 21, dartlike 5, opal 13, all on
-one runtime; `--geode-demo` (cross-language send/recv) unchanged.
+too. Verified: `--earthvm-all` → golike 42, kotlinlike 21, dartlike 5, opal 13, all on
+one runtime; `--earthvm-demo` (cross-language send/recv) unchanged.
 
 ## C-style `for` in the IR frontends
 
@@ -763,9 +763,9 @@ duplicate frontend:
 
 * `basalt::to_ir_program` lowers Basalt source → shared `ir::Program` (stripping the `-> T`
   return annotations the untyped IR lacks, and wrapping bare statement scripts in
-  `func main { ... }`), so Basalt runs on the **same** Geode JIT/interpreter as every other
+  `func main { ... }`), so Basalt runs on the **same** EarthVm JIT/interpreter as every other
   family language.
-* Geode registers `basalt` as a first-class language (`default_geode`) with `GcPolicy::MarkSweep`.
+* EarthVm registers `basalt` as a first-class language (`default_earthvm`) with `GcPolicy::MarkSweep`.
   `--run basalt <file>` runs it AOT-first on the shared runtime; `Mode::Aot` + `--basalt`
   additionally emits a standalone ELF.
 * The legacy `golike` frontend (`ir::compile_golike_with_std`) remains only as a thin
@@ -773,8 +773,8 @@ duplicate frontend:
 * Constructs Basalt's IR tier can't express (structs/refs/arrays/`vec`/`str`) are routed to
   the Flint backend (`--basalt`), matching the "frontend → shared tiers" story.
 
-Tests: `geode::tests::{hosts_multiple_languages, basalt_runs_on_shared_ir_tier}` and
-`main.rs::basalt_merged_into_geode_ir_tier` (Basalt runs on the shared IR/JIT tier AND emits
+Tests: `earthvm::tests::{hosts_multiple_languages, basalt_runs_on_shared_ir_tier}` and
+`main.rs::basalt_merged_into_earthvm_ir_tier` (Basalt runs on the shared IR/JIT tier AND emits
 an ELF in `Mode::Aot`).
 
 ## Unified runtime contract (two GC instances, one object ABI)
@@ -907,7 +907,7 @@ Every Opal execution path now lowers to the shared `ir::Program` and runs on `ir
 * `ir::Interp` gained an optional `host` (`Option<Box<dyn opal::Host>>`) and shared builtins
   `B::NetConnect/NetSend/NetRecvLine/NetClose/NetTryRecv`; `Interp::spawn_program_on(dom,..)`
   runs a program on an existing (shared) domain.
-* `geode::submit_opal` and `--opal` / `--opal-on-runtime` all go through the shared IR; the
+* `earthvm::submit_opal` and `--opal` / `--opal-on-runtime` all go through the shared IR; the
   `--opal` JIT path skips network programs and attaches the TCP host to the interpreter.
 * The Opal language surface is preserved: generators/async (cooperative tasks in the IR),
   classes, slicing, comprehensions, Result, and the full string/collection builtins — all
