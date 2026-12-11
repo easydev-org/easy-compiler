@@ -147,8 +147,31 @@ pub enum Inst {
     MemLoad(Reg, Reg),
     /// `store_i64(addr, val)` — write 8 bytes of host memory at `addr`.
     MemStore(Reg, Reg),
+    /// `dst = alloc(nfields)` — allocate a memory-backed object: `nfields` zeroed i64 slots
+    /// in host memory; `dst = base address`. Enables addressable struct fields (`&s.f`).
+    MemAlloc(Reg, u32),
+    /// `dst = atomic op(args…)` — see [`AtomicOp`]. Interpreter performs a plain
+    /// read-modify-write (single-threaded); native does a real locked atomic.
+    AtomicOp(Reg, AtomicOp, Vec<Reg>),
     /// `print a` (no result)
     Print(Reg),
+}
+
+/// Atomic read-modify-write operations (`&addr` based).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AtomicOp {
+    /// store `val` at addr; returns `val`.
+    Store,
+    /// load from addr; ignores `val`.
+    Load,
+    /// old = *addr; *addr = old + val; returns old.
+    Add,
+    /// old = *addr; *addr = old - val; returns old.
+    Sub,
+    /// old = *addr; *addr = val; returns old.
+    Xchg,
+    /// if *addr == val then *addr = cmp; returns old.  (cmp passed in `val`, arg2)
+    Cas,
 }
 
 /// Persistent collection ops (immutable; produce a NEW value).
@@ -200,7 +223,7 @@ impl Inst {
             Inst::RecvTag(r, _) => Some(*r),
             Inst::RecvAny(r) => Some(*r),
             Inst::MapOp(r, _, _) => Some(*r),
-            Inst::Syscall(r, _) | Inst::MemLoad(r, _) => Some(*r),
+            Inst::Syscall(r, _) | Inst::MemLoad(r, _) | Inst::MemAlloc(r, _) | Inst::AtomicOp(r, _, _) => Some(*r),
             Inst::MemStore(_, _) => None,
             Inst::I64(r, _) | Inst::Bool(r, _) | Inst::Str(r, _)
             | Inst::Bin(r, _, _, _) | Inst::Neg(r, _) | Inst::Not(r, _)
@@ -939,6 +962,33 @@ impl Interp {
                 for k in 0..8 { self.mem[a + k] = bytes[k]; }
                 Ok(())
             }
+            Inst::MemAlloc(r, n) => {
+                let base = (self.mem.len() + 7) & !7;
+                self.mem.resize(base + (*n as usize) * 8 + 8, 0);
+                self.set(regs, *r, SVal::Int(base as i64))
+            }
+            Inst::AtomicOp(r, op, args) => {
+                let addr = self.get(regs, args[0])?.as_int()? as usize;
+                let get = |m: &alloc::vec::Vec<u8>, a: usize| -> i64 {
+                    let mut b = [0u8; 8];
+                    for k in 0..8 { b[k] = m.get(a + k).copied().unwrap_or(0); }
+                    i64::from_le_bytes(b)
+                };
+                let put = |m: &mut alloc::vec::Vec<u8>, a: usize, v: i64| {
+                    if a + 8 > m.len() { m.resize(a + 8, 0); }
+                    let b = v.to_le_bytes();
+                    for k in 0..8 { m[a + k] = b[k]; }
+                };
+                let out = match op {
+                    AtomicOp::Load => get(&self.mem, addr),
+                    AtomicOp::Store => { let v = self.get(regs, args[1])?.as_int()?; put(&mut self.mem, addr, v); v }
+                    AtomicOp::Add => { let v = self.get(regs, args[1])?.as_int()?; let old = get(&self.mem, addr); put(&mut self.mem, addr, old.wrapping_add(v)); old }
+                    AtomicOp::Sub => { let v = self.get(regs, args[1])?.as_int()?; let old = get(&self.mem, addr); put(&mut self.mem, addr, old.wrapping_sub(v)); old }
+                    AtomicOp::Xchg => { let v = self.get(regs, args[1])?.as_int()?; let old = get(&self.mem, addr); put(&mut self.mem, addr, v); old }
+                    AtomicOp::Cas => { let expect = self.get(regs, args[1])?.as_int()?; let new = self.get(regs, args[2])?.as_int()?; let old = get(&self.mem, addr); if old == expect { put(&mut self.mem, addr, new); } old }
+                };
+                self.set(regs, *r, SVal::Int(out))
+            }
             Inst::Force(r, t) => {
                 let tv = self.get(regs, *t)?.clone();
                 match tv {
@@ -1358,6 +1408,18 @@ impl FnBuilder {
     /// `store_i64(addr, val)`.
     pub fn mem_store(&mut self, addr: Reg, val: Reg) {
         self.push(Inst::MemStore(addr, val));
+    }
+    /// `dst = alloc(nfields)` — memory-backed object base address.
+    pub fn mem_alloc(&mut self, nfields: u32) -> Reg {
+        let r = self.fresh(Ty::I64);
+        self.push(Inst::MemAlloc(r, nfields));
+        r
+    }
+    /// `dst = atomic op(args…)`.
+    pub fn atomic(&mut self, op: AtomicOp, args: &[Reg]) -> Reg {
+        let r = self.fresh(Ty::I64);
+        self.push(Inst::AtomicOp(r, op, args.to_vec()));
+        r
     }
 
     /// Define a named variable as `reg` (straight-line SSA rename).

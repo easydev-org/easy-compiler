@@ -31,7 +31,7 @@ fn sbin(op: &BinOp) -> SBin {
 enum Kind { Struct, Array, RawArr }
 
 /// Aggregates (struct/array) are identity values with a stable register; tracked here.
-struct Agg { kinds: BTreeMap<String, (Reg, Kind)> }
+struct Agg { kinds: BTreeMap<String, (Reg, Kind, Vec<String>)> }
 
 struct Cx<'a> {
     fns: &'a BTreeMap<String, u16>,
@@ -47,7 +47,7 @@ fn lower_expr(b: &mut Sb, e: &Expr, cx: &mut Cx) -> Result<Reg, String> {
         Expr::Int(i) => b.const_i64(*i),
         Expr::Bool(v) => b.const_bool(*v),
         Expr::Var(n) => {
-            if let Some((r, _)) = cx.aggs.kinds.get(n) {
+            if let Some((r, _, _)) = cx.aggs.kinds.get(n) {
                 *r
             } else {
                 b.load(n).map_err(|x| format!("flint ssa: {}", x))?
@@ -59,18 +59,29 @@ fn lower_expr(b: &mut Sb, e: &Expr, cx: &mut Cx) -> Result<Reg, String> {
             let c = lower_expr(b, rhs, cx)?;
             b.bin(sbin(op), a, c)
         }
-        Expr::AddrOf(inner) => lower_expr(b, inner, cx)?, // objects/arrays already references
+        Expr::AddrOf(inner) => match &**inner {
+            Expr::Field { base, field } => match &**base {
+                Expr::Var(n) => {
+                    let (r, k, fl) = cx.aggs.kinds.get(n).cloned().ok_or_else(|| format!("&field on unknown `{}`", n))?;
+                    if k != Kind::Struct { return Err("flint ssa: &field on non-struct".into()); }
+                    field_addr(b, r, &fl, field).ok_or_else(|| format!("no field `{}`", field))?
+                }
+                _ => return Err("flint ssa: &nested-field not in subset".into()),
+            },
+            _ => lower_expr(b, inner, cx)?,
+        },
         Expr::Field { base, field } => match &**base {
             Expr::Var(n) => {
-                let (r, k) = *cx.aggs.kinds.get(n).ok_or_else(|| format!("field on unknown `{}`", n))?;
+                let (r, k, fl) = cx.aggs.kinds.get(n).cloned().ok_or_else(|| format!("field on unknown `{}`", n))?;
                 if k != Kind::Struct { return Err("flint ssa: field on non-struct".into()); }
-                b.obj_get(r, field)
+                let addr = field_addr(b, r, &fl, field).ok_or_else(|| format!("no field `{}`", field))?;
+                b.mem_load(addr)
             }
             _ => return Err("flint ssa: nested field base not in subset".into()),
         },
         Expr::Index { base, idx } => match &**base {
             Expr::Var(n) => {
-                let (r, k) = *cx.aggs.kinds.get(n).ok_or_else(|| format!("index on unknown `{}`", n))?;
+                let (r, k, _fl) = cx.aggs.kinds.get(n).cloned().ok_or_else(|| format!("index on unknown `{}`", n))?;
                 let ir = lower_expr(b, idx, cx)?;
                 match k {
                     Kind::RawArr => {
@@ -99,6 +110,20 @@ fn lower_expr(b: &mut Sb, e: &Expr, cx: &mut Cx) -> Result<Reg, String> {
                 let mut regs = Vec::new();
                 for a in args { regs.push(lower_expr(b, a, cx)?); }
                 b.syscall(&regs)
+            } else if name.starts_with("atomic_") {
+                use crate::ssa::AtomicOp;
+                let mut regs = Vec::new();
+                for a in args { regs.push(lower_expr(b, a, cx)?); }
+                let op = match name.as_str() {
+                    "atomic_load" => AtomicOp::Load,
+                    "atomic_store" => AtomicOp::Store,
+                    "atomic_add" => AtomicOp::Add,
+                    "atomic_sub" => AtomicOp::Sub,
+                    "atomic_xchg" => AtomicOp::Xchg,
+                    "atomic_cas" => AtomicOp::Cas,
+                    other => return Err(format!("flint ssa: unsupported atomic `{}`", other)),
+                };
+                b.atomic(op, &regs)
             } else if let Some(fi) = cx.fns.get(name) {
                 let mut regs = Vec::new();
                 for a in args { regs.push(lower_expr(b, a, cx)?); }
@@ -139,6 +164,12 @@ fn lower_block(b: &mut Sb, blk: &Block, cx: &mut Cx) -> Result<(), String> {
     Ok(())
 }
 
+fn field_addr(b: &mut Sb, base: Reg, fields: &[String], name: &str) -> Option<Reg> {
+    let idx = fields.iter().position(|f| f == name)? as i64;
+    let off = b.const_i64(idx * 8);
+    Some(b.bin(SBin::Add, base, off))
+}
+
 fn struct_fields_for_ty(ty: &str, cx: &Cx) -> Option<Vec<String>> {
     cx.structs.get(ty.trim_start_matches("ref ").trim()).cloned()
 }
@@ -150,25 +181,24 @@ fn lower_stmt(b: &mut Sb, s: &Stmt, cx: &mut Cx) -> Result<(), String> {
             let is_ref_arr = ty.as_deref().map(|t| t.trim_start().starts_with("ref [")).unwrap_or(false);
             let is_agg = matches!(init, Expr::AddrOf(_)) || matches!(init, Expr::Var(n) if cx.aggs.kinds.contains_key(n));
             if is_ref_arr {
-                cx.aggs.kinds.insert(name.clone(), (r, Kind::RawArr));
+                cx.aggs.kinds.insert(name.clone(), (r, Kind::RawArr, Vec::new()));
             } else if is_agg {
-                let k = match init { Expr::Var(n) => cx.aggs.kinds.get(n).map(|(_, k)| *k).unwrap_or(Kind::Struct), _ => Kind::Struct };
-                cx.aggs.kinds.insert(name.clone(), (r, k));
+                let k = match init { Expr::Var(n) => cx.aggs.kinds.get(n).map(|(_, k, _)| *k).unwrap_or(Kind::Struct), _ => Kind::Struct };
+                cx.aggs.kinds.insert(name.clone(), (r, k, Vec::new()));
             } else {
                 b.define(name, r);
             }
         }
         Stmt::LetDecl { name, ty } => {
             if let Some(fields) = struct_fields_for_ty(ty, cx) {
-                let refs: Vec<&str> = fields.iter().map(|s| s.as_str()).collect();
-                let obj = b.new_obj(&refs);
-                cx.aggs.kinds.insert(name.clone(), (obj, Kind::Struct));
+                let base = b.mem_alloc(fields.len() as u32);
+                cx.aggs.kinds.insert(name.clone(), (base, Kind::Struct, fields.clone()));
             } else if ty.trim().starts_with('[') {
                 let inner = ty.trim().trim_start_matches('[').trim_end_matches(']');
                 let n: i64 = inner.split(';').nth(1).and_then(|s| s.trim().parse().ok()).unwrap_or(0);
                 let nr = b.const_i64(n);
                 let arr = b.zeros(&[nr]);
-                cx.aggs.kinds.insert(name.clone(), (arr, Kind::Array));
+                cx.aggs.kinds.insert(name.clone(), (arr, Kind::Array, Vec::new()));
             } else {
                 let z = b.const_i64(0);
                 b.define(name, z);
@@ -176,19 +206,20 @@ fn lower_stmt(b: &mut Sb, s: &Stmt, cx: &mut Cx) -> Result<(), String> {
         }
         Stmt::Assign { name, value } => {
             let r = lower_expr(b, value, cx)?;
-            if cx.aggs.kinds.contains_key(name) { /* aggregate assign: rebind reg */ cx.aggs.kinds.insert(name.clone(), (r, Kind::Struct)); }
+            if cx.aggs.kinds.contains_key(name) { /* aggregate assign: rebind reg */ cx.aggs.kinds.insert(name.clone(), (r, Kind::Struct, Vec::new())); }
             else { b.define(name, r); }
         }
         Stmt::FieldAssign { base, field, value } => {
             let n = match base { Expr::Var(n) => n.clone(), _ => return Err("flint ssa: fieldset base not a var".into()) };
-            let (r, k) = *cx.aggs.kinds.get(&n).ok_or_else(|| format!("fieldset on unknown `{}`", n))?;
+            let (r, k, fl) = cx.aggs.kinds.get(&n).cloned().ok_or_else(|| format!("fieldset on unknown `{}`", n))?;
             if k != Kind::Struct { return Err("flint ssa: fieldset on non-struct".into()); }
             let v = lower_expr(b, value, cx)?;
-            b.obj_set(r, field, v);
+            let addr = field_addr(b, r, &fl, field).ok_or_else(|| format!("no field `{}`", field))?;
+            b.mem_store(addr, v);
         }
         Stmt::IndexAssign { base, idx, value } => {
             let n = match base { Expr::Var(n) => n.clone(), _ => return Err("flint ssa: indexset base not a var".into()) };
-            let (r, k) = *cx.aggs.kinds.get(&n).ok_or_else(|| format!("indexset on unknown `{}`", n))?;
+            let (r, k, _fl) = cx.aggs.kinds.get(&n).cloned().ok_or_else(|| format!("indexset on unknown `{}`", n))?;
             let ir = lower_expr(b, idx, cx)?;
             let v = lower_expr(b, value, cx)?;
             match k {
@@ -390,8 +421,9 @@ fn lower_program(prog: &Program) -> Result<SP, String> {
         let mut b = Sb::new(&f.name, &params);
         let mut cx = Cx { fns: &idx, structs: &structs, aggs: Agg { kinds: BTreeMap::new() }, defer_stack: Vec::new() };
         for (i, (n, ty)) in f.params.iter().enumerate() {
-            if ty.contains("ref") || structs.contains_key(ty.trim_start_matches("ref ").trim()) {
-                cx.aggs.kinds.insert(n.clone(), (i as Reg, Kind::Struct));
+            let base_ty = ty.trim_start_matches("ref ").trim();
+            if let Some(fields) = structs.get(base_ty) {
+                cx.aggs.kinds.insert(n.clone(), (i as Reg, Kind::Struct, fields.clone()));
             } else {
                 b.define(n, i as Reg);
             }
