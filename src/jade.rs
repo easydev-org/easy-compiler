@@ -67,6 +67,9 @@ enum Expr {
     Index(Box<Expr>, Box<Expr>),
     /// `if cond { a } else { b }` used as an expression; both arms yield the same type.
     If(Box<Expr>, Box<Expr>, Box<Expr>),
+    /// `when subj { cond { expr } … else { expr } }` — first arm whose cond equals subj wins;
+    /// `else` (cond = None) is the catch-all. All arms yield the same type.
+    When(Box<Expr>, Vec<(Option<Expr>, Expr)>),
     Ok(Box<Expr>),
     Err(Box<Expr>),
     Try(Box<Expr>),
@@ -117,7 +120,7 @@ fn lex(src: &str) -> Result<Vec<T>, String> {
         if c.is_ascii_alphabetic() || c == b'_' {
             let s = i; while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
             let w = core::str::from_utf8(&b[s..i]).unwrap_or("").to_string();
-            let kw = matches!(w.as_str(), "fun" | "val" | "var" | "return" | "if" | "else" | "while" | "null" | "true" | "false" | "Ok" | "Err");
+            let kw = matches!(w.as_str(), "fun" | "val" | "var" | "return" | "if" | "else" | "while" | "when" | "null" | "true" | "false" | "Ok" | "Err");
             o.push(if kw { T::Kw(w) } else { T::Id(w) });
             continue;
         }
@@ -343,6 +346,28 @@ impl P {
                 self.eat_sym("{")?; let b = self.parse_expr()?; self.eat_sym("}")?;
                 Ok(Expr::If(Box::new(cond), Box::new(a), Box::new(b)))
             }
+            Some(T::Kw(k)) if k == "when" => {
+                let subject = self.parse_expr()?;
+                self.eat_sym("{")?;
+                let mut arms: Vec<(Option<Expr>, Expr)> = Vec::new();
+                let mut seen_else = false;
+                while !self.at_sym("}") {
+                    if self.at_kw("else") {
+                        self.bump();
+                        self.eat_sym("{")?; let e = self.parse_expr()?; self.eat_sym("}")?;
+                        arms.push((None, e));
+                        seen_else = true;
+                    } else {
+                        if seen_else { return Err("`else` must be the last arm of `when`".into()); }
+                        let c = self.parse_expr()?;
+                        self.eat_sym("{")?; let e = self.parse_expr()?; self.eat_sym("}")?;
+                        arms.push((Some(c), e));
+                    }
+                }
+                self.eat_sym("}")?;
+                if !seen_else { return Err("`when`-expression needs an `else` arm".into()); }
+                Ok(Expr::When(Box::new(subject), arms))
+            }
             Some(T::Id(n)) => {
                 if self.at_sym("(") {
                     self.bump();
@@ -482,6 +507,28 @@ impl Checker {
                 if self.assignable(&tb, &ta) { ta }
                 else if self.assignable(&ta, &tb) { tb }
                 else { self.fail(format!("`if` branches have incompatible types `{}` vs `{}`", ta.show(), tb.show())); ta }
+            }
+            Expr::When(subj, arms) => {
+                let st = self.check_expr(subj);
+                let mut result: Option<Ty> = None;
+                for (cond, body) in arms {
+                    if let Some(c) = cond {
+                        let ct = self.check_expr(c);
+                        if !self.assignable(&ct, &st) && !self.assignable(&st, &ct) {
+                            self.fail(format!("`when` arm value `{}` cannot match subject `{}`", ct.show(), st.show()));
+                        }
+                    }
+                    let bt = self.check_expr(body);
+                    match &result {
+                        None => result = Some(bt),
+                        Some(rt) => {
+                            if self.assignable(&bt, rt) { }
+                            else if self.assignable(rt, &bt) { result = Some(bt); }
+                            else { self.fail(format!("`when` arms have incompatible types `{}` vs `{}`", rt.show(), bt.show())); }
+                        }
+                    }
+                }
+                result.unwrap_or(Ty::Void)
             }
             Expr::Ok(x) => { let t = self.check_expr(x); Ty::Result(Box::new(t), Box::new(Ty::Str)) }
             Expr::Err(x) => { let t = self.check_expr(x); Ty::Result(Box::new(Ty::Int), Box::new(t)) }
@@ -697,6 +744,13 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
             ).map_err(|e| format!("{}", e))?;
             b.ref_get(out)
         }
+        Expr::When(subj, arms) => {
+            let sv = jssa_expr(b, subj, fns)?;
+            let z = b.const_i64(0);
+            let out = b.ref_new(z);
+            jssa_when(b, sv, arms, 0, out, fns)?;
+            b.ref_get(out)
+        }
         Expr::ListLit(items) => {
             let mut regs = Vec::new();
             for it in items { regs.push(jssa_expr(b, it, fns)?); }
@@ -783,4 +837,38 @@ pub fn lower_ssa(src: &str) -> Result<SP, String> {
         pb.add(b.finish());
     }
     pb.build()
+}
+
+/// Lower a `when` arm-chain: compare the subject to each arm value; on match, evaluate the
+/// arm into `out`; recurse for the next arm. The final `else` arm (None) always runs.
+fn jssa_when(
+    b: &mut Sb,
+    subj: Reg,
+    arms: &[(Option<Expr>, Expr)],
+    idx: usize,
+    out: Reg,
+    fns: &alloc::collections::BTreeMap<String, u16>,
+) -> Result<(), String> {
+    let (cond, body) = &arms[idx];
+    let body2 = body.clone();
+    match cond {
+        None => {
+            // else arm: evaluate and store (no branch needed)
+            let r = jssa_expr(b, &body2, fns)?;
+            b.ref_set(out, r);
+            Ok(())
+        }
+        Some(c) => {
+            let cv = jssa_expr(b, c, fns)?;
+            // equality: subj == cv  (BinOp::Eq handles int/str/bool)
+            let eq = b.bin(BinOp::Eq, subj, cv);
+            let rest: alloc::vec::Vec<(Option<Expr>, Expr)> = arms.to_vec();
+            let next = idx + 1;
+            b.if_else(
+                eq,
+                |br| { let r = jssa_expr(br, &body2, fns).map_err(crate::ssa::SsaError::Msg)?; br.ref_set(out, r); Ok(()) },
+                |br| jssa_when(br, subj, &rest, next, out, fns).map_err(crate::ssa::SsaError::Msg),
+            ).map_err(|e| format!("{}", e))
+        }
+    }
 }
