@@ -2472,11 +2472,40 @@ fun gcd(a: i64, b: i64) -> i64 { var x = abs(a)
 fun clamp(x: i64, lo: i64, hi: i64) -> i64 { if x < lo { return lo } else { if x > hi { return hi } else { return x } } }
 "#;
 
+
+
+/// The `collections` module (opt-in via `import collections`): extra higher-order list operators
+/// written in Jade on top of the std primitives.
+const COLLECTIONS_SRC: &str = r#"
+struct Partition { yes: [i64], no: [i64] }
+fun [i64].scan(init: i64, f: (i64, i64) -> i64) -> [i64] { var acc = init
+  var out: [i64] = []
+  for x in self { acc = f(acc, x)
+    out = out + [acc] }
+  return out }
+fun [i64].takeWhile(pred: (i64) -> bool) -> [i64] { var out: [i64] = []
+  var go = true
+  for x in self { if go { if pred(x) { out = out + [x] } else { go = false } } }
+  return out }
+fun [i64].dropWhile(pred: (i64) -> bool) -> [i64] { var out: [i64] = []
+  var go = true
+  for x in self { if go { if !pred(x) { go = false
+    out = out + [x] } } else { out = out + [x] } }
+  return out }
+fun [i64].partition(pred: (i64) -> bool) -> Partition { var yes: [i64] = []
+  var no: [i64] = []
+  for x in self { if pred(x) { yes = yes + [x] } else { no = no + [x] } }
+  return Partition { yes: yes, no: no } }
+fun [i64].countBy(pred: (i64) -> bool) -> i64 { var c = 0
+  for x in self { if pred(x) { c = c + 1 } }
+  return c }
+"#;
+
 /// The available std modules (name -> Jade source). `std` is imported implicitly; others must
 /// be requested with `import <name>`. This is the language-level standard library: everything a
 /// module provides is ordinary Jade source (extension functions / helpers), not VM builtins.
 fn std_modules() -> alloc::vec::Vec<(&'static str, &'static str)> {
-    alloc::vec![("std", STD_SRC), ("math", MATH_SRC)]
+    alloc::vec![("std", STD_SRC), ("math", MATH_SRC), ("collections", COLLECTIONS_SRC)]
 }
 
 /// Validate requested module names against the known modules.
@@ -2748,17 +2777,25 @@ fn own_methods_map(funcs: &[Func]) -> BTreeMap<String, alloc::vec::Vec<(String, 
 /// Type-check a Jade program. Returns `Err(TypeError)` if any rule is violated.
 pub fn check(src: &str) -> Result<(), TypeError> {
     let mut p = P { t: lex(src).map_err(TypeError)?, i: 0, type_params: Vec::new(), type_bounds: BTreeMap::new(), no_is: false, imports: Vec::new() };
-    let (enum_defs, interface_defs, struct_defs, object_defs, mut funcs) = p.parse_program().map_err(TypeError)?;
+    let (mut enum_defs, mut interface_defs, mut struct_defs, mut object_defs, mut funcs) = p.parse_program().map_err(TypeError)?;
     validate_imports(&p.imports).map_err(TypeError)?;
     // Inject the imported modules' source (std is always included).
     {
         let modsrc = modules_source(&p.imports);
         let mut pp = P { t: lex(&modsrc).map_err(TypeError)?, i: 0, type_params: Vec::new(), type_bounds: BTreeMap::new(), no_is: false, imports: Vec::new() };
-        let (_e, _i, _s, _o, mut pfuncs) = pp.parse_program().map_err(TypeError)?;
+        let (mut me, mut mi, mut ms, mut mo, mut pfuncs) = pp.parse_program().map_err(TypeError)?;
         let user_names: alloc::vec::Vec<String> = funcs.iter().map(|f| f.name.clone()).collect();
         pfuncs.retain(|f| !user_names.contains(&f.name));
         pfuncs.append(&mut funcs);
         funcs = pfuncs;
+        // Merge module top-level types (structs/enums/interfaces/objects) defined by imports.
+        let have: alloc::vec::Vec<String> = struct_defs.iter().map(|s| s.name.clone()).collect();
+        for sd in ms.drain(..) { if !have.contains(&sd.name) { struct_defs.push(sd); } }
+        let he: alloc::vec::Vec<String> = enum_defs.iter().map(|e| e.name.clone()).collect();
+        for ed in me.drain(..) { if !he.contains(&ed.name) { enum_defs.push(ed); } }
+        let hi: alloc::vec::Vec<String> = interface_defs.iter().map(|i| i.name.clone()).collect();
+        for id in mi.drain(..) { if !hi.contains(&id.name) { interface_defs.push(id); } }
+        object_defs.append(&mut mo);
     }
     let iface_names: BTreeMap<String, ()> = interface_defs.iter().map(|i| (i.name.clone(), ())).collect();
     let parents = classify_parents(&struct_defs, &iface_names).map_err(TypeError)?;
@@ -3581,17 +3618,24 @@ fn jssa_stmts(b: &mut Sb, stmts: &[Stmt], fns: &alloc::collections::BTreeMap<Str
 pub fn lower_ssa(src: &str) -> Result<SP, String> {
     check(src).map_err(|e| format!("{}", e))?;
     let mut p = P { t: lex(src)?, i: 0, type_params: Vec::new(), type_bounds: BTreeMap::new(), no_is: false, imports: Vec::new() };
-    let (enums, interfaces, structs, object_defs, mut funcs) = p.parse_program()?;
+    let (mut enums, mut interfaces, mut structs, mut object_defs, mut funcs) = p.parse_program()?;
     validate_imports(&p.imports)?;
     // Inject the imported modules' source (std always included), skipping names the user defines.
     {
         let modsrc = modules_source(&p.imports);
         let mut pp = P { t: lex(&modsrc)?, i: 0, type_params: Vec::new(), type_bounds: BTreeMap::new(), no_is: false, imports: Vec::new() };
-        let (_e, _i, _s, _o, mut pfuncs) = pp.parse_program()?;
+        let (mut me, mut mi, mut ms, mut mo, mut pfuncs) = pp.parse_program()?;
         let user_names: Vec<String> = funcs.iter().map(|f| f.name.clone()).collect();
         pfuncs.retain(|f| !user_names.contains(&f.name));
         pfuncs.append(&mut funcs);
         funcs = pfuncs;
+        let have: Vec<String> = structs.iter().map(|s| s.name.clone()).collect();
+        for sd in ms.drain(..) { if !have.contains(&sd.name) { structs.push(sd); } }
+        let he: Vec<String> = enums.iter().map(|e| e.name.clone()).collect();
+        for ed in me.drain(..) { if !he.contains(&ed.name) { enums.push(ed); } }
+        let hi: Vec<String> = interfaces.iter().map(|i| i.name.clone()).collect();
+        for id in mi.drain(..) { if !hi.contains(&id.name) { interfaces.push(id); } }
+        object_defs.append(&mut mo);
     }
     // Own the funcs so we can rewrite lambda nodes in place.
     let mut funcs: Vec<Func> = funcs.into_iter().collect();
