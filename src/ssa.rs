@@ -497,34 +497,6 @@ impl SVal {
             _ => Err("expected integer".into()),
         }
     }
-    /// Opal/Python-style display: `True`/`False`, quoted strings inside containers, tuple
-    /// parens `(a, b)` (single `(a,)`), dict `{"k": v}`. `None` prints as `0` (Opal None).
-    pub fn opal_repr(&self) -> String {
-        match self {
-            SVal::Bool(b) => String::from(if *b { "True" } else { "False" }),
-            SVal::Unit => String::from("0"),
-            SVal::List(v) => {
-                let parts: alloc::vec::Vec<String> = v.iter().map(|x| x.opal_repr_nested()).collect();
-                alloc::format!("[{}]", parts.join(", "))
-            }
-            SVal::Tuple(v) => {
-                let parts: alloc::vec::Vec<String> = v.iter().map(|x| x.opal_repr_nested()).collect();
-                if parts.len() == 1 { alloc::format!("({},)", parts[0]) } else { alloc::format!("({})", parts.join(", ")) }
-            }
-            SVal::Dict(kv) => {
-                let parts: alloc::vec::Vec<String> = kv.iter().map(|(k, val)| alloc::format!("{}: {}", k.opal_repr_nested(), val.opal_repr_nested())).collect();
-                alloc::format!("{{{}}}", parts.join(", "))
-            }
-            other => other.show(),
-        }
-    }
-    /// Like `opal_repr` but with strings quoted (as they appear nested inside containers).
-    fn opal_repr_nested(&self) -> String {
-        match self {
-            SVal::Str(s) => alloc::format!("\"{}\"", s),
-            other => other.opal_repr(),
-        }
-    }
     fn show(&self) -> String {
         match self {
             SVal::Int(i) => alloc::format!("{}", i),
@@ -658,9 +630,6 @@ pub struct Interp {
     pub nodule: Option<*mut crate::nodule::Nodule>,
     /// Suspended generators/tasks (coroutines): each holds a paused SSA activation.
     tasks: alloc::vec::Vec<Task>,
-    /// When true, `Print` renders values in Opal/Python style (True/False, quoted nested
-    /// strings, tuple parens, dict {"k": v}). Used by Opal's own `run`.
-    pub opal_mode: bool,
     /// Optional network host (Opal net_* builtins). None = no network.
     pub host: Option<alloc::boxed::Box<dyn crate::opal::Host>>,
 }
@@ -682,30 +651,10 @@ struct Task {
 
 impl Interp {
     pub fn new(budget: u64) -> Self {
-        Interp { output: Vec::new(), budget, cells: Vec::new(), objs: Vec::new(), obj_live: Vec::new(), obj_old: Vec::new(), obj_roots: Vec::new(), microtasks: Vec::new(), mailbox: Vec::new(), mem: alloc::vec::Vec::new(), domain: None, nodule: None, tasks: Vec::new(), opal_mode: false, host: None }
+        Interp { output: Vec::new(), budget, cells: Vec::new(), objs: Vec::new(), obj_live: Vec::new(), obj_old: Vec::new(), obj_roots: Vec::new(), microtasks: Vec::new(), mailbox: Vec::new(), mem: alloc::vec::Vec::new(), domain: None, nodule: None, tasks: Vec::new(), host: None }
     }
-    /// Opal/Python-style rendering that resolves cell-backed nested containers.
-    fn repr_opal(&self, v: &SVal) -> String {
-        match v {
-            SVal::Cell(i) => self.cells.get(*i).map(|x| self.repr_opal(x)).unwrap_or_else(|| SVal::Unit.opal_repr()),
-            SVal::Bool(b) => String::from(if *b { "True" } else { "False" }),
-            SVal::Unit => String::from("0"),
-            SVal::List(vs) => { let parts: alloc::vec::Vec<String> = vs.iter().map(|x| self.repr_opal_nested(x)).collect(); alloc::format!("[{}]", parts.join(", ")) }
-            SVal::Tuple(vs) => { let parts: alloc::vec::Vec<String> = vs.iter().map(|x| self.repr_opal_nested(x)).collect(); if parts.len()==1 { alloc::format!("({},)", parts[0]) } else { alloc::format!("({})", parts.join(", ")) } }
-            SVal::Dict(kv) => { let parts: alloc::vec::Vec<String> = kv.iter().map(|(k,val)| alloc::format!("{}: {}", self.repr_opal_nested(k), self.repr_opal_nested(val))).collect(); alloc::format!("{{{}}}", parts.join(", ")) }
-            other => other.opal_repr(),
-        }
-    }
-    fn repr_opal_nested(&self, v: &SVal) -> String {
-        match v {
-            SVal::Str(s) => alloc::format!("\"{}\"", s),
-            SVal::Cell(i) => self.cells.get(*i).map(|x| self.repr_opal_nested(x)).unwrap_or_default(),
-            other => self.repr_opal(other),
-        }
-    }
-
-    /// Recursively replace cell references with their backing values (so builtins see real
-    /// nested lists/dicts rather than `Cell` handles).
+    /// Recursively replace cell references with their backing values (so prints/builtins see
+    /// real nested lists/dicts rather than `Cell` handles).
     fn deep_resolve(&self, v: &SVal) -> SVal {
         match v {
             SVal::Cell(i) => self.cells.get(*i).map(|x| self.deep_resolve(x)).unwrap_or(SVal::Unit),
@@ -757,22 +706,18 @@ impl Interp {
         Ok(it.output)
     }
 
-    /// Run a program rendering output in Opal/Python style (True/False, quoted nested
-    /// strings, tuple parens, `{"k": v}` dicts, None→0).
+    /// Run an Opal program. Output uses the SAME value display as every other language
+    /// (`true`/`false`, `[a, b]`, `{k: v}`) — EarthVm has one display convention.
     pub fn run_program_opal(prog: &Program) -> Result<Vec<String>, SsaError> {
-        let mut it = Interp::new(50_000_000);
-        it.opal_mode = true;
-        it.call(prog, 0, &[])?;
-        Ok(it.output)
+        Interp::run_program(prog)
     }
 
-    /// Run an Opal program with a network host attached (Opal mode + net_* builtins).
+    /// Run a program with a network host attached (net_* builtins). Universal display.
     pub fn run_program_opal_host(
         prog: &Program,
         host: alloc::boxed::Box<dyn crate::opal::Host>,
     ) -> Result<Vec<String>, SsaError> {
         let mut it = Interp::new(50_000_000);
-        it.opal_mode = true;
         it.host = Some(host);
         it.call(prog, 0, &[])?;
         Ok(it.output)
@@ -1196,17 +1141,9 @@ impl Interp {
             }
             Inst::Print(a) => {
                 let v = self.get(regs, *a)?.clone();
-                let s = if self.opal_mode {
-                    match &v {
-                        SVal::Obj(i) => alloc::format!("obj#{}", i),
-                        _ => self.repr_opal(&v),
-                    }
-                } else {
-                    match &v {
-                        SVal::Cell(i) => self.cells.get(*i).cloned().map(|x| x.show()).unwrap_or_else(|| v.show()),
-                        SVal::Obj(i) => alloc::format!("obj#{}", i),
-                        _ => v.show(),
-                    }
+                let s = match &v {
+                    SVal::Obj(i) => alloc::format!("obj#{}", i),
+                    _ => self.deep_resolve(&v).show(),
                 };
                 self.output.push(s);
                 Ok(())

@@ -1,15 +1,15 @@
-// Opal's own `run` now executes on the canonical SSA pipeline (ssa::Interp) for everything
-// except network I/O. All 51 Opal unit tests exercise it; this pins a representative slice
-// with Opal/Python-style display (True/False, quoted container strings, tuple parens).
+// Opal's own `run` executes on the canonical SSA pipeline (ssa::Interp). EarthVm has ONE
+// display convention shared by every language: `true`/`false`, unquoted container strings,
+// `{k: v}` dicts, tuple parens.`
 use easy_lang_compiler::opal;
 
 fn out(src: &str) -> Vec<String> { opal::run(src, 5_000_000).unwrap().stdout }
 
 #[test]
-fn display_matches_opal() {
-    assert_eq!(out("print(True)\nprint(False)"), vec!["True", "False"]);
-    assert_eq!(out("print([\"a\",\"b\"])"), vec!["[\"a\", \"b\"]"]);
-    assert_eq!(out("print({\"x\":1})"), vec!["{\"x\": 1}"]);
+fn unified_display() {
+    assert_eq!(out("print(True)\nprint(False)"), vec!["true", "false"]);
+    assert_eq!(out("print([\"a\",\"b\"])"), vec!["[a, b]"]);
+    assert_eq!(out("print({\"x\":1})"), vec!["{x: 1}"]);
     assert_eq!(out("print((1,2,3))"), vec!["(1, 2, 3)"]);
     assert_eq!(out("print(type((1,2)))"), vec!["tuple"]);
 }

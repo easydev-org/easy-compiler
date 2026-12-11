@@ -92,7 +92,7 @@ impl Val {
     pub fn display(&self, h: &Heap) -> String {
         match self {
             Val::Int(v) => format!("{}", v),
-            Val::Bool(b) => (if *b { "True" } else { "False" }).to_string(),
+            Val::Bool(b) => (if *b { "true" } else { "false" }).to_string(),
             Val::Str(hd) => heap_str(h, *hd),
             Val::List(x) => { let it: Vec<String> = opal_list(h, *x).into_iter().map(|v| v.repr(h)).collect(); format!("[{}]", it.join(", ")) }
             Val::Tuple(x) => { let it: Vec<String> = opal_list(h, *x).into_iter().map(|v| v.repr(h)).collect(); if it.len()==1 { format!("({},)", it[0]) } else { format!("({})", it.join(", ")) } }
@@ -1763,7 +1763,7 @@ mod tests {
         assert_eq!(o[0], "4");      // len after append
         assert_eq!(o[1], "4");      // popped value
         assert_eq!(o[2], "3");      // len after pop
-        assert_eq!(o[3], "True");   // contains(2)
+        assert_eq!(o[3], "true");   // contains(2)
         assert_eq!(o[4], "2");      // keys count
         assert!(o[5] == "[10, 20]" || o[5] == "[20, 10]");
     }
@@ -1781,9 +1781,9 @@ mod tests {
     }
 
     #[test] fn boolean_ops() {
-        assert_eq!(out("print(5 > 0 and 5 < 10)"), vec!["True"]);
-        assert_eq!(out("print(5 == 0 or 5 == 5)"), vec!["True"]);
-        assert_eq!(out("print(not (5 == 5))"), vec!["False"]);
+        assert_eq!(out("print(5 > 0 and 5 < 10)"), vec!["true"]);
+        assert_eq!(out("print(5 == 0 or 5 == 5)"), vec!["true"]);
+        assert_eq!(out("print(not (5 == 5))"), vec!["false"]);
         assert_eq!(out("if 1 < 2 and 2 < 3 { print(7) }"), vec!["7"]);
     }
 
@@ -1806,20 +1806,20 @@ mod tests {
 
     #[test] fn result_helpers() {
         // constructors + predicates
-        assert_eq!(out("print(is_ok(ok(1)))\nprint(is_err(err(\"e\")))"), vec!["True","True"]);
+        assert_eq!(out("print(is_ok(ok(1)))\nprint(is_err(err(\"e\")))"), vec!["true","true"]);
         // unwrap_or: value on Ok, default on Err
         assert_eq!(out("print(unwrap_or(ok(42), 0))\nprint(unwrap_or(err(\"x\"), 99))"), vec!["42","99"]);
         // ok_val / err_val extraction (sentinel 0 when not present)
-        assert_eq!(out("print(ok_val(ok(7)))\nprint(ok_val(err(1)))\nprint(err_val(err(\"bad\")))\nprint(err_val(ok(1)))"), vec!["7","0","bad","0"]);
+        assert_eq!(out("print(ok_val(ok(7)))\nprint(ok_val(err(1)))\nprint(err_val(err(\"bad\")))\nprint(err_val(ok(1)))"), vec!["7","","bad",""]);
         // map_ok / map_err
         assert_eq!(out("print(unwrap(map_ok(ok(42), 8)))"), vec!["50"]);
-        assert_eq!(out("let e = map_err(err(5), 3)\nprint(is_err(e))\nprint(err_val(e))"), vec!["True","8"]);
+        assert_eq!(out("let e = map_err(err(5), 3)\nprint(is_err(e))\nprint(err_val(e))"), vec!["true","8"]);
         // map_ok leaves Err unchanged, map_err leaves Ok unchanged
-        assert_eq!(out("print(is_err(map_ok(err(1), 9)))"), vec!["True"]);
-        assert_eq!(out("print(is_ok(map_err(ok(1), 9)))"), vec!["True"]);
+        assert_eq!(out("print(is_err(map_ok(err(1), 9)))"), vec!["true"]);
+        assert_eq!(out("print(is_ok(map_err(ok(1), 9)))"), vec!["true"]);
         // and_then: Ok chains to Ok(arg); Err propagates
         assert_eq!(out("print(unwrap(and_then(ok(1), 7)))"), vec!["7"]);
-        assert_eq!(out("print(is_err(and_then(err(1), 7)))"), vec!["True"]);
+        assert_eq!(out("print(is_err(and_then(err(1), 7)))"), vec!["true"]);
     }
 
     #[test] fn format_specs() {
@@ -1865,7 +1865,7 @@ mod tests {
         assert_eq!(out("print({\"a\":1}.len())"), vec!["1"]);
         // method chaining on a literal / call result
         assert_eq!(out("print(\"Hi\".lower())"), vec!["hi"]);
-        assert_eq!(out("print(\"a,b,c\".split(\",\"))"), vec!["[\"a\", \"b\", \"c\"]"]);
+        assert_eq!(out("print(\"a,b,c\".split(\",\"))"), vec!["[a, b, c]"]);
         assert_eq!(out("fn mk() { return \"hello\" }\nprint(mk().len())\nprint(mk().upper())"), vec!["5","HELLO"]);
         assert_eq!(out("let xs = [3,1,2]\nprint(xs.copy().len())"), vec!["3"]);
         assert_eq!(out("print(\"a b c\".split(\" \").len())"), vec!["3"]);
@@ -1884,10 +1884,10 @@ mod tests {
         // construction, indexing, len
         assert_eq!(out("let t = (1, 2, 3)\nprint(t[0])\nprint(t[2])\nprint(len(t))"), vec!["1","3","3"]);
         // structural equality
-        assert_eq!(out("print((1, 2, 3) == (1, 2, 3))"), vec!["True"]);
-        assert_eq!(out("print((1, 2, 3) == (1, 2, 9))"), vec!["False"]);
+        assert_eq!(out("print((1, 2, 3) == (1, 2, 3))"), vec!["true"]);
+        assert_eq!(out("print((1, 2, 3) == (1, 2, 9))"), vec!["false"]);
         // distinct from list, has its own type/display
-        assert_eq!(out("print((1,2) == [1,2])"), vec!["False"]);
+        assert_eq!(out("print((1,2) == [1,2])"), vec!["false"]);
         assert_eq!(out("print(type((1,2)))"), vec!["tuple"]);
         assert_eq!(out("print((1, 2, 3))"), vec!["(1, 2, 3)"]);
         // single-element tuple
@@ -1898,7 +1898,7 @@ mod tests {
 
     #[test] fn sets() {
         // dedup + membership
-        assert_eq!(out("let s = set([1,2,2,3,3,3])\nprint(len(s))\nprint(s.contains(2))\nprint(s.contains(9))"), vec!["3","True","False"]);
+        assert_eq!(out("let s = set([1,2,2,3,3,3])\nprint(len(s))\nprint(s.contains(2))\nprint(s.contains(9))"), vec!["3","true","false"]);
         // in-place add, duplicate ignored
         assert_eq!(out("let s = set([1])\ns.add(2)\ns.add(2)\nprint(len(s))"), vec!["2"]);
         // set algebra
@@ -1947,7 +1947,7 @@ mod tests {
         // update overwrites + adds
         assert_eq!(out("let d = {\"b\":2}\nd.update({\"b\":20,\"x\":5})\nprint(d[\"b\"])\nprint(d[\"x\"])"), vec!["20","5"]);
         // any / all
-        assert_eq!(out("print(any([0,0,1]))\nprint(any([0,0]))\nprint(all([1,2,3]))\nprint(all([1,0,3]))"), vec!["True","False","True","False"]);
+        assert_eq!(out("print(any([0,0,1]))\nprint(any([0,0]))\nprint(all([1,2,3]))\nprint(all([1,0,3]))"), vec!["true","false","true","false"]);
     }
 
     #[test] fn type_copy_join_expect() {
@@ -1979,8 +1979,8 @@ mod tests {
         assert_eq!(out("print(abs(5))"), vec!["5"]);
         assert_eq!(out("print(sorted([3, 1, 2]))"), vec!["[1, 2, 3]"]);
         assert_eq!(out("print(sorted([-3, 0, -1, 2]))"), vec!["[-3, -1, 0, 2]"]);
-        assert_eq!(out("let e = enumerate([\"a\", \"b\"])\nprint(len(e))\nprint(e[1])"), vec!["2","[1, \"b\"]"]);
-        assert_eq!(out("let z = zip([1, 2, 3], [\"x\", \"y\"])\nprint(len(z))\nprint(z[0])"), vec!["2","[1, \"x\"]"]);
+        assert_eq!(out("let e = enumerate([\"a\", \"b\"])\nprint(len(e))\nprint(e[1])"), vec!["2","[1, b]"]);
+        assert_eq!(out("let z = zip([1, 2, 3], [\"x\", \"y\"])\nprint(len(z))\nprint(z[0])"), vec!["2","[1, x]"]);
     }
 
     #[test] fn power_and_floor_div() {
@@ -2055,7 +2055,7 @@ mod tests {
         // transform + filter
         assert_eq!(out("print([x * 10 for x in [1,2,3,4] if x > 2])"), vec!["[30, 40]"]);
         // range source + expression element (f-string)
-        assert_eq!(out("print([f\"n={x}\" for x in range(3)])"), vec!["[\"n=0\", \"n=1\", \"n=2\"]"]);
+        assert_eq!(out("print([f\"n={x}\" for x in range(3)])"), vec!["[n=0, n=1, n=2]"]);
         // nested comprehension
         assert_eq!(out("print([[y for y in range(2)] for x in range(2)])"), vec!["[[0, 1], [0, 1]]"]);
         // range() as a value
@@ -2088,8 +2088,8 @@ mod tests {
         assert_eq!(out("print(\"  x  \".strip())"), vec!["x"]);
         assert_eq!(out("print(\"Hello World\".find(\"World\"))"), vec!["6"]);
         assert_eq!(out("print(\"abc\".find(\"z\"))"), vec!["-1"]);
-        assert_eq!(out("print(\"hello\".startswith(\"he\"))"), vec!["True"]);
-        assert_eq!(out("print(\"hello\".endswith(\"lo\"))"), vec!["True"]);
+        assert_eq!(out("print(\"hello\".startswith(\"he\"))"), vec!["true"]);
+        assert_eq!(out("print(\"hello\".endswith(\"lo\"))"), vec!["true"]);
         assert_eq!(out("let p = \"a b c\".split(\" \")\nprint(len(p))\nprint(p[2])"), vec!["3","c"]);
         assert_eq!(out("print(\"a-b-c\".replace(\"-\", \"+\"))"), vec!["a+b+c"]);
     }
