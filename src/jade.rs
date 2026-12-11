@@ -2744,19 +2744,36 @@ fn infer_recv_ty(e: &Expr, env: &BTreeMap<String, Ty>, structs: &BTreeMap<String
             }
         }
         Expr::Method(recv2, m, _) if m == "copy" => infer_recv_ty(recv2, env, structs, gens),
-        Expr::Method(recv2, m, _) => {
-            // Methods that return a list: infer the element type where cheap, else assume [i64].
+        Expr::Method(recv2, m, margs) => {
             if m == "zip" {
                 return Some(Ty::List(Box::new(Ty::Pair(Box::new(Ty::Int), Box::new(Ty::Int)))));
             }
+            // `.map { p -> body }`: element type = body's type, param p bound to the source element.
+            if m == "map" {
+                if let Some(Expr::Lambda(params, body)) = margs.first() {
+                    let elem = match infer_recv_ty(recv2, env, structs, gens) { Some(Ty::List(t)) => Some(*t), _ => None };
+                    let mut inner = env.clone();
+                    if let Some(t) = elem.clone() { for p in params.iter() { inner.insert(p.clone(), t.clone()); } }
+                    let bt = infer_recv_ty(body, &inner, structs, gens).unwrap_or(Ty::Int);
+                    return Some(Ty::List(Box::new(bt)));
+                }
+            }
+            // String / conversion methods have known result types.
+            if let Some(Ty::Str) = infer_recv_ty(recv2, env, structs, gens) {
+                return match m.as_str() {
+                    "uppercase" | "lowercase" | "upper" | "lower" | "trim" | "substring" | "replace" => Some(Ty::Str),
+                    "len" | "find" | "to_int" => Some(Ty::Int),
+                    "starts_with" | "ends_with" | "contains" => Some(Ty::Bool),
+                    "split" => Some(Ty::List(Box::new(Ty::Str))),
+                    _ => None,
+                };
+            }
+            if (m == "toString" || m == "to_string") { return Some(Ty::Str); }
             let list_ret = matches!(m.as_str(), "map" | "filter" | "sorted" | "reversed" | "distinct" | "take" | "drop" | "flatMap");
             if list_ret {
-                // For `.map{}`/`.filter{}` the element type is unknown here; use [i64] as a safe
-                // default so prelude list helpers (join/sum/...) resolve. 
                 Some(Ty::List(Box::new(Ty::Int)))
-            } else if let Some(Ty::List(t)) = infer_recv_ty(recv2, env, structs, gens) {
-                // e.g. `.first()`/`.last()` -> element type; treat unknown as element.
-                let _ = t; None
+            } else if let Some(Ty::List(_t)) = infer_recv_ty(recv2, env, structs, gens) {
+                None
             } else { None }
         }
         _ => None,
