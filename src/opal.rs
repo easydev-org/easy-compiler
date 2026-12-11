@@ -1632,6 +1632,18 @@ pub fn to_ir_program(src: &str) -> Result<crate::ir::Program, alloc::string::Str
     Ok(IR::Program { funcs: reordered })
 }
 
+/// Lower an Opal program **directly to the canonical SSA IR** (no stack IR). Supported for
+/// the scalar / control-flow / container subset; generators / async / network and the
+/// dynamic builtins return `Err`, and the caller falls back to Opal's own runtime.
+pub fn to_ssa(src: &str) -> Result<crate::ssa::Program, alloc::string::String> {
+    let (protos, main_code, nslots) = compile_module(src).map_err(|e| alloc::format!("{:?}", e))?;
+    let protos_k: alloc::vec::Vec<crate::opal_ssa::Proto> = protos
+        .iter()
+        .map(|p| crate::opal_ssa::Proto { params: p.params, nslots: p.nslots, code: &p.code })
+        .collect();
+    crate::opal_ssa::lower(&main_code, nslots, &protos_k)
+}
+
 fn lower_opal_code(code: &[Instr], _main_idx: u16) -> Result<alloc::vec::Vec<crate::ir::Instr>, alloc::string::String> {
     use crate::ir::Instr as O;
     use Instr as P;

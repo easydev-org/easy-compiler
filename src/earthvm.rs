@@ -20,21 +20,21 @@
 //! JIT code cache, and service lifecycle. Those hang off this same registry/run core.
 
 use crate::managed::GcPolicy;
-use crate::ir::{compile_dartlike_with_std, compile_golike_with_std, compile_kotlinlike_with_std, Program};
+use crate::ir::Program;
 #[allow(unused_imports)]
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-/// A language frontend registered with the VM: source -> (nlocals, IR).
-pub type Frontend = fn(&str) -> Result<Program, String>;
+/// A language frontend registered with the VM: source -> canonical SSA program.
+pub type Frontend = fn(&str) -> Result<crate::ssa::Program, String>;
 
 /// The **go-like language is Basalt**: registered with EarthVm under `basalt`, this
 /// frontend lowers Basalt source to the shared mini-IR (see `crate::basalt::to_ir_program`).
 /// Basalt additionally has an AOT path to a standalone ELF (`--basalt`, `Mode::Aot`);
 /// on EarthVm's JIT tier it runs as one more language over the shared runtime.
-fn compile_basalt_ir(src: &str) -> Result<Program, String> { crate::basalt::to_ir_program(src) }
+fn compile_basalt_ir(src: &str) -> Result<crate::ssa::Program, String> { crate::basalt::to_ssa(src) }
 
 /// EarthVm's execution mode. JIT = development (interpret + jit); AOT = release
 /// (compile to native now). Same codegen underlies both.
@@ -122,12 +122,21 @@ impl EarthVm {
             self.jobs.push(Job { language: lang.to_string(), name: name.to_string(), native: true, native_bytes: elf.len(), dom, elf });
             return Ok(dom);
         }
-        // Unified SSA pipeline: the registered frontend lowers the source to the shared
-        // stack IR, we convert that to SSA, and run it on the SSA interpreter into a shared
-        // Nodule domain. (One execution path; the stack IR is only an interchange format.)
-        let fe = *self.frontends.get(lang).ok_or_else(|| format!("unknown language `{}`", lang))?;
-        let stack = fe(source)?;
-        let prog = crate::stack_to_ssa::convert(&stack)?;
+        // Unified SSA pipeline: try the language's DIRECT SSA lowering first. If that
+        // rejects the (simplified) dialect surface, fall back to the registered dialect
+        // frontend (which normalises it to the shared mini-syntax), then to Stack->SSA for
+        // the last few languages with no direct lowering at all.
+        // Every registered frontend emits canonical SSA directly. Prefer it (it also
+        // normalises each language's *dialect surface*); fall back to a plugin's own SSA
+        // lowering for languages that are only registered as plugins.
+        let prog = if let Some(fe) = self.frontends.get(lang).copied() {
+            fe(source)?
+        } else {
+            match lower_ssa_for(lang, source) {
+                Some(r) => r?,
+                None => return Err(format!("unknown language `{}`", lang)),
+            }
+        };
         let dom = self.rt.spawn(name, policy);
         crate::ssa::Interp::run_program_into(&prog, &mut self.rt, dom).map_err(|e| format!("ssa: {}", e))?;
         self.jobs.push(Job { language: lang.to_string(), name: name.to_string(), native: true, native_bytes: 0, dom, elf: alloc::vec::Vec::new() });
@@ -191,13 +200,10 @@ impl EarthVm {
 
     /// Submit a pre-compiled multi-function Program to run as a domain (used for
     /// programs with user functions / recursion, beyond the single-func Frontend ABI).
-    pub fn submit_program(&mut self, lang: &str, name: &str, prog: crate::ir::Program) -> usize {
+    pub fn submit_program(&mut self, lang: &str, name: &str, prog: crate::ssa::Program) -> usize {
         let policy = *self.policies.get(lang).unwrap_or(&GcPolicy::MarkSweep);
         let dom = self.rt.spawn(name, policy);
-        // Unify onto SSA: convert the stack program to SSA and run it on the SSA interpreter.
-        if let Ok(ssa) = crate::stack_to_ssa::convert(&prog) {
-            let _ = crate::ssa::Interp::run_program_into(&ssa, &mut self.rt, dom);
-        }
+        let _ = crate::ssa::Interp::run_program_into(&prog, &mut self.rt, dom);
         self.jobs.push(Job { language: lang.to_string(), name: name.to_string(), native: true, native_bytes: 0, dom, elf: alloc::vec::Vec::new() });
         dom
     }
@@ -226,6 +232,7 @@ pub fn lower_ssa_for(lang: &str, src: &str) -> Option<Result<crate::ssa::Program
         "fluorite" => crate::fluorite::lower_ssa(src),
         "tourmaline" => crate::tourmaline::lower_ssa(src),
         "diamond" => crate::diamond::lower_ssa(src),
+        "opal" => crate::opal::to_ssa(src),
         _ => return None,
     };
     Some(r)
@@ -236,9 +243,9 @@ pub fn default_earthvm(max_steps: u64) -> EarthVm {
     // The go-like language is Basalt (one frontend, not a duplicate): `basalt` lowers to
     // the shared IR on the JIT tier and also has the AOT-to-ELF path (`Mode::Aot`).
     g.register("basalt", compile_basalt_ir, GcPolicy::MarkSweep);
-    g.register("golike", compile_golike_with_std, GcPolicy::MarkSweep);
-    g.register("kotlinlike", compile_kotlinlike_with_std, GcPolicy::RefcountCycle);
-    g.register("dartlike", compile_dartlike_with_std, GcPolicy::Generational);
+    g.register("golike", crate::mini_ssa::golike_with_std, GcPolicy::MarkSweep);
+    g.register("kotlinlike", crate::mini_ssa::kotlinlike_with_std, GcPolicy::RefcountCycle);
+    g.register("dartlike", crate::mini_ssa::dartlike_with_std, GcPolicy::Generational);
     // The 15-language family (first batch: flint/basalt/opal; second batch: 12 new).
     // Each has its own surface (src/dialects.rs) that lowers to the shared IR, and its
     // own default GC policy per the design table.
@@ -310,7 +317,7 @@ mod tests {
     #[test]
     fn hosts_multifunc_program() {
         let mut g = default_earthvm(1_000_000);
-        let prog = crate::ir::compile_golike_program("func sq(x) { return x * x }\nfunc main() { print(sq(7) + sq(3)) }").unwrap();
+        let prog = crate::mini_ssa::golike_with_std("func sq(x) { return x * x }\nfunc main() { print(sq(7) + sq(3)) }").unwrap();
         let id = g.submit_program("golike", "p", prog);
         g.run().unwrap();
         assert_eq!(g.output(id), vec!["58".to_string()]);

@@ -17,7 +17,7 @@
 //!   spinel .spn obsidian .obs onyx .onyx  slate .slt
 //!   fluorite .flu tourmaline .tou diamond .dia
 
-use crate::ir::Program;
+use crate::ssa::Program;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -103,13 +103,14 @@ pub fn to_mini(lang: &str, src: &str) -> Result<String, String> {
     Ok(render(&normalize(&spec, lang, &toks)))
 }
 
-/// Normalize a language's token stream into canonical IR mini-syntax and compile it.
+/// Normalize a language's token stream into canonical mini-syntax and compile it DIRECTLY
+/// to the canonical SSA IR (no intermediate stack IR).
 pub fn compile(lang: &str, src: &str) -> Result<Program, String> {
     let spec = spec_for(lang)?;
     let toks = lex(src);
     let norm = normalize(&spec, lang, &toks);
     let text = render(&norm);
-    crate::ir::compile_golike_program(&text)
+    crate::mini_ssa::compile_program(&text, &crate::mini_ssa::Dialect { print_kw: "print" })
 }
 
 /// Does the token at `i` start a declaration of the form `<declkw> <name> ... = ...`?

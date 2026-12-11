@@ -258,17 +258,15 @@ fn main() {
     if argv[0] == "--basalt-jit" {
         let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --basalt-jit <file.bas>"); std::process::exit(2); } };
         let src = std::fs::read_to_string(&file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
-        let ir_src = match easy_lang_compiler::basalt::to_ir_src(&src) { Ok(s) => s, Err(e) => { eprintln!("basalt->ir: {}", e); std::process::exit(1); } };
-        // The IR language is untyped: drop `-> T` return annotations (incl. `-> i64`).
-        let cleaned = strip_return_types(&ir_src);
-        let prog = match easy_lang_compiler::ir::compile_golike_program(&cleaned) { Ok(p) => p, Err(e) => { eprintln!("compile error: {}", e); std::process::exit(1); } };
-        // Unified SSA pipeline: convert to SSA and run on the SSA interpreter.
-        if let Ok(ssa) = easy_lang_compiler::stack_to_ssa::convert(&prog) {
-            if let Ok(lines) = easy_lang_compiler::ssa::Interp::run_program(&ssa) {
-                eprintln!("[aot] (ssa)");
-                for line in lines { println!("{}", line); }
-                std::process::exit(0);
-            }
+        // Unified SSA pipeline: Basalt lowers straight to SSA (go-like text -> mini_ssa).
+        let ssa = match easy_lang_compiler::basalt::to_ssa(&src) {
+            Ok(p) => p,
+            Err(e) => { eprintln!("compile error: {}", e); std::process::exit(1); }
+        };
+        if let Ok(lines) = easy_lang_compiler::ssa::Interp::run_program(&ssa) {
+            eprintln!("[aot] (ssa)");
+            for line in lines { println!("{}", line); }
+            std::process::exit(0);
         }
         eprintln!("--basalt-jit: program is outside the SSA subset");
         std::process::exit(1);
@@ -349,29 +347,19 @@ fn main() {
         let lang = argv.get(1).cloned().unwrap_or_default();
         let file = match argv.get(2) { Some(f) => f.clone(), None => { eprintln!("usage: easyc --run <basalt|golike|kotlinlike|dartlike> <file>"); std::process::exit(2); } };
         let src = std::fs::read_to_string(&file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
-        // Direct SSA languages (no stack IR): golike/kotlinlike/dartlike.
-        let direct_ssa: Option<Result<easy_lang_compiler::ssa::Program, String>> = match lang.as_str() {
-            "golike" => Some(easy_lang_compiler::mini_ssa::golike_with_std(&src)),
-            "kotlinlike" => Some(easy_lang_compiler::mini_ssa::kotlinlike_with_std(&src)),
-            "dartlike" => Some(easy_lang_compiler::mini_ssa::dartlike_with_std(&src)),
-            "basalt" => Some(easy_lang_compiler::basalt::to_ssa(&src)),
-            _ => None,
-        };
-        let ssa = if let Some(d) = direct_ssa {
-            match d { Ok(x) => x, Err(e) => { eprintln!("compile error: {}", e); std::process::exit(1); } }
-        } else {
-            let prog = match lang.as_str() {
-                "opal" => easy_lang_compiler::opal::to_ir_program(&src),
-                "flint" | "jade" | "quartz" | "amber" | "graphite" | "mica" | "spinel"
-                | "obsidian" | "onyx" | "slate" | "fluorite" | "tourmaline" | "diamond"
-                    => easy_lang_compiler::dialects::compile(lang.as_str(), &src),
-                other => { eprintln!("unknown language: {}", other); std::process::exit(2); }
-            };
-            let prog = match prog { Ok(p) => p, Err(e) => { eprintln!("compile error: {}", e); std::process::exit(1); } };
-            match easy_lang_compiler::stack_to_ssa::convert(&prog) {
-                Ok(x) => x,
-                Err(e) => { eprintln!("--run: cannot lower to SSA: {}", e); std::process::exit(1); }
+        // EVERY language lowers directly to SSA via its canonical frontend (no stack IR,
+        // no per-language conversion). Opal falls back to its runtime only for the
+        // generator/async/network subset that has no SSA model.
+        let ssa = match easy_lang_compiler::earthvm::lower_ssa_for(lang.as_str(), &src) {
+            Some(Ok(p)) => p,
+            Some(Err(e)) => {
+                if lang == "opal" {
+                    if let Ok(p) = easy_lang_compiler::opal::to_ir_program(&src)
+                        .and_then(|st| easy_lang_compiler::stack_to_ssa::convert(&st)) { p }
+                    else { eprintln!("compile error: {}", e); std::process::exit(1); }
+                } else { eprintln!("compile error: {}", e); std::process::exit(1); }
             }
+            None => { eprintln!("unknown language: {}", lang); std::process::exit(2); }
         };
         match easy_lang_compiler::ssa::Interp::run_program(&ssa) {
             Ok(lines) => { eprintln!("[aot] (ssa)"); for l in lines { println!("{}", l); } std::process::exit(0); }
@@ -401,8 +389,9 @@ fn main() {
             // Basalt and Opal already lower to the stack IR; route them through the shared
             // stack->SSA converter so they run on the same SSA pipeline.
             "basalt" => easy_lang_compiler::basalt::to_ssa(&src),
-            "opal" => easy_lang_compiler::opal::to_ir_program(&src)
-                .and_then(|st| easy_lang_compiler::stack_to_ssa::convert(&st)),
+            "opal" => easy_lang_compiler::opal::to_ssa(&src)
+                .or_else(|_| easy_lang_compiler::opal::to_ir_program(&src)
+                    .and_then(|st| easy_lang_compiler::stack_to_ssa::convert(&st))),
             "golike" => easy_lang_compiler::mini_ssa::golike_with_std(&src),
             "kotlinlike" => easy_lang_compiler::mini_ssa::kotlinlike_with_std(&src),
             "dartlike" => easy_lang_compiler::mini_ssa::dartlike_with_std(&src),
@@ -446,7 +435,7 @@ fn main() {
         let src = std::fs::read_to_string(&file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
         let ssa: Result<easy_lang_compiler::ssa::Program, String> = match lang.as_str() {
             "basalt" => easy_lang_compiler::basalt::to_ssa(&src),
-            "opal" => easy_lang_compiler::opal::to_ir_program(&src).and_then(|s| easy_lang_compiler::stack_to_ssa::convert(&s)),
+            "opal" => easy_lang_compiler::opal::to_ssa(&src).or_else(|_| easy_lang_compiler::opal::to_ir_program(&src).and_then(|s| easy_lang_compiler::stack_to_ssa::convert(&s))),
             "flint" => easy_lang_compiler::flint_ssa::lower_ssa(&src),
             "jade" => easy_lang_compiler::jade::lower_ssa(&src),
             "mica" => easy_lang_compiler::mica::lower_ssa(&src),
@@ -667,26 +656,18 @@ fn main() {
     if argv[0] == "--opal" {
         let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --opal <file.op>"); std::process::exit(2); } };
         let src = std::fs::read_to_string(file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
-        // Network programs (net_connect/send/recv_line/close/try_recv) need the host
-        // services and cannot run as raw native JIT; route them through the shared IR
-        // interpreter with the TCP host attached.
-        let prog_opt = easy_lang_compiler::opal::to_ir_program(&src).ok();
-        let uses_net = prog_opt.as_ref().map(|p| p.funcs.iter().any(|f| f.code.iter().any(|i| matches!(i,
-            easy_lang_compiler::ir::Instr::CallB(easy_lang_compiler::ir::B::NetConnect | easy_lang_compiler::ir::B::NetSend | easy_lang_compiler::ir::B::NetRecvLine | easy_lang_compiler::ir::B::NetClose | easy_lang_compiler::ir::B::NetTryRecv, _))))).unwrap_or(false);
-        // Unified SSA pipeline: convert to SSA and run on the SSA interpreter (non-network
-        // subset). Falls through to the shared-IR/TCP host for network or container programs.
-        if let Some(prog0) = &prog_opt {
-            if !uses_net {
-                if let Ok(ssa) = easy_lang_compiler::stack_to_ssa::convert(prog0) {
-                    if let Ok(lines) = easy_lang_compiler::ssa::Interp::run_program(&ssa) {
-                        eprintln!("[aot] (ssa)");
-                        for line in lines { println!("{}", line); }
-                        if std::env::var_os("EASYC_GC_STATS").is_some() {
-                            eprintln!("[gc] opal ssa: collected (shared runtime)");
-                        }
-                        std::process::exit(0);
-                    }
+        // Unified SSA pipeline: lower the Opal bytecode DIRECTLY to SSA and run on the SSA
+        // interpreter. The scalar / control-flow / container subset covers ordinary scripts;
+        // generators / async / network (which need suspendable continuations + a TCP host)
+        // make `to_ssa` return `Err`, and we fall back to Opal's own runtime below.
+        if let Ok(ssa) = easy_lang_compiler::opal::to_ssa(&src) {
+            if let Ok(lines) = easy_lang_compiler::ssa::Interp::run_program(&ssa) {
+                eprintln!("[aot] (ssa)");
+                for line in lines { println!("{}", line); }
+                if std::env::var_os("EASYC_GC_STATS").is_some() {
+                    eprintln!("[gc] opal ssa: collected (shared runtime)");
                 }
+                std::process::exit(0);
             }
         }
         // Container/network programs: Opal runs them on its own runtime (shared Nodule heap
