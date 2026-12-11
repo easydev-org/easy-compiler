@@ -98,6 +98,8 @@ enum Stmt {
     Print(Expr),
     If { cond: Expr, then: Vec<Stmt>, els: Vec<Stmt> },
     While { cond: Expr, body: Vec<Stmt> },
+    /// `for x in list { body }` — iterate a list's elements in order.
+    ForIn { var: String, list: Expr, body: Vec<Stmt> },
 }
 
 #[derive(Clone, Debug)]
@@ -139,7 +141,7 @@ fn lex(src: &str) -> Result<Vec<T>, String> {
         if c.is_ascii_alphabetic() || c == b'_' {
             let s = i; while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
             let w = core::str::from_utf8(&b[s..i]).unwrap_or("").to_string();
-            let kw = matches!(w.as_str(), "fun" | "val" | "var" | "return" | "if" | "else" | "while" | "when" | "struct" | "null" | "true" | "false" | "Ok" | "Err");
+            let kw = matches!(w.as_str(), "fun" | "val" | "var" | "return" | "if" | "else" | "while" | "for" | "in" | "when" | "struct" | "null" | "true" | "false" | "Ok" | "Err");
             o.push(if kw { T::Kw(w) } else { T::Id(w) });
             continue;
         }
@@ -284,6 +286,16 @@ impl P {
                 self.eat_sym("{")?;
                 let body = self.parse_block()?;
                 Ok(Some(Stmt::While { cond, body }))
+            }
+            Some(T::Kw(k)) if k == "for" => {
+                self.bump();
+                let var = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("for var, got {:?}", o)) };
+                if !self.at_kw("in") { return Err("expected `in` in for-loop".into()); }
+                self.bump();
+                let list = self.parse_expr()?;
+                self.eat_sym("{")?;
+                let body = self.parse_block()?;
+                Ok(Some(Stmt::ForIn { var, list, body }))
             }
             Some(T::Id(n)) if n == "print" => {
                 self.bump();
@@ -759,6 +771,17 @@ impl Checker {
                 if ct != Ty::Bool { self.fail(format!("`while` condition must be bool, got `{}`", ct.show())); }
                 self.check_stmts(body);
             }
+            Stmt::ForIn { var, list, body } => {
+                let lt = self.check_expr(list);
+                let elem = match lt {
+                    Ty::List(e) => *e,
+                    other => { self.fail(format!("`for ... in` needs a list, got `{}`", other.show())); Ty::Int }
+                };
+                let prev = self.vars.insert(var.clone(), (elem, false));
+                self.check_stmts(body);
+                // restore any prior binding of the same name
+                match prev { Some(p) => { self.vars.insert(var.clone(), p); }, None => { self.vars.remove(var); } }
+            }
         }
     }
 }
@@ -993,6 +1016,26 @@ fn jssa_stmts(b: &mut Sb, stmts: &[Stmt], fns: &alloc::collections::BTreeMap<Str
                 b.while_loop(
                     |bb| jssa_expr(bb, &cond, fns).map_err(crate::ssa::SsaError::Msg),
                     |bb| jssa_stmts(bb, &body, fns))?;
+            }
+            Stmt::ForIn { var, list, body } => {
+                let list_reg = jssa_expr(b, list, fns).map_err(crate::ssa::SsaError::Msg)?;
+                let len = b.coll_op(CollOp::Len, &[list_reg]);
+                let zero = b.const_i64(0);
+                // index cell so the loop state lives outside the env-threaded body
+                let icell = b.ref_new(zero);
+                let body = body.clone();
+                let var = var.clone();
+                b.while_loop(
+                    |bb| { let i = bb.ref_get(icell); Ok(bb.bin(BinOp::Lt, i, len)) },
+                    |bb| {
+                        let i = bb.ref_get(icell);
+                        let elem = bb.coll_op(CollOp::ListGet, &[list_reg, i]);
+                        bb.define(&var, elem);
+                        jssa_stmts(bb, &body, fns)?;
+                        let i2 = bb.ref_get(icell); let one = bb.const_i64(1);
+                        let ni = bb.bin(BinOp::Add, i2, one); bb.ref_set(icell, ni);
+                        Ok(())
+                    })?;
             }
         }
     }
