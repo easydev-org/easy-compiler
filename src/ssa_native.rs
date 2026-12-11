@@ -96,9 +96,25 @@ pub fn compile_program(p: &Program) -> Result<Vec<u8>, String> {
 pub fn compile_program_at_base(p: &Program, base: u64) -> Result<Vec<u8>, String> {
     let _guard = CompileGuard::acquire();
     let isa = make_isa()?;
+    // Global record field layout: union of every field name used by NewRec/FieldGet/FieldSet,
+    // sorted so each name maps to a stable slot index (records are stack slots of 8*count bytes).
+    let mut field_names: alloc::collections::BTreeSet<&str> = alloc::collections::BTreeSet::new();
+    for f in &p.funcs {
+        for b in &f.blocks {
+            for ins in &b.insts {
+                match ins {
+                    Inst::NewRec(_, fields) => { for (n, _) in fields { field_names.insert(n.as_str()); } }
+                    Inst::FieldGet(_, _, n) | Inst::FieldSet(_, _, n, _) => { field_names.insert(n.as_str()); }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let field_index: BTreeMap<String, u32> = field_names.into_iter().enumerate().map(|(i, n)| (String::from(n), i as u32)).collect();
+    let nfields = field_index.len() as u32;
     let mut compiled: Vec<CompiledFn> = Vec::with_capacity(p.funcs.len());
     for f in &p.funcs {
-        compiled.push(compile_one(&*isa, f, &p.funcs)?);
+        compiled.push(compile_one(&*isa, f, &p.funcs, &field_index, nfields)?);
     }
     let mut starts = Vec::with_capacity(compiled.len());
     let mut off = 0usize;
@@ -186,7 +202,7 @@ pub fn compile_program_elf_for(p: &Program, target: easy_elf::Target) -> Result<
     }
 }
 
-fn compile_one(isa: &dyn TargetIsa, f: &Func, all: &[Func]) -> Result<CompiledFn, String> {
+fn compile_one(isa: &dyn TargetIsa, f: &Func, all: &[Func], field_index: &BTreeMap<String, u32>, nfields: u32) -> Result<CompiledFn, String> {
     let nparams = f.blocks.get(0).map(|b| b.params.len()).unwrap_or(0);
     let mut sig = Signature::new(isa.default_call_conv());
     for _ in 0..nparams {
@@ -269,7 +285,7 @@ fn compile_one(isa: &dyn TargetIsa, f: &Func, all: &[Func]) -> Result<CompiledFn
             reg_val.insert(*p, *v);
         }
         for ins in &b.insts {
-            emit_inst(&mut fb, &mut reg_val, &mut slots, ins, &funcrefs)?;
+            emit_inst(&mut fb, &mut reg_val, &mut slots, ins, &funcrefs, field_index, nfields)?;
         }
         match &b.term {
             Term::Jmp(t, args) => {
@@ -335,7 +351,7 @@ fn load_args(reg_val: &BTreeMap<u32, ir::Value>, args: &[u32]) -> Result<Vec<ir:
     args.iter().map(|r| get(reg_val, *r)).collect()
 }
 
-fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, slots: &mut BTreeMap<u32, ir::StackSlot>, ins: &Inst, funcrefs: &[ir::FuncRef]) -> Result<(), String> {
+fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, slots: &mut BTreeMap<u32, ir::StackSlot>, ins: &Inst, funcrefs: &[ir::FuncRef], field_index: &BTreeMap<String, u32>, nfields: u32) -> Result<(), String> {
     match ins {
         Inst::Null(r) => { let z = fb.ins().iconst(types::I64, 0); reg_val.insert(*r, z); }
         Inst::I64(r, v) => {
@@ -388,7 +404,6 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, s
             reg_val.insert(*r, x);
         }
         Inst::NewAgg(r, _) | Inst::AggGet(r, _, _) | Inst::AggSet(r, _, _, _)
-        | Inst::NewRec(r, _) | Inst::FieldGet(r, _, _) | Inst::FieldSet(r, _, _, _)
         | Inst::MakeClosure(r, _, _) | Inst::CallInd(r, _, _) | Inst::CallInd2(r, _, _, _) | Inst::Apply(r, _, _)
         | Inst::MakeThunk(r, _, _) | Inst::Force(r, _)
         | Inst::NewObj(r, _) | Inst::ObjGet(r, _, _) => {
@@ -483,10 +498,37 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, s
         | Inst::MakeClosure(r, _, _) | Inst::CallInd(r, _, _) | Inst::CallInd2(r, _, _, _) | Inst::Apply(r, _, _)
         | Inst::MakeThunk(r, _, _) | Inst::Force(r, _)
         | Inst::ArrOp(r, _, _) | Inst::NewObj(r, _) | Inst::ObjGet(r, _, _) | Inst::NewAgg(r, _)
-        | Inst::AggGet(r, _, _) | Inst::AggSet(r, _, _, _) | Inst::NewRec(r, _)
-        | Inst::FieldGet(r, _, _) | Inst::FieldSet(r, _, _, _) | Inst::Str(r, _) | Inst::Builtin(r, _, _) => {
+        | Inst::AggGet(r, _, _) | Inst::AggSet(r, _, _, _) | Inst::Str(r, _) | Inst::Builtin(r, _, _) => {
             let z = fb.ins().iconst(types::I64, 0);
             reg_val.insert(*r, z);
+        }
+        Inst::NewRec(r, fields) => {
+            // allocate a record as a stack slot big enough for all program fields (8 bytes each),
+            // store each provided field at its slot index, and yield the base address.
+            let n = nfields.max(1);
+            let slot = fb.create_sized_stack_slot(ir::StackSlotData::new(ir::StackSlotKind::ExplicitSlot, n * 8, 3));
+            slots.insert(*r, slot);
+            let base = fb.ins().stack_addr(types::I64, slot, 0);
+            for (name, reg) in fields {
+                if let Some(idx) = field_index.get(name) {
+                    let v = get(reg_val, *reg)?;
+                    fb.ins().store(ir::MemFlags::new(), v, base, (*idx as i32) * 8);
+                }
+            }
+            reg_val.insert(*r, base);
+        }
+        Inst::FieldGet(r, rec, name) => {
+            let base = get(reg_val, *rec)?;
+            let idx = *field_index.get(name).unwrap_or(&0) as i32;
+            let v = fb.ins().load(types::I64, ir::MemFlags::new(), base, idx * 8);
+            reg_val.insert(*r, v);
+        }
+        Inst::FieldSet(r, rec, name, val) => {
+            let base = get(reg_val, *rec)?;
+            let v = get(reg_val, *val)?;
+            let idx = *field_index.get(name).unwrap_or(&0) as i32;
+            fb.ins().store(ir::MemFlags::new(), v, base, idx * 8);
+            reg_val.insert(*r, base);
         }
         Inst::Syscall(r, args) => {
             // call the syscall stub (func index = funcrefs.len()-2) with 7 SysV args

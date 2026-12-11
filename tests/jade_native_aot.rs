@@ -52,3 +52,17 @@ fn nested_refcells_native() {
     let src = "fun main() -> i64 { var s = 0\nvar i = 0\nwhile i < 4 { s = s + i\ni = i + 1 }\nreturn s }";
     assert_eq!(run_native(src), 6);
 }
+
+#[test]
+fn data_class_fields_native() {
+    // Heap (stack-slot) record model: NewRec + FieldGet. P(3,4).x + .y == 7.
+    let src = "data class P(x: i64, y: i64)\nfun main() -> i64 { val p = P(3, 4)\nreturn p.x + p.y }";
+    assert_eq!(run_native(src), 7);
+}
+
+#[test]
+fn struct_field_set_native() {
+    // FieldSet: mutate a field then read it back. 3 + 10 == 13.
+    let src = "struct P { x: i64, y: i64 }\nfun main() -> i64 { var p = P { x: 3, y: 4 }\np.y = 10\nreturn p.x + p.y }";
+    assert_eq!(run_native(src), 13);
+}
