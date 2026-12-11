@@ -142,6 +142,8 @@ enum Stmt {
     ExprStmt(Expr),
     Break,
     Continue,
+    /// `yield(e)` — suspend a generator, producing `e`. Only valid inside a `suspend fun`.
+    Yield(Expr),
     If { cond: Expr, then: Vec<Stmt>, els: Vec<Stmt> },
     While { cond: Expr, body: Vec<Stmt> },
     /// `for x in list { body }` — iterate a list's elements in order.
@@ -160,6 +162,8 @@ struct Func {
     body: Vec<Stmt>,
     /// Upper bounds for generic params: `T : Number` -> {"T": "Number"}.
     bounds: BTreeMap<String, alloc::vec::Vec<String>>,
+    /// True if this function contains a `yield` (a generator / `suspend` function).
+    is_gen: bool,
     /// Default expressions for params that declare them (`x: i64 = 0`), parallel to `params`.
     defaults: Vec<Option<Expr>>,
     /// If this is an extension function `fun Recv.name(...)`, the receiver type.
@@ -269,7 +273,7 @@ fn lex(src: &str) -> Result<Vec<T>, String> {
         if c.is_ascii_alphabetic() || c == b'_' {
             let s = i; while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
             let w = core::str::from_utf8(&b[s..i]).unwrap_or("").to_string();
-            let kw = matches!(w.as_str(), "fun" | "val" | "var" | "return" | "if" | "else" | "while" | "for" | "in" | "break" | "continue" | "until" | "downTo" | "step" | "when" | "struct" | "interface" | "enum" | "class" | "data" | "object" | "companion" | "is" | "sealed" | "where" | "import" | "null" | "true" | "false" | "Ok" | "Err");
+            let kw = matches!(w.as_str(), "fun" | "val" | "var" | "return" | "if" | "else" | "while" | "for" | "in" | "break" | "continue" | "until" | "downTo" | "step" | "when" | "struct" | "interface" | "enum" | "class" | "data" | "object" | "companion" | "is" | "sealed" | "where" | "import" | "yield" | "null" | "true" | "false" | "Ok" | "Err");
             o.push(if kw { T::Kw(w) } else { T::Id(w) });
             continue;
         }
@@ -332,7 +336,7 @@ impl P {
                 let ret = if self.at_sym("->") { self.bump(); self.parse_type()? } else { Ty::Void };
                 self.eat_sym("{")?;
                 let body = self.parse_block()?;
-                funcs.push(Func { name: alloc::format!("__obj_{}_{}", owner, mname), params, ret, body, bounds: BTreeMap::new(), defaults, ext_recv: None });
+                funcs.push(Func { name: alloc::format!("__obj_{}_{}", owner, mname), params, ret, body, bounds: BTreeMap::new(), is_gen: false, defaults, ext_recv: None });
                 continue;
             }
             if self.at_kw("val") || self.at_kw("var") {
@@ -507,7 +511,7 @@ impl P {
                             let body = self.parse_block()?;
                             self.type_params = saved_tp;
                             self.type_bounds = saved_b;
-                            funcs.push(Func { name: alloc::format!("__obj_{}_{}", name, mname), params, ret, body, bounds: tbounds, defaults, ext_recv: None });
+                            funcs.push(Func { name: alloc::format!("__obj_{}_{}", name, mname), params, ret, body, bounds: tbounds, is_gen: false, defaults, ext_recv: None });
                             continue;
                         }
                         if self.at_kw("val") || self.at_kw("var") {
@@ -633,7 +637,7 @@ impl P {
                                 let ret = if self.at_sym("->") { self.bump(); self.parse_type()? } else { Ty::Void };
                                 self.eat_sym("{")?;
                                 let body = self.parse_block()?;
-                                funcs.push(Func { name: alloc::format!("{}_{}", name, mname), params: mparams, ret, body, bounds: self.type_bounds.clone(), defaults: Vec::new(), ext_recv: None });
+                                funcs.push(Func { name: alloc::format!("{}_{}", name, mname), params: mparams, ret, body, bounds: self.type_bounds.clone(), is_gen: false, defaults: Vec::new(), ext_recv: None });
                                 continue;
                             }
                             self.bump();
@@ -677,7 +681,7 @@ impl P {
                             let ret = if self.at_sym("->") { self.bump(); self.parse_type()? } else { Ty::Void };
                             self.eat_sym("{")?;
                             let body = self.parse_block()?;
-                            funcs.push(Func { name: alloc::format!("{}_{}", name, mname), params: mparams, ret, body, bounds: self.type_bounds.clone(), defaults: Vec::new(), ext_recv: None });
+                            funcs.push(Func { name: alloc::format!("{}_{}", name, mname), params: mparams, ret, body, bounds: self.type_bounds.clone(), is_gen: false, defaults: Vec::new(), ext_recv: None });
                             continue;
                         }
                         let fname = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("field name, got {:?}", o)) };
@@ -734,7 +738,7 @@ impl P {
                             let ret = if self.at_sym("->") { self.bump(); self.parse_type()? } else { Ty::Void };
                             self.eat_sym("{")?;
                             let body = self.parse_block()?;
-                            funcs.push(Func { name: alloc::format!("{}_{}", name, mname), params: mparams, ret, body, bounds: self.type_bounds.clone(), defaults: Vec::new(), ext_recv: None });
+                            funcs.push(Func { name: alloc::format!("{}_{}", name, mname), params: mparams, ret, body, bounds: self.type_bounds.clone(), is_gen: false, defaults: Vec::new(), ext_recv: None });
                             continue;
                         }
                         let fname = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("field name, got {:?}", o)) };
@@ -798,7 +802,8 @@ impl P {
                     self.type_bounds = saved_bounds;
                     // Extension funcs are mangled `__ext_<name>` so `recv.name()` can dispatch to them.
                     let fname = if ext_recv.is_some() { alloc::format!("__ext_{}", name) } else { name };
-                    funcs.push(Func { name: fname, params, ret, body, bounds: tbounds, defaults, ext_recv });
+                    let is_gen = stmts_have_yield(&body);
+                    funcs.push(Func { name: fname, params, ret, body, bounds: tbounds, is_gen, defaults, ext_recv });
                 }
                 Some(T::Kw(k)) if k == "val" || k == "var" => {
                     // top-level script: wrap into main later (reject for simplicity)
@@ -858,6 +863,11 @@ impl P {
                 self.eat_sym("=")?;
                 let init = self.parse_expr()?;
                 Ok(Some(Stmt::Val { name, ty, init, mutable }))
+            }
+            Some(T::Kw(k)) if k == "yield" => {
+                self.bump();
+                if self.at_sym("(") { self.bump(); let e = self.parse_expr()?; self.eat_sym(")")?; Ok(Some(Stmt::Yield(e))) }
+                else { let e = self.parse_expr()?; Ok(Some(Stmt::Yield(e))) }
             }
             Some(T::Kw(k)) if k == "break" => { self.bump(); Ok(Some(Stmt::Break)) }
             Some(T::Kw(k)) if k == "continue" => { self.bump(); Ok(Some(Stmt::Continue)) }
@@ -1269,6 +1279,7 @@ struct Checker {
     enums: BTreeMap<String, (alloc::vec::Vec<(String, Ty)>, alloc::vec::Vec<(String, alloc::vec::Vec<Expr>)>)>,
     data_classes: BTreeMap<String, alloc::vec::Vec<(String, Ty)>>,
     exts: BTreeMap<String, (Ty, Ty, String)>,
+    gens: BTreeMap<String, ()>,
     /// For each sealed base: the set of concrete descendants (direct+transitive subclasses).
     sealed: BTreeMap<String, alloc::vec::Vec<String>>,
     structs: BTreeMap<String, Vec<(String, Ty)>>,
@@ -1483,6 +1494,13 @@ impl Checker {
                     // unknown => external (linked module)
                     None => { for a in args { self.check_expr(a); } return Ty::Int; }
                 };
+                // Generator function: calling it collects yields into a list of i64.
+                let is_gen_call = self.gens.contains_key(name);
+                if is_gen_call {
+                    if ps.len() != args.len() { self.fail(format!("`{}` expects {} args", name, ps.len())); }
+                    for (i, a) in args.iter().enumerate() { let at = self.check_expr(a); if let Some(pt) = ps.get(i) { if !self.assignable(&at, pt) { self.fail(format!("arg {} of `{}` mismatch", i+1, name)); } } }
+                    return Ty::List(Box::new(Ty::Int));
+                }
                 if ps.len() != args.len() {
                     self.fail(format!("`{}` expects {} args, got {}", name, ps.len(), args.len()));
                 }
@@ -2011,6 +2029,7 @@ impl Checker {
             Stmt::Print(e) => { self.check_expr(e); }
             Stmt::ExprStmt(e) => { self.check_expr(e); }
             Stmt::Block(stmts) => { self.check_stmts(stmts); }
+            Stmt::Yield(e) => { self.check_expr(e); }
             Stmt::Break | Stmt::Continue => {}
             Stmt::If { cond, then, els } => {
                 let ct = self.check_expr(cond);
@@ -2214,6 +2233,7 @@ fn data_to_string(name: &str, fields: &[(String, Ty)]) -> Func {
         ret: Ty::Str,
         body: alloc::vec![Stmt::Return(Expr::Interp(parts))],
         bounds: BTreeMap::new(),
+        is_gen: false,
         defaults: Vec::new(),
         ext_recv: None,
     }
@@ -2234,6 +2254,7 @@ fn data_copy(name: &str, fields: &[(String, Ty)]) -> Func {
         ret: Ty::Struct(name.to_string()),
         body: alloc::vec![Stmt::Return(Expr::StructLit(name.to_string(), lit_fields))],
         bounds: BTreeMap::new(),
+        is_gen: false,
         defaults: Vec::new(),
         ext_recv: None,
     }
@@ -2334,6 +2355,7 @@ fn rewrite_object_stmts(stmts: &mut Vec<Stmt>, objs: &BTreeMap<String, BTreeMap<
             Stmt::ForIn { list, body, .. } => { rewrite_object_expr(list, objs); rewrite_object_stmts(body, objs); }
             Stmt::ForRange { lo, hi, step, body, .. } => { rewrite_object_expr(lo, objs); rewrite_object_expr(hi, objs); if let Some(s) = step { rewrite_object_expr(s, objs); } rewrite_object_stmts(body, objs); }
             Stmt::Block(b) => rewrite_object_stmts(b, objs),
+            Stmt::Yield(e) => rewrite_object_expr(e, objs),
             Stmt::Break | Stmt::Continue => {}
         }
     }
@@ -2432,6 +2454,7 @@ fn normalize_calls_stmts(stmts: &mut Vec<Stmt>, defs: &BTreeMap<String, (Vec<Str
             Stmt::ForIn { list, body, .. } => { normalize_calls_expr(list, defs)?; normalize_calls_stmts(body, defs)?; }
             Stmt::ForRange { lo, hi, step, body, .. } => { normalize_calls_expr(lo, defs)?; normalize_calls_expr(hi, defs)?; if let Some(s) = step { normalize_calls_expr(s, defs)?; } normalize_calls_stmts(body, defs)?; }
             Stmt::Block(b) => normalize_calls_stmts(b, defs)?,
+            Stmt::Yield(e) => normalize_calls_expr(e, defs)?,
             Stmt::Break | Stmt::Continue => {}
         }
     }
@@ -2550,22 +2573,22 @@ fn modules_source(imports: &[String]) -> alloc::string::String {
 
 
 /// Best-effort static type of a receiver expression, using a local env of known variable types.
-fn infer_recv_ty(e: &Expr, env: &BTreeMap<String, Ty>, structs: &BTreeMap<String, alloc::vec::Vec<(String, Ty)>>) -> Option<Ty> {
+fn infer_recv_ty(e: &Expr, env: &BTreeMap<String, Ty>, structs: &BTreeMap<String, alloc::vec::Vec<(String, Ty)>>, gens: &BTreeMap<String, ()>) -> Option<Ty> {
     match e {
         Expr::Int(_) => Some(Ty::Int),
         Expr::Str(_) => Some(Ty::Str),
         Expr::Bool(_) => Some(Ty::Bool),
         Expr::Var(n) => env.get(n).cloned(),
         Expr::ListLit(items) => {
-            let et = items.first().and_then(|x| infer_recv_ty(x, env, structs)).unwrap_or(Ty::Int);
+            let et = items.first().and_then(|x| infer_recv_ty(x, env, structs, gens)).unwrap_or(Ty::Int);
             Some(Ty::List(Box::new(et)))
         }
         Expr::Field(recv, f) => {
-            if let Some(Ty::Struct(sn)) = infer_recv_ty(recv, env, structs) {
+            if let Some(Ty::Struct(sn)) = infer_recv_ty(recv, env, structs, gens) {
                 structs.get(&sn).and_then(|fs| fs.iter().find(|(n, _)| n == f)).map(|(_, t)| t.clone())
             } else { None }
         }
-        Expr::Index(recv, _) => match infer_recv_ty(recv, env, structs) {
+        Expr::Index(recv, _) => match infer_recv_ty(recv, env, structs, gens) {
             Some(Ty::List(t)) => Some(*t),
             Some(Ty::Map(_, v)) => Some(*v),
             _ => None,
@@ -2577,13 +2600,15 @@ fn infer_recv_ty(e: &Expr, env: &BTreeMap<String, Ty>, structs: &BTreeMap<String
             let _ = recv2;
             Some(Ty::Map(Box::new(Ty::Int), Box::new(vt)))
         }
-        Expr::Bin(op, a, b) if op == "+" => match (infer_recv_ty(a, env, structs), infer_recv_ty(b, env, structs)) {
+        Expr::Bin(op, a, b) if op == "+" => match (infer_recv_ty(a, env, structs, gens), infer_recv_ty(b, env, structs, gens)) {
             (Some(Ty::List(x)), Some(Ty::List(_))) => Some(Ty::List(x)),
             _ => None,
         },
         Expr::StructLit(n, _) => Some(Ty::Struct(n.clone())),
         Expr::Call(n, _) if structs.contains_key(n) => Some(Ty::Struct(n.clone())),
-        Expr::Call(n, args) if n.ends_with("_copy") => args.first().and_then(|a| infer_recv_ty(a, env, structs)),
+        // Generator call (mangled `__gen_*`): returns a collected [i64] of its yields.
+        Expr::Call(n, _) if gens.contains_key(n) => Some(Ty::List(Box::new(Ty::Int))),
+        Expr::Call(n, args) if n.ends_with("_copy") => args.first().and_then(|a| infer_recv_ty(a, env, structs, gens)),
         // prelude list helpers (mangled `__ext_*`) that return [i64]: infer from the receiver.
         Expr::Call(n, args) if n.starts_with("__ext_") => {
             let short = &n["__ext_".len()..];
@@ -2592,13 +2617,13 @@ fn infer_recv_ty(e: &Expr, env: &BTreeMap<String, Ty>, structs: &BTreeMap<String
             // Unknown user extension: if its receiver arg is a list, assume it returns a list of
             // the same element type (covers `[i64].srt() -> [i64]` style helpers).
             else {
-                match args.first().and_then(|a| infer_recv_ty(a, env, structs)) {
+                match args.first().and_then(|a| infer_recv_ty(a, env, structs, gens)) {
                     Some(Ty::List(t)) => Some(Ty::List(t)),
                     _ => None,
                 }
             }
         }
-        Expr::Method(recv2, m, _) if m == "copy" => infer_recv_ty(recv2, env, structs),
+        Expr::Method(recv2, m, _) if m == "copy" => infer_recv_ty(recv2, env, structs, gens),
         Expr::Method(recv2, m, _) => {
             // Methods that return a list: infer the element type where cheap, else assume [i64].
             if m == "zip" {
@@ -2609,7 +2634,7 @@ fn infer_recv_ty(e: &Expr, env: &BTreeMap<String, Ty>, structs: &BTreeMap<String
                 // For `.map{}`/`.filter{}` the element type is unknown here; use [i64] as a safe
                 // default so prelude list helpers (join/sum/...) resolve. 
                 Some(Ty::List(Box::new(Ty::Int)))
-            } else if let Some(Ty::List(t)) = infer_recv_ty(recv2, env, structs) {
+            } else if let Some(Ty::List(t)) = infer_recv_ty(recv2, env, structs, gens) {
                 // e.g. `.first()`/`.last()` -> element type; treat unknown as element.
                 let _ = t; None
             } else { None }
@@ -2621,39 +2646,40 @@ fn infer_recv_ty(e: &Expr, env: &BTreeMap<String, Ty>, structs: &BTreeMap<String
 /// Type-aware extension rewrite: `recv.m(args)` -> `Call(__ext_m, recv, args)` ONLY when the
 /// receiver's inferred type is assignable to the extension's declared receiver type. This keeps
 /// a prelude `[i64].sum` from hijacking a struct's own `sum()`.
-fn rewrite_ext_typed_stmts(stmts: &mut Vec<Stmt>, env: &mut BTreeMap<String, Ty>, exts: &BTreeMap<String, (Ty, Ty, String)>, structs: &BTreeMap<String, alloc::vec::Vec<(String, Ty)>>) {
-    for st in stmts.iter_mut() { rewrite_ext_typed_stmt(st, env, exts, structs); }
+fn rewrite_ext_typed_stmts(stmts: &mut Vec<Stmt>, env: &mut BTreeMap<String, Ty>, exts: &BTreeMap<String, (Ty, Ty, String)>, structs: &BTreeMap<String, alloc::vec::Vec<(String, Ty)>>, gens: &BTreeMap<String, ()>) {
+    for st in stmts.iter_mut() { rewrite_ext_typed_stmt(st, env, exts, structs, gens); }
 }
-fn rewrite_ext_typed_stmt(st: &mut Stmt, env: &mut BTreeMap<String, Ty>, exts: &BTreeMap<String, (Ty, Ty, String)>, structs: &BTreeMap<String, alloc::vec::Vec<(String, Ty)>>) {
+fn rewrite_ext_typed_stmt(st: &mut Stmt, env: &mut BTreeMap<String, Ty>, exts: &BTreeMap<String, (Ty, Ty, String)>, structs: &BTreeMap<String, alloc::vec::Vec<(String, Ty)>>, gens: &BTreeMap<String, ()>) {
     match st {
         Stmt::Val { name, ty, init, .. } => {
-            rewrite_ext_typed_expr(init, env, exts, structs);
-            let t = ty.clone().or_else(|| infer_recv_ty(init, env, structs));
+            rewrite_ext_typed_expr(init, env, exts, structs, gens);
+            let t = ty.clone().or_else(|| infer_recv_ty(init, env, structs, gens));
             if let Some(t) = t { env.insert(name.clone(), t); }
         }
-        Stmt::Assign(_, e) | Stmt::FieldSet(_, _, e) | Stmt::Return(e) | Stmt::Print(e) | Stmt::ExprStmt(e) => rewrite_ext_typed_expr(e, env, exts, structs),
-        Stmt::IndexSet(_, a, b) => { rewrite_ext_typed_expr(a, env, exts, structs); rewrite_ext_typed_expr(b, env, exts, structs); }
-        Stmt::If { cond, then, els } => { rewrite_ext_typed_expr(cond, env, exts, structs);
-            let mut e2 = env.clone(); rewrite_ext_typed_stmts(then, &mut e2, exts, structs);
-            let mut e3 = env.clone(); rewrite_ext_typed_stmts(els, &mut e3, exts, structs); }
-        Stmt::While { cond, body } => { rewrite_ext_typed_expr(cond, env, exts, structs); let mut e2 = env.clone(); rewrite_ext_typed_stmts(body, &mut e2, exts, structs); }
-        Stmt::Repeat { count, body } => { rewrite_ext_typed_expr(count, env, exts, structs); let mut e2 = env.clone(); rewrite_ext_typed_stmts(body, &mut e2, exts, structs); }
-        Stmt::ForIn { var, list, body } => { rewrite_ext_typed_expr(list, env, exts, structs); let mut e2 = env.clone();
-            if let Some(Ty::List(t)) = infer_recv_ty(list, env, structs) { e2.insert(var.clone(), *t); }
-            rewrite_ext_typed_stmts(body, &mut e2, exts, structs); }
-        Stmt::ForRange { lo, hi, step, body, .. } => { rewrite_ext_typed_expr(lo, env, exts, structs); rewrite_ext_typed_expr(hi, env, exts, structs); if let Some(s) = step { rewrite_ext_typed_expr(s, env, exts, structs); } let mut e2 = env.clone(); rewrite_ext_typed_stmts(body, &mut e2, exts, structs); }
-        Stmt::Block(b) => rewrite_ext_typed_stmts(b, env, exts, structs),
+        Stmt::Assign(_, e) | Stmt::FieldSet(_, _, e) | Stmt::Return(e) | Stmt::Print(e) | Stmt::ExprStmt(e) => rewrite_ext_typed_expr(e, env, exts, structs, gens),
+        Stmt::IndexSet(_, a, b) => { rewrite_ext_typed_expr(a, env, exts, structs, gens); rewrite_ext_typed_expr(b, env, exts, structs, gens); }
+        Stmt::If { cond, then, els } => { rewrite_ext_typed_expr(cond, env, exts, structs, gens);
+            let mut e2 = env.clone(); rewrite_ext_typed_stmts(then, &mut e2, exts, structs, gens);
+            let mut e3 = env.clone(); rewrite_ext_typed_stmts(els, &mut e3, exts, structs, gens); }
+        Stmt::While { cond, body } => { rewrite_ext_typed_expr(cond, env, exts, structs, gens); let mut e2 = env.clone(); rewrite_ext_typed_stmts(body, &mut e2, exts, structs, gens); }
+        Stmt::Repeat { count, body } => { rewrite_ext_typed_expr(count, env, exts, structs, gens); let mut e2 = env.clone(); rewrite_ext_typed_stmts(body, &mut e2, exts, structs, gens); }
+        Stmt::ForIn { var, list, body } => { rewrite_ext_typed_expr(list, env, exts, structs, gens); let mut e2 = env.clone();
+            if let Some(Ty::List(t)) = infer_recv_ty(list, env, structs, gens) { e2.insert(var.clone(), *t); }
+            rewrite_ext_typed_stmts(body, &mut e2, exts, structs, gens); }
+        Stmt::ForRange { lo, hi, step, body, .. } => { rewrite_ext_typed_expr(lo, env, exts, structs, gens); rewrite_ext_typed_expr(hi, env, exts, structs, gens); if let Some(s) = step { rewrite_ext_typed_expr(s, env, exts, structs, gens); } let mut e2 = env.clone(); rewrite_ext_typed_stmts(body, &mut e2, exts, structs, gens); }
+        Stmt::Block(b) => rewrite_ext_typed_stmts(b, env, exts, structs, gens),
+        Stmt::Yield(e) => rewrite_ext_typed_expr(e, env, exts, structs, gens),
         Stmt::Break | Stmt::Continue => {}
     }
 }
-fn rewrite_ext_typed_expr(e: &mut Expr, env: &mut BTreeMap<String, Ty>, exts: &BTreeMap<String, (Ty, Ty, String)>, structs: &BTreeMap<String, alloc::vec::Vec<(String, Ty)>>) {
+fn rewrite_ext_typed_expr(e: &mut Expr, env: &mut BTreeMap<String, Ty>, exts: &BTreeMap<String, (Ty, Ty, String)>, structs: &BTreeMap<String, alloc::vec::Vec<(String, Ty)>>, gens: &BTreeMap<String, ()>) {
     match e {
         Expr::Method(recv, mname, args) => {
-            rewrite_ext_typed_expr(recv, env, exts, structs);
-            for a in args.iter_mut() { rewrite_ext_typed_expr(a, env, exts, structs); }
+            rewrite_ext_typed_expr(recv, env, exts, structs, gens);
+            for a in args.iter_mut() { rewrite_ext_typed_expr(a, env, exts, structs, gens); }
             if !is_builtin_method(mname) {
             if let Some((recv_ty, _, mangled)) = exts.get(mname).cloned() {
-                let rt = infer_recv_ty(recv, env, structs);
+                let rt = infer_recv_ty(recv, env, structs, gens);
                 let matches_recv = match (&rt, &recv_ty) {
                     (Some(a), b) => types_compat(a, b),
                     _ => false,
@@ -2670,20 +2696,20 @@ fn rewrite_ext_typed_expr(e: &mut Expr, env: &mut BTreeMap<String, Ty>, exts: &B
             }
             }
         }
-        Expr::Bin(_, a, b) => { rewrite_ext_typed_expr(a, env, exts, structs); rewrite_ext_typed_expr(b, env, exts, structs); }
-        Expr::Neg(a) | Expr::Not(a) | Expr::Ok(a) | Expr::Err(a) | Expr::Try(a) | Expr::IsType(a, _) | Expr::Field(a, _) => rewrite_ext_typed_expr(a, env, exts, structs),
-        Expr::Elvis(a, b) => { rewrite_ext_typed_expr(a, env, exts, structs); rewrite_ext_typed_expr(b, env, exts, structs); }
-        Expr::Call(_, args) => { for a in args { rewrite_ext_typed_expr(a, env, exts, structs); } }
-        Expr::ListLit(items) => { for a in items { rewrite_ext_typed_expr(a, env, exts, structs); } }
-        Expr::Index(a, b) => { rewrite_ext_typed_expr(a, env, exts, structs); rewrite_ext_typed_expr(b, env, exts, structs); }
-        Expr::If(c, a, b) => { rewrite_ext_typed_expr(c, env, exts, structs); rewrite_ext_typed_expr(a, env, exts, structs); rewrite_ext_typed_expr(b, env, exts, structs); }
-        Expr::When(subj, arms) => { rewrite_ext_typed_expr(subj, env, exts, structs); for (c, b) in arms { if let Some(c) = c { rewrite_ext_typed_expr(c, env, exts, structs); } rewrite_ext_typed_expr(b, env, exts, structs); } }
-        Expr::WhenCond(arms, els) => { for (c, b) in arms { rewrite_ext_typed_expr(c, env, exts, structs); rewrite_ext_typed_expr(b, env, exts, structs); } rewrite_ext_typed_expr(els, env, exts, structs); }
-        Expr::StructLit(_, fields) => { for (_, v) in fields { rewrite_ext_typed_expr(v, env, exts, structs); } }
-        Expr::SafeMethod(a, _, args) => { rewrite_ext_typed_expr(a, env, exts, structs); for x in args { rewrite_ext_typed_expr(x, env, exts, structs); } }
-        Expr::Interp(parts) => { for p in parts { if let StrPart::Expr(x) = p { rewrite_ext_typed_expr(x, env, exts, structs); } } }
-        Expr::Lambda(_, body) => rewrite_ext_typed_expr(body, env, exts, structs),
-        Expr::NamedArg(_, inner) => rewrite_ext_typed_expr(inner, env, exts, structs),
+        Expr::Bin(_, a, b) => { rewrite_ext_typed_expr(a, env, exts, structs, gens); rewrite_ext_typed_expr(b, env, exts, structs, gens); }
+        Expr::Neg(a) | Expr::Not(a) | Expr::Ok(a) | Expr::Err(a) | Expr::Try(a) | Expr::IsType(a, _) | Expr::Field(a, _) => rewrite_ext_typed_expr(a, env, exts, structs, gens),
+        Expr::Elvis(a, b) => { rewrite_ext_typed_expr(a, env, exts, structs, gens); rewrite_ext_typed_expr(b, env, exts, structs, gens); }
+        Expr::Call(_, args) => { for a in args { rewrite_ext_typed_expr(a, env, exts, structs, gens); } }
+        Expr::ListLit(items) => { for a in items { rewrite_ext_typed_expr(a, env, exts, structs, gens); } }
+        Expr::Index(a, b) => { rewrite_ext_typed_expr(a, env, exts, structs, gens); rewrite_ext_typed_expr(b, env, exts, structs, gens); }
+        Expr::If(c, a, b) => { rewrite_ext_typed_expr(c, env, exts, structs, gens); rewrite_ext_typed_expr(a, env, exts, structs, gens); rewrite_ext_typed_expr(b, env, exts, structs, gens); }
+        Expr::When(subj, arms) => { rewrite_ext_typed_expr(subj, env, exts, structs, gens); for (c, b) in arms { if let Some(c) = c { rewrite_ext_typed_expr(c, env, exts, structs, gens); } rewrite_ext_typed_expr(b, env, exts, structs, gens); } }
+        Expr::WhenCond(arms, els) => { for (c, b) in arms { rewrite_ext_typed_expr(c, env, exts, structs, gens); rewrite_ext_typed_expr(b, env, exts, structs, gens); } rewrite_ext_typed_expr(els, env, exts, structs, gens); }
+        Expr::StructLit(_, fields) => { for (_, v) in fields { rewrite_ext_typed_expr(v, env, exts, structs, gens); } }
+        Expr::SafeMethod(a, _, args) => { rewrite_ext_typed_expr(a, env, exts, structs, gens); for x in args { rewrite_ext_typed_expr(x, env, exts, structs, gens); } }
+        Expr::Interp(parts) => { for p in parts { if let StrPart::Expr(x) = p { rewrite_ext_typed_expr(x, env, exts, structs, gens); } } }
+        Expr::Lambda(_, body) => rewrite_ext_typed_expr(body, env, exts, structs, gens),
+        Expr::NamedArg(_, inner) => rewrite_ext_typed_expr(inner, env, exts, structs, gens),
         _ => {}
     }
 }
@@ -2701,38 +2727,39 @@ fn types_compat(a: &Ty, b: &Ty) -> bool {
 /// Type-aware struct-method rewrite. Only rewrites `recv.m(args)` to `Struct_m(recv, ...)` when the
 /// receiver's inferred type is a struct whose inheritance chain defines `m`; otherwise leaves the
 /// call (so list/str builtins with the same name are not hijacked).
-fn rewrite_struct_methods_typed_stmts(stmts: &mut Vec<Stmt>, env: &mut BTreeMap<String, Ty>, own_methods: &BTreeMap<String, alloc::vec::Vec<(String, String)>>, parents: &BTreeMap<String, String>, structs: &BTreeMap<String, alloc::vec::Vec<(String, Ty)>>) {
-    for st in stmts.iter_mut() { rewrite_struct_methods_typed_stmt(st, env, own_methods, parents, structs); }
+fn rewrite_struct_methods_typed_stmts(stmts: &mut Vec<Stmt>, env: &mut BTreeMap<String, Ty>, own_methods: &BTreeMap<String, alloc::vec::Vec<(String, String)>>, parents: &BTreeMap<String, String>, structs: &BTreeMap<String, alloc::vec::Vec<(String, Ty)>>, gens: &BTreeMap<String, ()>) {
+    for st in stmts.iter_mut() { rewrite_struct_methods_typed_stmt(st, env, own_methods, parents, structs, gens); }
 }
-fn rewrite_struct_methods_typed_stmt(st: &mut Stmt, env: &mut BTreeMap<String, Ty>, own: &BTreeMap<String, alloc::vec::Vec<(String, String)>>, parents: &BTreeMap<String, String>, structs: &BTreeMap<String, alloc::vec::Vec<(String, Ty)>>) {
+fn rewrite_struct_methods_typed_stmt(st: &mut Stmt, env: &mut BTreeMap<String, Ty>, own: &BTreeMap<String, alloc::vec::Vec<(String, String)>>, parents: &BTreeMap<String, String>, structs: &BTreeMap<String, alloc::vec::Vec<(String, Ty)>>, gens: &BTreeMap<String, ()>) {
     match st {
         Stmt::Val { name, ty, init, .. } => {
-            rewrite_struct_methods_typed_expr(init, env, own, parents, structs);
-            let t = ty.clone().or_else(|| infer_recv_ty(init, env, structs));
+            rewrite_struct_methods_typed_expr(init, env, own, parents, structs, gens);
+            let t = ty.clone().or_else(|| infer_recv_ty(init, env, structs, gens));
             if let Some(t) = t { env.insert(name.clone(), t); }
         }
-        Stmt::Assign(_, e) | Stmt::FieldSet(_, _, e) | Stmt::Return(e) | Stmt::Print(e) | Stmt::ExprStmt(e) => rewrite_struct_methods_typed_expr(e, env, own, parents, structs),
-        Stmt::IndexSet(_, a, b) => { rewrite_struct_methods_typed_expr(a, env, own, parents, structs); rewrite_struct_methods_typed_expr(b, env, own, parents, structs); }
-        Stmt::If { cond, then, els } => { rewrite_struct_methods_typed_expr(cond, env, own, parents, structs);
-            let mut e2 = env.clone(); rewrite_struct_methods_typed_stmts(then, &mut e2, own, parents, structs);
-            let mut e3 = env.clone(); rewrite_struct_methods_typed_stmts(els, &mut e3, own, parents, structs); }
-        Stmt::While { cond, body } => { rewrite_struct_methods_typed_expr(cond, env, own, parents, structs); let mut e2 = env.clone(); rewrite_struct_methods_typed_stmts(body, &mut e2, own, parents, structs); }
-        Stmt::Repeat { count, body } => { rewrite_struct_methods_typed_expr(count, env, own, parents, structs); let mut e2 = env.clone(); rewrite_struct_methods_typed_stmts(body, &mut e2, own, parents, structs); }
-        Stmt::ForIn { var, list, body } => { rewrite_struct_methods_typed_expr(list, env, own, parents, structs); let mut e2 = env.clone();
-            if let Some(Ty::List(t)) = infer_recv_ty(list, env, structs) { e2.insert(var.clone(), *t); }
-            rewrite_struct_methods_typed_stmts(body, &mut e2, own, parents, structs); }
-        Stmt::ForRange { lo, hi, step, body, .. } => { rewrite_struct_methods_typed_expr(lo, env, own, parents, structs); rewrite_struct_methods_typed_expr(hi, env, own, parents, structs); if let Some(s) = step { rewrite_struct_methods_typed_expr(s, env, own, parents, structs); } let mut e2 = env.clone(); rewrite_struct_methods_typed_stmts(body, &mut e2, own, parents, structs); }
-        Stmt::Block(b) => rewrite_struct_methods_typed_stmts(b, env, own, parents, structs),
+        Stmt::Assign(_, e) | Stmt::FieldSet(_, _, e) | Stmt::Return(e) | Stmt::Print(e) | Stmt::ExprStmt(e) => rewrite_struct_methods_typed_expr(e, env, own, parents, structs, gens),
+        Stmt::IndexSet(_, a, b) => { rewrite_struct_methods_typed_expr(a, env, own, parents, structs, gens); rewrite_struct_methods_typed_expr(b, env, own, parents, structs, gens); }
+        Stmt::If { cond, then, els } => { rewrite_struct_methods_typed_expr(cond, env, own, parents, structs, gens);
+            let mut e2 = env.clone(); rewrite_struct_methods_typed_stmts(then, &mut e2, own, parents, structs, gens);
+            let mut e3 = env.clone(); rewrite_struct_methods_typed_stmts(els, &mut e3, own, parents, structs, gens); }
+        Stmt::While { cond, body } => { rewrite_struct_methods_typed_expr(cond, env, own, parents, structs, gens); let mut e2 = env.clone(); rewrite_struct_methods_typed_stmts(body, &mut e2, own, parents, structs, gens); }
+        Stmt::Repeat { count, body } => { rewrite_struct_methods_typed_expr(count, env, own, parents, structs, gens); let mut e2 = env.clone(); rewrite_struct_methods_typed_stmts(body, &mut e2, own, parents, structs, gens); }
+        Stmt::ForIn { var, list, body } => { rewrite_struct_methods_typed_expr(list, env, own, parents, structs, gens); let mut e2 = env.clone();
+            if let Some(Ty::List(t)) = infer_recv_ty(list, env, structs, gens) { e2.insert(var.clone(), *t); }
+            rewrite_struct_methods_typed_stmts(body, &mut e2, own, parents, structs, gens); }
+        Stmt::ForRange { lo, hi, step, body, .. } => { rewrite_struct_methods_typed_expr(lo, env, own, parents, structs, gens); rewrite_struct_methods_typed_expr(hi, env, own, parents, structs, gens); if let Some(s) = step { rewrite_struct_methods_typed_expr(s, env, own, parents, structs, gens); } let mut e2 = env.clone(); rewrite_struct_methods_typed_stmts(body, &mut e2, own, parents, structs, gens); }
+        Stmt::Block(b) => rewrite_struct_methods_typed_stmts(b, env, own, parents, structs, gens),
+        Stmt::Yield(e) => rewrite_struct_methods_typed_expr(e, env, own, parents, structs, gens),
         Stmt::Break | Stmt::Continue => {}
     }
 }
-fn rewrite_struct_methods_typed_expr(e: &mut Expr, env: &mut BTreeMap<String, Ty>, own: &BTreeMap<String, alloc::vec::Vec<(String, String)>>, parents: &BTreeMap<String, String>, structs: &BTreeMap<String, alloc::vec::Vec<(String, Ty)>>) {
+fn rewrite_struct_methods_typed_expr(e: &mut Expr, env: &mut BTreeMap<String, Ty>, own: &BTreeMap<String, alloc::vec::Vec<(String, String)>>, parents: &BTreeMap<String, String>, structs: &BTreeMap<String, alloc::vec::Vec<(String, Ty)>>, gens: &BTreeMap<String, ()>) {
     match e {
         Expr::Method(recv, m, args) => {
-            rewrite_struct_methods_typed_expr(recv, env, own, parents, structs);
-            for a in args.iter_mut() { rewrite_struct_methods_typed_expr(a, env, own, parents, structs); }
+            rewrite_struct_methods_typed_expr(recv, env, own, parents, structs, gens);
+            for a in args.iter_mut() { rewrite_struct_methods_typed_expr(a, env, own, parents, structs, gens); }
             // Determine if the receiver is a struct that defines m somewhere in its chain.
-            let rt = infer_recv_ty(recv, env, structs);
+            let rt = infer_recv_ty(recv, env, structs, gens);
             let mut chosen: Option<String> = None;
             if let Some(Ty::Struct(sn)) = &rt {
                 for t in struct_chain(sn, parents) {
@@ -2748,12 +2775,12 @@ fn rewrite_struct_methods_typed_expr(e: &mut Expr, env: &mut BTreeMap<String, Ty
                 *e = Expr::Call(mangled, callargs);
             }
         }
-        Expr::Bin(_, a, b) => { rewrite_struct_methods_typed_expr(a, env, own, parents, structs); rewrite_struct_methods_typed_expr(b, env, own, parents, structs); }
+        Expr::Bin(_, a, b) => { rewrite_struct_methods_typed_expr(a, env, own, parents, structs, gens); rewrite_struct_methods_typed_expr(b, env, own, parents, structs, gens); }
         Expr::Field(recv, fname) => {
-            rewrite_struct_methods_typed_expr(recv, env, own, parents, structs);
+            rewrite_struct_methods_typed_expr(recv, env, own, parents, structs, gens);
             if let Some(idx) = fname.strip_prefix("__comp").and_then(|x| x.parse::<usize>().ok()) {
                 // Resolve the component to a real field: Pair -> first/second, struct -> field[idx].
-                match infer_recv_ty(recv, env, structs) {
+                match infer_recv_ty(recv, env, structs, gens) {
                     Some(Ty::Pair(_, _)) => { *fname = if idx == 0 { "first".to_string() } else { "second".to_string() }; }
                     Some(Ty::Struct(sn)) => {
                         let flds: alloc::vec::Vec<String> = struct_chain(&sn, parents).iter().flat_map(|t| structs.get(t).cloned().unwrap_or_default().into_iter().map(|(n, _)| n)).collect();
@@ -2766,19 +2793,19 @@ fn rewrite_struct_methods_typed_expr(e: &mut Expr, env: &mut BTreeMap<String, Ty
                 }
             }
         }
-        Expr::Neg(a) | Expr::Not(a) | Expr::Ok(a) | Expr::Err(a) | Expr::Try(a) | Expr::IsType(a, _) => rewrite_struct_methods_typed_expr(a, env, own, parents, structs),
-        Expr::Elvis(a, b) => { rewrite_struct_methods_typed_expr(a, env, own, parents, structs); rewrite_struct_methods_typed_expr(b, env, own, parents, structs); }
-        Expr::Call(_, args) => { for a in args { rewrite_struct_methods_typed_expr(a, env, own, parents, structs); } }
-        Expr::ListLit(items) => { for a in items { rewrite_struct_methods_typed_expr(a, env, own, parents, structs); } }
-        Expr::Index(a, b) => { rewrite_struct_methods_typed_expr(a, env, own, parents, structs); rewrite_struct_methods_typed_expr(b, env, own, parents, structs); }
-        Expr::If(c, a, b) => { rewrite_struct_methods_typed_expr(c, env, own, parents, structs); rewrite_struct_methods_typed_expr(a, env, own, parents, structs); rewrite_struct_methods_typed_expr(b, env, own, parents, structs); }
-        Expr::When(subj, arms) => { rewrite_struct_methods_typed_expr(subj, env, own, parents, structs); for (c, b) in arms { if let Some(c) = c { rewrite_struct_methods_typed_expr(c, env, own, parents, structs); } rewrite_struct_methods_typed_expr(b, env, own, parents, structs); } }
-        Expr::WhenCond(arms, els) => { for (c, b) in arms { rewrite_struct_methods_typed_expr(c, env, own, parents, structs); rewrite_struct_methods_typed_expr(b, env, own, parents, structs); } rewrite_struct_methods_typed_expr(els, env, own, parents, structs); }
-        Expr::StructLit(_, fields) => { for (_, v) in fields { rewrite_struct_methods_typed_expr(v, env, own, parents, structs); } }
-        Expr::SafeMethod(a, _, args) => { rewrite_struct_methods_typed_expr(a, env, own, parents, structs); for x in args { rewrite_struct_methods_typed_expr(x, env, own, parents, structs); } }
-        Expr::Interp(parts) => { for p in parts { if let StrPart::Expr(x) = p { rewrite_struct_methods_typed_expr(x, env, own, parents, structs); } } }
-        Expr::Lambda(_, body) => rewrite_struct_methods_typed_expr(body, env, own, parents, structs),
-        Expr::NamedArg(_, inner) => rewrite_struct_methods_typed_expr(inner, env, own, parents, structs),
+        Expr::Neg(a) | Expr::Not(a) | Expr::Ok(a) | Expr::Err(a) | Expr::Try(a) | Expr::IsType(a, _) => rewrite_struct_methods_typed_expr(a, env, own, parents, structs, gens),
+        Expr::Elvis(a, b) => { rewrite_struct_methods_typed_expr(a, env, own, parents, structs, gens); rewrite_struct_methods_typed_expr(b, env, own, parents, structs, gens); }
+        Expr::Call(_, args) => { for a in args { rewrite_struct_methods_typed_expr(a, env, own, parents, structs, gens); } }
+        Expr::ListLit(items) => { for a in items { rewrite_struct_methods_typed_expr(a, env, own, parents, structs, gens); } }
+        Expr::Index(a, b) => { rewrite_struct_methods_typed_expr(a, env, own, parents, structs, gens); rewrite_struct_methods_typed_expr(b, env, own, parents, structs, gens); }
+        Expr::If(c, a, b) => { rewrite_struct_methods_typed_expr(c, env, own, parents, structs, gens); rewrite_struct_methods_typed_expr(a, env, own, parents, structs, gens); rewrite_struct_methods_typed_expr(b, env, own, parents, structs, gens); }
+        Expr::When(subj, arms) => { rewrite_struct_methods_typed_expr(subj, env, own, parents, structs, gens); for (c, b) in arms { if let Some(c) = c { rewrite_struct_methods_typed_expr(c, env, own, parents, structs, gens); } rewrite_struct_methods_typed_expr(b, env, own, parents, structs, gens); } }
+        Expr::WhenCond(arms, els) => { for (c, b) in arms { rewrite_struct_methods_typed_expr(c, env, own, parents, structs, gens); rewrite_struct_methods_typed_expr(b, env, own, parents, structs, gens); } rewrite_struct_methods_typed_expr(els, env, own, parents, structs, gens); }
+        Expr::StructLit(_, fields) => { for (_, v) in fields { rewrite_struct_methods_typed_expr(v, env, own, parents, structs, gens); } }
+        Expr::SafeMethod(a, _, args) => { rewrite_struct_methods_typed_expr(a, env, own, parents, structs, gens); for x in args { rewrite_struct_methods_typed_expr(x, env, own, parents, structs, gens); } }
+        Expr::Interp(parts) => { for p in parts { if let StrPart::Expr(x) = p { rewrite_struct_methods_typed_expr(x, env, own, parents, structs, gens); } } }
+        Expr::Lambda(_, body) => rewrite_struct_methods_typed_expr(body, env, own, parents, structs, gens),
+        Expr::NamedArg(_, inner) => rewrite_struct_methods_typed_expr(inner, env, own, parents, structs, gens),
         _ => {}
     }
 }
@@ -2794,6 +2821,18 @@ fn own_methods_map(funcs: &[Func]) -> BTreeMap<String, alloc::vec::Vec<(String, 
         }
     }
     own
+}
+
+
+/// Does a statement list contain a `yield` (directly or nested)? Marks generator functions.
+fn stmts_have_yield(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        Stmt::Yield(_) => true,
+        Stmt::Block(b) => stmts_have_yield(b),
+        Stmt::If { then, els, .. } => stmts_have_yield(then) || stmts_have_yield(els),
+        Stmt::While { body, .. } | Stmt::Repeat { body, .. } | Stmt::ForIn { body, .. } | Stmt::ForRange { body, .. } => stmts_have_yield(body),
+        _ => false,
+    })
 }
 
 /// Type-check a Jade program. Returns `Err(TypeError)` if any rule is violated.
@@ -2844,13 +2883,14 @@ pub fn check(src: &str) -> Result<(), TypeError> {
         let objs = build_object_map(&object_defs);
         if !objs.is_empty() { for f in funcs.iter_mut() { rewrite_object_stmts(&mut f.body, &objs); } }
     }
+    let gens_names: BTreeMap<String, ()> = funcs.iter().filter(|f| f.is_gen).map(|f| (f.name.clone(), ())).collect();
     {
         let exts = build_ext_map(&funcs);
         if !exts.is_empty() {
             let efields = effective_fields(&struct_defs, &parents).map_err(TypeError)?;
             for f in funcs.iter_mut() {
                 let mut env: BTreeMap<String, Ty> = f.params.iter().map(|(n, t)| (n.clone(), t.clone())).collect();
-                rewrite_ext_typed_stmts(&mut f.body, &mut env, &exts, &efields);
+                rewrite_ext_typed_stmts(&mut f.body, &mut env, &exts, &efields, &gens_names);
             }
         }
     }
@@ -2880,7 +2920,8 @@ pub fn check(src: &str) -> Result<(), TypeError> {
             sealed.insert(sd.name.clone(), desc);
         }
     }
-    let mut ck = Checker { sigs, bounds: BTreeMap::new(), enums, data_classes, exts, sealed, structs, parents, cur_ret: Ty::Void, vars: BTreeMap::new(), err: None };
+    let gens: BTreeMap<String, ()> = funcs.iter().filter(|f| f.is_gen).map(|f| (f.name.clone(), ())).collect();
+    let mut ck = Checker { sigs, bounds: BTreeMap::new(), enums, data_classes, exts, gens, sealed, structs, parents, cur_ret: Ty::Void, vars: BTreeMap::new(), err: None };
     for f in &funcs {
         ck.vars.clear();
         for (n, t) in &f.params { ck.vars.insert(n.clone(), (t.clone(), false)); }
@@ -3516,7 +3557,26 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
             let mut regs = Vec::new();
             for a in args { regs.push(jssa_expr(b, a, fns)?); }
             if let Some(fi) = fns.get(name) {
-                b.call(*fi, &regs, STy::I64)
+                if b.gens.contains(fi) {
+                    // Generator call: collect all yielded values into a list.
+                    let gen = b.gen_new(*fi, &regs);
+                    let acc = b.coll_op(CollOp::NewList, &[]);
+                    b.while_loop(
+                        |br| { let t = br.const_bool(true); Ok(t) },
+                        |br| {
+                            let (val, found) = br.gen_step(gen);
+                            // if found == 0 -> break
+                            let zero = br.const_i64(0);
+                            let none = br.bin(BinOp::Eq, found, zero);
+                            br.if_else(none,
+                                |c| { c.break_loop(); Ok(()) },
+                                |c| { c.builtin(B::Append, &[acc, val], STy::Unit); Ok(()) })?;
+                            Ok(())
+                        }).map_err(|e| format!("{}", e))?;
+                    acc
+                } else {
+                    b.call(*fi, &regs, STy::I64)
+                }
             } else if let Ok(fv) = b.load(name) {
                 // function-valued variable: apply the closure to all args (any arity)
                 b.apply(fv, &regs)
@@ -3552,6 +3612,7 @@ fn jssa_stmts(b: &mut Sb, stmts: &[Stmt], fns: &alloc::collections::BTreeMap<Str
                 b.define(n, updated); // value semantics: rebind the struct to its updated copy
             }
             Stmt::Block(inner) => { jssa_stmts(b, inner, fns)?; }
+            Stmt::Yield(e) => { let r = jssa_expr(b, e, fns).map_err(crate::ssa::SsaError::Msg)?; b.yield_val(r); }
             Stmt::Break => { b.break_loop()?; }
             Stmt::Continue => { b.continue_loop()?; }
             Stmt::Print(e) => {
@@ -3682,6 +3743,7 @@ pub fn lower_ssa(src: &str) -> Result<SP, String> {
     let parents = classify_parents(&structs, &iface_names)?;
     let method_map = resolve_method_map(&structs, &parents, &funcs);
     let _ = &method_map;
+    let gens2: BTreeMap<String, ()> = funcs.iter().filter(|f| f.is_gen).map(|f| (f.name.clone(), ())).collect();
     {
         // Always run: also resolves destructuring `__compN` markers by type (works even when the
         // program defines no struct methods).
@@ -3689,7 +3751,7 @@ pub fn lower_ssa(src: &str) -> Result<SP, String> {
         let efields = effective_fields(&structs, &parents)?;
         for f in funcs.iter_mut() {
             let mut env: BTreeMap<String, Ty> = f.params.iter().map(|(n, t)| (n.clone(), t.clone())).collect();
-            rewrite_struct_methods_typed_stmts(&mut f.body, &mut env, &own, &parents, &efields);
+            rewrite_struct_methods_typed_stmts(&mut f.body, &mut env, &own, &parents, &efields, &gens2);
         }
     }
     // Type-aware extension rewrite: route remaining `recv.m(args)` to a prelude/std extension ONLY
@@ -3701,7 +3763,7 @@ pub fn lower_ssa(src: &str) -> Result<SP, String> {
             let efields = effective_fields(&structs, &parents)?;
             for f in funcs.iter_mut() {
                 let mut env: BTreeMap<String, Ty> = f.params.iter().map(|(n, t)| (n.clone(), t.clone())).collect();
-                rewrite_ext_typed_stmts(&mut f.body, &mut env, &exts, &efields);
+                rewrite_ext_typed_stmts(&mut f.body, &mut env, &exts, &efields, &gens2);
             }
         }
     }
@@ -3726,10 +3788,13 @@ pub fn lower_ssa(src: &str) -> Result<SP, String> {
     order.extend(lifted.into_iter());
     let mut idx: alloc::collections::BTreeMap<String, u16> = alloc::collections::BTreeMap::new();
     for (i, f) in order.iter().enumerate() { if !f.name.starts_with("__lambda") { idx.insert(f.name.clone(), i as u16); } }
+    // Set of generator function indices (a call to one collects its yields into a list).
+    let gens: alloc::collections::BTreeSet<u16> = order.iter().enumerate().filter(|(_, f)| f.is_gen).map(|(i, _)| i as u16).collect();
     let mut pb = SPB::new();
     for f in &order {
         let params: Vec<(&str, STy)> = f.params.iter().map(|(n, _)| (n.as_str(), STy::I64)).collect();
         let mut b = Sb::new(&f.name, &params);
+        b.gens = gens.clone();
         jssa_stmts(&mut b, &f.body, &idx).map_err(|e| format!("{}", e))?;
         pb.add(b.finish());
     }
@@ -3848,6 +3913,7 @@ fn lift_stmt(st: &mut Stmt, base: u16, env: &mut Vec<String>, lifted: &mut Vec<F
         Stmt::ForRange { var, lo, hi, step, body, .. } => { lift_expr(lo, base, env, lifted); lift_expr(hi, base, env, lifted); if let Some(s) = step { lift_expr(s, base, env, lifted); } let mut e2 = env.clone(); e2.push(var.clone()); lift_stmts(body, base, &mut e2, lifted); }
         Stmt::Repeat { count, body } => { lift_expr(count, base, env, lifted); let mut e2 = env.clone(); e2.push("it".to_string()); lift_stmts(body, base, &mut e2, lifted); }
         Stmt::Block(b) => lift_stmts(b, base, env, lifted),
+        Stmt::Yield(e) => lift_expr(e, base, env, lifted),
         Stmt::Break | Stmt::Continue => {}
     }
 }
@@ -3872,7 +3938,7 @@ fn lift_expr(e: &mut Expr, base: u16, env: &mut Vec<String>, lifted: &mut Vec<Fu
             // synthesized params: captures first, then the lambda args (CallInd/2 appends them).
             let mut params: Vec<(String, Ty)> = caps.iter().map(|c| (c.clone(), Ty::Int)).collect();
             for p in &lam_params { params.push((p.clone(), Ty::Int)); }
-            lifted.push(Func { name: alloc::format!("__lambda{}", id), params, ret: Ty::Int, body: alloc::vec![Stmt::Return(body_expr)], bounds: BTreeMap::new(), defaults: Vec::new(), ext_recv: None });
+            lifted.push(Func { name: alloc::format!("__lambda{}", id), params, ret: Ty::Int, body: alloc::vec![Stmt::Return(body_expr)], bounds: BTreeMap::new(), is_gen: false, defaults: Vec::new(), ext_recv: None });
             *e = Expr::ClosureFn(id, caps);
         }
         Expr::Bin(_, a, b) => { lift_expr(a, base, env, lifted); lift_expr(b, base, env, lifted); }
@@ -3927,6 +3993,7 @@ fn rewrite_struct_methods_stmt(st: &mut Stmt, map: &alloc::collections::BTreeMap
         Stmt::ForRange { lo, hi, step, body, .. } => { rewrite_struct_methods_expr(lo, map); rewrite_struct_methods_expr(hi, map); if let Some(s) = step { rewrite_struct_methods_expr(s, map); } rewrite_struct_methods_stmts(body, map); }
         Stmt::Repeat { count, body } => { rewrite_struct_methods_expr(count, map); rewrite_struct_methods_stmts(body, map); }
         Stmt::Block(b) => rewrite_struct_methods_stmts(b, map),
+        Stmt::Yield(e) => rewrite_struct_methods_expr(e, map),
         Stmt::Break | Stmt::Continue => {}
     }
 }
@@ -4015,6 +4082,7 @@ fn rewrite_enum_stmt(st: &mut Stmt, enums: &EnumMap) {
         Stmt::ForIn { list, body, .. } => { rewrite_enum_expr(list, enums); rewrite_enum_stmts(body, enums); }
         Stmt::ForRange { lo, hi, step, body, .. } => { rewrite_enum_expr(lo, enums); rewrite_enum_expr(hi, enums); if let Some(s) = step { rewrite_enum_expr(s, enums); } rewrite_enum_stmts(body, enums); }
         Stmt::Block(b) => rewrite_enum_stmts(b, enums),
+        Stmt::Yield(e) => rewrite_enum_expr(e, enums),
         Stmt::Break | Stmt::Continue => {}
     }
 }
@@ -4064,6 +4132,7 @@ fn rewrite_data_calls_stmt(st: &mut Stmt, dc: &alloc::collections::BTreeMap<Stri
         Stmt::ForIn { list, body, .. } => { rewrite_data_calls_expr(list, dc); rewrite_data_calls_stmts(body, dc); }
         Stmt::ForRange { lo, hi, step, body, .. } => { rewrite_data_calls_expr(lo, dc); rewrite_data_calls_expr(hi, dc); if let Some(s) = step { rewrite_data_calls_expr(s, dc); } rewrite_data_calls_stmts(body, dc); }
         Stmt::Block(b) => rewrite_data_calls_stmts(b, dc),
+        Stmt::Yield(e) => rewrite_data_calls_expr(e, dc),
         Stmt::Break | Stmt::Continue => {}
     }
 }
@@ -4159,6 +4228,7 @@ fn rewrite_ext_calls_stmt(st: &mut Stmt, exts: &BTreeMap<String, (Ty, Ty, String
         Stmt::ForIn { list, body, .. } => { rewrite_ext_calls_expr(list, exts); rewrite_ext_calls_stmts(body, exts); }
         Stmt::ForRange { lo, hi, step, body, .. } => { rewrite_ext_calls_expr(lo, exts); rewrite_ext_calls_expr(hi, exts); if let Some(s) = step { rewrite_ext_calls_expr(s, exts); } rewrite_ext_calls_stmts(body, exts); }
         Stmt::Block(b) => rewrite_ext_calls_stmts(b, exts),
+        Stmt::Yield(e) => rewrite_ext_calls_expr(e, exts),
         Stmt::Break | Stmt::Continue => {}
     }
 }

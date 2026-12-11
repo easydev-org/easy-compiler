@@ -2231,6 +2231,8 @@ pub struct FnBuilder {
     terminated: bool,
     /// Loop context stack for break/continue: (loop head id, exit id, param names).
     loops: Vec<(BlockId, BlockId, Vec<(String, Ty)>)>,
+    /// Indices of generator functions (callers collect yields into a list).
+    pub gens: alloc::collections::BTreeSet<u16>,
 }
 
 impl FnBuilder {
@@ -2246,7 +2248,7 @@ impl FnBuilder {
             env.insert(String::from(*pname), r);
         }
         let blocks = alloc::vec![Block { params: pregs, insts: Vec::new(), term: Term::Halt }];
-        FnBuilder { name: String::from(name), types, blocks, cur: 0, env, terminated: false, loops: Vec::new() }
+        FnBuilder { name: String::from(name), types, blocks, cur: 0, env, terminated: false, loops: Vec::new(), gens: alloc::collections::BTreeSet::new() }
     }
 
     fn fresh(&mut self, ty: Ty) -> Reg {
