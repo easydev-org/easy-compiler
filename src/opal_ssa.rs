@@ -126,7 +126,9 @@ fn call_shape(i: &P) -> Option<(OpalBuiltin, usize)> {
 pub fn supported(code: &[P]) -> bool {
     code.iter().all(|i| {
         if let Some((b, argc)) = call_shape(i) {
-            return matches!(b, OpalBuiltin::Len) || map_builtin(b, argc).is_some();
+            return matches!(b, OpalBuiltin::Len)
+                || matches!((b, argc), (OpalBuiltin::SendTo, 2) | (OpalBuiltin::RecvFrom, 1))
+                || map_builtin(b, argc).is_some();
         }
         matches!(
             i,
@@ -178,8 +180,14 @@ fn effect(ins: &P, hi: i32, pc: usize) -> Result<Vec<(usize, i32)>, String> {
         P::Print => alloc::vec![(pc + 1, hi - 1)],
         P::Halt => Vec::new(),
         _ => {
-            if let Some((_b, argc)) = call_shape(ins) {
-                return Ok(alloc::vec![(pc + 1, hi - argc as i32 + 1)]);
+            if let Some((b, argc)) = call_shape(ins) {
+                // SendTo(value, to) pops 2 -> no push (net -2). RecvFrom: Opal pushes 0 then call,
+                // so pop 1 push 1 (net 0).
+                return Ok(match (b, argc) {
+                    (OpalBuiltin::SendTo, 2) => alloc::vec![(pc + 1, hi - 1)],
+                    (OpalBuiltin::RecvFrom, 1) => alloc::vec![(pc + 1, hi + 0)],
+                    _ => alloc::vec![(pc + 1, hi - argc as i32 + 1)],
+                });
             }
             return Err(unsupported(ins));
         }
@@ -464,6 +472,19 @@ fn convert(code: &[P], nslots: u16, nparams: usize, name: &str) -> Result<Func, 
                     let a = stack.pop().ok_or("len underflow")?;
                     let r = fresh!(Ty::I64);
                     insts.push(S::CollOp(r, CollOp::Len, alloc::vec![a]));
+                    stack.push(r);
+                }
+                _ if matches!(call_shape(ins), Some((OpalBuiltin::SendTo, 2))) => {
+                    // send(value, to): stack has value, to (to on top); returns 0.
+                    let to = stack.pop().ok_or("send to underflow")?;
+                    let val = stack.pop().ok_or("send val underflow")?;
+                    insts.push(S::SendMsgTo(to, val));
+                    let z = fresh!(Ty::I64); insts.push(S::I64(z, 0)); stack.push(z);
+                }
+                _ if matches!(call_shape(ins), Some((OpalBuiltin::RecvFrom, 1))) => {
+                    let _sentinel = stack.pop().ok_or("recv sentinel underflow")?;
+                    let r = fresh!(Ty::I64);
+                    insts.push(S::RecvMsg(r));
                     stack.push(r);
                 }
                 _ if call_shape(ins).is_some() => {
