@@ -67,6 +67,7 @@ enum Expr {
     Var(String),
     Bin(String, Box<Expr>, Box<Expr>),
     Neg(Box<Expr>),
+    Not(Box<Expr>),
     Call(String, Vec<Expr>),
     ListLit(Vec<Expr>),
     Index(Box<Expr>, Box<Expr>),
@@ -383,7 +384,7 @@ impl P {
                     Ok(Some(Stmt::ForIn { var, list: first, body }))
                 }
             }
-            Some(T::Id(n)) if n == "print" => {
+            Some(T::Id(n)) if n == "print" || n == "println" => {
                 self.bump();
                 self.eat_sym("(")?;
                 let e = self.parse_expr()?;
@@ -482,6 +483,7 @@ impl P {
     }
     fn parse_unary(&mut self) -> Result<Expr, String> {
         if self.at_sym("-") { self.bump(); return Ok(Expr::Neg(Box::new(self.parse_unary()?))); }
+        if self.at_sym("!") { self.bump(); return Ok(Expr::Not(Box::new(self.parse_unary()?))); }
         let mut e = self.parse_primary()?;
         loop {
             if self.at_sym("?.") {
@@ -686,6 +688,7 @@ impl Checker {
                 None => { self.fail(format!("unknown variable `{}`", n)); Ty::Int }
             },
             Expr::Neg(x) => { let t = self.check_expr(x); if t != Ty::Int { self.fail(format!("unary `-` on non-integer `{}`", t.show())); } Ty::Int }
+            Expr::Not(x) => { let t = self.check_expr(x); if t != Ty::Bool { self.fail(format!("unary `!` on non-bool `{}`", t.show())); } Ty::Bool }
             Expr::Bin(op, a, b) => {
                 let ta = self.check_expr(a); let tb = self.check_expr(b);
                 match op.as_str() {
@@ -1087,6 +1090,7 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
         Expr::Null => b.const_i64(0),
         Expr::Var(n) => b.load(n).map_err(|e| format!("{}", e))?,
         Expr::Neg(x) => { let a = jssa_expr(b, x, fns)?; b.neg(a) }
+        Expr::Not(x) => { let a = jssa_expr(b, x, fns)?; b.not(a) }
         Expr::Ok(x) => { let a = jssa_expr(b, x, fns)?; b.builtin(B::OkNew, &[a], STy::Unit) }
         Expr::Err(x) => { let a = jssa_expr(b, x, fns)?; b.builtin(B::ErrNew, &[a], STy::Unit) }
         Expr::Try(x) => {
