@@ -635,3 +635,33 @@ pub fn to_flint(src: &str) -> Result<String, String> {
     check(src).map_err(|e| format!("{}", e))?;
     lower_to_flint(src)
 }
+
+// ---------------- Language plugin impl (see src/plugin.rs) ----------------
+
+/// Graphite as a `Language` plugin: Rust-like ownership, **compiled to native ELF**.
+pub struct GraphiteLang;
+
+impl crate::plugin::Language for GraphiteLang {
+    fn name(&self) -> &'static str { "graphite" }
+    fn ext(&self) -> &'static str { "gra" }
+    fn runtime(&self) -> crate::plugin::RuntimeSpec {
+        // No GC: ownership is discharged at compile time; native codegen.
+        crate::plugin::RuntimeSpec { gc: crate::managed::GcPolicy::MarkSweep, kind: crate::plugin::ExecKind::NativeAot }
+    }
+    fn check(&self, src: &str) -> Result<(), crate::plugin::LangError> {
+        check(src).map_err(|e| crate::plugin::LangError::new(crate::plugin::Phase::Ownership, alloc::format!("{}", e)))
+    }
+    fn lower(&self, src: &str) -> Result<crate::ir::Program, crate::plugin::LangError> {
+        // AOT languages don't run on the shared IR; they go straight to native via compile_aot.
+        let _ = src;
+        Err(crate::plugin::LangError::new(crate::plugin::Phase::Lower, "graphite is AOT-only (see compile_aot)"))
+    }
+    fn compile_aot(&self, src: &str, target: easy_elf::Target) -> Result<alloc::vec::Vec<u8>, crate::plugin::LangError> {
+        compile(src, target).map_err(|e| crate::plugin::LangError::new(crate::plugin::Phase::Lower, e))
+    }
+    fn run_typed(&self, src: &str) -> Result<alloc::vec::Vec<alloc::string::String>, crate::plugin::LangError> {
+        run(src).map_err(|e| crate::plugin::LangError::new(crate::plugin::Phase::Runtime, e))
+    }
+}
+
+pub fn plugin() -> alloc::boxed::Box<dyn crate::plugin::Language> { alloc::boxed::Box::new(GraphiteLang) }

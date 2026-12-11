@@ -678,3 +678,30 @@ pub fn run(src: &str) -> Result<Vec<String>, String> {
 /// Frontend entry (compile-to-IR is not wired for Jade's typed semantics yet; Jade runs on
 /// its own typed evaluator). Kept for API symmetry with other languages.
 pub fn check_and_run(src: &str) -> Result<Vec<String>, String> { run(src) }
+
+// ---------------- Language plugin impl (see src/plugin.rs) ----------------
+
+/// Jade as a `Language` plugin: static typing + `T?` + Result/`?`, on a typed evaluator.
+pub struct JadeLang;
+
+impl crate::plugin::Language for JadeLang {
+    fn name(&self) -> &'static str { "jade" }
+    fn ext(&self) -> &'static str { "jad" }
+    fn runtime(&self) -> crate::plugin::RuntimeSpec {
+        crate::plugin::RuntimeSpec { gc: crate::managed::GcPolicy::MarkSweep, kind: crate::plugin::ExecKind::TypedEvaluator }
+    }
+    fn check(&self, src: &str) -> Result<(), crate::plugin::LangError> {
+        check(src).map_err(|e| crate::plugin::LangError::new(crate::plugin::Phase::TypeCheck, alloc::format!("{}", e)))
+    }
+    fn lower(&self, _src: &str) -> Result<crate::ir::Program, crate::plugin::LangError> {
+        // Jade's full semantics (T?, Result/?, null narrowing) live in the typed evaluator;
+        // the shared-IR lowering covers a subset. For now the plugin reports it via run_typed.
+        Err(crate::plugin::LangError::new(crate::plugin::Phase::Lower, "jade runs on its typed evaluator (see run_typed)"))
+    }
+    fn run_typed(&self, src: &str) -> Result<alloc::vec::Vec<alloc::string::String>, crate::plugin::LangError> {
+        run(src).map_err(|e| crate::plugin::LangError::new(crate::plugin::Phase::Runtime, e))
+    }
+}
+
+/// Factory used by the registry.
+pub fn plugin() -> alloc::boxed::Box<dyn crate::plugin::Language> { alloc::boxed::Box::new(JadeLang) }

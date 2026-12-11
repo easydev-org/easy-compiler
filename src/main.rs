@@ -424,6 +424,24 @@ fn main() {
         return;
     }
 
+    // --plugins: list the loaded language plugins (the Language-trait registry) with their
+    // runtime profile, proving each language is a self-contained unit the core drives.
+    if argv[0] == "--plugins" {
+        let g = easy_compiler::geode::default_geode(1_000_000);
+        println!("language plugins ({}):", g.plugins.count());
+        for n in g.plugins.names() {
+            let l = g.plugins.get(&n).unwrap();
+            let r = l.runtime();
+            let kind = match r.kind {
+                easy_compiler::plugin::ExecKind::SharedIr => "shared-ir",
+                easy_compiler::plugin::ExecKind::NativeAot => "native-aot",
+                easy_compiler::plugin::ExecKind::TypedEvaluator => "typed-eval",
+            };
+            println!("  {:<10} .{}  gc={}  kind={}", l.name(), l.ext(), r.gc.name(), kind);
+        }
+        return;
+    }
+
     if argv[0] == "--geode-all" {
         let mut g = easy_compiler::geode::default_geode(5_000_000);
         let gd = g.submit("basalt", "go", "print(6 * 7)").unwrap();

@@ -48,6 +48,8 @@ pub struct Geode {
     frontends: BTreeMap<String, Frontend>,
     /// per-language default GC policy
     policies: BTreeMap<String, GcPolicy>,
+    /// plugin registry (Language trait objects) — the plugin seam for self-contained langs
+    pub plugins: crate::plugin::Registry,
     /// the running image (Geode's interpreter over Nodule runtime services)
     pub vm: Interp,
     /// log of submitted jobs
@@ -72,7 +74,7 @@ pub struct Job {
 
 impl Geode {
     pub fn new(max_steps: u64) -> Self {
-        Geode { frontends: BTreeMap::new(), policies: BTreeMap::new(), vm: Interp::new(max_steps), jobs: Vec::new(), mode: Mode::Jit }
+        Geode { frontends: BTreeMap::new(), policies: BTreeMap::new(), plugins: crate::plugin::Registry::new(), vm: Interp::new(max_steps), jobs: Vec::new(), mode: Mode::Jit }
     }
     /// Select execution mode (Jit for dev, Aot for release).
     pub fn set_mode(&mut self, m: Mode) { self.mode = m; }
@@ -83,7 +85,28 @@ impl Geode {
         self.policies.insert(name.to_string(), policy);
     }
 
-    pub fn languages(&self) -> Vec<String> { self.frontends.keys().cloned().collect() }
+    /// Register a self-contained language plugin (Language trait object). Its name, GC
+    /// policy and execution kind all come from the plugin itself — the core holds no
+    /// language-specific knowledge.
+    pub fn register_plugin(&mut self, lang: alloc::boxed::Box<dyn crate::plugin::Language>) {
+        let name = alloc::string::String::from(lang.name());
+        let pol = lang.runtime().gc;
+        self.plugins.add(lang);
+        self.policies.insert(name, pol);
+    }
+
+    /// Run a plugin-language program on its own typed evaluator, returning printed output.
+    pub fn run_plugin(&self, name: &str, src: &str) -> Result<Vec<alloc::string::String>, alloc::string::String> {
+        let l = self.plugins.get(name).ok_or_else(|| alloc::format!("no plugin `{}`", name))?;
+        l.run_typed(src).map_err(|e| alloc::format!("{}", e))
+    }
+
+    pub fn languages(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.frontends.keys().cloned().collect();
+        for n in self.plugins.names() { if !v.contains(&n) { v.push(n); } }
+        v.sort();
+        v
+    }
 
     /// Submit source in language `lang` to run as a new domain `name`. Returns the
     /// domain id (or an error if the language is unknown / source fails to compile).
@@ -225,6 +248,11 @@ pub fn default_geode(max_steps: u64) -> Geode {
     g.register("fluorite", make_frontend("fluorite"), GcPolicy::MarkSweep);
     g.register("tourmaline", make_frontend("tourmaline"), GcPolicy::MarkSweep);
     g.register("diamond", make_frontend("diamond"), GcPolicy::MarkSweep);
+    // Self-contained language PLUGINS (src/plugin.rs): they carry their own parser/checker/
+    // lowering/runtime — the core registers them through the Language trait, no per-language
+    // knowledge here.
+    g.register_plugin(crate::jade::plugin());
+    g.register_plugin(crate::graphite::plugin());
     g
 }
 
@@ -381,4 +409,24 @@ mod tests {
         assert_eq!(g.output(d), vec!["3".to_string()]);
     }
 
+}
+
+#[cfg(test)]
+mod plugin_tests {
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn geode_drives_plugins_via_trait() {
+        // Geode owns a plugin registry and drives Jade (typed evaluator) and Graphite
+        // (native AOT) purely through the Language trait.
+        let g = default_geode(1_000_000);
+        let langs = g.languages();
+        assert!(langs.contains(&"jade".to_string()));
+        assert!(langs.contains(&"graphite".to_string()));
+        // Jade runs on its typed evaluator via the plugin registry.
+        assert_eq!(g.run_plugin("jade", "fun main() { val x: i64 = 6 * 7\nprint(x) }").unwrap(), vec!["42".to_string()]);
+        // Graphite's ownership check is enforced through the same interface.
+        assert!(g.plugins.get("graphite").unwrap().check("fn main() -> i64 { let a: str = \"x\"; let b: str = a; print(a); return 0; }").is_err());
+    }
 }

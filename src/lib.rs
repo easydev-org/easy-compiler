@@ -51,6 +51,7 @@ pub mod managed;
 pub mod nodule;
 pub mod caps;
 pub mod ir;
+pub mod plugin;
 pub mod geode;
 pub mod jit;
 pub mod conformance;
