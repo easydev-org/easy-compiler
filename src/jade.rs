@@ -65,6 +65,8 @@ enum Expr {
     Call(String, Vec<Expr>),
     ListLit(Vec<Expr>),
     Index(Box<Expr>, Box<Expr>),
+    /// `if cond { a } else { b }` used as an expression; both arms yield the same type.
+    If(Box<Expr>, Box<Expr>, Box<Expr>),
     Ok(Box<Expr>),
     Err(Box<Expr>),
     Try(Box<Expr>),
@@ -333,6 +335,14 @@ impl P {
             Some(T::Kw(k)) if k == "null" => Ok(Expr::Null),
             Some(T::Kw(k)) if k == "Ok" => { self.eat_sym("(")?; let e = self.parse_expr()?; self.eat_sym(")")?; Ok(Expr::Ok(Box::new(e))) }
             Some(T::Kw(k)) if k == "Err" => { self.eat_sym("(")?; let e = self.parse_expr()?; self.eat_sym(")")?; Ok(Expr::Err(Box::new(e))) }
+            Some(T::Kw(k)) if k == "if" => {
+                let cond = self.parse_expr()?;
+                self.eat_sym("{")?; let a = self.parse_expr()?; self.eat_sym("}")?;
+                if !self.at_kw("else") { return Err("`if`-expression needs an `else` branch".into()); }
+                self.bump();
+                self.eat_sym("{")?; let b = self.parse_expr()?; self.eat_sym("}")?;
+                Ok(Expr::If(Box::new(cond), Box::new(a), Box::new(b)))
+            }
             Some(T::Id(n)) => {
                 if self.at_sym("(") {
                     self.bump();
@@ -463,6 +473,15 @@ impl Checker {
                     }
                 }
                 ret
+            }
+            Expr::If(cond, a, b) => {
+                let ct = self.check_expr(cond);
+                if ct != Ty::Bool { self.fail(format!("`if` condition must be bool, got `{}`", ct.show())); }
+                let ta = self.check_expr(a);
+                let tb = self.check_expr(b);
+                if self.assignable(&tb, &ta) { ta }
+                else if self.assignable(&ta, &tb) { tb }
+                else { self.fail(format!("`if` branches have incompatible types `{}` vs `{}`", ta.show(), tb.show())); ta }
             }
             Expr::Ok(x) => { let t = self.check_expr(x); Ty::Result(Box::new(t), Box::new(Ty::Str)) }
             Expr::Err(x) => { let t = self.check_expr(x); Ty::Result(Box::new(Ty::Int), Box::new(t)) }
@@ -665,6 +684,18 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
                 o => return Err(format!("jade ssa: bad op {}", o)),
             };
             b.bin(o, a, c)
+        }
+        Expr::If(cond, a, bb_) => {
+            let c = jssa_expr(b, cond, fns)?;
+            // Evaluate both arms into a shared result cell.
+            let z = b.const_i64(0);
+            let out = b.ref_new(z);
+            let a2 = (**a).clone(); let b2 = (**bb_).clone();
+            b.if_else(c,
+                |br| { let r = jssa_expr(br, &a2, fns).map_err(crate::ssa::SsaError::Msg)?; br.ref_set(out, r); Ok(()) },
+                |br| { let r = jssa_expr(br, &b2, fns).map_err(crate::ssa::SsaError::Msg)?; br.ref_set(out, r); Ok(()) },
+            ).map_err(|e| format!("{}", e))?;
+            b.ref_get(out)
         }
         Expr::ListLit(items) => {
             let mut regs = Vec::new();
