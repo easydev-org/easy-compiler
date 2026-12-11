@@ -10,8 +10,9 @@ Per the project decision: **one main repository**, not one repo per language.
 
 It contains, in one Cargo workspace:
 
-* **Core foundation** (not plugins): the shared `ir::Instr`, the cranelift backend/ELF
-  writer, the `Nodule` runtime (per-domain heap + GC dispatch + `caps` interop) and the
+* **Core foundation** (not plugins): the shared `ir::Instr`, the **pluggable backends**
+  ([`target::Backend`](backends.md): cranelift native + portable WASM), the ELF writer,
+  the `Nodule` runtime (per-domain heap + GC dispatch + `caps` interop) and the
   type ABI (`types` / `marshal` / `boundary`).
 * **`earthvm`**: the external host VM that runs every language as a
   domain, with `Mode::Jit` / `Mode::Aot`.

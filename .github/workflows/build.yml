@@ -620,6 +620,21 @@ jobs:
           cargo test --bin easyc jit_loop_matches -- --exact
           echo "OK: Nodule Instr -> cranelift native code, executes and matches the interpreter"
 
+      - name: Pluggable backends (Backend trait) + WASM backend (IR portability)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --lib target:: | grep -E "test result"
+          cargo build --bin easyc
+          # compile a real program to portable WebAssembly via the pluggable backend
+          ./target/debug/easyc --wasm flint examples/answer.fl -o /tmp/ans.wasm
+          test -f /tmp/ans.wasm
+          head -c4 /tmp/ans.wasm | od -An -tx1 | grep -q "00 61 73 6d"
+          # run it in a real engine if Node is available, else just validate the binary
+          if command -v node >/dev/null 2>&1; then
+            node -e "const fs=require('fs');const b=fs.readFileSync('/tmp/ans.wasm');const o=[];WebAssembly.instantiate(b,{env:{print:v=>o.push(Number(v))}}).then(({instance})=>{const r=instance.exports.main();if(Number(r)!==42){console.error('wasm main()=',r);process.exit(1)}console.log('OK: wasm main() = 42')})"
+          fi
+          echo "OK: same stack IR -> cranelift native OR portable .wasm (backends are swappable)"
+
 
       - name: EarthVm — external heavy VM hosting multiple languages
         run: |

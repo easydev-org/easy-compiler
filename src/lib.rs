@@ -71,6 +71,9 @@ pub mod mica;
 pub mod spinel;
 pub mod obsidian;
 pub mod backend;
+pub mod backend_native;
+pub mod backend_wasm;
+pub mod target;
 
 use alloc::string::String;
 use alloc::vec::Vec;

@@ -20,6 +20,7 @@ fn main() {
         eprintln!("");
         eprintln!("Run / execute:");
         eprintln!("  easyc --run <basalt|golike|kotlinlike|dartlike> <file>   # AOT-first, interp fallback");
+        eprintln!("  easyc --wasm <lang> <file> [-o out.wasm]   # compile to portable WebAssembly (pluggable backend)");
         eprintln!("  easyc --opal <file.op>              # Python-like script (host networking)");
         eprintln!("  easyc --opal-on-runtime <file.op>   # Opal as a Nodule domain");
         eprintln!("  easyc --opal-bc <file.op>           # disassemble Opal bytecode");
@@ -404,6 +405,34 @@ fn main() {
             Ok(()) => { eprintln!("[interp]"); for line in it.output(id) { println!("{}", line); } maybe_print_gc_stats(&it.rt); std::process::exit(0); }
             Err(e) => { eprintln!("runtime error: {:?}", e); std::process::exit(1); }
         }
+    }
+
+    // --wasm <lang> <file> [-o out.wasm]: lower a program to the shared stack IR, then
+    // compile it with the pluggable WASM backend (no cranelift) into a portable `.wasm`
+    // module. Proves the IR is backend-independent (same IR as the native path).
+    if argv[0] == "--wasm" {
+        let lang = argv.get(1).cloned().unwrap_or_default();
+        let file = match argv.get(2) { Some(f) => f.clone(), None => { eprintln!("usage: easyc --wasm <lang> <file> [-o out.wasm]"); std::process::exit(2); } };
+        let src = std::fs::read_to_string(&file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
+        let prog = match lang.as_str() {
+            "basalt" => easy_lang_compiler::basalt::to_ir_program(&src),
+            "opal" => easy_lang_compiler::opal::to_ir_program(&src),
+            "flint" | "jade" | "quartz" | "amber" | "graphite" | "mica" | "spinel"
+            | "obsidian" | "onyx" | "slate" | "fluorite" | "tourmaline" | "diamond"
+                => easy_lang_compiler::dialects::compile(lang.as_str(), &src),
+            other => { eprintln!("unknown language: {}", other); std::process::exit(2); }
+        };
+        let prog = match prog { Ok(p) => p, Err(e) => { eprintln!("compile error: {}", e); std::process::exit(1); } };
+        let bytes = match easy_lang_compiler::target::compile_to(&prog, easy_lang_compiler::target::Output::Wasm) {
+            Ok(b) => b,
+            Err(e) => { eprintln!("wasm backend: {}", e); std::process::exit(1); }
+        };
+        let out = if let Some(pos) = argv.iter().position(|a| a == "-o") {
+            argv.get(pos + 1).cloned().unwrap_or_else(|| "out.wasm".to_string())
+        } else { "out.wasm".to_string() };
+        if let Err(e) = std::fs::write(&out, &bytes) { eprintln!("write {}: {}", out, e); std::process::exit(1); }
+        eprintln!("[wasm] wrote {} ({} bytes)", out, bytes.len());
+        std::process::exit(0);
     }
 
     // --earthvm-demo: the EXTERNAL heavy VM hosting multiple language frontends as a
