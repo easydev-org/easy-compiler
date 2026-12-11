@@ -60,6 +60,11 @@ fn convert_func(name: &str, code: &[Instr], nparams: u8, nlocals: u16) -> Result
                 Instr::VecLen => (hi, alloc::vec![i + 1]),      // pop handle, push len
                 Instr::VecGet => (hi - 1, alloc::vec![i + 1]),  // pop handle+idx, push val
                 Instr::VecSet => (hi - 3, alloc::vec![i + 1]),  // pop handle+idx+val
+                Instr::List(n) => (hi - (*n as i32) + 1, alloc::vec![i + 1]),   // pop n, push list
+                Instr::Dict(n) => (hi - 2 * (*n as i32) + 1, alloc::vec![i + 1]), // pop 2n, push dict
+                Instr::IndexGet => (hi - 1, alloc::vec![i + 1]),                 // pop coll+idx, push
+                Instr::IndexSet => (hi - 2, alloc::vec![i + 1]),                 // pop coll+idx+val, push val
+                Instr::DictGet => (hi - 2, alloc::vec![i + 1]),                  // pop dict+key+dflt, push
                 Instr::Alloc(_, _) | Instr::HeapCount => (hi + 1, alloc::vec![i + 1]),
                 Instr::Collect => (hi, alloc::vec![i + 1]),
                 Instr::LoadIdx(_, _) => (hi, alloc::vec![i + 1]),        // pop idx, push val
@@ -350,6 +355,49 @@ fn convert_func(name: &str, code: &[Instr], nparams: u8, nlocals: u16) -> Result
                 Instr::Recv => {
                     let r = fresh(&mut types, Ty::I64);
                     insts.push(SInst::RecvMsg(r));
+                    stack.push(r);
+                }
+                Instr::List(n) => {
+                    let mut elems = Vec::new();
+                    for _ in 0..*n { elems.push(stack.pop().ok_or("list elem")?); }
+                    elems.reverse();
+                    let r = fresh(&mut types, Ty::Unit);
+                    insts.push(SInst::CollOp(r, crate::ssa::CollOp::NewList, elems));
+                    stack.push(r);
+                }
+                Instr::Dict(n) => {
+                    // stack has k0 v0 k1 v1 ... ; pop 2n and reverse pair order
+                    let mut flat = Vec::new();
+                    for _ in 0..(2 * (*n as usize)) { flat.push(stack.pop().ok_or("dict elem")?); }
+                    flat.reverse();
+                    let r = fresh(&mut types, Ty::Unit);
+                    insts.push(SInst::CollOp(r, crate::ssa::CollOp::NewDict, flat));
+                    stack.push(r);
+                }
+                Instr::IndexGet => {
+                    let idx = stack.pop().ok_or("indexget idx")?;
+                    let coll = stack.pop().ok_or("indexget coll")?;
+                    let r = fresh(&mut types, Ty::Unit);
+                    // list vs dict decided at runtime by CollOp? IndexGet is generic -> use ListGet
+                    // for ints and DictGet for others. Emit ListGet (dict keys as int work too via get).
+                    insts.push(SInst::CollOp(r, crate::ssa::CollOp::ListGet, alloc::vec![coll, idx]));
+                    stack.push(r);
+                }
+                Instr::IndexSet => {
+                    // stack: coll, idx, val (val on top) -> push val back (IndexSet yields val)
+                    let val = stack.pop().ok_or("indexset val")?;
+                    let idx = stack.pop().ok_or("indexset idx")?;
+                    let coll = stack.pop().ok_or("indexset coll")?;
+                    let r = fresh(&mut types, Ty::Unit);
+                    insts.push(SInst::CollOp(r, crate::ssa::CollOp::DictSet, alloc::vec![coll, idx, val]));
+                    stack.push(val);
+                }
+                Instr::DictGet => {
+                    let _dflt = stack.pop().ok_or("dictget dflt")?;
+                    let key = stack.pop().ok_or("dictget key")?;
+                    let coll = stack.pop().ok_or("dictget coll")?;
+                    let r = fresh(&mut types, Ty::Unit);
+                    insts.push(SInst::CollOp(r, crate::ssa::CollOp::DictGet, alloc::vec![coll, key]));
                     stack.push(r);
                 }
                 Instr::Print => {

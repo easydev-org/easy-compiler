@@ -155,6 +155,8 @@ pub enum Inst {
     RecvAny(Reg),
     /// Persistent-collection operation producing `dst`: see [`MapKind`].
     MapOp(Reg, MapKind, Vec<Reg>),
+    /// Dynamic list/dict op (Opal containers): see [`CollOp`].
+    CollOp(Reg, CollOp, Vec<Reg>),
     /// `dst = host.syscall(nr, a, b, c, d, e, f)` — a real OS syscall on native, or a host
     /// stub in the interpreter. Powers Flint's `syscall(...)`/mmap-based runtime.
     Syscall(Reg, Vec<Reg>),
@@ -234,7 +236,22 @@ pub enum MapKind {
     New,
 }
 
-/// Numeric-array operations (n-dimensional, row-major). 1-based indexing like Julia.
+/// Dynamic list/dict operations (the family's Python-like containers).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CollOp {
+    /// list(v0, v1, …) -> a new list (args are the N elements)
+    NewList,
+    /// dict(k0, v0, k1, v1, …) -> a new dict
+    NewDict,
+    /// list_get(list, idx) -> element (or unit out of range)
+    ListGet,
+    /// dict_get(dict, key) -> value (or unit if absent)
+    DictGet,
+    /// dict_set(dict, key, val) -> the dict with key=val (mutates in place, returns it)
+    DictSet,
+    /// len(coll) -> element/entry count
+    Len,
+}
 #[derive(Clone, Debug, PartialEq)]
 pub enum ArrOp {
     /// zeros(d0, d1, …) — a fresh array of the given shape.
@@ -269,7 +286,7 @@ impl Inst {
             Inst::SendMsg(_, _) => None,
             Inst::RecvTag(r, _) => Some(*r),
             Inst::RecvAny(r) => Some(*r),
-            Inst::MapOp(r, _, _) => Some(*r),
+            Inst::MapOp(r, _, _) | Inst::CollOp(r, _, _) => Some(*r),
             Inst::Syscall(r, _) | Inst::MemLoad(r, _) | Inst::MemAlloc(r, _) | Inst::AtomicOp(r, _, _) | Inst::FnAddr(r, _) | Inst::VecOp(r, _, _) | Inst::StrLenBytes(r, _) | Inst::StrCharCount(r, _) | Inst::LocalAlloc(r, _) | Inst::LocalGet(r, _, _) => Some(*r),
             Inst::LocalSet(_, _, _) => None,
             Inst::MemStore(_, _) | Inst::CtxSwitch(_, _) => None,
@@ -415,6 +432,10 @@ pub enum SVal {
     Map(alloc::vec::Vec<(i64, i64)>),
     /// A persisted i64 vector; prints `[a b c]`.
     Vec(alloc::vec::Vec<i64>),
+    /// A dynamic list of arbitrary values (Opal list). Prints `[a, b, c]`.
+    List(alloc::vec::Vec<SVal>),
+    /// A dynamic dict of arbitrary key/value pairs (Opal dict). Prints `{k: v, ...}`.
+    Dict(alloc::vec::Vec<(SVal, SVal)>),
     Unit,
 }
 
@@ -435,6 +456,8 @@ impl SVal {
             SVal::Msg(m) => m.is_some(),
             SVal::Map(m) => !m.is_empty(),
             SVal::Vec(v) => !v.is_empty(),
+            SVal::List(v) => !v.is_empty(),
+            SVal::Dict(v) => !v.is_empty(),
             SVal::Unit => false,
         }
     }
@@ -505,6 +528,14 @@ impl SVal {
             SVal::Vec(vs) => {
                 let parts: alloc::vec::Vec<String> = vs.iter().map(|x| alloc::format!("{}", x)).collect();
                 alloc::format!("[{}]", parts.join(" "))
+            }
+            SVal::List(xs) => {
+                let parts: alloc::vec::Vec<String> = xs.iter().map(|x| x.show()).collect();
+                alloc::format!("[{}]", parts.join(", "))
+            }
+            SVal::Dict(kv) => {
+                let parts: alloc::vec::Vec<String> = kv.iter().map(|(k, v)| alloc::format!("{}: {}", k.show(), v.show())).collect();
+                alloc::format!("{{{}}}", parts.join(", "))
             }
             SVal::Unit => String::new(),
         }
@@ -1115,6 +1146,71 @@ impl Interp {
                 };
                 self.set(regs, *r, out)
             }
+            Inst::CollOp(r, op, args) => {
+                use crate::ssa::CollOp::*;
+                // Lists/dicts are cell-backed (identity) so in-place set is observable.
+                let out = match op {
+                    NewList => {
+                        let mut v = alloc::vec::Vec::with_capacity(args.len());
+                        for a in args { v.push(self.get(regs, *a)?.clone()); }
+                        self.cells.push(SVal::List(v));
+                        SVal::Cell(self.cells.len() - 1)
+                    }
+                    NewDict => {
+                        let mut d: alloc::vec::Vec<(SVal, SVal)> = alloc::vec::Vec::new();
+                        let mut i = 0;
+                        while i + 1 < args.len() {
+                            let k = self.get(regs, args[i])?.clone();
+                            let v = self.get(regs, args[i + 1])?.clone();
+                            match d.iter_mut().find(|(kk, _)| *kk == k) { Some(slot) => slot.1 = v, None => d.push((k, v)) }
+                            i += 2;
+                        }
+                        self.cells.push(SVal::Dict(d));
+                        SVal::Cell(self.cells.len() - 1)
+                    }
+                    ListGet => {
+                        let cv = self.get(regs, args[0])?.clone();
+                        let kv = self.get(regs, args[1])?.clone();
+                        let coll = match cv { SVal::Cell(i) => self.cells.get(i).cloned().unwrap_or(SVal::Unit), o => o };
+                        match coll {
+                            SVal::List(v) => {
+                                let idx = match kv { SVal::Int(i) => i, _ => -1 };
+                                if idx >= 0 { v.get(idx as usize).cloned().unwrap_or(SVal::Unit) } else { SVal::Unit }
+                            }
+                            SVal::Dict(d) => d.iter().find(|(kk, _)| *kk == kv).map(|(_, v)| v.clone()).unwrap_or(SVal::Unit),
+                            _ => SVal::Unit,
+                        }
+                    }
+                    DictGet => {
+                        let cv = self.get(regs, args[0])?.clone();
+                        let k = self.get(regs, args[1])?.clone();
+                        let coll = match cv { SVal::Cell(i) => self.cells.get(i).cloned().unwrap_or(SVal::Unit), o => o };
+                        match coll { SVal::Dict(d) => d.iter().find(|(kk, _)| *kk == k).map(|(_, v)| v.clone()).unwrap_or(SVal::Unit), _ => SVal::Unit }
+                    }
+                    DictSet => {
+                        let cv = self.get(regs, args[0])?.clone();
+                        let k = self.get(regs, args[1])?.clone();
+                        let v = self.get(regs, args[2])?.clone();
+                        if let SVal::Cell(i) = cv {
+                            if let Some(slot) = self.cells.get_mut(i) {
+                                match slot {
+                                    SVal::Dict(d) => match d.iter_mut().find(|(kk, _)| *kk == k) { Some(s) => s.1 = v, None => d.push((k, v)) },
+                                    SVal::List(l) => { if let SVal::Int(idx) = k { let idx = idx as usize; if idx < l.len() { l[idx] = v; } else { l.push(v); } } }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        cv
+                    }
+                    Len => {
+                        let cv = self.get(regs, args[0])?.clone();
+                        let coll = match cv { SVal::Cell(i) => self.cells.get(i).cloned().unwrap_or(SVal::Unit), o => o };
+                        let n = match coll { SVal::List(v) => v.len(), SVal::Dict(d) => d.len(), SVal::Str(s) => s.chars().count(), SVal::Vec(v) => v.len(), _ => 0 };
+                        SVal::Int(n as i64)
+                    }
+                };
+                self.set(regs, *r, out)
+            }
             Inst::ObjGet(r, obj, name) => {
                 let ov = self.get(regs, *obj)?.clone();
                 let out = match ov {
@@ -1246,7 +1342,15 @@ impl Interp {
                         let h = self.get(regs, args[0])?.clone();
                         let n = match &h {
                             SVal::Str(s) => s.chars().count() as i64,
-                            SVal::Cell(i) => match self.cells.get(*i) { Some(SVal::Vec(vs)) => vs.len() as i64, _ => 0 },
+                            SVal::List(v) => v.len() as i64,
+                            SVal::Dict(d) => d.len() as i64,
+                            SVal::Cell(i) => match self.cells.get(*i) {
+                                Some(SVal::Vec(vs)) => vs.len() as i64,
+                                Some(SVal::List(vs)) => vs.len() as i64,
+                                Some(SVal::Dict(d)) => d.len() as i64,
+                                Some(SVal::Str(s)) => s.chars().count() as i64,
+                                _ => 0,
+                            },
                             _ => 0,
                         };
                         SVal::Int(n)
@@ -1671,6 +1775,12 @@ impl FnBuilder {
     pub fn recv_any(&mut self) -> Reg {
         let r = self.fresh(Ty::Unit);
         self.push(Inst::RecvAny(r));
+        r
+    }
+    /// dynamic list/dict op (Opal containers).
+    pub fn coll_op(&mut self, op: CollOp, args: &[Reg]) -> Reg {
+        let r = self.fresh(Ty::I64);
+        self.push(Inst::CollOp(r, op, args.to_vec()));
         r
     }
     /// persistent map/collection op.
