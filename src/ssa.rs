@@ -1606,12 +1606,12 @@ impl FnBuilder {
         // terminate the current block with a branch
         self.set_term(Term::Br(cond, then_id, pre_regs.clone(), else_id, pre_regs));
 
-        // then arm
+        // then arm — jump to join with ONLY the pre-branch variables (the join block's
+        // params), so any branch-introduced variables don't corrupt the arity/dominance.
         self.enter_block(then_id, &pre_names, &then_params);
         then_f(self)?;
         if !self.terminated {
-            let then_out = self.snapshot_env();
-            let then_regs: Vec<Reg> = then_out.iter().map(|(_, _, r)| *r).collect();
+            let then_regs: Vec<Reg> = pre_names.iter().map(|(n, _)| *self.env.get(n).unwrap_or(&0)).collect();
             self.set_term(Term::Jmp(join_id, then_regs));
         }
 
@@ -1619,8 +1619,7 @@ impl FnBuilder {
         self.enter_block(else_id, &pre_names, &else_params);
         else_f(self)?;
         if !self.terminated {
-            let else_out = self.snapshot_env();
-            let else_regs: Vec<Reg> = else_out.iter().map(|(_, _, r)| *r).collect();
+            let else_regs: Vec<Reg> = pre_names.iter().map(|(n, _)| *self.env.get(n).unwrap_or(&0)).collect();
             self.set_term(Term::Jmp(join_id, else_regs));
         }
 
