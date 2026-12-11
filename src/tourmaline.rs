@@ -250,187 +250,9 @@ impl P {
     }
 }
 
-// ---------------- Runtime: arrays, broadcasting, multiple dispatch ----------------
-
-#[derive(Clone, Debug)]
-enum Val { Int(i64), Bool(bool), Arr { shape: Vec<usize>, data: Vec<i64> } }
-impl Val {
-    fn ty(&self) -> Ty { match self { Val::Int(_) => Ty::Int, Val::Bool(_) => Ty::Bool, Val::Arr{..} => Ty::Arr } }
-    fn show(&self) -> String {
-        match self {
-            Val::Int(i) => format!("{}", i), Val::Bool(b) => (if *b {"true"} else {"false"}).into(),
-            Val::Arr { shape, data } => {
-                if shape.len() == 1 { let parts: Vec<String> = data.iter().map(|x| format!("{}", x)).collect(); format!("[{}]", parts.join(" ")) }
-                else if shape.len() == 2 {
-                    let cols = shape[1]; let mut rows = Vec::new(); let mut r = 0;
-                    while r * cols < data.len() { let row: Vec<String> = data[r*cols..core::cmp::min((r+1)*cols, data.len())].iter().map(|x| format!("{}", x)).collect(); rows.push(format!("[{}]", row.join(" "))); r += 1; }
-                    format!("[{}]", rows.join(", "))
-                } else { let parts: Vec<String> = data.iter().map(|x| format!("{}", x)).collect(); format!("[{}]", parts.join(" ")) }
-            }
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct TouErr(pub String);
-impl core::fmt::Display for TouErr { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { write!(f, "error: {}", self.0) } }
-
-struct Rt { methods: Vec<Method>, vars: BTreeMap<String, Val>, out: Vec<String> }
-
-impl Rt {
-    fn alloc_zeros(&self, shape: Vec<usize>) -> Val { let n: usize = shape.iter().product(); Val::Arr { shape, data: alloc::vec![0; n] } }
-
-    fn eval(&mut self, e: &Expr) -> Result<Val, String> {
-        match e {
-            Expr::Int(i) => Ok(Val::Int(*i)),
-            Expr::Bool(b) => Ok(Val::Bool(*b)),
-            Expr::Var(n) => self.vars.get(n).cloned().ok_or_else(|| format!("undefined `{}`", n)),
-            Expr::Zeros(dims) => {
-                let mut shape = Vec::new();
-                for d in dims { match self.eval(d)? { Val::Int(k) => shape.push(k.max(0) as usize), _ => return Err("zeros dim must be Int".into()) } }
-                Ok(self.alloc_zeros(shape))
-            }
-            Expr::Sum(name) => {
-                match self.vars.get(name) {
-                    Some(Val::Arr { data, .. }) => Ok(Val::Int(data.iter().sum())),
-                    Some(Val::Int(i)) => Ok(Val::Int(*i)),
-                    _ => Err(format!("sum: `{}` is not an array", name)),
-                }
-            }
-            Expr::Index(name, idxs) => {
-                let a = self.vars.get(name).cloned().ok_or_else(|| format!("undefined `{}`", name))?;
-                match a {
-                    Val::Arr { shape, data } => {
-                        let mut iidx = Vec::new();
-                        for x in idxs { match self.eval(x)? { Val::Int(k) => iidx.push(k as usize), _ => return Err("index must be Int".into()) } }
-                        // bounds check (1-based Julia indexing)
-                        if iidx.len() != shape.len() { return Err(format!("index rank mismatch: array is {}d, got {} indices", shape.len(), iidx.len())); }
-                        let mut flat = 0usize;
-                        for (d, &k) in iidx.iter().enumerate() {
-                            if k < 1 || k > shape[d] { return Err(format!("index {} out of bounds for dim {} (size {})", k, d + 1, shape[d])); }
-                            flat = flat * shape[d] + (k - 1);
-                        }
-                        Ok(Val::Int(data[flat]))
-                    }
-                    _ => Err("index on non-array".into()),
-                }
-            }
-            Expr::Bcast(op, a, b) => {
-                let x = self.eval(a)?; let y = self.eval(b)?;
-                broadcast(op, x, y)
-            }
-            Expr::Bin(op, a, b) => {
-                let x = self.eval(a)?; let y = self.eval(b)?;
-                match (x, y) {
-                    (Val::Int(m), Val::Int(n)) => Ok(Val::Int(match op.as_str() {
-                        "+" => m + n, "-" => m - n, "*" => m * n,
-                        "/" => if n == 0 { return Err("div0".into()); } else { m / n },
-                        "==" => return Ok(Val::Bool(m == n)), "!=" => return Ok(Val::Bool(m != n)),
-                        "<" => return Ok(Val::Bool(m < n)), ">" => return Ok(Val::Bool(m > n)),
-                        "<=" => return Ok(Val::Bool(m <= n)), ">=" => return Ok(Val::Bool(m >= n)),
-                        _ => return Err(format!("bad op {}", op)),
-                    })),
-                    (Val::Bool(m), Val::Bool(n)) => Ok(Val::Bool(if op == "==" { m == n } else if op == "!=" { m != n } else { return Err("bad bool".into()) })),
-                    _ => Err("scalar op on non-scalars (use .+ etc. for broadcast)".into()),
-                }
-            }
-            Expr::Call(name, args) => {
-                let mut vals = Vec::new();
-                for a in args { vals.push(self.eval(a)?); }
-                self.dispatch(name, vals)
-            }
-            Expr::Range(a, b) => {
-                let lo = match self.eval(a)? { Val::Int(i) => i, _ => return Err("range bound Int".into()) };
-                let hi = match self.eval(b)? { Val::Int(i) => i, _ => return Err("range bound Int".into()) };
-                let mut data = Vec::new(); let mut i = lo; while i <= hi { data.push(i); i += 1; }
-                Ok(Val::Arr { shape: alloc::vec![data.len()], data })
-            }
-        }
-    }
-
-    /// Multiple dispatch: choose the first method whose name matches AND whose declared
-    /// parameter types match the argument types; error if none apply.
-    fn dispatch(&mut self, name: &str, args: Vec<Val>) -> Result<Val, String> {
-        let argtys: Vec<Ty> = args.iter().map(|v| v.ty()).collect();
-        let method = self.methods.iter().find(|m| m.name == name && m.params.len() == argtys.len()
-            && m.params.iter().zip(argtys.iter()).all(|((_, pt), at)| pt == at));
-        let m = match method {
-            Some(m) => m.clone(),
-            None => {
-                let sig: Vec<String> = argtys.iter().map(|t| match t { Ty::Int => "Int".to_string(), Ty::Bool => "Bool".to_string(), Ty::Arr => "Array".to_string() }).collect();
-                return Err(format!("no method matching `{}({})`", name, sig.join(", ")));
-            }
-        };
-        let saved = self.vars.clone();
-        for ((pn, _), v) in m.params.iter().zip(args.iter()) { self.vars.insert(pn.clone(), v.clone()); }
-        let r = self.run_block(&m.body);
-        self.vars = saved;
-        r
-    }
-
-    fn run_block(&mut self, stmts: &[Stmt]) -> Result<Val, String> {
-        for s in stmts {
-            match s {
-                Stmt::Var { name, init } => { let v = self.eval(init)?; self.vars.insert(name.clone(), v); }
-                Stmt::Assign(n, e) => { let v = self.eval(e)?; self.vars.insert(n.clone(), v); }
-                Stmt::Print(e) => { let v = self.eval(e)?; self.out.push(v.show()); }
-                Stmt::Return(e) => { return self.eval(e); }
-                Stmt::If { cond, then, els } => { let c = matches!(self.eval(cond)?, Val::Bool(true)); let r = self.run_block(if c { then } else { els })?; }
-                Stmt::While { cond, body } => { while matches!(self.eval(cond)?, Val::Bool(true)) { let _ = self.run_block(body)?; } }
-                Stmt::IndexSet { name, idx, val } => {
-                    let v = match self.eval(val)? { Val::Int(i) => i, _ => return Err("array element must be Int".into()) };
-                    let mut iidx = Vec::new();
-                    for x in idx { match self.eval(x)? { Val::Int(k) => iidx.push(k as usize), _ => return Err("index Int".into()) } }
-                    match self.vars.get_mut(name) {
-                        Some(Val::Arr { shape, data }) => {
-                            if iidx.len() != shape.len() { return Err("index rank mismatch".into()); }
-                            let mut flat = 0usize;
-                            for (d, &k) in iidx.iter().enumerate() { if k < 1 || k > shape[d] { return Err(format!("index {} out of bounds", k)); } flat = flat * shape[d] + (k - 1); }
-                            data[flat] = v;
-                        }
-                        _ => return Err(format!("`{}` is not an array", name)),
-                    }
-                }
-                Stmt::For { var, from, to, body } => {
-                    let lo = match self.eval(from)? { Val::Int(i) => i, _ => return Err("for bound Int".into()) };
-                    let hi = match self.eval(to)? { Val::Int(i) => i, _ => 0 };
-                    let mut i = lo;
-                    while i <= hi { self.vars.insert(var.clone(), Val::Int(i)); let _ = self.run_block(body)?; i += 1; }
-                }
-            }
-        }
-        Ok(Val::Int(0))
-    }
-}
-
-fn broadcast(op: &str, a: Val, b: Val) -> Result<Val, String> {
-    let (sa, da, sb, db) = match (&a, &b) {
-        (Val::Arr { shape, data }, Val::Arr { shape: s2, data: d2 }) => (shape.clone(), data.clone(), s2.clone(), d2.clone()),
-        (Val::Arr { shape, data }, Val::Int(x)) => { let n = data.len(); (shape.clone(), data.clone(), shape.clone(), alloc::vec![*x; n]) }
-        (Val::Int(x), Val::Arr { shape, data }) => { let n = data.len(); (shape.clone(), alloc::vec![*x; n], shape.clone(), data.clone()) }
-        _ => return Err("broadcast requires an array operand".into()),
-    };
-    if sa != sb { return Err(format!("broadcast shape mismatch: {:?} vs {:?}", sa, sb)); }
-    let mut out = Vec::with_capacity(da.len());
-    for (x, y) in da.iter().zip(db.iter()) {
-        out.push(match op {
-            "+" => x + y, "-" => x - y, "*" => x * y,
-            "/" => if *y == 0 { return Err("div0".into()); } else { x / y },
-            _ => return Err(format!("bad broadcast op {}", op)),
-        });
-    }
-    Ok(Val::Arr { shape: sa, data: out })
-}
-
-/// Check (basic) then run `main` — the entry is a method `main()` with no params.
 pub fn run(src: &str) -> Result<Vec<String>, String> {
-    let mut p = P { t: lex(src)?, i: 0 };
-    let methods = p.parse_program()?;
-    let mut rt = Rt { methods: methods.clone(), vars: BTreeMap::new(), out: Vec::new() };
-    let main = methods.iter().find(|m| m.name == "main").cloned()
-        .ok_or_else(|| "no `main` function".to_string())?;
-    rt.run_block(&main.body)?;
-    Ok(rt.out)
+    let prog = lower_ssa(src)?;
+    crate::ssa::Interp::run_program(&prog).map_err(|e| format!("{}", e))
 }
 
 // Language plugin (see src/plugin.rs) — typed evaluator with multiple dispatch.
@@ -439,7 +261,7 @@ impl crate::plugin::Language for TourmalineLang {
     fn name(&self) -> &'static str { "tourmaline" }
     fn ext(&self) -> &'static str { "tou" }
     fn runtime(&self) -> crate::plugin::RuntimeSpec {
-        crate::plugin::RuntimeSpec { gc: crate::managed::GcPolicy::MarkSweep, kind: crate::plugin::ExecKind::TypedEvaluator }
+        crate::plugin::RuntimeSpec { gc: crate::managed::GcPolicy::MarkSweep, kind: crate::plugin::ExecKind::SharedIr }
     }
     fn check(&self, src: &str) -> Result<(), crate::plugin::LangError> {
         // Multiple-dispatch/array errors (no method, index OOB) surface at run time in this
@@ -479,8 +301,12 @@ fn t_binop(op: &str) -> Option<BinOp> {
 }
 
 /// A variable is a cell; store its reg in this map so we can load/store by name.
+fn ty_tag_num(t: &Ty) -> u8 { match t { Ty::Int => 0, Ty::Bool => 1, Ty::Arr => 2 } }
+
 struct TVars {
     cells: alloc::collections::BTreeMap<String, Reg>,
+    /// method name -> list of (param-type-vec, SSA function index) for multiple dispatch.
+    fns: alloc::rc::Rc<alloc::collections::BTreeMap<String, alloc::vec::Vec<(alloc::vec::Vec<Ty>, u16)>>>,
 }
 
 fn t_expr(b: &mut Sb, e: &Expr, vars: &TVars) -> Result<Reg, String> {
@@ -520,7 +346,13 @@ fn t_expr(b: &mut Sb, e: &Expr, vars: &TVars) -> Result<Reg, String> {
             let o = t_binop(op).ok_or_else(|| format!("tourmaline ssa: bad bcast op {}", op))?;
             b.arr_bcast(o, a, c)
         }
-        Expr::Call(_, _) => return Err("tourmaline ssa: multi-dispatch calls not yet on SSA".into()),
+        Expr::Call(name, args) => {
+            let argregs: alloc::vec::Vec<Reg> = args.iter().map(|a| t_expr(b, a, vars)).collect::<Result<_,_>>()?;
+            let cands_raw = vars.fns.get(name).cloned().ok_or_else(|| format!("tourmaline ssa: undefined method `{}`", name))?;
+            let cands: alloc::vec::Vec<(alloc::vec::Vec<u8>, u16)> = cands_raw.iter().map(|(ts, f)| (ts.iter().map(ty_tag_num).collect(), *f)).collect();
+            let tags: alloc::vec::Vec<Reg> = argregs.iter().map(|r| b.ty_tag(*r)).collect();
+            b.dispatch_chain(&tags, &cands, &argregs).map_err(|e| format!("{}", e))?
+        }
         Expr::Range(_, _) => return Err("tourmaline ssa: range not yet on SSA".into()),
     })
 }
@@ -548,16 +380,16 @@ fn t_stmts(b: &mut Sb, stmts: &[Stmt], vars: &mut TVars) -> Result<(), crate::ss
                 let then2 = then.clone(); let els2 = els.clone();
                 let vars_snapshot = vars.cells.clone();
                 b.if_else(c,
-                    |bb| { let mut v = TVars { cells: vars_snapshot.clone() }; t_stmts(bb, &then2, &mut v) },
-                    |bb| { let mut v = TVars { cells: vars_snapshot.clone() }; t_stmts(bb, &els2, &mut v) },
+                    |bb| { let mut v = TVars { cells: vars_snapshot.clone(), fns: vars.fns.clone() }; t_stmts(bb, &then2, &mut v) },
+                    |bb| { let mut v = TVars { cells: vars_snapshot.clone(), fns: vars.fns.clone() }; t_stmts(bb, &els2, &mut v) },
                 )?;
             }
             Stmt::While { cond, body } => {
                 let cond2 = cond.clone(); let body2 = body.clone();
                 let vars_snapshot = vars.cells.clone();
                 b.while_loop(
-                    |bb| { let v = TVars { cells: vars_snapshot.clone() }; t_expr(bb, &cond2, &v).map_err(crate::ssa::SsaError::Msg) },
-                    |bb| { let mut v = TVars { cells: vars_snapshot.clone() }; t_stmts(bb, &body2, &mut v) },
+                    |bb| { let v = TVars { cells: vars_snapshot.clone(), fns: vars.fns.clone() }; t_expr(bb, &cond2, &v).map_err(crate::ssa::SsaError::Msg) },
+                    |bb| { let mut v = TVars { cells: vars_snapshot.clone(), fns: vars.fns.clone() }; t_stmts(bb, &body2, &mut v) },
                 )?;
             }
             Stmt::For { var, from, to, body } => {
@@ -570,13 +402,13 @@ fn t_stmts(b: &mut Sb, stmts: &[Stmt], vars: &mut TVars) -> Result<(), crate::ss
                 let vars_snapshot = vars.cells.clone();
                 b.while_loop(
                     |bb| {
-                        let v = TVars { cells: vars_snapshot.clone() };
+                        let v = TVars { cells: vars_snapshot.clone(), fns: vars.fns.clone() };
                         let cur = bb.ref_get(v.cells[var]);
                         let hi = bb.ref_get(hi_cell);
                         Ok(bb.bin(BinOp::Le, cur, hi))
                     },
                     |bb| {
-                        let mut v = TVars { cells: vars_snapshot.clone() };
+                        let mut v = TVars { cells: vars_snapshot.clone(), fns: vars.fns.clone() };
                         t_stmts(bb, &body, &mut v)?;
                         let cur = bb.ref_get(v.cells[var]);
                         let one = bb.const_i64(1);
@@ -604,21 +436,27 @@ fn t_stmts(b: &mut Sb, stmts: &[Stmt], vars: &mut TVars) -> Result<(), crate::ss
 pub fn lower_ssa(src: &str) -> Result<SP, String> {
     let mut p = P { t: lex(src)?, i: 0 };
     let methods = p.parse_program()?;
-    // reject multiple dispatch (same name+arity on different types) for now
-    let mut seen: alloc::collections::BTreeMap<(String, usize), usize> = alloc::collections::BTreeMap::new();
-    for m in &methods {
-        let k = (m.name.clone(), m.params.len());
-        *seen.entry(k).or_insert(0) += 1;
-    }
-    if seen.values().any(|&c| c > 1) {
-        return Err("tourmaline ssa: multiple dispatch not yet on SSA".into());
+    let mut pb = SPB::new();
+    let mut fns: alloc::collections::BTreeMap<String, alloc::vec::Vec<(alloc::vec::Vec<Ty>, u16)>> = alloc::collections::BTreeMap::new();
+    // Lower every non-main method to its own SSA function; record (param types -> index).
+    for m in methods.iter().filter(|m| m.name != "main") {
+        let params: alloc::vec::Vec<(&str, STy)> = m.params.iter().map(|(n, _)| (n.as_str(), STy::I64)).collect();
+        let mut b = Sb::new(&m.name, &params);
+        let mut vars = TVars { cells: alloc::collections::BTreeMap::new(), fns: alloc::rc::Rc::new(fns.clone()) };
+        // bind each parameter: a fresh cell seeded from the function's param register.
+        for (n, _) in m.params.iter() {
+            let pr = b.load(n).map_err(|e| format!("{}", e))?;
+            let c = b.ref_new(pr);
+            vars.cells.insert(n.clone(), c);
+        }
+        t_stmts(&mut b, &m.body, &mut vars).map_err(|e| format!("{}", e))?;
+        let idx = pb.add(b.finish());
+        fns.entry(m.name.clone()).or_default().push((m.params.iter().map(|(_, t)| t.clone()).collect(), idx));
     }
     let main = methods.iter().find(|m| m.name == "main").ok_or_else(|| "no `main`".to_string())?;
-    // (functions other than main would need static calls; keep it simple: only main.)
     let mut b = Sb::new("main", &[]);
-    let mut vars = TVars { cells: alloc::collections::BTreeMap::new() };
+    let mut vars = TVars { cells: alloc::collections::BTreeMap::new(), fns: alloc::rc::Rc::new(fns) };
     t_stmts(&mut b, &main.body, &mut vars).map_err(|e| format!("{}", e))?;
-    let mut pb = SPB::new();
     pb.add(b.finish());
     pb.build()
 }

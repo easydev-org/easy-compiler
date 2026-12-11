@@ -182,6 +182,9 @@ pub enum Inst {
     StrLenBytes(Reg, Reg),
     /// `dst = char_count(s)` (stack-ir StrCharCount).
     StrCharCount(Reg, Reg),
+    /// `dst = ty_tag(v)` — a runtime type tag for multiple dispatch: 0=Int, 1=Bool,
+    /// 2=Array/other. Enables the Julia-style method selection Tourmaline needs.
+    TyOf(Reg, Reg),
     /// Allocate a locals array of `n` value cells; `dst = base index` (into the cell arena).
     LocalAlloc(Reg, u16),
     /// `dst = locals[base + idx]` (any SVal; idx is a register).
@@ -306,7 +309,7 @@ impl Inst {
             Inst::RecvTag(r, _) => Some(*r),
             Inst::RecvAny(r) => Some(*r),
             Inst::MapOp(r, _, _) | Inst::CollOp(r, _, _) => Some(*r),
-            Inst::Syscall(r, _) | Inst::MemLoad(r, _) | Inst::MemAlloc(r, _) | Inst::AtomicOp(r, _, _) | Inst::FnAddr(r, _) | Inst::VecOp(r, _, _) | Inst::StrLenBytes(r, _) | Inst::StrCharCount(r, _) | Inst::LocalAlloc(r, _) | Inst::LocalGet(r, _, _) => Some(*r),
+            Inst::Syscall(r, _) | Inst::MemLoad(r, _) | Inst::MemAlloc(r, _) | Inst::AtomicOp(r, _, _) | Inst::FnAddr(r, _) | Inst::VecOp(r, _, _) | Inst::StrLenBytes(r, _) | Inst::StrCharCount(r, _) | Inst::TyOf(r, _) | Inst::LocalAlloc(r, _) | Inst::LocalGet(r, _, _) => Some(*r),
             Inst::LocalSet(_, _, _) => None,
             Inst::MemStore(_, _) | Inst::CtxSwitch(_, _) => None,
             Inst::I64(r, _) | Inst::Bool(r, _) | Inst::Str(r, _)
@@ -1709,6 +1712,12 @@ impl Interp {
                 let n = match v { SVal::Str(s) => s.len() as i64, _ => 0 };
                 self.set(regs, *r, SVal::Int(n))
             }
+            Inst::TyOf(r, a) => {
+                let v = self.get(regs, *a)?.clone();
+                let v = match v { SVal::Cell(i) => self.cells.get(i).cloned().unwrap_or(SVal::Unit), o => o };
+                let tag = match v { SVal::Int(_) => 0, SVal::Bool(_) => 1, SVal::Arr { .. } | SVal::List(_) | SVal::Tuple(_) | SVal::Vec(_) => 2, _ => 3 };
+                self.set(regs, *r, SVal::Int(tag))
+            }
             Inst::StrCharCount(r, a) => {
                 let v = self.get(regs, *a)?.clone();
                 let n = match v { SVal::Str(s) => s.chars().count() as i64, _ => 0 };
@@ -2565,6 +2574,61 @@ impl FnBuilder {
         r
     }
     /// `dst = char_count(s)`.
+    /// `dst = ty_tag(v)` — runtime type tag (0 Int, 1 Bool, 2 Array) for multiple dispatch.
+    pub fn ty_tag(&mut self, a: Reg) -> Reg {
+        let r = self.fresh(Ty::I64);
+        self.push(Inst::TyOf(r, a));
+        r
+    }
+    /// Multiple-dispatch call. `tags[i]` is the runtime type tag of `args[i]` (0 Int, 1 Bool,
+    /// 2 Array). `cands` is `(param-tag-vec, ssafn)` for the method name, tried in order; the
+    /// first whose param tags all match the runtime tags is called. If none match, a runtime
+    /// error is raised. Returns the call's result register.
+    pub fn dispatch_chain(
+        &mut self,
+        tags: &[Reg],
+        cands: &[(alloc::vec::Vec<u8>, u16)],
+        args: &[Reg],
+    ) -> Result<Reg, SsaError> {
+        let z = self.const_i64(0);
+        let out_cell = self.ref_new(z);
+        self.dispatch_from(tags, cands, args, out_cell)?;
+        Ok(self.ref_get(out_cell))
+    }
+
+    fn dispatch_from(
+        &mut self,
+        tags: &[Reg],
+        cands: &[(alloc::vec::Vec<u8>, u16)],
+        args: &[Reg],
+        out_cell: Reg,
+    ) -> Result<(), SsaError> {
+        if cands.is_empty() {
+            // No method matches: raise a RUNTIME error (division by zero) so the program
+            // traps at execution, matching the private interpreter's dispatch error.
+            let one = self.const_i64(1);
+            let zero = self.const_i64(0);
+            let _ = self.bin(BinOp::Div, one, zero);
+            return Ok(());
+        }
+        let (param_tags, fidx) = &cands[0];
+        let mut cond = self.const_bool(true);
+        for (t, want) in tags.iter().zip(param_tags.iter()) {
+            let wantr = self.const_i64(*want as i64);
+            let eq = self.bin(BinOp::Eq, *t, wantr);
+            cond = self.bin(BinOp::And, cond, eq);
+        }
+        let rest = cands[1..].to_vec();
+        let args2: alloc::vec::Vec<Reg> = args.to_vec();
+        let tags2: alloc::vec::Vec<Reg> = tags.to_vec();
+        let f = *fidx;
+        self.if_else(
+            cond,
+            |b| { let a: alloc::vec::Vec<Reg> = args2.clone(); let r = b.call(f, &a, Ty::I64); b.ref_set(out_cell, r); Ok(()) },
+            |b| b.dispatch_from(&tags2, &rest, &args2, out_cell),
+        )
+    }
+
     pub fn str_char_count(&mut self, a: Reg) -> Reg {
         let r = self.fresh(Ty::I64);
         self.push(Inst::StrCharCount(r, a));
