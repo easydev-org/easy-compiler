@@ -12,6 +12,7 @@ same three engines (interpreter / cranelift-native / wasm). This file is the sco
 | Jade | `jade::lower_ssa` | Result channel (`Ok`/`Err`/`?` propagation), scalars |
 | Obsidian | `obsidian::lower_ssa` | lambda-lifted closures, modules→records, functors, lambda application |
 | Diamond | `diamond::lower_ssa` | lazy `const`, type-class `show`/methods, lambdas, arith |
+| Tourmaline | `tourmaline::lower_ssa` | n-dim arrays (zeros/index/set/sum), `.op` broadcast, vars-as-cells, if/while/for |
 
 SSA feature coverage: scalars, aggregates/arrays, named records, Result, first-class
 closures, thunks (MakeThunk/Force), mutable cells (RefNew/RefGet/RefSet).
@@ -35,7 +36,7 @@ uses a feature SSA must gain first — this is the concrete migration queue:
 | Fluorite | **algebraic effects** (`perform`/`handle`/`resume`) | needs effect handlers + resumable continuations |
 | Onyx | **actors** (`spawn`/`send`/selective `recv`) + supervision | concurrency + mailboxes |
 | Slate | **STM** (`dosync`/`alter`/invariant abort) + persistent maps | transactions + rollback |
-| Tourmaline | **n-dim arrays + broadcasting + multiple dispatch** | shape-carrying `Arr` value, dispatch-by-type |
+| Tourmaline | arrays done; **multiple dispatch** remains | array/broadcast subset on SSA; dispatch-by-type needs runtime tags |
 | Graphite | (already AOT via Flint path) | ownership-checked systems subset; migrate to SSA + ownership on regs |
 | Basalt | (already on legacy stack IR) | migrate `to_ir_program` → `lower_ssa` |
 | Flint | (own AST→cranelift backend `backend.rs`) | retire `backend.rs`; lower Flint AST → SSA (has structs/ref/defer/switch → needs SSA struct/ref/defer/switch) |

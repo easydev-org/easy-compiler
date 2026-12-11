@@ -454,3 +454,168 @@ impl crate::plugin::Language for TourmalineLang {
     }
 }
 pub fn plugin() -> alloc::boxed::Box<dyn crate::plugin::Language> { alloc::boxed::Box::new(TourmalineLang) }
+
+// ---------------- Unified lowering: Tourmaline -> canonical SSA IR ----------------
+//
+// Tourmaline has global mutable variables + n-dim arrays + multiple dispatch. We lower
+// variables as SSA reference cells, arrays via the ArrOp instructions (Zeros/Index/Set/
+// Sum/Bcast), and straight-line control flow (if/while/for, return). Multiple dispatch
+// (same name+arity defined for different arg types) needs runtime type-tag dispatch, which
+// SSA's static calls don't yet express — such programs return Err here so the CLI falls back
+// to the evaluator (honest, not miscompiled).
+
+use crate::ssa::{BinOp, FnBuilder as Sb, Program as SP, ProgramBuilder as SPB, Reg, Ty as STy};
+
+fn t_binop(op: &str) -> Option<BinOp> {
+    Some(match op {
+        "+" => BinOp::Add, "-" => BinOp::Sub, "*" => BinOp::Mul, "/" => BinOp::Div,
+        "==" => BinOp::Eq, "!=" => BinOp::Ne, "<" => BinOp::Lt, ">" => BinOp::Gt,
+        "<=" => BinOp::Le, ">=" => BinOp::Ge, "&&" => BinOp::And, "||" => BinOp::Or,
+        _ => return None,
+    })
+}
+
+/// A variable is a cell; store its reg in this map so we can load/store by name.
+struct TVars {
+    cells: alloc::collections::BTreeMap<String, Reg>,
+}
+
+fn t_expr(b: &mut Sb, e: &Expr, vars: &TVars) -> Result<Reg, String> {
+    Ok(match e {
+        Expr::Int(i) => b.const_i64(*i),
+        Expr::Bool(v) => b.const_bool(*v),
+        Expr::Var(n) => {
+            let c = *vars.cells.get(n).ok_or_else(|| format!("tourmaline ssa: undefined `{}`", n))?;
+            b.ref_get(c)
+        }
+        Expr::Zeros(dims) => {
+            let mut rs = Vec::new();
+            for d in dims { rs.push(t_expr(b, d, vars)?); }
+            b.zeros(&rs)
+        }
+        Expr::Sum(name) => {
+            let c = *vars.cells.get(name).ok_or_else(|| format!("sum: undefined `{}`", name))?;
+            let a = b.ref_get(c);
+            b.arr_sum(a)
+        }
+        Expr::Index(name, idxs) => {
+            let c = *vars.cells.get(name).ok_or_else(|| format!("index: undefined `{}`", name))?;
+            let a = b.ref_get(c);
+            let mut args = alloc::vec![a];
+            for x in idxs { args.push(t_expr(b, x, vars)?); }
+            b.arr_index(&args)
+        }
+        Expr::Bin(op, x, y) => {
+            let a = t_expr(b, x, vars)?;
+            let c = t_expr(b, y, vars)?;
+            let o = t_binop(op).ok_or_else(|| format!("tourmaline ssa: bad op {}", op))?;
+            b.bin(o, a, c)
+        }
+        Expr::Bcast(op, x, y) => {
+            let a = t_expr(b, x, vars)?;
+            let c = t_expr(b, y, vars)?;
+            let o = t_binop(op).ok_or_else(|| format!("tourmaline ssa: bad bcast op {}", op))?;
+            b.arr_bcast(o, a, c)
+        }
+        Expr::Call(_, _) => return Err("tourmaline ssa: multi-dispatch calls not yet on SSA".into()),
+        Expr::Range(_, _) => return Err("tourmaline ssa: range not yet on SSA".into()),
+    })
+}
+
+fn t_stmts(b: &mut Sb, stmts: &[Stmt], vars: &mut TVars) -> Result<(), crate::ssa::SsaError> {
+    macro_rules! tf {
+        ($e:expr) => { t_expr(b, $e, vars).map_err(crate::ssa::SsaError::Msg)? };
+    }
+    for s in stmts {
+        match s {
+            Stmt::Var { name, init } => {
+                let r = tf!(init);
+                let c = b.ref_new(r);
+                vars.cells.insert(name.clone(), c);
+            }
+            Stmt::Assign(n, e) => {
+                let r = tf!(e);
+                if let Some(c) = vars.cells.get(n).copied() { b.ref_set(c, r); }
+                else { let c = b.ref_new(r); vars.cells.insert(n.clone(), c); }
+            }
+            Stmt::Print(e) => { let r = tf!(e); b.print(r); }
+            Stmt::Return(e) => { let r = tf!(e); b.ret(r); }
+            Stmt::If { cond, then, els } => {
+                let c = tf!(cond);
+                let then2 = then.clone(); let els2 = els.clone();
+                let vars_snapshot = vars.cells.clone();
+                b.if_else(c,
+                    |bb| { let mut v = TVars { cells: vars_snapshot.clone() }; t_stmts(bb, &then2, &mut v) },
+                    |bb| { let mut v = TVars { cells: vars_snapshot.clone() }; t_stmts(bb, &els2, &mut v) },
+                )?;
+            }
+            Stmt::While { cond, body } => {
+                let cond2 = cond.clone(); let body2 = body.clone();
+                let vars_snapshot = vars.cells.clone();
+                b.while_loop(
+                    |bb| { let v = TVars { cells: vars_snapshot.clone() }; t_expr(bb, &cond2, &v).map_err(crate::ssa::SsaError::Msg) },
+                    |bb| { let mut v = TVars { cells: vars_snapshot.clone() }; t_stmts(bb, &body2, &mut v) },
+                )?;
+            }
+            Stmt::For { var, from, to, body } => {
+                // bound var is a fresh cell; loop while cell <= to
+                let lo = tf!(from);
+                let c = b.ref_new(lo);
+                vars.cells.insert(var.clone(), c);
+                let hi = tf!(to);
+                let hi_cell = b.ref_new(hi);
+                let vars_snapshot = vars.cells.clone();
+                b.while_loop(
+                    |bb| {
+                        let v = TVars { cells: vars_snapshot.clone() };
+                        let cur = bb.ref_get(v.cells[var]);
+                        let hi = bb.ref_get(hi_cell);
+                        Ok(bb.bin(BinOp::Le, cur, hi))
+                    },
+                    |bb| {
+                        let mut v = TVars { cells: vars_snapshot.clone() };
+                        t_stmts(bb, &body, &mut v)?;
+                        let cur = bb.ref_get(v.cells[var]);
+                        let one = bb.const_i64(1);
+                        let next = bb.bin(BinOp::Add, cur, one);
+                        bb.ref_set(v.cells[var], next);
+                        Ok(())
+                    },
+                )?;
+            }
+            Stmt::IndexSet { name, idx, val } => {
+                let c = *vars.cells.get(name).ok_or_else(|| crate::ssa::SsaError::Msg(format!("index-set: undefined `{}`", name)))?;
+                let a = b.ref_get(c);
+                let mut args = alloc::vec![a];
+                for x in idx { args.push(tf!(x)); }
+                args.push(tf!(val));
+                b.arr_set(&args);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Lower a Tourmaline program to the canonical SSA IR (array/broadcast subset; dispatch
+/// programs return Err so the CLI falls back to the evaluator).
+pub fn lower_ssa(src: &str) -> Result<SP, String> {
+    let mut p = P { t: lex(src)?, i: 0 };
+    let methods = p.parse_program()?;
+    // reject multiple dispatch (same name+arity on different types) for now
+    let mut seen: alloc::collections::BTreeMap<(String, usize), usize> = alloc::collections::BTreeMap::new();
+    for m in &methods {
+        let k = (m.name.clone(), m.params.len());
+        *seen.entry(k).or_insert(0) += 1;
+    }
+    if seen.values().any(|&c| c > 1) {
+        return Err("tourmaline ssa: multiple dispatch not yet on SSA".into());
+    }
+    let main = methods.iter().find(|m| m.name == "main").ok_or_else(|| "no `main`".to_string())?;
+    // (functions other than main would need static calls; keep it simple: only main.)
+    let mut b = Sb::new("main", &[]);
+    let mut vars = TVars { cells: alloc::collections::BTreeMap::new() };
+    t_stmts(&mut b, &main.body, &mut vars).map_err(|e| format!("{}", e))?;
+    let mut pb = SPB::new();
+    pb.add(b.finish());
+    pb.build()
+}

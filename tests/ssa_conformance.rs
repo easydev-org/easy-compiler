@@ -26,3 +26,4 @@ conforms!(mica, easy_lang_compiler::mica::lower_ssa, "function main() {\nlet p =
 conforms!(jade, easy_lang_compiler::jade::lower_ssa, "fun main() { val x: i64 = 6 * 7\nprint(x) }", vec!["42".to_string()]);
 conforms!(obsidian, easy_lang_compiler::obsidian::lower_ssa, "module M = struct let base = 40 end\nlet main u = print_int (M.base + 2)", vec!["42".to_string()]);
 conforms!(diamond, easy_lang_compiler::diamond::lower_ssa, "fn main() { print(2 + 3 * 4) }", vec!["14".to_string()]);
+conforms!(tourmaline, easy_lang_compiler::tourmaline::lower_ssa, "function main()\nlet a = zeros(3)\na[1] = 10\na[2] = 20\na[3] = 30\nlet b = a .+ 1\nprintln(b)\nend", vec!["[11 21 31]".to_string()]);
