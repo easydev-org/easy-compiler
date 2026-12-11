@@ -1071,7 +1071,13 @@ mod integration_tests {
 
     fn run_linux(main_src: &str, mods: &[(&str, &str)]) -> i32 {
         let sources: Vec<(String, String)> = mods.iter().map(|(n, s)| ((*n).to_string(), (*s).to_string())).collect();
-        let elf = compile_source_with_modules(main_src, &sources, Target::Linux).expect("compile ok");
+        // Unified SSA pipeline: flint_ssa -> ssa_native Linux ELF; fall back to backend.rs
+        // only for programs still outside flint_ssa's coverage (kept honest, not miscompiled).
+        let elf = match easy_lang_compiler::flint_ssa::lower_ssa_with_modules(main_src, &sources) {
+            Ok(p) => easy_lang_compiler::ssa_native::compile_program_elf_for(&p, Target::Linux)
+                .unwrap_or_else(|_| compile_source_with_modules(main_src, &sources, Target::Linux).expect("compile ok")),
+            Err(_) => compile_source_with_modules(main_src, &sources, Target::Linux).expect("compile ok"),
+        };
         let path = format!("/tmp/easyc_it_{}.elf", elf.len());
         std::fs::write(&path, &elf).unwrap();
         std::process::Command::new("chmod").arg("+x").arg(&path).status().unwrap();

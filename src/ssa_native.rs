@@ -405,8 +405,22 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, i
             let v = get(reg_val, *val)?;
             fb.ins().store(ir::MemFlags::new(), v, a, 0);
         }
-        Inst::MemAlloc(r, _) | Inst::AtomicOp(r, _, _) | Inst::VecOp(r, _, _) | Inst::StrLenBytes(r, _) | Inst::StrCharCount(r, _) | Inst::LocalAlloc(r, _) | Inst::LocalGet(r, _, _) => {
-            // memory alloc / atomics in the native SSA subset: return 0 placeholder
+        Inst::MemAlloc(r, n) => {
+            // mmap(nr=9, addr=0, len=n*8, prot=3, flags=MAP_PRIVATE|MAP_ANON=34, fd=-1, off=0)
+            // via the syscall stub (funcrefs[n-2]); returns a usable memory base address.
+            let nf = funcrefs.len();
+            let fr = funcrefs[nf - 2];
+            let nr = fb.ins().iconst(types::I64, 9);
+            let addr = fb.ins().iconst(types::I64, 0);
+            let len = fb.ins().iconst(types::I64, ((*n as i64) * 8).max(8));
+            let prot = fb.ins().iconst(types::I64, 3);
+            let flags = fb.ins().iconst(types::I64, 34);
+            let fd = fb.ins().iconst(types::I64, -1);
+            let off = fb.ins().iconst(types::I64, 0);
+            let c = fb.ins().call(fr, &[nr, addr, len, prot, flags, fd, off]);
+            reg_val.insert(*r, fb.inst_results(c)[0]);
+        }
+        Inst::AtomicOp(r, _, _) | Inst::VecOp(r, _, _) | Inst::StrLenBytes(r, _) | Inst::StrCharCount(r, _) | Inst::LocalAlloc(r, _) | Inst::LocalGet(r, _, _) => {
             let z = fb.ins().iconst(types::I64, 0);
             reg_val.insert(*r, z);
         }
@@ -426,8 +440,17 @@ fn emit_bin(fb: &mut FunctionBuilder, op: BinOp, a: ir::Value, b: ir::Value) -> 
         BinOp::Add => fb.ins().iadd(a, b),
         BinOp::Sub => fb.ins().isub(a, b),
         BinOp::Mul => fb.ins().imul(a, b),
-        BinOp::Div => fb.ins().sdiv(a, b),
-        BinOp::Mod => fb.ins().srem(a, b),
+        BinOp::Div | BinOp::Mod => {
+            // guard divisor==0 -> 0 (no SIGFPE), matching backend.rs
+            let z8 = fb.ins().icmp_imm(ir::condcodes::IntCC::Equal, b, 0);
+            let ze = fb.ins().uextend(types::I64, z8);
+            let mask = fb.ins().ineg(ze); // 0 or -1
+            let one = fb.ins().iconst(types::I64, 1);
+            let sr = fb.ins().bitselect(mask, one, b);
+            let d = if matches!(op, BinOp::Div) { fb.ins().sdiv(a, sr) } else { fb.ins().srem(a, sr) };
+            let zero = fb.ins().iconst(types::I64, 0);
+            fb.ins().bitselect(mask, zero, d)
+        }
         BinOp::Eq => {
             let c = fb.ins().icmp(IntCC::Equal, a, b);
             fb.ins().uextend(types::I64, c)

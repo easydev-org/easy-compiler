@@ -1210,18 +1210,8 @@ fn eval_bin(op: BinOp, a: SVal, b: SVal) -> Result<SVal, SsaError> {
                 Add => x.wrapping_add(y),
                 Sub => x.wrapping_sub(y),
                 Mul => x.wrapping_mul(y),
-                Div => {
-                    if y == 0 {
-                        return Err(SsaError::DivZero);
-                    }
-                    x / y
-                }
-                Mod => {
-                    if y == 0 {
-                        return Err(SsaError::DivZero);
-                    }
-                    x % y
-                }
+                Div => { if y == 0 { 0 } else { x.wrapping_div(y) } }
+                Mod => { if y == 0 { 0 } else { x.wrapping_rem(y) } }
                 _ => unreachable!(),
             };
             Ok(SVal::Int(v))
