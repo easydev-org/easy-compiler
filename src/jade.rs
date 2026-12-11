@@ -2394,6 +2394,232 @@ fun [i64].reversed() -> [i64] { var r: [i64] = []
   return r }
 "#;
 
+
+/// Best-effort static type of a receiver expression, using a local env of known variable types.
+fn infer_recv_ty(e: &Expr, env: &BTreeMap<String, Ty>, structs: &BTreeMap<String, alloc::vec::Vec<(String, Ty)>>) -> Option<Ty> {
+    match e {
+        Expr::Int(_) => Some(Ty::Int),
+        Expr::Str(_) => Some(Ty::Str),
+        Expr::Bool(_) => Some(Ty::Bool),
+        Expr::Var(n) => env.get(n).cloned(),
+        Expr::ListLit(items) => {
+            let et = items.first().and_then(|x| infer_recv_ty(x, env, structs)).unwrap_or(Ty::Int);
+            Some(Ty::List(Box::new(et)))
+        }
+        Expr::Field(recv, f) => {
+            if let Some(Ty::Struct(sn)) = infer_recv_ty(recv, env, structs) {
+                structs.get(&sn).and_then(|fs| fs.iter().find(|(n, _)| n == f)).map(|(_, t)| t.clone())
+            } else { None }
+        }
+        Expr::Index(recv, _) => match infer_recv_ty(recv, env, structs) {
+            Some(Ty::List(t)) => Some(*t),
+            Some(Ty::Map(_, v)) => Some(*v),
+            _ => None,
+        },
+        Expr::Method(recv2, m, _) if m == "groupBy" || m == "associateBy" => {
+            // groupBy -> Map<K,[T]>, associateBy -> Map<K,T>; key type unknown -> i64.
+            let is_group = m == "groupBy";
+            let vt = if is_group { Ty::List(Box::new(Ty::Int)) } else { Ty::Int };
+            let _ = recv2;
+            Some(Ty::Map(Box::new(Ty::Int), Box::new(vt)))
+        }
+        Expr::Bin(op, a, b) if op == "+" => match (infer_recv_ty(a, env, structs), infer_recv_ty(b, env, structs)) {
+            (Some(Ty::List(x)), Some(Ty::List(_))) => Some(Ty::List(x)),
+            _ => None,
+        },
+        Expr::StructLit(n, _) => Some(Ty::Struct(n.clone())),
+        Expr::Call(n, _) if structs.contains_key(n) => Some(Ty::Struct(n.clone())),
+        Expr::Call(n, args) if n.ends_with("_copy") => args.first().and_then(|a| infer_recv_ty(a, env, structs)),
+        // prelude list helpers (mangled `__ext_*`) that return [i64]: infer from the receiver.
+        Expr::Call(n, args) if n.starts_with("__ext_") => {
+            let short = &n["__ext_".len()..];
+            let list_ret = matches!(short, "reversed" | "sorted" | "distinct" | "take" | "drop");
+            if list_ret { Some(Ty::List(Box::new(Ty::Int))) }
+            // Unknown user extension: if its receiver arg is a list, assume it returns a list of
+            // the same element type (covers `[i64].srt() -> [i64]` style helpers).
+            else {
+                match args.first().and_then(|a| infer_recv_ty(a, env, structs)) {
+                    Some(Ty::List(t)) => Some(Ty::List(t)),
+                    _ => None,
+                }
+            }
+        }
+        Expr::Method(recv2, m, _) if m == "copy" => infer_recv_ty(recv2, env, structs),
+        Expr::Method(recv2, m, _) => {
+            // Methods that return a list: infer the element type where cheap, else assume [i64].
+            let list_ret = matches!(m.as_str(), "map" | "filter" | "sorted" | "reversed" | "distinct" | "take" | "drop" | "flatMap");
+            if list_ret {
+                // For `.map{}`/`.filter{}` the element type is unknown here; use [i64] as a safe
+                // default so prelude list helpers (join/sum/...) resolve. 
+                Some(Ty::List(Box::new(Ty::Int)))
+            } else if let Some(Ty::List(t)) = infer_recv_ty(recv2, env, structs) {
+                // e.g. `.first()`/`.last()` -> element type; treat unknown as element.
+                let _ = t; None
+            } else { None }
+        }
+        _ => None,
+    }
+}
+
+/// Type-aware extension rewrite: `recv.m(args)` -> `Call(__ext_m, recv, args)` ONLY when the
+/// receiver's inferred type is assignable to the extension's declared receiver type. This keeps
+/// a prelude `[i64].sum` from hijacking a struct's own `sum()`.
+fn rewrite_ext_typed_stmts(stmts: &mut Vec<Stmt>, env: &mut BTreeMap<String, Ty>, exts: &BTreeMap<String, (Ty, Ty, String)>, structs: &BTreeMap<String, alloc::vec::Vec<(String, Ty)>>) {
+    for st in stmts.iter_mut() { rewrite_ext_typed_stmt(st, env, exts, structs); }
+}
+fn rewrite_ext_typed_stmt(st: &mut Stmt, env: &mut BTreeMap<String, Ty>, exts: &BTreeMap<String, (Ty, Ty, String)>, structs: &BTreeMap<String, alloc::vec::Vec<(String, Ty)>>) {
+    match st {
+        Stmt::Val { name, ty, init, .. } => {
+            rewrite_ext_typed_expr(init, env, exts, structs);
+            let t = ty.clone().or_else(|| infer_recv_ty(init, env, structs));
+            if let Some(t) = t { env.insert(name.clone(), t); }
+        }
+        Stmt::Assign(_, e) | Stmt::FieldSet(_, _, e) | Stmt::Return(e) | Stmt::Print(e) | Stmt::ExprStmt(e) => rewrite_ext_typed_expr(e, env, exts, structs),
+        Stmt::IndexSet(_, a, b) => { rewrite_ext_typed_expr(a, env, exts, structs); rewrite_ext_typed_expr(b, env, exts, structs); }
+        Stmt::If { cond, then, els } => { rewrite_ext_typed_expr(cond, env, exts, structs);
+            let mut e2 = env.clone(); rewrite_ext_typed_stmts(then, &mut e2, exts, structs);
+            let mut e3 = env.clone(); rewrite_ext_typed_stmts(els, &mut e3, exts, structs); }
+        Stmt::While { cond, body } => { rewrite_ext_typed_expr(cond, env, exts, structs); let mut e2 = env.clone(); rewrite_ext_typed_stmts(body, &mut e2, exts, structs); }
+        Stmt::Repeat { count, body } => { rewrite_ext_typed_expr(count, env, exts, structs); let mut e2 = env.clone(); rewrite_ext_typed_stmts(body, &mut e2, exts, structs); }
+        Stmt::ForIn { var, list, body } => { rewrite_ext_typed_expr(list, env, exts, structs); let mut e2 = env.clone();
+            if let Some(Ty::List(t)) = infer_recv_ty(list, env, structs) { e2.insert(var.clone(), *t); }
+            rewrite_ext_typed_stmts(body, &mut e2, exts, structs); }
+        Stmt::ForRange { lo, hi, step, body, .. } => { rewrite_ext_typed_expr(lo, env, exts, structs); rewrite_ext_typed_expr(hi, env, exts, structs); if let Some(s) = step { rewrite_ext_typed_expr(s, env, exts, structs); } let mut e2 = env.clone(); rewrite_ext_typed_stmts(body, &mut e2, exts, structs); }
+        Stmt::Break | Stmt::Continue => {}
+    }
+}
+fn rewrite_ext_typed_expr(e: &mut Expr, env: &mut BTreeMap<String, Ty>, exts: &BTreeMap<String, (Ty, Ty, String)>, structs: &BTreeMap<String, alloc::vec::Vec<(String, Ty)>>) {
+    match e {
+        Expr::Method(recv, mname, args) => {
+            rewrite_ext_typed_expr(recv, env, exts, structs);
+            for a in args.iter_mut() { rewrite_ext_typed_expr(a, env, exts, structs); }
+            if !is_builtin_method(mname) {
+            if let Some((recv_ty, _, mangled)) = exts.get(mname).cloned() {
+                let rt = infer_recv_ty(recv, env, structs);
+                let matches_recv = match (&rt, &recv_ty) {
+                    (Some(a), b) => types_compat(a, b),
+                    _ => false,
+                };
+                // Only rewrite if the receiver is a list and the extension wants a list (numeric
+                // prelude helpers); struct receivers keep their own methods.
+                if matches_recv {
+                    let recv_e = (**recv).clone();
+                    let mut callargs = alloc::vec![recv_e];
+                    callargs.extend(args.iter().cloned());
+                    *e = Expr::Call(mangled, callargs);
+                    return;
+                }
+            }
+            }
+        }
+        Expr::Bin(_, a, b) => { rewrite_ext_typed_expr(a, env, exts, structs); rewrite_ext_typed_expr(b, env, exts, structs); }
+        Expr::Neg(a) | Expr::Not(a) | Expr::Ok(a) | Expr::Err(a) | Expr::Try(a) | Expr::IsType(a, _) | Expr::Field(a, _) => rewrite_ext_typed_expr(a, env, exts, structs),
+        Expr::Elvis(a, b) => { rewrite_ext_typed_expr(a, env, exts, structs); rewrite_ext_typed_expr(b, env, exts, structs); }
+        Expr::Call(_, args) => { for a in args { rewrite_ext_typed_expr(a, env, exts, structs); } }
+        Expr::ListLit(items) => { for a in items { rewrite_ext_typed_expr(a, env, exts, structs); } }
+        Expr::Index(a, b) => { rewrite_ext_typed_expr(a, env, exts, structs); rewrite_ext_typed_expr(b, env, exts, structs); }
+        Expr::If(c, a, b) => { rewrite_ext_typed_expr(c, env, exts, structs); rewrite_ext_typed_expr(a, env, exts, structs); rewrite_ext_typed_expr(b, env, exts, structs); }
+        Expr::When(subj, arms) => { rewrite_ext_typed_expr(subj, env, exts, structs); for (c, b) in arms { if let Some(c) = c { rewrite_ext_typed_expr(c, env, exts, structs); } rewrite_ext_typed_expr(b, env, exts, structs); } }
+        Expr::WhenCond(arms, els) => { for (c, b) in arms { rewrite_ext_typed_expr(c, env, exts, structs); rewrite_ext_typed_expr(b, env, exts, structs); } rewrite_ext_typed_expr(els, env, exts, structs); }
+        Expr::StructLit(_, fields) => { for (_, v) in fields { rewrite_ext_typed_expr(v, env, exts, structs); } }
+        Expr::SafeMethod(a, _, args) => { rewrite_ext_typed_expr(a, env, exts, structs); for x in args { rewrite_ext_typed_expr(x, env, exts, structs); } }
+        Expr::Interp(parts) => { for p in parts { if let StrPart::Expr(x) = p { rewrite_ext_typed_expr(x, env, exts, structs); } } }
+        Expr::Lambda(_, body) => rewrite_ext_typed_expr(body, env, exts, structs),
+        Expr::NamedArg(_, inner) => rewrite_ext_typed_expr(inner, env, exts, structs),
+        _ => {}
+    }
+}
+/// Loose type compatibility: exact, or both lists of compat element, or Int/Param.
+fn types_compat(a: &Ty, b: &Ty) -> bool {
+    if a == b { return true; }
+    match (a, b) {
+        (Ty::List(x), Ty::List(y)) => types_compat(x, y),
+        (Ty::Param(_), _) | (_, Ty::Param(_)) => true,
+        _ => false,
+    }
+}
+
+
+/// Type-aware struct-method rewrite. Only rewrites `recv.m(args)` to `Struct_m(recv, ...)` when the
+/// receiver's inferred type is a struct whose inheritance chain defines `m`; otherwise leaves the
+/// call (so list/str builtins with the same name are not hijacked).
+fn rewrite_struct_methods_typed_stmts(stmts: &mut Vec<Stmt>, env: &mut BTreeMap<String, Ty>, own_methods: &BTreeMap<String, alloc::vec::Vec<(String, String)>>, parents: &BTreeMap<String, String>, structs: &BTreeMap<String, alloc::vec::Vec<(String, Ty)>>) {
+    for st in stmts.iter_mut() { rewrite_struct_methods_typed_stmt(st, env, own_methods, parents, structs); }
+}
+fn rewrite_struct_methods_typed_stmt(st: &mut Stmt, env: &mut BTreeMap<String, Ty>, own: &BTreeMap<String, alloc::vec::Vec<(String, String)>>, parents: &BTreeMap<String, String>, structs: &BTreeMap<String, alloc::vec::Vec<(String, Ty)>>) {
+    match st {
+        Stmt::Val { name, ty, init, .. } => {
+            rewrite_struct_methods_typed_expr(init, env, own, parents, structs);
+            let t = ty.clone().or_else(|| infer_recv_ty(init, env, structs));
+            if let Some(t) = t { env.insert(name.clone(), t); }
+        }
+        Stmt::Assign(_, e) | Stmt::FieldSet(_, _, e) | Stmt::Return(e) | Stmt::Print(e) | Stmt::ExprStmt(e) => rewrite_struct_methods_typed_expr(e, env, own, parents, structs),
+        Stmt::IndexSet(_, a, b) => { rewrite_struct_methods_typed_expr(a, env, own, parents, structs); rewrite_struct_methods_typed_expr(b, env, own, parents, structs); }
+        Stmt::If { cond, then, els } => { rewrite_struct_methods_typed_expr(cond, env, own, parents, structs);
+            let mut e2 = env.clone(); rewrite_struct_methods_typed_stmts(then, &mut e2, own, parents, structs);
+            let mut e3 = env.clone(); rewrite_struct_methods_typed_stmts(els, &mut e3, own, parents, structs); }
+        Stmt::While { cond, body } => { rewrite_struct_methods_typed_expr(cond, env, own, parents, structs); let mut e2 = env.clone(); rewrite_struct_methods_typed_stmts(body, &mut e2, own, parents, structs); }
+        Stmt::Repeat { count, body } => { rewrite_struct_methods_typed_expr(count, env, own, parents, structs); let mut e2 = env.clone(); rewrite_struct_methods_typed_stmts(body, &mut e2, own, parents, structs); }
+        Stmt::ForIn { var, list, body } => { rewrite_struct_methods_typed_expr(list, env, own, parents, structs); let mut e2 = env.clone();
+            if let Some(Ty::List(t)) = infer_recv_ty(list, env, structs) { e2.insert(var.clone(), *t); }
+            rewrite_struct_methods_typed_stmts(body, &mut e2, own, parents, structs); }
+        Stmt::ForRange { lo, hi, step, body, .. } => { rewrite_struct_methods_typed_expr(lo, env, own, parents, structs); rewrite_struct_methods_typed_expr(hi, env, own, parents, structs); if let Some(s) = step { rewrite_struct_methods_typed_expr(s, env, own, parents, structs); } let mut e2 = env.clone(); rewrite_struct_methods_typed_stmts(body, &mut e2, own, parents, structs); }
+        Stmt::Break | Stmt::Continue => {}
+    }
+}
+fn rewrite_struct_methods_typed_expr(e: &mut Expr, env: &mut BTreeMap<String, Ty>, own: &BTreeMap<String, alloc::vec::Vec<(String, String)>>, parents: &BTreeMap<String, String>, structs: &BTreeMap<String, alloc::vec::Vec<(String, Ty)>>) {
+    match e {
+        Expr::Method(recv, m, args) => {
+            rewrite_struct_methods_typed_expr(recv, env, own, parents, structs);
+            for a in args.iter_mut() { rewrite_struct_methods_typed_expr(a, env, own, parents, structs); }
+            // Determine if the receiver is a struct that defines m somewhere in its chain.
+            let rt = infer_recv_ty(recv, env, structs);
+            let mut chosen: Option<String> = None;
+            if let Some(Ty::Struct(sn)) = &rt {
+                for t in struct_chain(sn, parents) {
+                    if let Some(ms) = own.get(&t) {
+                        if let Some((_, mangled)) = ms.iter().find(|(mm, _)| mm == m) { chosen = Some(mangled.clone()); break; }
+                    }
+                }
+            }
+            if let Some(mangled) = chosen {
+                let recv_e = (**recv).clone();
+                let mut callargs = alloc::vec![recv_e];
+                callargs.extend(args.iter().cloned());
+                *e = Expr::Call(mangled, callargs);
+            }
+        }
+        Expr::Bin(_, a, b) => { rewrite_struct_methods_typed_expr(a, env, own, parents, structs); rewrite_struct_methods_typed_expr(b, env, own, parents, structs); }
+        Expr::Neg(a) | Expr::Not(a) | Expr::Ok(a) | Expr::Err(a) | Expr::Try(a) | Expr::IsType(a, _) | Expr::Field(a, _) => rewrite_struct_methods_typed_expr(a, env, own, parents, structs),
+        Expr::Elvis(a, b) => { rewrite_struct_methods_typed_expr(a, env, own, parents, structs); rewrite_struct_methods_typed_expr(b, env, own, parents, structs); }
+        Expr::Call(_, args) => { for a in args { rewrite_struct_methods_typed_expr(a, env, own, parents, structs); } }
+        Expr::ListLit(items) => { for a in items { rewrite_struct_methods_typed_expr(a, env, own, parents, structs); } }
+        Expr::Index(a, b) => { rewrite_struct_methods_typed_expr(a, env, own, parents, structs); rewrite_struct_methods_typed_expr(b, env, own, parents, structs); }
+        Expr::If(c, a, b) => { rewrite_struct_methods_typed_expr(c, env, own, parents, structs); rewrite_struct_methods_typed_expr(a, env, own, parents, structs); rewrite_struct_methods_typed_expr(b, env, own, parents, structs); }
+        Expr::When(subj, arms) => { rewrite_struct_methods_typed_expr(subj, env, own, parents, structs); for (c, b) in arms { if let Some(c) = c { rewrite_struct_methods_typed_expr(c, env, own, parents, structs); } rewrite_struct_methods_typed_expr(b, env, own, parents, structs); } }
+        Expr::WhenCond(arms, els) => { for (c, b) in arms { rewrite_struct_methods_typed_expr(c, env, own, parents, structs); rewrite_struct_methods_typed_expr(b, env, own, parents, structs); } rewrite_struct_methods_typed_expr(els, env, own, parents, structs); }
+        Expr::StructLit(_, fields) => { for (_, v) in fields { rewrite_struct_methods_typed_expr(v, env, own, parents, structs); } }
+        Expr::SafeMethod(a, _, args) => { rewrite_struct_methods_typed_expr(a, env, own, parents, structs); for x in args { rewrite_struct_methods_typed_expr(x, env, own, parents, structs); } }
+        Expr::Interp(parts) => { for p in parts { if let StrPart::Expr(x) = p { rewrite_struct_methods_typed_expr(x, env, own, parents, structs); } } }
+        Expr::Lambda(_, body) => rewrite_struct_methods_typed_expr(body, env, own, parents, structs),
+        Expr::NamedArg(_, inner) => rewrite_struct_methods_typed_expr(inner, env, own, parents, structs),
+        _ => {}
+    }
+}
+
+/// Per-struct own methods map: struct name -> [(short, mangled)].
+fn own_methods_map(funcs: &[Func]) -> BTreeMap<String, alloc::vec::Vec<(String, String)>> {
+    let mut own: BTreeMap<String, alloc::vec::Vec<(String, String)>> = BTreeMap::new();
+    for f in funcs {
+        if let Some((first, Ty::Struct(sname))) = f.params.first() {
+            if first == "self" {
+                if let Some((_, short)) = f.name.split_once('_') { own.entry(sname.clone()).or_default().push((short.to_string(), f.name.clone())); }
+            }
+        }
+    }
+    own
+}
+
 /// Type-check a Jade program. Returns `Err(TypeError)` if any rule is violated.
 pub fn check(src: &str) -> Result<(), TypeError> {
     let mut p = P { t: lex(src).map_err(TypeError)?, i: 0, type_params: Vec::new(), type_bounds: BTreeMap::new(), no_is: false };
@@ -2434,7 +2660,13 @@ pub fn check(src: &str) -> Result<(), TypeError> {
     }
     {
         let exts = build_ext_map(&funcs);
-        if !exts.is_empty() { for f in funcs.iter_mut() { rewrite_ext_calls_stmts(&mut f.body, &exts); } }
+        if !exts.is_empty() {
+            let efields = effective_fields(&struct_defs, &parents).map_err(TypeError)?;
+            for f in funcs.iter_mut() {
+                let mut env: BTreeMap<String, Ty> = f.params.iter().map(|(n, t)| (n.clone(), t.clone())).collect();
+                rewrite_ext_typed_stmts(&mut f.body, &mut env, &exts, &efields);
+            }
+        }
     }
     let defs = build_defaults(&funcs);
     for f in funcs.iter_mut() {
@@ -3246,14 +3478,6 @@ pub fn lower_ssa(src: &str) -> Result<SP, String> {
         let objs = build_object_map(&object_defs);
         if !objs.is_empty() { for f in funcs.iter_mut() { rewrite_object_stmts(&mut f.body, &objs); } }
     }
-    // Extension rewrite: `recv.name(args)` -> `Call(__ext_name, [recv, args...])` for names
-    // declared as extension functions and not shadowed by a builtin/struct method.
-    {
-        let exts = build_ext_map(&funcs);
-        if !exts.is_empty() {
-            for f in funcs.iter_mut() { rewrite_ext_calls_stmts(&mut f.body, &exts); }
-        }
-    }
     // Data-class construction rewrite: `Point(1,2)` -> `Point { x: 1, y: 2 }`.
     let data_classes: alloc::collections::BTreeMap<String, alloc::vec::Vec<(String, Ty)>> = structs.iter().filter(|s| s.is_data).map(|s| (s.name.clone(), s.fields.clone())).collect();
     if !data_classes.is_empty() {
@@ -3269,8 +3493,29 @@ pub fn lower_ssa(src: &str) -> Result<SP, String> {
     let iface_names: alloc::collections::BTreeMap<String, ()> = interfaces.iter().map(|i| (i.name.clone(), ())).collect();
     let parents = classify_parents(&structs, &iface_names)?;
     let method_map = resolve_method_map(&structs, &parents, &funcs);
-    if !method_map.is_empty() {
-        for f in funcs.iter_mut() { rewrite_struct_methods_stmts(&mut f.body, &method_map); }
+    let _ = &method_map;
+    {
+        let own = own_methods_map(&funcs);
+        if !own.is_empty() {
+            let efields = effective_fields(&structs, &parents)?;
+            for f in funcs.iter_mut() {
+                let mut env: BTreeMap<String, Ty> = f.params.iter().map(|(n, t)| (n.clone(), t.clone())).collect();
+                rewrite_struct_methods_typed_stmts(&mut f.body, &mut env, &own, &parents, &efields);
+            }
+        }
+    }
+    // Type-aware extension rewrite: route remaining `recv.m(args)` to a prelude/std extension ONLY
+    // when the receiver's inferred type matches the extension's receiver type (so a struct's own
+    // methods, already lowered above, are never hijacked by e.g. a prelude `[i64].sum`).
+    {
+        let exts = build_ext_map(&funcs);
+        if !exts.is_empty() {
+            let efields = effective_fields(&structs, &parents)?;
+            for f in funcs.iter_mut() {
+                let mut env: BTreeMap<String, Ty> = f.params.iter().map(|(n, t)| (n.clone(), t.clone())).collect();
+                rewrite_ext_typed_stmts(&mut f.body, &mut env, &exts, &efields);
+            }
+        }
     }
     // Normalize default/named arguments into full positional calls (shared with check()).
     // Runs AFTER extension/struct rewrites so `recv.ext()` and method calls are already Calls.
