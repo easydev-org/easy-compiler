@@ -88,6 +88,8 @@ enum Expr {
     Neg(Box<Expr>),
     Not(Box<Expr>),
     Call(String, Vec<Expr>),
+    /// `await expr` — run a spawned async task to completion, yielding its result.
+    Await(Box<Expr>),
     ListLit(Vec<Expr>),
     Index(Box<Expr>, Box<Expr>),
     /// `if cond { a } else { b }` used as an expression; both arms yield the same type.
@@ -164,6 +166,8 @@ struct Func {
     bounds: BTreeMap<String, alloc::vec::Vec<String>>,
     /// True if this function contains a `yield` (a generator / `suspend` function).
     is_gen: bool,
+    /// True if declared `async fun` (callable via await; runs as a task).
+    is_async: bool,
     /// Default expressions for params that declare them (`x: i64 = 0`), parallel to `params`.
     defaults: Vec<Option<Expr>>,
     /// If this is an extension function `fun Recv.name(...)`, the receiver type.
@@ -251,7 +255,7 @@ fn lex(src: &str) -> Result<Vec<T>, String> {
                         let mut depth = 1;
                         while i < b.len() && depth > 0 { if b[i] == b'{' { depth += 1; } else if b[i] == b'}' { depth -= 1; if depth == 0 { break; } } i += 1; }
                         let inner = core::str::from_utf8(&b[es..i]).unwrap_or("");
-                        let mut sub = P { t: lex(inner)?, i: 0, type_params: Vec::new(), type_bounds: BTreeMap::new(), no_is: false, imports: Vec::new() };
+                        let mut sub = P { t: lex(inner)?, i: 0, type_params: Vec::new(), type_bounds: BTreeMap::new(), no_is: false, imports: Vec::new(), async_next: false };
                         let e = sub.parse_expr()?;
                         parts.push(StrPart::Expr(Box::new(e)));
                         i += 1; // consume '}'
@@ -273,7 +277,7 @@ fn lex(src: &str) -> Result<Vec<T>, String> {
         if c.is_ascii_alphabetic() || c == b'_' {
             let s = i; while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
             let w = core::str::from_utf8(&b[s..i]).unwrap_or("").to_string();
-            let kw = matches!(w.as_str(), "fun" | "val" | "var" | "return" | "if" | "else" | "while" | "for" | "in" | "break" | "continue" | "until" | "downTo" | "step" | "when" | "struct" | "interface" | "enum" | "class" | "data" | "object" | "companion" | "is" | "sealed" | "where" | "import" | "yield" | "null" | "true" | "false" | "Ok" | "Err");
+            let kw = matches!(w.as_str(), "fun" | "val" | "var" | "return" | "if" | "else" | "while" | "for" | "in" | "break" | "continue" | "until" | "downTo" | "step" | "when" | "struct" | "interface" | "enum" | "class" | "data" | "object" | "companion" | "is" | "sealed" | "where" | "import" | "yield" | "async" | "await" | "null" | "true" | "false" | "Ok" | "Err");
             o.push(if kw { T::Kw(w) } else { T::Id(w) });
             continue;
         }
@@ -287,7 +291,7 @@ fn lex(src: &str) -> Result<Vec<T>, String> {
 
 // ---------------- Parser ----------------
 
-struct P { t: Vec<T>, i: usize, type_params: Vec<String>, type_bounds: BTreeMap<String, alloc::vec::Vec<String>>, no_is: bool, imports: alloc::vec::Vec<String> }
+struct P { t: Vec<T>, i: usize, type_params: Vec<String>, type_bounds: BTreeMap<String, alloc::vec::Vec<String>>, no_is: bool, imports: alloc::vec::Vec<String>, async_next: bool }
 impl P {
     fn peek(&self) -> Option<&T> { self.t.get(self.i) }
     /// `+=` `-=` `*=` `/=` `%=` -> the underlying binary op as a String.
@@ -336,7 +340,7 @@ impl P {
                 let ret = if self.at_sym("->") { self.bump(); self.parse_type()? } else { Ty::Void };
                 self.eat_sym("{")?;
                 let body = self.parse_block()?;
-                funcs.push(Func { name: alloc::format!("__obj_{}_{}", owner, mname), params, ret, body, bounds: BTreeMap::new(), is_gen: false, defaults, ext_recv: None });
+                funcs.push(Func { name: alloc::format!("__obj_{}_{}", owner, mname), params, ret, body, bounds: BTreeMap::new(), is_gen: false, is_async: false, defaults, ext_recv: None });
                 continue;
             }
             if self.at_kw("val") || self.at_kw("var") {
@@ -511,7 +515,7 @@ impl P {
                             let body = self.parse_block()?;
                             self.type_params = saved_tp;
                             self.type_bounds = saved_b;
-                            funcs.push(Func { name: alloc::format!("__obj_{}_{}", name, mname), params, ret, body, bounds: tbounds, is_gen: false, defaults, ext_recv: None });
+                            funcs.push(Func { name: alloc::format!("__obj_{}_{}", name, mname), params, ret, body, bounds: tbounds, is_gen: false, is_async: false, defaults, ext_recv: None });
                             continue;
                         }
                         if self.at_kw("val") || self.at_kw("var") {
@@ -637,7 +641,7 @@ impl P {
                                 let ret = if self.at_sym("->") { self.bump(); self.parse_type()? } else { Ty::Void };
                                 self.eat_sym("{")?;
                                 let body = self.parse_block()?;
-                                funcs.push(Func { name: alloc::format!("{}_{}", name, mname), params: mparams, ret, body, bounds: self.type_bounds.clone(), is_gen: false, defaults: Vec::new(), ext_recv: None });
+                                funcs.push(Func { name: alloc::format!("{}_{}", name, mname), params: mparams, ret, body, bounds: self.type_bounds.clone(), is_gen: false, is_async: false, defaults: Vec::new(), ext_recv: None });
                                 continue;
                             }
                             self.bump();
@@ -681,7 +685,7 @@ impl P {
                             let ret = if self.at_sym("->") { self.bump(); self.parse_type()? } else { Ty::Void };
                             self.eat_sym("{")?;
                             let body = self.parse_block()?;
-                            funcs.push(Func { name: alloc::format!("{}_{}", name, mname), params: mparams, ret, body, bounds: self.type_bounds.clone(), is_gen: false, defaults: Vec::new(), ext_recv: None });
+                            funcs.push(Func { name: alloc::format!("{}_{}", name, mname), params: mparams, ret, body, bounds: self.type_bounds.clone(), is_gen: false, is_async: false, defaults: Vec::new(), ext_recv: None });
                             continue;
                         }
                         let fname = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("field name, got {:?}", o)) };
@@ -738,7 +742,7 @@ impl P {
                             let ret = if self.at_sym("->") { self.bump(); self.parse_type()? } else { Ty::Void };
                             self.eat_sym("{")?;
                             let body = self.parse_block()?;
-                            funcs.push(Func { name: alloc::format!("{}_{}", name, mname), params: mparams, ret, body, bounds: self.type_bounds.clone(), is_gen: false, defaults: Vec::new(), ext_recv: None });
+                            funcs.push(Func { name: alloc::format!("{}_{}", name, mname), params: mparams, ret, body, bounds: self.type_bounds.clone(), is_gen: false, is_async: false, defaults: Vec::new(), ext_recv: None });
                             continue;
                         }
                         let fname = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("field name, got {:?}", o)) };
@@ -752,6 +756,10 @@ impl P {
                     structs.push(StructDef { name, fields, implements, is_data, is_sealed: false });
                     self.type_params = saved_tp;
                     self.type_bounds = saved_bounds;
+                }
+                Some(T::Kw(k)) if k == "async" => {
+                    // `async fun name(...)` — the following fun is an async task function.
+                    self.async_next = true;
                 }
                 Some(T::Kw(k)) if k == "fun" => {
                     // Optional extension receiver: `fun Recv.name(...)`. We detect it by a
@@ -803,7 +811,8 @@ impl P {
                     // Extension funcs are mangled `__ext_<name>` so `recv.name()` can dispatch to them.
                     let fname = if ext_recv.is_some() { alloc::format!("__ext_{}", name) } else { name };
                     let is_gen = stmts_have_yield(&body);
-                    funcs.push(Func { name: fname, params, ret, body, bounds: tbounds, is_gen, defaults, ext_recv });
+                    let is_async = core::mem::replace(&mut self.async_next, false);
+                    funcs.push(Func { name: fname, params, ret, body, bounds: tbounds, is_gen, is_async, defaults, ext_recv });
                 }
                 Some(T::Kw(k)) if k == "val" || k == "var" => {
                     // top-level script: wrap into main later (reject for simplicity)
@@ -1074,6 +1083,7 @@ impl P {
     }
 
     fn parse_unary(&mut self) -> Result<Expr, String> {
+        if self.at_kw("await") { self.bump(); return Ok(Expr::Await(Box::new(self.parse_unary()?))); }
         if self.at_sym("-") { self.bump(); return Ok(Expr::Neg(Box::new(self.parse_unary()?))); }
         if self.at_sym("!") { self.bump(); return Ok(Expr::Not(Box::new(self.parse_unary()?))); }
         let mut e = self.parse_primary()?;
@@ -1361,6 +1371,15 @@ impl Checker {
     fn check_expr(&mut self, e: &Expr) -> Ty {
         match e {
             Expr::NamedArg(_, inner) => self.check_expr(inner),
+            Expr::Await(inner) => {
+                // `await f(args)` — result is the async function's declared return type.
+                if let Expr::Call(name, args) = &**inner {
+                    for a in args { self.check_expr(a); }
+                    if let Some((_, ret)) = self.sigs.get(name).cloned() { return ret; }
+                    return Ty::Int;
+                }
+                self.check_expr(inner)
+            }
             Expr::IsType(x, t) => {
                 self.check_expr(x);
                 match t {
@@ -2234,6 +2253,7 @@ fn data_to_string(name: &str, fields: &[(String, Ty)]) -> Func {
         body: alloc::vec![Stmt::Return(Expr::Interp(parts))],
         bounds: BTreeMap::new(),
         is_gen: false,
+        is_async: false,
         defaults: Vec::new(),
         ext_recv: None,
     }
@@ -2255,6 +2275,7 @@ fn data_copy(name: &str, fields: &[(String, Ty)]) -> Func {
         body: alloc::vec![Stmt::Return(Expr::StructLit(name.to_string(), lit_fields))],
         bounds: BTreeMap::new(),
         is_gen: false,
+        is_async: false,
         defaults: Vec::new(),
         ext_recv: None,
     }
@@ -2307,6 +2328,7 @@ fn rewrite_object_expr(e: &mut Expr, objs: &BTreeMap<String, BTreeMap<String, (O
         Expr::Neg(a) | Expr::Not(a) | Expr::Ok(a) | Expr::Err(a) | Expr::Try(a) | Expr::IsType(a, _) => rewrite_object_expr(a, objs),
         Expr::Elvis(a, b) => { rewrite_object_expr(a, objs); rewrite_object_expr(b, objs); }
         Expr::Call(_, args) => { for a in args { rewrite_object_expr(a, objs); } }
+        Expr::Await(a) => rewrite_object_expr(a, objs),
         Expr::ListLit(items) => { for a in items { rewrite_object_expr(a, objs); } }
         Expr::Index(a, b) => { rewrite_object_expr(a, objs); rewrite_object_expr(b, objs); }
         Expr::If(c, a, b) => { rewrite_object_expr(c, objs); rewrite_object_expr(a, objs); rewrite_object_expr(b, objs); }
@@ -2719,6 +2741,7 @@ fn rewrite_ext_typed_expr(e: &mut Expr, env: &mut BTreeMap<String, Ty>, exts: &B
         Expr::Neg(a) | Expr::Not(a) | Expr::Ok(a) | Expr::Err(a) | Expr::Try(a) | Expr::IsType(a, _) | Expr::Field(a, _) => rewrite_ext_typed_expr(a, env, exts, structs, gens),
         Expr::Elvis(a, b) => { rewrite_ext_typed_expr(a, env, exts, structs, gens); rewrite_ext_typed_expr(b, env, exts, structs, gens); }
         Expr::Call(_, args) => { for a in args { rewrite_ext_typed_expr(a, env, exts, structs, gens); } }
+        Expr::Await(a) => rewrite_ext_typed_expr(a, env, exts, structs, gens),
         Expr::ListLit(items) => { for a in items { rewrite_ext_typed_expr(a, env, exts, structs, gens); } }
         Expr::Index(a, b) => { rewrite_ext_typed_expr(a, env, exts, structs, gens); rewrite_ext_typed_expr(b, env, exts, structs, gens); }
         Expr::If(c, a, b) => { rewrite_ext_typed_expr(c, env, exts, structs, gens); rewrite_ext_typed_expr(a, env, exts, structs, gens); rewrite_ext_typed_expr(b, env, exts, structs, gens); }
@@ -2815,6 +2838,7 @@ fn rewrite_struct_methods_typed_expr(e: &mut Expr, env: &mut BTreeMap<String, Ty
         Expr::Neg(a) | Expr::Not(a) | Expr::Ok(a) | Expr::Err(a) | Expr::Try(a) | Expr::IsType(a, _) => rewrite_struct_methods_typed_expr(a, env, own, parents, structs, gens),
         Expr::Elvis(a, b) => { rewrite_struct_methods_typed_expr(a, env, own, parents, structs, gens); rewrite_struct_methods_typed_expr(b, env, own, parents, structs, gens); }
         Expr::Call(_, args) => { for a in args { rewrite_struct_methods_typed_expr(a, env, own, parents, structs, gens); } }
+        Expr::Await(a) => rewrite_struct_methods_typed_expr(a, env, own, parents, structs, gens),
         Expr::ListLit(items) => { for a in items { rewrite_struct_methods_typed_expr(a, env, own, parents, structs, gens); } }
         Expr::Index(a, b) => { rewrite_struct_methods_typed_expr(a, env, own, parents, structs, gens); rewrite_struct_methods_typed_expr(b, env, own, parents, structs, gens); }
         Expr::If(c, a, b) => { rewrite_struct_methods_typed_expr(c, env, own, parents, structs, gens); rewrite_struct_methods_typed_expr(a, env, own, parents, structs, gens); rewrite_struct_methods_typed_expr(b, env, own, parents, structs, gens); }
@@ -2856,13 +2880,13 @@ fn stmts_have_yield(stmts: &[Stmt]) -> bool {
 
 /// Type-check a Jade program. Returns `Err(TypeError)` if any rule is violated.
 pub fn check(src: &str) -> Result<(), TypeError> {
-    let mut p = P { t: lex(src).map_err(TypeError)?, i: 0, type_params: Vec::new(), type_bounds: BTreeMap::new(), no_is: false, imports: Vec::new() };
+    let mut p = P { t: lex(src).map_err(TypeError)?, i: 0, type_params: Vec::new(), type_bounds: BTreeMap::new(), no_is: false, imports: Vec::new(), async_next: false };
     let (mut enum_defs, mut interface_defs, mut struct_defs, mut object_defs, mut funcs) = p.parse_program().map_err(TypeError)?;
     validate_imports(&p.imports).map_err(TypeError)?;
     // Inject the imported modules' source (std is always included).
     {
         let modsrc = modules_source(&p.imports);
-        let mut pp = P { t: lex(&modsrc).map_err(TypeError)?, i: 0, type_params: Vec::new(), type_bounds: BTreeMap::new(), no_is: false, imports: Vec::new() };
+        let mut pp = P { t: lex(&modsrc).map_err(TypeError)?, i: 0, type_params: Vec::new(), type_bounds: BTreeMap::new(), no_is: false, imports: Vec::new(), async_next: false };
         let (mut me, mut mi, mut ms, mut mo, mut pfuncs) = pp.parse_program().map_err(TypeError)?;
         let user_names: alloc::vec::Vec<String> = funcs.iter().map(|f| f.name.clone()).collect();
         pfuncs.retain(|f| !user_names.contains(&f.name));
@@ -3003,6 +3027,17 @@ use crate::ssa::{BinOp, CollOp, FnBuilder as Sb, Program as SP, ProgramBuilder a
 fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u16>) -> Result<Reg, String> {
     Ok(match e {
         Expr::NamedArg(_, inner) => jssa_expr(b, inner, fns)?,
+        Expr::Await(inner) => {
+            // `await f(args)` -> spawn f(args) as a task, then await its result.
+            if let Expr::Call(name, args) = &**inner {
+                let mut regs = Vec::new();
+                for a in args { regs.push(jssa_expr(b, a, fns)?); }
+                if let Some(fi) = fns.get(name) {
+                    let h = b.spawn_task(*fi, &regs);
+                    b.await_task(h)
+                } else { jssa_expr(b, inner, fns)? }
+            } else { jssa_expr(b, inner, fns)? }
+        }
         Expr::IsType(x, t) => {
             // Runtime type test: compare the value's `__type` tag (structs/enums) to the name,
             // or its `__enum` tag (enum instances) to the enum name.
@@ -3719,13 +3754,13 @@ fn jssa_stmts(b: &mut Sb, stmts: &[Stmt], fns: &alloc::collections::BTreeMap<Str
 /// Lower a Jade program to the canonical SSA IR.
 pub fn lower_ssa(src: &str) -> Result<SP, String> {
     check(src).map_err(|e| format!("{}", e))?;
-    let mut p = P { t: lex(src)?, i: 0, type_params: Vec::new(), type_bounds: BTreeMap::new(), no_is: false, imports: Vec::new() };
+    let mut p = P { t: lex(src)?, i: 0, type_params: Vec::new(), type_bounds: BTreeMap::new(), no_is: false, imports: Vec::new(), async_next: false };
     let (mut enums, mut interfaces, mut structs, mut object_defs, mut funcs) = p.parse_program()?;
     validate_imports(&p.imports)?;
     // Inject the imported modules' source (std always included), skipping names the user defines.
     {
         let modsrc = modules_source(&p.imports);
-        let mut pp = P { t: lex(&modsrc)?, i: 0, type_params: Vec::new(), type_bounds: BTreeMap::new(), no_is: false, imports: Vec::new() };
+        let mut pp = P { t: lex(&modsrc)?, i: 0, type_params: Vec::new(), type_bounds: BTreeMap::new(), no_is: false, imports: Vec::new(), async_next: false };
         let (mut me, mut mi, mut ms, mut mo, mut pfuncs) = pp.parse_program()?;
         let user_names: Vec<String> = funcs.iter().map(|f| f.name.clone()).collect();
         pfuncs.retain(|f| !user_names.contains(&f.name));
@@ -3957,13 +3992,14 @@ fn lift_expr(e: &mut Expr, base: u16, env: &mut Vec<String>, lifted: &mut Vec<Fu
             // synthesized params: captures first, then the lambda args (CallInd/2 appends them).
             let mut params: Vec<(String, Ty)> = caps.iter().map(|c| (c.clone(), Ty::Int)).collect();
             for p in &lam_params { params.push((p.clone(), Ty::Int)); }
-            lifted.push(Func { name: alloc::format!("__lambda{}", id), params, ret: Ty::Int, body: alloc::vec![Stmt::Return(body_expr)], bounds: BTreeMap::new(), is_gen: false, defaults: Vec::new(), ext_recv: None });
+            lifted.push(Func { name: alloc::format!("__lambda{}", id), params, ret: Ty::Int, body: alloc::vec![Stmt::Return(body_expr)], bounds: BTreeMap::new(), is_gen: false, is_async: false, defaults: Vec::new(), ext_recv: None });
             *e = Expr::ClosureFn(id, caps);
         }
         Expr::Bin(_, a, b) => { lift_expr(a, base, env, lifted); lift_expr(b, base, env, lifted); }
         Expr::Neg(a) | Expr::Not(a) | Expr::Ok(a) | Expr::Err(a) | Expr::Try(a) | Expr::IsType(a, _) => lift_expr(a, base, env, lifted),
         Expr::Elvis(a, b) => { lift_expr(a, base, env, lifted); lift_expr(b, base, env, lifted); }
         Expr::Call(_, args) => { for a in args { lift_expr(a, base, env, lifted); } }
+        Expr::Await(a) => lift_expr(a, base, env, lifted),
         Expr::ListLit(items) => { for a in items { lift_expr(a, base, env, lifted); } }
         Expr::Index(a, b) => { lift_expr(a, base, env, lifted); lift_expr(b, base, env, lifted); }
         Expr::If(c, a, b) => { lift_expr(c, base, env, lifted); lift_expr(a, base, env, lifted); lift_expr(b, base, env, lifted); }
@@ -3985,6 +4021,7 @@ fn collect_vars_expr(e: &Expr, out: &mut Vec<String>) {
         Expr::Neg(a) | Expr::Not(a) | Expr::Ok(a) | Expr::Err(a) | Expr::Try(a) | Expr::IsType(a, _) | Expr::Field(a, _) => collect_vars_expr(a, out),
         Expr::Elvis(a, b) => { collect_vars_expr(a, out); collect_vars_expr(b, out); }
         Expr::Call(n, args) => { out.push(n.clone()); for a in args { collect_vars_expr(a, out); } }
+        Expr::Await(a) => collect_vars_expr(a, out),
         Expr::ListLit(items) => { for a in items { collect_vars_expr(a, out); } }
         Expr::Index(a, b) => { collect_vars_expr(a, out); collect_vars_expr(b, out); }
         Expr::If(c, a, b) => { collect_vars_expr(c, out); collect_vars_expr(a, out); collect_vars_expr(b, out); }
@@ -4037,6 +4074,7 @@ fn rewrite_struct_methods_expr(e: &mut Expr, map: &alloc::collections::BTreeMap<
         Expr::Neg(a) | Expr::Not(a) | Expr::Ok(a) | Expr::Err(a) | Expr::Try(a) | Expr::IsType(a, _) | Expr::Field(a, _) => rewrite_struct_methods_expr(a, map),
         Expr::Elvis(a, b) => { rewrite_struct_methods_expr(a, map); rewrite_struct_methods_expr(b, map); }
         Expr::Call(_, args) => { for a in args { rewrite_struct_methods_expr(a, map); } }
+        Expr::Await(a) => rewrite_struct_methods_expr(a, map),
         Expr::ListLit(items) => { for a in items { rewrite_struct_methods_expr(a, map); } }
         Expr::Index(a, b) => { rewrite_struct_methods_expr(a, map); rewrite_struct_methods_expr(b, map); }
         Expr::If(c, a, b) => { rewrite_struct_methods_expr(c, map); rewrite_struct_methods_expr(a, map); rewrite_struct_methods_expr(b, map); }
@@ -4123,6 +4161,7 @@ fn rewrite_enum_expr(e: &mut Expr, enums: &EnumMap) {
         Expr::Neg(a) | Expr::Not(a) | Expr::Ok(a) | Expr::Err(a) | Expr::Try(a) | Expr::IsType(a, _) => rewrite_enum_expr(a, enums),
         Expr::Elvis(a, b) => { rewrite_enum_expr(a, enums); rewrite_enum_expr(b, enums); }
         Expr::Call(_, args) => { for a in args { rewrite_enum_expr(a, enums); } }
+        Expr::Await(a) => rewrite_enum_expr(a, enums),
         Expr::ListLit(items) => { for a in items { rewrite_enum_expr(a, enums); } }
         Expr::Index(a, b) => { rewrite_enum_expr(a, enums); rewrite_enum_expr(b, enums); }
         Expr::If(c, a, b) => { rewrite_enum_expr(c, enums); rewrite_enum_expr(a, enums); rewrite_enum_expr(b, enums); }
@@ -4270,6 +4309,7 @@ fn rewrite_ext_calls_expr(e: &mut Expr, exts: &BTreeMap<String, (Ty, Ty, String)
         Expr::Neg(a) | Expr::Not(a) | Expr::Ok(a) | Expr::Err(a) | Expr::Try(a) | Expr::IsType(a, _) | Expr::Field(a, _) => rewrite_ext_calls_expr(a, exts),
         Expr::Elvis(a, b) => { rewrite_ext_calls_expr(a, exts); rewrite_ext_calls_expr(b, exts); }
         Expr::Call(_, args) => { for a in args { rewrite_ext_calls_expr(a, exts); } }
+        Expr::Await(a) => rewrite_ext_calls_expr(a, exts),
         Expr::ListLit(items) => { for a in items { rewrite_ext_calls_expr(a, exts); } }
         Expr::Index(a, b) => { rewrite_ext_calls_expr(a, exts); rewrite_ext_calls_expr(b, exts); }
         Expr::If(c, a, b) => { rewrite_ext_calls_expr(c, exts); rewrite_ext_calls_expr(a, exts); rewrite_ext_calls_expr(b, exts); }
