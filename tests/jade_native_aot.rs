@@ -98,3 +98,12 @@ fn coroutine_rejected_natively() {
     let e = compile_native(src).unwrap_err();
     assert!(e.contains("coroutine") || e.contains("generator"), "got: {}", e);
 }
+
+#[test]
+fn collections_rejected_natively() {
+    // Lists/maps (CollOp) are outside the native subset: a reachable list program must ERROR
+    // natively (so callers use the interpreter), not silently return 0.
+    let src = "fun main() -> i64 { val xs = [1,2,3]\nreturn xs.sum() }";
+    let e = compile_native(src).unwrap_err();
+    assert!(e.contains("collection"), "got: {}", e);
+}

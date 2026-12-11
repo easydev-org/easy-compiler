@@ -683,7 +683,9 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, s
             let z = fb.ins().iconst(types::I64, 0);
             reg_val.insert(*r, z);
         }
-        Inst::CollOp(r, _, _) => { let z = fb.ins().iconst(types::I64, 0); reg_val.insert(*r, z); }
+        Inst::CollOp(_, _, _) => {
+            return Err(String::from("native backend: collections (list/map) are not yet in the native subset; use the interpreter"));
+        }
         Inst::GenNew(_, _, _) | Inst::SpawnTask(_, _, _) | Inst::Await(_, _)
         | Inst::GenStep(_, _, _) | Inst::SpawnDyn(_, _, _) => {
             return Err(String::from(
