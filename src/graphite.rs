@@ -463,98 +463,10 @@ pub fn check(src: &str) -> Result<(), OwErr> {
     Ok(())
 }
 
-// ---------------- Evaluator ----------------
-
-#[derive(Clone, Debug)]
-enum Value { Int(i64), Bool(bool), Str(String), Ref(Box<Value>) }
-
-impl Value { fn show(&self) -> String { match self { Value::Int(i) => format!("{}", i), Value::Bool(b) => (if *b {"true"} else {"false"}).into(), Value::Str(s) => s.clone(), Value::Ref(v) => format!("&{}", v.show()) } } }
-
-struct Ev<'a> { funcs: &'a BTreeMap<String, Func>, out: Vec<String> }
-impl<'a> Ev<'a> {
-    fn eval(&mut self, e: &Expr, env: &mut BTreeMap<String, Value>) -> Result<Value, String> {
-        match e {
-            Expr::Int(i) => Ok(Value::Int(*i)),
-            Expr::Str(s) => Ok(Value::Str(s.clone())),
-            Expr::Bool(b) => Ok(Value::Bool(*b)),
-            Expr::Var(n) => env.get(n).cloned().ok_or_else(|| format!("undefined `{}`", n)),
-            Expr::Neg(x) => match self.eval(x, env)? { Value::Int(i) => Ok(Value::Int(-i)), _ => Err("neg non-int".into()) },
-            Expr::Borrow(n) => Ok(Value::Ref(Box::new(env.get(n).cloned().ok_or_else(|| format!("borrow undefined `{}`", n))?))),
-            Expr::BorrowMut(n) => Ok(Value::Ref(Box::new(env.get(n).cloned().ok_or_else(|| format!("borrow undefined `{}`", n))?))),
-            Expr::Deref(r) => match self.eval(r, env)? { Value::Ref(v) => Ok(*v), o => Ok(o) },
-            Expr::Bin(op, a, b) => {
-                if op == "&&" || op == "||" {
-                    let av = matches!(self.eval(a, env)?, Value::Bool(true));
-                    if op == "&&" && !av { return Ok(Value::Bool(false)); }
-                    if op == "||" && av { return Ok(Value::Bool(true)); }
-                    return Ok(Value::Bool(matches!(self.eval(b, env)?, Value::Bool(true))));
-                }
-                let x = self.eval(a, env)?; let y = self.eval(b, env)?;
-                bin(op, x, y)
-            }
-            Expr::Call(name, args) => {
-                let mut vals = Vec::new();
-                for a in args { vals.push(self.eval(a, env)?); }
-                let f = self.funcs.get(name).ok_or_else(|| format!("no fn `{}`", name))?.clone();
-                self.call(&f, vals)
-            }
-        }
-    }
-    fn call(&mut self, f: &Func, args: Vec<Value>) -> Result<Value, String> {
-        let mut env = BTreeMap::new();
-        for (i, (n, _)) in f.params.iter().enumerate() { env.insert(n.clone(), args.get(i).cloned().unwrap_or(Value::Int(0))); }
-        match self.run(&f.body, &mut env)? { Some(v) => Ok(v), None => Ok(Value::Int(0)) }
-    }
-    fn run(&mut self, stmts: &[Stmt], env: &mut BTreeMap<String, Value>) -> Result<Option<Value>, String> {
-        for s in stmts {
-            match s {
-                Stmt::Let { name, init, .. } => { let v = self.eval(init, env)?; env.insert(name.clone(), v); }
-                Stmt::Assign(name, e) => { let v = self.eval(e, env)?; env.insert(name.clone(), v); }
-                Stmt::Drop(name) => { env.remove(name); }
-                Stmt::Print(e) => { let v = self.eval(e, env)?; self.out.push(v.show()); }
-                Stmt::Return(e) => { return Ok(Some(self.eval(e, env)?)); }
-                Stmt::If { cond, then, els } => {
-                    let c = matches!(self.eval(cond, env)?, Value::Bool(true));
-                    let br = if c { then } else { els };
-                    if let Some(v) = self.run(br, env)? { return Ok(Some(v)); }
-                }
-                Stmt::While { cond, body } => { while matches!(self.eval(cond, env)?, Value::Bool(true)) { if let Some(v) = self.run(body, env)? { return Ok(Some(v)); } } }
-                Stmt::Block(b) => { let mut inner = env.clone(); if let Some(v) = self.run(b, &mut inner)? { return Ok(Some(v)); } for (k, _val) in env.clone() { if let Some(x) = inner.get(&k).cloned() { if matches!(x, Value::Str(_)) { env.insert(k, x); } } } }
-            }
-        }
-        Ok(None)
-    }
-}
-
-fn bin(op: &str, a: Value, b: Value) -> Result<Value, String> {
-    if op == "+" { if let (Value::Str(x), Value::Str(y)) = (&a, &b) { return Ok(Value::Str(format!("{}{}", x, y))); } }
-    match (a, b) {
-        (Value::Int(x), Value::Int(y)) => Ok(Value::Int(match op {
-            "+" => x + y, "-" => x - y, "*" => x * y,
-            "/" => if y == 0 { return Err("div0".into()); } else { x / y },
-            "%" => if y == 0 { return Err("mod0".into()); } else { x % y },
-            "==" => return Ok(Value::Bool(x == y)), "!=" => return Ok(Value::Bool(x != y)),
-            "<" => return Ok(Value::Bool(x < y)), ">" => return Ok(Value::Bool(x > y)),
-            "<=" => return Ok(Value::Bool(x <= y)), ">=" => return Ok(Value::Bool(x >= y)),
-            _ => return Err("bad op".into()),
-        })),
-        (Value::Bool(x), Value::Bool(y)) => match op { "==" => Ok(Value::Bool(x == y)), "!=" => Ok(Value::Bool(x != y)), _ => Err("bad bool op".into()) },
-        (Value::Str(x), Value::Str(y)) => match op { "==" => Ok(Value::Bool(x == y)), "!=" => Ok(Value::Bool(x != y)), _ => Err("bad str op".into()) },
-        _ => Err("type mismatch".into()),
-    }
-}
-
 /// Type+ownership check, then run `main`.
 pub fn run(src: &str) -> Result<Vec<String>, String> {
-    check(src).map_err(|e| format!("{}", e))?;
-    let mut p = P { t: lex(src)?, i: 0 };
-    let funcs = p.parse_program()?;
-    let mut map = BTreeMap::new();
-    for f in funcs { map.insert(f.name.clone(), f); }
-    let main = map.get("main").cloned().ok_or_else(|| "no `main`".to_string())?;
-    let mut ev = Ev { funcs: &map, out: Vec::new() };
-    ev.call(&main, Vec::new())?;
-    Ok(ev.out)
+    let prog = lower_ssa(src)?;
+    crate::ssa::Interp::run_program(&prog).map_err(|e| format!("{}", e))
 }
 
 // ---------------- AOT path: ownership-check → lower to Flint → native ELF ----------------
