@@ -66,3 +66,26 @@ fn struct_field_set_native() {
     let src = "struct P { x: i64, y: i64 }\nfun main() -> i64 { var p = P { x: 3, y: 4 }\np.y = 10\nreturn p.x + p.y }";
     assert_eq!(run_native(src), 13);
 }
+
+fn compile_native(src: &str) -> Result<Vec<u8>, String> {
+    let p = jade::lower_ssa(src).expect("jade lower");
+    ssa_native::compile_program_elf_for(&p, easy_elf::Target::Linux)
+}
+
+#[test]
+fn zero_capture_closure_native() {
+    // A zero-capture lambda `f = { x -> x*2 }; f(5)` compiles to a real ELF and returns 10, via
+    // static closure-target dispatch (MakeClosure records the target; Apply emits a direct Call).
+    let src = "fun main() -> i64 { val f = { x -> x * 2 }\nreturn f(5) }";
+    assert_eq!(run_native(src), 10);
+    let src2 = "fun main() -> i64 { val f = { x -> x + 10 }\nreturn f(32) }";
+    assert_eq!(run_native(src2), 42);
+}
+
+#[test]
+fn capturing_closure_rejected_natively() {
+    // A capturing closure is outside the native subset: native compilation must fail (so callers
+    // use the interpreter) rather than silently miscompute.
+    let src = "fun main() -> i64 { val k = 10\nval f = { x -> x + k }\nreturn f(5) }";
+    assert!(compile_native(src).is_err(), "capturing closure must be rejected by native backend");
+}

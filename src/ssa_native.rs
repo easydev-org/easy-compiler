@@ -96,6 +96,18 @@ fn make_isa() -> Result<alloc::sync::Arc<dyn cranelift_codegen::isa::TargetIsa>,
     cranelift_codegen::isa::lookup(triple).map_err(|e| alloc::format!("{}", e))?.finish(flags).map_err(|e| alloc::format!("{}", e))
 }
 
+
+/// A trivial SSA function returning 0, used as a placeholder for unreachable functions that use
+/// instructions outside the native subset (they can never be called, so a stub is safe).
+fn stub_func() -> Func {
+    use crate::ssa::{Block, Term};
+    Func {
+        name: String::from("__native_stub"),
+        blocks: alloc::vec![Block { params: alloc::vec::Vec::new(), insts: alloc::vec![Inst::I64(0, 0)], term: Term::Ret(0) }],
+        types: alloc::vec![crate::ssa::Ty::I64],
+    }
+}
+
 /// Compile a whole SSA program to native machine code. Entry = func 0. Returns the code
 /// blob; function starts are laid out in original order. Inter-function call relocations are
 /// patched (relative).
@@ -124,9 +136,27 @@ pub fn compile_program_at_base(p: &Program, base: u64) -> Result<Vec<u8>, String
     }
     let field_index: BTreeMap<String, u32> = field_names.into_iter().enumerate().map(|(i, n)| (String::from(n), i as u32)).collect();
     let nfields = field_index.len() as u32;
+    // Reachability from main (func 0): only reachable functions must be natively supported. For
+    // unreachable ones (e.g. unused std helpers with closures), compile a trivial stub so they don't
+    // block compilation and can never be called at runtime.
+    let mut reachable: alloc::collections::BTreeSet<usize> = alloc::collections::BTreeSet::new();
+    if !p.funcs.is_empty() {
+        let mut st = alloc::vec![0usize];
+        while let Some(fi) = st.pop() {
+            if !reachable.insert(fi) { continue; }
+            if let Some(f) = p.funcs.get(fi) {
+                for b in &f.blocks { for ins in &b.insts { match ins { Inst::Call(_, t, _) => st.push(*t as usize), Inst::MakeClosure(_, t, caps) => { if caps.is_empty() { st.push(*t as usize); } }, Inst::FnAddr(_, t) => st.push(*t as usize), _ => {} } } }
+            }
+        }
+    }
+    let stub = stub_func();
     let mut compiled: Vec<CompiledFn> = Vec::with_capacity(p.funcs.len());
-    for f in &p.funcs {
-        compiled.push(compile_one(&*isa, f, &p.funcs, &field_index, nfields)?);
+    for (i, f) in p.funcs.iter().enumerate() {
+        if reachable.contains(&i) {
+            compiled.push(compile_one(&*isa, f, &p.funcs, &field_index, nfields)?);
+        } else {
+            compiled.push(compile_one(&*isa, &stub, &p.funcs, &field_index, nfields)?);
+        }
     }
     let mut starts = Vec::with_capacity(compiled.len());
     let mut off = 0usize;
@@ -286,6 +316,8 @@ fn compile_one(isa: &dyn TargetIsa, f: &Func, all: &[Func], field_index: &BTreeM
     let mut reg_val: BTreeMap<u32, ir::Value> = BTreeMap::new();
     // Ref cells (RefNew) map to per-register stack slots (8 bytes, i64).
     let mut slots: BTreeMap<u32, ir::StackSlot> = BTreeMap::new();
+    // Zero-capture closures: register holding a code pointer -> its static target func index.
+    let mut clo_target: BTreeMap<u32, u16> = BTreeMap::new();
 
     // Emit blocks. Entry gets the function params as its block params.
     for (bi, b) in f.blocks.iter().enumerate() {
@@ -297,7 +329,7 @@ fn compile_one(isa: &dyn TargetIsa, f: &Func, all: &[Func], field_index: &BTreeM
             reg_val.insert(*p, *v);
         }
         for ins in &b.insts {
-            emit_inst(&mut fb, &mut reg_val, &mut slots, ins, &funcrefs, field_index, nfields)?;
+            emit_inst(&mut fb, &mut reg_val, &mut slots, &mut clo_target, ins, &funcrefs, field_index, nfields)?;
         }
         match &b.term {
             Term::Jmp(t, args) => {
@@ -363,7 +395,7 @@ fn load_args(reg_val: &BTreeMap<u32, ir::Value>, args: &[u32]) -> Result<Vec<ir:
     args.iter().map(|r| get(reg_val, *r)).collect()
 }
 
-fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, slots: &mut BTreeMap<u32, ir::StackSlot>, ins: &Inst, funcrefs: &[ir::FuncRef], field_index: &BTreeMap<String, u32>, nfields: u32) -> Result<(), String> {
+fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, slots: &mut BTreeMap<u32, ir::StackSlot>, clo_target: &mut BTreeMap<u32, u16>, ins: &Inst, funcrefs: &[ir::FuncRef], field_index: &BTreeMap<String, u32>, nfields: u32) -> Result<(), String> {
     match ins {
         Inst::Null(r) => { let z = fb.ins().iconst(types::I64, 0); reg_val.insert(*r, z); }
         Inst::I64(r, v) => {
@@ -416,7 +448,6 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, s
             reg_val.insert(*r, x);
         }
         Inst::NewAgg(r, _) | Inst::AggGet(r, _, _) | Inst::AggSet(r, _, _, _)
-        | Inst::MakeClosure(r, _, _) | Inst::CallInd(r, _, _) | Inst::CallInd2(r, _, _, _) | Inst::Apply(r, _, _)
         | Inst::MakeThunk(r, _, _) | Inst::Force(r, _)
         | Inst::NewObj(r, _) | Inst::ObjGet(r, _, _) => {
             let z = fb.ins().iconst(types::I64, 0);
@@ -497,6 +528,45 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, s
         }
         Inst::ObjSet(_, _, _) | Inst::ObjRelease(_)
         | Inst::ObjRoot(_) | Inst::Schedule(_) | Inst::SendMsg(_, _) | Inst::LocalSet(_, _, _) => { /* gated out of native subset */ }
+        Inst::MakeClosure(r, fidx, caps) => {
+            if !caps.is_empty() {
+                return Err(alloc::format!(
+                    "native: capturing closures are outside the native subset ({} captured); use the interpreter",
+                    caps.len()));
+            }
+            // Zero-capture closure: record its static target and materialise the code pointer
+            // (sentinel patched to base+starts[fidx], same mechanism as FnAddr/fibers).
+            clo_target.insert(*r, *fidx);
+            let sentinel = 0xAA00_0000_0000_0000u64 | (*fidx as u64);
+            let x = fb.ins().iconst(types::I64, sentinel as i64);
+            reg_val.insert(*r, x);
+        }
+        Inst::CallInd(r, f, arg) => {
+            let tgt = *clo_target.get(f).ok_or_else(|| String::from("native: CallInd on non-static closure; use the interpreter"))?;
+            let fr = *funcrefs.get(tgt as usize).ok_or_else(|| alloc::format!("call target {} out of range", tgt))?;
+            let a = get(reg_val, *arg)?;
+            let c = fb.ins().call(fr, &[a]);
+            let v = fb.inst_results(c)[0];
+            reg_val.insert(*r, v);
+        }
+        Inst::CallInd2(r, f, a1, a2) => {
+            let tgt = *clo_target.get(f).ok_or_else(|| String::from("native: CallInd2 on non-static closure; use the interpreter"))?;
+            let fr = *funcrefs.get(tgt as usize).ok_or_else(|| alloc::format!("call target {} out of range", tgt))?;
+            let x = get(reg_val, *a1)?;
+            let y = get(reg_val, *a2)?;
+            let c = fb.ins().call(fr, &[x, y]);
+            let v = fb.inst_results(c)[0];
+            reg_val.insert(*r, v);
+        }
+        Inst::Apply(r, f, args) => {
+            let tgt = *clo_target.get(f).ok_or_else(|| String::from("native: Apply on non-static closure; use the interpreter"))?;
+            let fr = *funcrefs.get(tgt as usize).ok_or_else(|| alloc::format!("call target {} out of range", tgt))?;
+            let mut cargs = Vec::with_capacity(args.len());
+            for a in args { cargs.push(get(reg_val, *a)?); }
+            let c = fb.ins().call(fr, &cargs);
+            let v = fb.inst_results(c)[0];
+            reg_val.insert(*r, v);
+        }
         Inst::FnAddr(r, fi) => {
             // Emit a sentinel constant encoding the target func index; compile_program*
             // scans the machine code for the 8-byte sentinel and replaces it with the real
