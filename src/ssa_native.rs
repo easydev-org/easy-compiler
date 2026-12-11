@@ -110,10 +110,15 @@ pub fn compile_program_at_base(p: &Program, base: u64) -> Result<Vec<u8>, String
 /// Wrap the code blob as an ELF (easyos base) ready to load — same framing as the existing
 /// native path, so `earthvm`/the CLI run it unchanged.
 pub fn compile_program_elf(p: &Program) -> Result<Vec<u8>, String> {
-    // easy_elf places the code blob at base + 120 (after the ELF header).
-    let base = easy_elf::Target::Easyos.base() + 120;
+    compile_program_elf_for(p, easy_elf::Target::Easyos)
+}
+
+/// Compile to an ELF for a specific target (Easyos or Linux). Code is placed at
+/// `target.base() + 120`; rows that use `func_addr`/fibers get correct absolute VAs.
+pub fn compile_program_elf_for(p: &Program, target: easy_elf::Target) -> Result<Vec<u8>, String> {
+    let base = target.base() + 120;
     let code = compile_program_at_base(p, base)?;
-    Ok(easy_elf::build_for(easy_elf::Target::Easyos, &code, 0))
+    Ok(easy_elf::build_for(target, &code, 0))
 }
 
 fn compile_one(isa: &dyn TargetIsa, f: &Func, all: &[Func]) -> Result<CompiledFn, String> {
