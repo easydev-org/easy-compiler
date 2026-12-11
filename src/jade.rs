@@ -87,6 +87,8 @@ enum Expr {
     Field(Box<Expr>, String),
     /// `expr.method(args)` — call a (string) method on a value.
     Method(Box<Expr>, String, Vec<Expr>),
+    /// Interface-style dynamic dispatch: pick `Struct_method` by recv.__type.
+    DispatchMethod(Box<Expr>, String, Vec<Expr>, Vec<(String, String)>),
     /// An interpolated string `"a $x b ${e}"`; parts are literal / name / expr.
     Interp(Vec<StrPart>),
     /// `a ?: b` — b when a is null, else a (elvis).
@@ -1006,12 +1008,29 @@ impl Checker {
                 }
                 Ty::Str
             }
+            Expr::DispatchMethod(recv, _m, args, cands) => {
+                let _rt = self.check_expr(recv);
+                // All candidates must agree on signature; use the first.
+                let mut ret = Ty::Int;
+                if let Some((_, mangled)) = cands.first() {
+                    if let Some((ps, r)) = self.sigs.get(mangled).cloned() {
+                        ret = r;
+                        let want = ps.len() - 1;
+                        if args.len() != want { self.fail(format!("method expects {} arg(s), got {}", want, args.len())); }
+                        for (i, a) in args.iter().enumerate() { let at = self.check_expr(a); if let Some(pt) = ps.get(i + 1) { if !self.assignable(&at, pt) { self.fail(format!("arg {} type mismatch", i + 1)); } } }
+                    }
+                }
+                ret
+            }
             Expr::Field(recv, fname) => {
                 let rt = self.check_expr(recv);
                 match rt {
-                    Ty::Struct(sname) => match self.structs.get(&sname).and_then(|fs| fs.iter().find(|(n, _)| n == fname)).cloned() {
-                        Some((_, fty)) => fty,
-                        None => { self.fail(format!("struct `{}` has no field `{}`", sname, fname)); Ty::Int }
+                    Ty::Struct(sname) => {
+                        if fname == "__type" { Ty::Str } // hidden runtime type tag
+                        else { match self.structs.get(&sname).and_then(|fs| fs.iter().find(|(n, _)| n == fname)).cloned() {
+                            Some((_, fty)) => fty,
+                            None => { self.fail(format!("struct `{}` has no field `{}`", sname, fname)); Ty::Int }
+                        } }
                     },
                     other => { self.fail(format!("field access on non-struct `{}`", other.show())); Ty::Int }
                 }
@@ -1321,10 +1340,25 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
             jssa_whencond(b, arms, els, 0, out, fns)?;
             b.ref_get(out)
         }
-        Expr::StructLit(_name, fields) => {
+        Expr::DispatchMethod(recv, mname, args, cands) => {
+            let recv_r = jssa_expr(b, recv, fns)?;
+            let ty = b.field_get(recv_r, "__type");
+            let z = b.const_i64(0);
+            let out = b.ref_new(z);
+            // Build arg registers once (excluding recv).
+            let mut argregs: alloc::vec::Vec<Reg> = Vec::new();
+            for a in args { argregs.push(jssa_expr(b, a, fns)?); }
+            let _ = mname;
+            jssa_dispatch(b, ty, recv_r, &argregs, cands, 0, out, fns)?;
+            b.ref_get(out)
+        }
+        Expr::StructLit(sname, fields) => {
             let mut fs: alloc::vec::Vec<(&str, Reg)> = alloc::vec::Vec::new();
             let mut vals: alloc::vec::Vec<(alloc::string::String, Reg)> = alloc::vec::Vec::new();
             for (n, e) in fields { let r = jssa_expr(b, e, fns)?; vals.push((n.clone(), r)); }
+            // hidden runtime type tag so interface dispatch can pick the concrete method
+            let tag = b.const_str(sname);
+            vals.push(("__type".to_string(), tag));
             for (n, r) in &vals { fs.push((n.as_str(), *r)); }
             b.new_rec(&fs)
         }
@@ -1648,11 +1682,13 @@ pub fn lower_ssa(src: &str) -> Result<SP, String> {
     let mut funcs: Vec<Func> = funcs.into_iter().collect();
     // Struct-method rewrite: `recv.m(args)` -> `Call(Struct_m, [recv, args...])`.
     // Build short-name -> mangled-name from functions whose first param is `self`.
-    let mut method_map: alloc::collections::BTreeMap<String, String> = alloc::collections::BTreeMap::new();
+    let mut method_map: alloc::collections::BTreeMap<String, alloc::vec::Vec<(String, String)>> = alloc::collections::BTreeMap::new();
     for f in &funcs {
-        if let Some((first, Ty::Struct(_))) = f.params.first() {
+        if let Some((first, Ty::Struct(sname))) = f.params.first() {
             if first == "self" {
-                if let Some((_, short)) = f.name.split_once('_') { method_map.insert(short.to_string(), f.name.clone()); }
+                if let Some((_, short)) = f.name.split_once('_') {
+                    method_map.entry(short.to_string()).or_default().push((sname.clone(), f.name.clone()));
+                }
             }
         }
     }
@@ -1822,7 +1858,7 @@ fn lift_expr(e: &mut Expr, base: u16, env: &mut Vec<String>, lifted: &mut Vec<Fu
         Expr::Field(a, _) => lift_expr(a, base, env, lifted),
         Expr::Method(a, _, args) | Expr::SafeMethod(a, _, args) => { lift_expr(a, base, env, lifted); for x in args { lift_expr(x, base, env, lifted); } }
         Expr::Interp(parts) => { for p in parts { if let StrPart::Expr(x) = p { lift_expr(x, base, env, lifted); } } }
-        Expr::Int(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Null | Expr::Var(_) | Expr::ClosureFn(..) => {}
+        Expr::Int(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Null | Expr::Var(_) | Expr::ClosureFn(..) | Expr::DispatchMethod(..) => {}
     }
 }
 
@@ -1847,10 +1883,10 @@ fn collect_vars_expr(e: &Expr, out: &mut Vec<String>) {
 }
 
 /// Rewrite `recv.m(args)` into `Call(Struct_m, [recv, args...])` for known struct methods.
-fn rewrite_struct_methods_stmts(stmts: &mut Vec<Stmt>, map: &alloc::collections::BTreeMap<String, String>) {
+fn rewrite_struct_methods_stmts(stmts: &mut Vec<Stmt>, map: &alloc::collections::BTreeMap<String, alloc::vec::Vec<(String, String)>>) {
     for st in stmts.iter_mut() { rewrite_struct_methods_stmt(st, map); }
 }
-fn rewrite_struct_methods_stmt(st: &mut Stmt, map: &alloc::collections::BTreeMap<String, String>) {
+fn rewrite_struct_methods_stmt(st: &mut Stmt, map: &alloc::collections::BTreeMap<String, alloc::vec::Vec<(String, String)>>) {
     match st {
         Stmt::Val { init, .. } => rewrite_struct_methods_expr(init, map),
         Stmt::Assign(_, e) | Stmt::FieldSet(_, _, e) | Stmt::Return(e) | Stmt::Print(e) | Stmt::ExprStmt(e) => rewrite_struct_methods_expr(e, map),
@@ -1863,16 +1899,21 @@ fn rewrite_struct_methods_stmt(st: &mut Stmt, map: &alloc::collections::BTreeMap
         Stmt::Break | Stmt::Continue => {}
     }
 }
-fn rewrite_struct_methods_expr(e: &mut Expr, map: &alloc::collections::BTreeMap<String, String>) {
+fn rewrite_struct_methods_expr(e: &mut Expr, map: &alloc::collections::BTreeMap<String, alloc::vec::Vec<(String, String)>>) {
     match e {
         Expr::Method(recv, m, args) => {
             rewrite_struct_methods_expr(recv, map);
             for a in args.iter_mut() { rewrite_struct_methods_expr(a, map); }
-            if let Some(mangled) = map.get(m).cloned() {
+            if let Some(cands) = map.get(m).cloned() {
                 let recv_e = (**recv).clone();
-                let mut callargs = alloc::vec![recv_e];
-                callargs.extend(args.iter().cloned());
-                *e = Expr::Call(mangled, callargs);
+                if cands.len() == 1 {
+                    let mut callargs = alloc::vec![recv_e];
+                    callargs.extend(args.iter().cloned());
+                    *e = Expr::Call(cands[0].1.clone(), callargs);
+                } else {
+                    // interface-style dynamic dispatch on recv.__type
+                    *e = Expr::DispatchMethod(Box::new(recv_e), m.clone(), args.iter().cloned().collect(), cands);
+                }
             }
         }
         Expr::Bin(_, a, b) => { rewrite_struct_methods_expr(a, map); rewrite_struct_methods_expr(b, map); }
@@ -1889,4 +1930,40 @@ fn rewrite_struct_methods_expr(e: &mut Expr, map: &alloc::collections::BTreeMap<
         Expr::Interp(parts) => { for p in parts { if let StrPart::Expr(x) = p { rewrite_struct_methods_expr(x, map); } } }
         _ => {}
     }
+}
+
+/// Lower an interface-style dispatch: if recv.__type == "S" call S_m(recv, args), else try next.
+fn jssa_dispatch(
+    b: &mut Sb,
+    ty: Reg,
+    recv: Reg,
+    argregs: &[Reg],
+    cands: &[(String, String)],
+    idx: usize,
+    out: Reg,
+    fns: &alloc::collections::BTreeMap<String, u16>,
+) -> Result<(), String> {
+    if idx >= cands.len() {
+        // no struct matched: raise a RUNTIME error (division by zero), matching dispatch failure
+        let one = b.const_i64(1);
+        let zero = b.const_i64(0);
+        let _ = b.bin(BinOp::Div, one, zero);
+        return Ok(());
+    }
+    let (sname, mangled) = &cands[idx];
+    let tag = b.const_str(sname);
+    let eq = b.bin(BinOp::Eq, ty, tag);
+    let rest = cands.to_vec();
+    let argregs2: alloc::vec::Vec<Reg> = argregs.to_vec();
+    let fi = fns.get(mangled).copied().ok_or_else(|| format!("dispatch: unknown fn {}", mangled))?;
+    b.if_else(
+        eq,
+        |br| {
+            let mut callargs = alloc::vec![recv];
+            callargs.extend(argregs2.iter().copied());
+            let r = br.call(fi, &callargs, STy::I64);
+            br.ref_set(out, r); Ok(())
+        },
+        |br| jssa_dispatch(br, ty, recv, &argregs2, &rest, idx + 1, out, fns).map_err(crate::ssa::SsaError::Msg),
+    ).map_err(|e| format!("{}", e))
 }
