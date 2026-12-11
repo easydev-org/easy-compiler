@@ -13,6 +13,9 @@ same three engines (interpreter / cranelift-native / wasm). This file is the sco
 | Obsidian | `obsidian::lower_ssa` | lambda-lifted closures, modules→records, functors, lambda application |
 | Diamond | `diamond::lower_ssa` | lazy `const`, type-class `show`/methods, lambdas, arith |
 
+SSA feature coverage: scalars, aggregates/arrays, named records, Result, first-class
+closures, thunks (MakeThunk/Force), mutable cells (RefNew/RefGet/RefSet).
+
 Proof: `tests/ssa_conformance.rs`, `tests/spinel_unified.rs`, `tests/mica_ssa.rs`,
 `tests/jade_ssa.rs`, and the cross-engine proof (`tests/ssa_engines.rs`,
 `tests/ssa_native_run.rs`, `tests/ssa_native_rec.rs` — interpreter == native == wasm on

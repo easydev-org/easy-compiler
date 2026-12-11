@@ -108,6 +108,12 @@ pub enum Inst {
     MakeThunk(Reg, u16, Vec<Reg>),
     /// `dst = force(thunk)` — evaluate a thunk (memoized); identity on non-thunks.
     Force(Reg, Reg),
+    /// `dst = new ref cell holding val` (mutable reference; identity semantics).
+    RefNew(Reg, Reg),
+    /// `dst = *cell` (read the referenced value).
+    RefGet(Reg, Reg),
+    /// `*cell = val` (mutate the cell in place; no result register).
+    RefSet(Reg, Reg),
     /// `print a` (no result)
     Print(Reg),
 }
@@ -121,6 +127,8 @@ impl Inst {
             Inst::NewRec(r, _) | Inst::FieldGet(r, _, _) | Inst::FieldSet(r, _, _, _) => Some(*r),
             Inst::MakeClosure(r, _, _) | Inst::CallInd(r, _, _) => Some(*r),
             Inst::MakeThunk(r, _, _) | Inst::Force(r, _) => Some(*r),
+            Inst::RefNew(r, _) | Inst::RefGet(r, _) => Some(*r),
+            Inst::RefSet(_, _) => None,
             Inst::I64(r, _) | Inst::Bool(r, _) | Inst::Str(r, _)
             | Inst::Bin(r, _, _, _) | Inst::Neg(r, _) | Inst::Not(r, _)
             | Inst::Copy(r, _) | Inst::Builtin(r, _, _) | Inst::Call(r, _, _) => Some(*r),
@@ -199,6 +207,8 @@ pub enum SVal {
     /// A lazy suspended computation: lifted function index + captured env values; evaluated
     /// by `Force` (call-by-need semantics for the purposes of not evaluating unused args).
     Thunk(u16, alloc::vec::Vec<SVal>),
+    /// A mutable cell: an index into the interpreter's cell arena (identity semantics).
+    Cell(usize),
     Unit,
 }
 
@@ -213,6 +223,7 @@ impl SVal {
             SVal::Res { .. } => true,
             SVal::Clo(..) => true,
             SVal::Thunk(..) => true,
+            SVal::Cell(_) => true,
             SVal::Unit => false,
         }
     }
@@ -252,6 +263,7 @@ impl SVal {
             }
             SVal::Clo(..) => String::from("<closure>"),
             SVal::Thunk(..) => String::from("<thunk>"),
+            SVal::Cell(_) => String::from("<cell>"),
             SVal::Unit => String::new(),
         }
     }
@@ -290,11 +302,12 @@ impl From<String> for SsaError {
 pub struct Interp {
     pub output: Vec<String>,
     budget: u64,
+    cells: Vec<SVal>,
 }
 
 impl Interp {
     pub fn new(budget: u64) -> Self {
-        Interp { output: Vec::new(), budget }
+        Interp { output: Vec::new(), budget, cells: Vec::new() }
     }
 
     /// Run a whole program (entry = func 0, called with no args). Returns printed output.
@@ -491,6 +504,28 @@ impl Interp {
                 let mut captured = Vec::with_capacity(caps.len());
                 for c in caps { captured.push(self.get(regs, *c)?.clone()); }
                 self.set(regs, *r, SVal::Thunk(*fi, captured))
+            }
+            Inst::RefNew(r, v) => {
+                let val = self.get(regs, *v)?.clone();
+                self.cells.push(val);
+                let idx = self.cells.len() - 1;
+                self.set(regs, *r, SVal::Cell(idx))
+            }
+            Inst::RefGet(r, c) => {
+                let cv = self.get(regs, *c)?.clone();
+                let out = match cv {
+                    SVal::Cell(i) => self.cells.get(i).cloned().unwrap_or(SVal::Unit),
+                    other => other,
+                };
+                self.set(regs, *r, out)
+            }
+            Inst::RefSet(c, v) => {
+                let cv = self.get(regs, *c)?.clone();
+                let val = self.get(regs, *v)?.clone();
+                if let SVal::Cell(i) = cv {
+                    if let Some(slot) = self.cells.get_mut(i) { *slot = val; }
+                }
+                Ok(())
             }
             Inst::Force(r, t) => {
                 let tv = self.get(regs, *t)?.clone();
@@ -778,6 +813,22 @@ impl FnBuilder {
         let r = self.fresh(Ty::Unit);
         self.push(Inst::Force(r, t));
         r
+    }
+    /// `dst = new ref cell holding val`.
+    pub fn ref_new(&mut self, val: Reg) -> Reg {
+        let r = self.fresh(Ty::Unit);
+        self.push(Inst::RefNew(r, val));
+        r
+    }
+    /// `dst = *cell`.
+    pub fn ref_get(&mut self, cell: Reg) -> Reg {
+        let r = self.fresh(Ty::Unit);
+        self.push(Inst::RefGet(r, cell));
+        r
+    }
+    /// `*cell = val`.
+    pub fn ref_set(&mut self, cell: Reg, val: Reg) {
+        self.push(Inst::RefSet(cell, val));
     }
 
     /// Define a named variable as `reg` (straight-line SSA rename).
