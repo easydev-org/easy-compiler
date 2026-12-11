@@ -1194,7 +1194,9 @@ impl P {
                 self.eat_sym("}")?;
                 // `else` is required for ordinary `when`; it may be omitted only when every arm is
                 // a type test (`is T ->`), i.e. a sealed-exhaustive match (checked later).
-                if !seen_else && !arms.iter().all(|(c, _)| matches!(c, Some(Expr::IsType(..)))) {
+                // `else` may be omitted; exhaustiveness (sealed/enum) is validated by the checker.
+                // A bare `when` with no arms still needs an else to be meaningful.
+                if !seen_else && arms.is_empty() {
                     return Err("`when`-expression needs an `else` arm".into());
                 }
                 Ok(Expr::When(Box::new(subject), arms))
@@ -1558,13 +1560,33 @@ impl Checker {
                         }
                     }
                 }
-                // If the subject is a sealed type and there's no `else`, require every descendant.
+                // Exhaustiveness (when there is no `else`):
+                //  - sealed: every descendant must be covered by an `is` arm.
+                //  - enum: every variant must be covered by a `Color.VARIANT` arm.
                 if !has_else {
+                    // Determine whether the subject is an exhaustively-checkable type (sealed or enum).
+                    let is_checkable = matches!(&st, Ty::Struct(sn) if self.sealed.contains_key(sn) || self.enums.contains_key(sn));
+                    if !is_checkable {
+                        self.fail("`when`-expression needs an `else` arm".into());
+                    }
                     if let Ty::Struct(sn) = &st {
                         if let Some(desc) = self.sealed.get(sn).cloned() {
                             for d in &desc {
                                 if !covered.contains(d) {
                                     self.fail(format!("non-exhaustive `when` on sealed `{}`: missing `is {}` (add it or an `else`)", sn, d));
+                                }
+                            }
+                        }
+                        if let Some((_, vs)) = self.enums.get(sn).cloned() {
+                            let mut vcovered: alloc::vec::Vec<String> = alloc::vec::Vec::new();
+                            for (cond, _) in arms {
+                                if let Some(Expr::Field(recv, var)) = cond {
+                                    if let Expr::Var(en) = &**recv { if en == sn { vcovered.push(var.clone()); } }
+                                }
+                            }
+                            for (v, _) in vs.iter() {
+                                if !vcovered.contains(v) {
+                                    self.fail(format!("non-exhaustive `when` on enum `{}`: missing `{}.{}` (add it or an `else`)", sn, sn, v));
                                 }
                             }
                         }
