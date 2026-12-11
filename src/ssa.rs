@@ -2104,6 +2104,9 @@ fn eval_bin(op: BinOp, a: SVal, b: SVal) -> Result<SVal, SsaError> {
                     (SVal::Bool(x), SVal::Bool(y)) => x == y,
                     (SVal::Unit, SVal::Unit) => true,
                     (SVal::Str(x), SVal::Str(y)) => x == y,
+                    (SVal::Rec(x), SVal::Rec(y)) => {
+                        x.len() == y.len() && x.iter().all(|(k, v)| y.iter().any(|(k2, v2)| k == k2 && cmp_vals(v, v2) == core::cmp::Ordering::Equal))
+                    }
                     _ => match (a.as_int(), b.as_int()) { (Ok(x), Ok(y)) => x == y, _ => false },
                 };
                 return Ok(SVal::Bool(if matches!(op, Eq) { eq } else { !eq }));
