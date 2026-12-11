@@ -1,0 +1,26 @@
+//! SSA unification conformance matrix: which languages lower to the canonical SSA IR and
+//! produce correct output on the shared interpreter (same semantics as their evaluator).
+//!
+//! This is the objective's scoreboard. Languages are added here as they migrate from their
+//! bespoke evaluator / legacy stack IR to `lower_ssa`.
+
+use easy_lang_compiler::ssa::Interp;
+
+fn run_ssa(p: easy_lang_compiler::ssa::Program) -> Vec<String> {
+    Interp::run_program(&p).expect("ssa run")
+}
+
+// helper macro: language X, expr source, expected output
+macro_rules! conforms {
+    ($name:ident, $lower:path, $src:expr, $expect:expr) => {
+        #[test]
+        fn $name() {
+            let p = $lower($src).expect("lower_ssa");
+            assert_eq!(run_ssa(p), $expect);
+        }
+    };
+}
+
+conforms!(spinel, easy_lang_compiler::spinel::lower_ssa, "fn main() {\nval x = 6 * 7\nprintln(x)\n}", vec!["42".to_string()]);
+conforms!(mica, easy_lang_compiler::mica::lower_ssa, "function main() {\nlet p = {x: 1, y: 2};\nconsole.log(p.x + p.y);\n}", vec!["3".to_string()]);
+conforms!(jade, easy_lang_compiler::jade::lower_ssa, "fun main() { val x: i64 = 6 * 7\nprint(x) }", vec!["42".to_string()]);

@@ -243,8 +243,9 @@ fn emit_inst(out: &mut Vec<u8>, l: &Layout, f: &Func, ins: &Inst) -> Result<(), 
         }
         Inst::Builtin(r, _, _) => { i64c(out, 0); lset(out, lreg(l, *r)); } // builtins not in subset
         Inst::NewAgg(r, _) | Inst::AggGet(r, _, _) | Inst::AggSet(r, _, _, _)
-        | Inst::NewRec(r, _) | Inst::FieldGet(r, _, _) | Inst::FieldSet(r, _, _, _) => {
-            i64c(out, 0); lset(out, lreg(l, *r)); // aggregates are interpreter/native-only
+        | Inst::NewRec(r, _) | Inst::FieldGet(r, _, _) | Inst::FieldSet(r, _, _, _)
+        | Inst::MakeClosure(r, _, _) | Inst::CallInd(r, _, _) => {
+            i64c(out, 0); lset(out, lreg(l, *r)); // aggregates/closures are interpreter-only
         }
     }
     let _ = (dst, f);
@@ -315,7 +316,8 @@ fn ssa_wasm_supported(p: &Program) -> bool {
     !p.funcs.is_empty() && p.funcs.iter().all(|f| {
         f.blocks.iter().all(|b| b.insts.iter().all(|i| !matches!(i,
             Inst::Str(..) | Inst::NewAgg(..) | Inst::AggGet(..) | Inst::AggSet(..)
-            | Inst::NewRec(..) | Inst::FieldGet(..) | Inst::FieldSet(..) | Inst::Builtin(..))))
+            | Inst::NewRec(..) | Inst::FieldGet(..) | Inst::FieldSet(..)
+            | Inst::MakeClosure(..) | Inst::CallInd(..) | Inst::Builtin(..))))
     })
 }
 

@@ -1,0 +1,52 @@
+# SSA unification — status & plan
+
+Goal: **every language lowers to the one canonical SSA IR** (`ssa::Program`) and runs on the
+same three engines (interpreter / cranelift-native / wasm). This file is the scoreboard.
+
+## Done (lowers to SSA, output matches evaluator)
+
+| language | `lower_ssa` | value classes exercised |
+|---|---|---|
+| Spinel | `spinel::lower_ssa` | scalars (int/bool/str), calls, if/else, while, recursion, given-passing |
+| Mica | `mica::lower_ssa` | records/objects, fields, structural typing |
+| Jade | `jade::lower_ssa` | Result channel (`Ok`/`Err`/`?` propagation), scalars |
+
+Proof: `tests/ssa_conformance.rs`, `tests/spinel_unified.rs`, `tests/mica_ssa.rs`,
+`tests/jade_ssa.rs`, and the cross-engine proof (`tests/ssa_engines.rs`,
+`tests/ssa_native_run.rs`, `tests/ssa_native_rec.rs` — interpreter == native == wasm on
+`fib(10)=55`).
+
+## Remaining (need an IR feature before they can lower faithfully)
+
+The SSA IR today is **eager, value-semantic, statically-called**. Each remaining language
+uses a feature SSA must gain first — this is the concrete migration queue:
+
+| language | needs IR feature | notes |
+|---|---|---|
+| Obsidian | **first-class closures** (function values) + module records | HM; `main` is a lambda `let main u = …` |
+| Diamond | **lazy thunks** (call-by-need) | `const 7 (1/0)` must not force arg 2 |
+| Quartz | **reference heap + RC** (deinit ordering) | classes have identity + refcount `deinit#N` log |
+| Amber | **event loop + microtask queue** + generational GC | `scheduleMicrotask` runs after sync code |
+| Fluorite | **algebraic effects** (`perform`/`handle`/`resume`) | needs effect handlers + resumable continuations |
+| Onyx | **actors** (`spawn`/`send`/selective `recv`) + supervision | concurrency + mailboxes |
+| Slate | **STM** (`dosync`/`alter`/invariant abort) + persistent maps | transactions + rollback |
+| Tourmaline | **n-dim arrays + broadcasting + multiple dispatch** | shape-carrying `Arr` value, dispatch-by-type |
+| Graphite | (already AOT via Flint path) | ownership-checked systems subset; migrate to SSA + ownership on regs |
+| Basalt | (already on legacy stack IR) | migrate `to_ir_program` → `lower_ssa` |
+| Flint | (own AST→cranelift backend `backend.rs`) | retire `backend.rs`; lower Flint AST → SSA (has structs/ref/defer/switch → needs SSA struct/ref/defer/switch) |
+| Opal | (private bytecode VM + partial stack IR) | migrate to SSA; needs dynamic objects/dicts |
+
+## What "unified" requires (ordered)
+
+1. **Closures/thunks** in SSA (unlocks Obsidian, Diamond): add `Fn`/`Thunk` value type and
+   `CallIndirect` / `Force`.
+2. **Reference heap** in SSA (unlocks Quartz): `NewObj`/`LoadField`/`StoreField` with identity
+   + an RC/GC pass in the runtime.
+3. **Concurrency/effects** (unlocks Amber, Fluorite, Onyx, Slate): effect/scoped-continuation
+   ops and an actor/STM runtime — these map onto `Nodule`/`EarthVm` domains.
+4. **Arrays+dispatch** (unlocks Tourmaline): shape-carrying array value + multi-method.
+5. **Retire legacy** (Flint `backend.rs`, `ir::Instr` stack VM, text-transpilation): after each
+   language lowers to SSA, delete its parallel path so exactly ONE pipeline remains.
+
+Each row is a self-contained increment: extend `ssa::Inst`, implement in the interpreter, add
+native/wasm lowering or gate, then write the language's `lower_ssa` and a conformance test.

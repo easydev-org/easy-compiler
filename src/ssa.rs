@@ -98,6 +98,11 @@ pub enum Inst {
     FieldGet(Reg, Reg, String),
     /// `dst = rec with .name = val` (functional update; new record)
     FieldSet(Reg, Reg, String, Reg),
+    /// `dst = closure` — a first-class function value: a lifted top-level function `func`
+    /// plus its captured environment (reg values). Enables first-class functions (lambdas).
+    MakeClosure(Reg, u16, Vec<Reg>),
+    /// `dst = f(arg)` — call a closure value.
+    CallInd(Reg, Reg, Reg),
     /// `print a` (no result)
     Print(Reg),
 }
@@ -109,6 +114,7 @@ impl Inst {
             Inst::Print(_) => None,
             Inst::NewAgg(r, _) | Inst::AggGet(r, _, _) | Inst::AggSet(r, _, _, _) => Some(*r),
             Inst::NewRec(r, _) | Inst::FieldGet(r, _, _) | Inst::FieldSet(r, _, _, _) => Some(*r),
+            Inst::MakeClosure(r, _, _) | Inst::CallInd(r, _, _) => Some(*r),
             Inst::I64(r, _) | Inst::Bool(r, _) | Inst::Str(r, _)
             | Inst::Bin(r, _, _, _) | Inst::Neg(r, _) | Inst::Not(r, _)
             | Inst::Copy(r, _) | Inst::Builtin(r, _, _) | Inst::Call(r, _, _) => Some(*r),
@@ -182,6 +188,8 @@ pub enum SVal {
     /// `Result<T,E>`: the family error channel. `ok` picks success/failure payload.
     /// Prints `Ok(v)` / `Err(v)`.
     Res { ok: bool, payload: alloc::boxed::Box<SVal> },
+    /// A first-class function value: lifted top-level function index + captured env values.
+    Clo(u16, alloc::vec::Vec<SVal>),
     Unit,
 }
 
@@ -194,6 +202,7 @@ impl SVal {
             SVal::Agg(v) => !v.is_empty(),
             SVal::Rec(v) => !v.is_empty(),
             SVal::Res { .. } => true,
+            SVal::Clo(..) => true,
             SVal::Unit => false,
         }
     }
@@ -231,6 +240,7 @@ impl SVal {
                 s.push(')');
                 s
             }
+            SVal::Clo(..) => String::from("<closure>"),
             SVal::Unit => String::new(),
         }
     }
@@ -448,6 +458,22 @@ impl Interp {
                     }
                     _ => return Err(SsaError::Type("field-store on non-record".into())),
                 };
+                self.set(regs, *r, out)
+            }
+            Inst::MakeClosure(r, fi, caps) => {
+                let mut captured = Vec::with_capacity(caps.len());
+                for c in caps { captured.push(self.get(regs, *c)?.clone()); }
+                self.set(regs, *r, SVal::Clo(*fi, captured))
+            }
+            Inst::CallInd(r, f, arg) => {
+                let fv = self.get(regs, *f)?.clone();
+                let a = self.get(regs, *arg)?.clone();
+                let (fi, mut args) = match fv {
+                    SVal::Clo(fi, caps) => (fi, caps),
+                    _ => return Err(SsaError::Type("apply non-closure".into())),
+                };
+                args.push(a);
+                let out = self.call(prog, fi, &args)?;
                 self.set(regs, *r, out)
             }
             Inst::AggSet(r, agg, idx, val) => {
@@ -703,6 +729,18 @@ impl FnBuilder {
         self.push(Inst::FieldSet(r, rec, String::from(name), val));
         r
     }
+    /// `dst = closure(func, captured…)`.
+    pub fn make_closure(&mut self, fidx: u16, caps: &[Reg]) -> Reg {
+        let r = self.fresh(Ty::Unit);
+        self.push(Inst::MakeClosure(r, fidx, caps.to_vec()));
+        r
+    }
+    /// `dst = f(arg)` for a closure value.
+    pub fn call_ind(&mut self, f: Reg, arg: Reg) -> Reg {
+        let r = self.fresh(Ty::Unit);
+        self.push(Inst::CallInd(r, f, arg));
+        r
+    }
 
     /// Define a named variable as `reg` (straight-line SSA rename).
     pub fn define(&mut self, name: &str, reg: Reg) {
@@ -867,8 +905,10 @@ impl ProgramBuilder {
                 let mut f = self.funcs[old_i].clone();
                 for b in &mut f.blocks {
                     for ins in &mut b.insts {
-                        if let Inst::Call(_, t, _) = ins {
-                            *t = remap[*t as usize];
+                        match ins {
+                            Inst::Call(_, t, _) => *t = remap[*t as usize],
+                            Inst::MakeClosure(_, t, _) => *t = remap[*t as usize],
+                            _ => {}
                         }
                     }
                 }
