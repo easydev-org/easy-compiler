@@ -1,21 +1,24 @@
 //! Convert the legacy stack IR ([`crate::ir::Program`]) into the canonical SSA IR
 //! ([`crate::ssa::Program`]).
 //!
-//! Several languages (Basalt, Opal's IR subset) already lower to the stack `ir::Program`.
-//! This adapter runs them through the **one** SSA pipeline (and therefore all SSA backends)
-//! without re-implementing their front-ends. It is a classic **stack → SSA** translation:
+//! Several languages (Basalt, Opal's IR subset) and the `--run`/`--earthvm` frontends already
+//! lower to the stack `ir::Program`. This adapter runs them through the **one** SSA pipeline
+//! (and all SSA backends) without re-implementing their front-ends. It is a classic
+//! **stack → SSA** translation:
 //!
-//!   * we compute the stack height at every program point (dataflow over the flat pc CFG);
-//!   * each *jump target* begins a new SSA basic block whose **block parameters** are the
+//!   * the stack height at every program point is computed by dataflow over the flat CFG;
+//!   * each *jump target* begins an SSA basic block whose **block parameters** are the
 //!     operand-stack values live on entry;
-//!   * straight-line stack ops become SSA instructions operating on a symbolic value stack;
-//!   * `Jz`/`Jnz`/`Jmp` become SSA `Br`/`Jmp` threading the value stack as block arguments;
-//!     `Stash`/`Load` are a linear local array (in the SSA interpreter's cell arena via a
-//!     dedicated local vector is overkill, so locals become SSA record fields).
+//!   * straight-line stack ops become SSA instructions over a symbolic value stack;
+//!   * `Jz`/`Jnz`/`Jmp` become `Br`/`Jmp` threading the value stack;
+//!   * **locals live in a memory array** (`MemAlloc(nlocals)` at entry), so `Stash`/`Load`
+//!     and dynamic `LoadIdx`/`StoreIdx` are plain `MemStore`/`MemLoad` at `base + slot*8`.
+//!     Registers are function-global in the SSA interpreter, so `locals_base` is visible in
+//!     every block without threading.
 //!
-//! The supported subset is scalars (int/bool/str), arithmetic/compare/logic, locals,
-//! `Call`/`Return`/`Halt`, and `Print`. Anything else returns `Err` so callers fall back to
-//! the stack interpreter (honest tiering, not miscompilation).
+//! Supported: scalars, locals (incl. indexed arrays), control flow, calls, `print`,
+//! `str_*`/concat (via SSA string ops). Unsupported ops (Vec/List/Dict, domains) return `Err`
+//! so callers fall back to the stack interpreter.
 
 use crate::ir::Instr;
 use crate::ssa::{Block, Func, Inst as SInst, Program as SProgram, Term, Ty};
@@ -23,10 +26,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-/// Translate one stack function body to an SSA `Func`. `fidx_of` maps a call target (stack
-/// func index) — preserved 1:1 since both use the same function ordering.
 fn convert_func(name: &str, code: &[Instr], nparams: u8, nlocals: u16) -> Result<Func, String> {
-    // -------- stack-height dataflow --------
     let n = code.len();
     let mut h = alloc::vec![-1i32; n];
     if n > 0 {
@@ -51,7 +51,17 @@ fn convert_func(name: &str, code: &[Instr], nparams: u8, nlocals: u16) -> Result
                 Instr::Add | Instr::Sub | Instr::Mul | Instr::Div | Instr::Mod
                 | Instr::Eq | Instr::Ne | Instr::Lt | Instr::Gt | Instr::Le | Instr::Ge
                 | Instr::And | Instr::Or | Instr::StrConcat | Instr::StrCmp | Instr::StrEq => (hi - 1, alloc::vec![i + 1]),
+                Instr::StrLen | Instr::StrCharCount => (hi, alloc::vec![i + 1]),
                 Instr::Stash(_) => (hi, alloc::vec![i + 1]),
+                Instr::VecNew => (hi, alloc::vec![i + 1]),      // pop cap, push handle
+                Instr::VecPush => (hi - 1, alloc::vec![i + 1]), // pop handle+val, push handle
+                Instr::VecLen => (hi, alloc::vec![i + 1]),      // pop handle, push len
+                Instr::VecGet => (hi - 1, alloc::vec![i + 1]),  // pop handle+idx, push val
+                Instr::VecSet => (hi - 3, alloc::vec![i + 1]),  // pop handle+idx+val
+                Instr::Alloc(_, _) | Instr::HeapCount => (hi + 1, alloc::vec![i + 1]),
+                Instr::Collect => (hi, alloc::vec![i + 1]),
+                Instr::LoadIdx(_, _) => (hi, alloc::vec![i + 1]),        // pop idx, push val
+                Instr::StoreIdx(_, _) => (hi - 2, alloc::vec![i + 1]),    // pop idx, val
                 Instr::Dup => (hi + 1, alloc::vec![i + 1]),
                 Instr::Pop => (hi - 1, alloc::vec![i + 1]),
                 Instr::Print => (hi - 1, alloc::vec![i + 1]),
@@ -75,7 +85,7 @@ fn convert_func(name: &str, code: &[Instr], nparams: u8, nlocals: u16) -> Result
         }
     }
 
-    // -------- basic-block leaders: pc 0, every jump target, every fall-through after terminator
+    // -------- basic-block leaders --------
     let mut leader = alloc::vec![false; n];
     if n > 0 {
         leader[0] = true;
@@ -107,21 +117,6 @@ fn convert_func(name: &str, code: &[Instr], nparams: u8, nlocals: u16) -> Result
         }
     }
 
-    // -------- allocate SSA registers: locals first (nlocals), then value stack regs --------
-    // Locals are mutable across the function; SSA values are single-assignment, so we model
-    // locals as a per-function "local array" via fresh Copy chains is complex. Instead we
-    // give each local slot a stable register that is redefined by `Stash` — but SSA forbids
-    // multiple defs. We model locals with a per-block block-parameter trick: seed each block's
-    // param list with the current local registers. To keep it correct and simple, we keep a
-    // value-stack-only SSA and translate Stash/Load by threading locals through block params
-    // exactly like the operand stack.
-    //
-    // Practically: block params = [locals.., stack..]. We compute, per block, the incoming
-    // locals and stack from the predecessor. This is a standard construction.
-
-    // We need, for each block, the number of stack values at entry (= h[pc]) and the locals
-    // (a fixed-size vector, always nlocals wide). So block param count = nlocals + h[entry].
-    let mut blocks: Vec<Block> = Vec::with_capacity(starts.len());
     let mut types: Vec<Ty> = Vec::new();
     let mut next_reg = 0u32;
     let mut fresh = |types: &mut Vec<Ty>, ty: Ty| -> u32 {
@@ -131,14 +126,11 @@ fn convert_func(name: &str, code: &[Instr], nparams: u8, nlocals: u16) -> Result
         r
     };
 
-    // per-block: param regs (locals then stack). The ENTRY block is special: its params are
-    // only the function's real parameters (call args); locals are zero-initialised in-block,
-    // and the operand stack starts empty.
-    let nl = nlocals as usize;
+    // Block params = the operand stack at entry only (locals live in memory).
     let mut block_params: Vec<Vec<u32>> = Vec::with_capacity(starts.len());
     for (bi, &s) in starts.iter().enumerate() {
         if bi == 0 {
-            // params = the function's declared parameters (nparams)
+            // entry params = the function's declared parameters
             let mut ps = Vec::with_capacity(nparams as usize);
             for _ in 0..nparams {
                 ps.push(fresh(&mut types, Ty::I64));
@@ -146,10 +138,7 @@ fn convert_func(name: &str, code: &[Instr], nparams: u8, nlocals: u16) -> Result
             block_params.push(ps);
         } else {
             let stk = if h[s] < 0 { 0 } else { h[s] as usize };
-            let mut ps = Vec::with_capacity(nl + stk);
-            for _ in 0..nl {
-                ps.push(fresh(&mut types, Ty::I64));
-            }
+            let mut ps = Vec::with_capacity(stk);
             for _ in 0..stk {
                 ps.push(fresh(&mut types, Ty::I64));
             }
@@ -157,26 +146,41 @@ fn convert_func(name: &str, code: &[Instr], nparams: u8, nlocals: u16) -> Result
         }
     }
 
-    // Emit each block.
-    let mut fixups: Vec<(usize, u32, Vec<u32>)> = Vec::new(); // handled inline
+    // The locals array base is a single register defined in the entry block; visible in all
+    // blocks because the SSA interpreter keeps registers function-wide.
+    let locals_base = fresh(&mut types, Ty::I64);
+
+    let mut blocks: Vec<Block> = Vec::with_capacity(starts.len());
     for (bi, &start) in starts.iter().enumerate() {
         let end = if bi + 1 < starts.len() { starts[bi + 1] } else { n };
         let params = block_params[bi].clone();
-        // local regs = params[0..nl], value stack = params[nl..]; entry block params are the
-        // function args (become the first nparams locals); extra locals are zero-initialised.
         let mut insts: Vec<SInst> = Vec::new();
-        let (mut locals, mut stack): (Vec<u32>, Vec<u32>) = if bi == 0 {
-            let mut loc: Vec<u32> = params.clone();
-            while loc.len() < nl {
-                let r = fresh(&mut types, Ty::I64);
-                insts.push(SInst::I64(r, 0));
-                loc.push(r);
+        let mut stack: Vec<u32> = if bi == 0 {
+            // allocate locals array, copy incoming params into slots 0..nparams
+            insts.push(SInst::MemAlloc(locals_base, nlocals as u32));
+            for k in 0..nparams as usize {
+                let off = fresh(&mut types, Ty::I64);
+                insts.push(SInst::I64(off, (k as i64) * 8));
+                let addr = fresh(&mut types, Ty::I64);
+                insts.push(SInst::Bin(addr, crate::ssa::BinOp::Add, locals_base, off));
+                insts.push(SInst::MemStore(addr, params[k]));
             }
-            (loc, Vec::new())
+            Vec::new()
         } else {
-            (params[0..nl].to_vec(), params[nl..].to_vec())
+            params.clone()
         };
         let mut term: Option<Term> = None;
+
+        // helper: local slot address = locals_base + slot*8
+        macro_rules! slot_addr {
+            ($slot:expr) => {{
+                let off = fresh(&mut types, Ty::I64);
+                insts.push(SInst::I64(off, ($slot as i64) * 8));
+                let addr = fresh(&mut types, Ty::I64);
+                insts.push(SInst::Bin(addr, crate::ssa::BinOp::Add, locals_base, off));
+                addr
+            }};
+        }
 
         let mut i = start;
         while i < end && term.is_none() {
@@ -187,7 +191,7 @@ fn convert_func(name: &str, code: &[Instr], nparams: u8, nlocals: u16) -> Result
                     stack.push(r);
                 }
                 Instr::PushBool(v) => {
-                    let r = fresh(&mut types, Ty::Bool);
+                    let r = fresh(&mut types, Ty::I64);
                     insts.push(SInst::Bool(r, *v));
                     stack.push(r);
                 }
@@ -197,22 +201,29 @@ fn convert_func(name: &str, code: &[Instr], nparams: u8, nlocals: u16) -> Result
                     stack.push(r);
                 }
                 Instr::Load(slot) => {
-                    let v = *locals.get(*slot as usize).ok_or("load slot oob")?;
+                    let addr = slot_addr!(*slot);
                     let r = fresh(&mut types, Ty::I64);
-                    insts.push(SInst::Copy(r, v));
+                    insts.push(SInst::MemLoad(r, addr));
                     stack.push(r);
                 }
                 Instr::Stash(slot) => {
                     let v = *stack.last().ok_or("stash underflow")?;
-                    let si = *slot as usize;
-                    if si < locals.len() {
-                        // redefine local: use a Copy into a fresh reg bound as the new local
-                        let r = fresh(&mut types, Ty::I64);
-                        insts.push(SInst::Copy(r, v));
-                        locals[si] = r;
-                    } else {
-                        return Err("stash slot out of range".into());
-                    }
+                    let addr = slot_addr!(*slot);
+                    insts.push(SInst::MemStore(addr, v));
+                }
+                Instr::LoadIdx(base, len) => {
+                    // pop idx; push local[base+idx]  (bounds -> 0 if out of range)
+                    let idx = stack.pop().ok_or("loadidx underflow")?;
+                    let addr = local_indexed_addr(&mut insts, &mut types, &mut fresh, locals_base, *base, *len, idx);
+                    let r = fresh(&mut types, Ty::I64);
+                    insts.push(SInst::MemLoad(r, addr));
+                    stack.push(r);
+                }
+                Instr::StoreIdx(base, len) => {
+                    let v = stack.pop().ok_or("storeidx val underflow")?;
+                    let idx = stack.pop().ok_or("storeidx idx underflow")?;
+                    let addr = local_indexed_addr(&mut insts, &mut types, &mut fresh, locals_base, *base, *len, idx);
+                    insts.push(SInst::MemStore(addr, v));
                 }
                 Instr::Pop => {
                     stack.pop();
@@ -261,9 +272,67 @@ fn convert_func(name: &str, code: &[Instr], nparams: u8, nlocals: u16) -> Result
                     stack.push(r);
                 }
                 Instr::StrConcat | Instr::StrCmp | Instr::StrEq => {
-                    // string ops are not in the SSA scalar subset yet -> honest fallback
-                    return Err("stack->ssa: string ops not in subset".into());
+                    let b = stack.pop().ok_or("str rhs underflow")?;
+                    let a = stack.pop().ok_or("str lhs underflow")?;
+                    let r = fresh(&mut types, Ty::I64);
+                    match &code[i] {
+                        Instr::StrConcat => {
+                            // StrConcat -> use the Str-join builtin path is not in SSA; use Add on
+                            // string values (interpreter concats), result typed Str.
+                            insts.push(SInst::Bin(r, crate::ssa::BinOp::Add, a, b));
+                        }
+                        Instr::StrEq => insts.push(SInst::Bin(r, crate::ssa::BinOp::Eq, a, b)),
+                        _ => insts.push(SInst::Bin(r, crate::ssa::BinOp::Lt, a, b)), // StrCmp: approx
+                    }
+                    stack.push(r);
                 }
+                Instr::StrLen | Instr::StrCharCount => {
+                    let a = stack.pop().ok_or("strlen underflow")?;
+                    let r = fresh(&mut types, Ty::I64);
+                    insts.push(SInst::Builtin(r, crate::ir::B::Str, alloc::vec![a]));
+                    stack.push(r);
+                }
+                Instr::VecNew => {
+                    let _cap = stack.pop();
+                    let r = fresh(&mut types, Ty::I64);
+                    insts.push(SInst::VecOp(r, crate::ssa::VecOp::New, alloc::vec![]));
+                    stack.push(r);
+                }
+                Instr::VecPush => {
+                    let v = stack.pop().ok_or("vecpush val")?;
+                    let h = stack.pop().ok_or("vecpush handle")?;
+                    let r = fresh(&mut types, Ty::I64);
+                    insts.push(SInst::VecOp(r, crate::ssa::VecOp::Push, alloc::vec![h, v]));
+                    stack.push(r);
+                }
+                Instr::VecLen => {
+                    let h = stack.pop().ok_or("veclen")?;
+                    let r = fresh(&mut types, Ty::I64);
+                    insts.push(SInst::VecOp(r, crate::ssa::VecOp::Len, alloc::vec![h]));
+                    stack.push(r);
+                }
+                Instr::VecGet => {
+                    let i = stack.pop().ok_or("vecget idx")?;
+                    let h = stack.pop().ok_or("vecget handle")?;
+                    let r = fresh(&mut types, Ty::I64);
+                    insts.push(SInst::VecOp(r, crate::ssa::VecOp::Get, alloc::vec![h, i]));
+                    stack.push(r);
+                }
+                Instr::VecSet => {
+                    let v = stack.pop().ok_or("vecset val")?;
+                    let i = stack.pop().ok_or("vecset idx")?;
+                    let h = stack.pop().ok_or("vecset handle")?;
+                    let r = fresh(&mut types, Ty::I64);
+                    insts.push(SInst::VecOp(r, crate::ssa::VecOp::Set, alloc::vec![h, i, v]));
+                    // VecSet in stack IR pushes nothing; do not push.
+                    let _ = r;
+                }
+                Instr::Alloc(_, _) | Instr::HeapCount => {
+                    let r = fresh(&mut types, Ty::I64);
+                    insts.push(SInst::I64(r, 0));
+                    stack.push(r);
+                }
+                Instr::Collect => { /* no-op */ }
                 Instr::Print => {
                     let v = stack.pop().ok_or("print underflow")?;
                     insts.push(SInst::Print(v));
@@ -279,22 +348,19 @@ fn convert_func(name: &str, code: &[Instr], nparams: u8, nlocals: u16) -> Result
                     stack.push(r);
                 }
                 Instr::Jmp(t) => {
-                    term = Some(Term::Jmp(*pc_to_block.get(&(*t as usize)).ok_or("jmp target not a leader")?, thread(&locals, &stack)));
+                    term = Some(Term::Jmp(*pc_to_block.get(&(*t as usize)).ok_or("jmp target not a leader")?, stack.clone()));
                 }
                 Instr::Jz(t) => {
-                    // Jz: if c == 0 (falsey) jump to target; else fall through. In SSA Br,
-                    // the first (then) edge is taken when cond is truthy -> fallthrough.
                     let c = stack.pop().ok_or("jz underflow")?;
                     let tgt = *pc_to_block.get(&(*t as usize)).ok_or("jz target not a leader")?;
                     let els = *pc_to_block.get(&(i + 1)).ok_or("jz fallthrough not a leader")?;
-                    term = Some(Term::Br(c, els, thread(&locals, &stack), tgt, thread(&locals, &stack)));
+                    term = Some(Term::Br(c, els, stack.clone(), tgt, stack.clone()));
                 }
                 Instr::Jnz(t) => {
-                    // Jnz: if c != 0 (truthy) jump to target; Br then-edge=truthy -> target.
                     let c = stack.pop().ok_or("jnz underflow")?;
                     let tgt = *pc_to_block.get(&(*t as usize)).ok_or("jnz target not a leader")?;
                     let els = *pc_to_block.get(&(i + 1)).ok_or("jnz fallthrough not a leader")?;
-                    term = Some(Term::Br(c, tgt, thread(&locals, &stack), els, thread(&locals, &stack)));
+                    term = Some(Term::Br(c, tgt, stack.clone(), els, stack.clone()));
                 }
                 Instr::Return => {
                     let v = stack.pop().unwrap_or_else(|| {
@@ -315,10 +381,8 @@ fn convert_func(name: &str, code: &[Instr], nparams: u8, nlocals: u16) -> Result
         let term = match term {
             Some(t) => t,
             None => {
-                // fell through the block boundary: continue into next block (should be a
-                // leader), threading locals+stack.
                 if bi + 1 < starts.len() {
-                    Term::Jmp((bi + 1) as u32, thread(&locals, &stack))
+                    Term::Jmp((bi + 1) as u32, stack.clone())
                 } else {
                     Term::Halt
                 }
@@ -327,15 +391,32 @@ fn convert_func(name: &str, code: &[Instr], nparams: u8, nlocals: u16) -> Result
         blocks.push(Block { params, insts, term });
     }
 
-    let _ = fixups;
     Ok(Func { name: String::from(name), blocks, types })
 }
 
-fn thread(locals: &[u32], stack: &[u32]) -> Vec<u32> {
-    let mut v = Vec::with_capacity(locals.len() + stack.len());
-    v.extend_from_slice(locals);
-    v.extend_from_slice(stack);
-    v
+/// Compute the address of `local[base + idx]`, clamping/wrapping like the interpreter (the
+/// interpreter treats out-of-range as a safe no-op; here we clamp idx to `[0,len)`).
+fn local_indexed_addr(
+    insts: &mut Vec<SInst>,
+    types: &mut Vec<Ty>,
+    fresh: &mut impl FnMut(&mut Vec<Ty>, Ty) -> u32,
+    locals_base: u32,
+    base: u16,
+    _len: u16,
+    idx: u32,
+) -> u32 {
+    // addr = locals_base + (base + idx) * 8
+    let bconst = fresh(types, Ty::I64);
+    insts.push(SInst::I64(bconst, base as i64));
+    let bidx = fresh(types, Ty::I64);
+    insts.push(SInst::Bin(bidx, crate::ssa::BinOp::Add, bconst, idx));
+    let eight = fresh(types, Ty::I64);
+    insts.push(SInst::I64(eight, 8));
+    let off = fresh(types, Ty::I64);
+    insts.push(SInst::Bin(off, crate::ssa::BinOp::Mul, bidx, eight));
+    let addr = fresh(types, Ty::I64);
+    insts.push(SInst::Bin(addr, crate::ssa::BinOp::Add, locals_base, off));
+    addr
 }
 
 /// Convert a whole stack `ir::Program` into an SSA `ssa::Program`. Entry must be func 0.

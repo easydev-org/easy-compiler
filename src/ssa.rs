@@ -158,8 +158,25 @@ pub enum Inst {
     /// `ctx_switch(&save_slot, next_sp)` — save callee-saved regs + rsp into `save_slot`,
     /// switch to `next_sp`, restore (fiber context switch). No result.
     CtxSwitch(Reg, Reg),
+    /// Growable i64 vector ops (stack-IR Vec*): see [`VecOp`].
+    VecOp(Reg, VecOp, Vec<Reg>),
     /// `print a` (no result)
     Print(Reg),
+}
+
+/// Growable-vector operations (the stack IR's Vec*), stored in the cell arena as `SVal::Vec`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum VecOp {
+    /// vec_new(cap) -> handle (cap ignored; grows dynamically)
+    New,
+    /// vec_push(handle, val) -> handle
+    Push,
+    /// vec_len(handle) -> int
+    Len,
+    /// vec_get(handle, idx) -> int
+    Get,
+    /// vec_set(handle, idx, val) -> unit
+    Set,
 }
 
 /// Atomic read-modify-write operations (`&addr` based).
@@ -228,7 +245,7 @@ impl Inst {
             Inst::RecvTag(r, _) => Some(*r),
             Inst::RecvAny(r) => Some(*r),
             Inst::MapOp(r, _, _) => Some(*r),
-            Inst::Syscall(r, _) | Inst::MemLoad(r, _) | Inst::MemAlloc(r, _) | Inst::AtomicOp(r, _, _) | Inst::FnAddr(r, _) => Some(*r),
+            Inst::Syscall(r, _) | Inst::MemLoad(r, _) | Inst::MemAlloc(r, _) | Inst::AtomicOp(r, _, _) | Inst::FnAddr(r, _) | Inst::VecOp(r, _, _) => Some(*r),
             Inst::MemStore(_, _) | Inst::CtxSwitch(_, _) => None,
             Inst::I64(r, _) | Inst::Bool(r, _) | Inst::Str(r, _)
             | Inst::Bin(r, _, _, _) | Inst::Neg(r, _) | Inst::Not(r, _)
@@ -996,6 +1013,42 @@ impl Interp {
             }
             Inst::FnAddr(r, _) => { self.set(regs, *r, SVal::Int(0)) }
             Inst::CtxSwitch(_, _) => { /* fibers are native-only; interpreter no-ops */ Ok(()) }
+            Inst::VecOp(r, op, args) => {
+                use crate::ssa::VecOp::*;
+                // vectors live in the cell arena as SVal::Vec (mutable, by identity)
+                let out = match op {
+                    New => { self.cells.push(SVal::Vec(alloc::vec::Vec::new())); SVal::Cell(self.cells.len() - 1) }
+                    Push => {
+                        let h = self.get(regs, args[0])?.clone();
+                        let v = self.get(regs, args[1])?.as_int()?;
+                        if let SVal::Cell(i) = h {
+                            if let Some(SVal::Vec(vs)) = self.cells.get_mut(i) { vs.push(v); }
+                        }
+                        h
+                    }
+                    Len => {
+                        let h = self.get(regs, args[0])?.clone();
+                        let n = if let SVal::Cell(i) = h { match self.cells.get(i) { Some(SVal::Vec(vs)) => vs.len() as i64, _ => 0 } } else { 0 };
+                        SVal::Int(n)
+                    }
+                    Get => {
+                        let h = self.get(regs, args[0])?.clone();
+                        let i = self.get(regs, args[1])?.as_int()?;
+                        let v = if let SVal::Cell(c) = h { match self.cells.get(c) { Some(SVal::Vec(vs)) => vs.get(i as usize).copied().unwrap_or(0), _ => 0 } } else { 0 };
+                        SVal::Int(v)
+                    }
+                    Set => {
+                        let h = self.get(regs, args[0])?.clone();
+                        let i = self.get(regs, args[1])?.as_int()?;
+                        let v = self.get(regs, args[2])?.as_int()?;
+                        if let SVal::Cell(c) = h {
+                            if let Some(SVal::Vec(vs)) = self.cells.get_mut(c) { if (i as usize) < vs.len() { vs[i as usize] = v; } }
+                        }
+                        SVal::Unit
+                    }
+                };
+                self.set(regs, *r, out)
+            }
             Inst::Force(r, t) => {
                 let tv = self.get(regs, *t)?.clone();
                 match tv {
@@ -1437,6 +1490,12 @@ impl FnBuilder {
     /// `ctx_switch(save_slot, next_sp)`.
     pub fn ctx_switch(&mut self, save: Reg, sp: Reg) {
         self.push(Inst::CtxSwitch(save, sp));
+    }
+    /// growable-vector op.
+    pub fn vec_op(&mut self, op: VecOp, args: &[Reg]) -> Reg {
+        let r = self.fresh(Ty::I64);
+        self.push(Inst::VecOp(r, op, args.to_vec()));
+        r
     }
 
     /// Define a named variable as `reg` (straight-line SSA rename).

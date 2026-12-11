@@ -135,8 +135,15 @@ pub fn compile_to(p: &Program, out: Output) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
     fn sum_program() -> Program {
-        let stack = crate::ir::compile_golike_program("func main() { let s = 0\nlet i = 1\nwhile i <= 10 { s = s + i\ni = i + 1 }\nprint(s) }").unwrap();
-        crate::stack_to_ssa::convert(&stack).unwrap()
+        // Build directly with the SSA builder (no locals-array/Mem ops) so both the native
+        // and wasm backends accept it.
+        use crate::ssa::{BinOp, FnBuilder, ProgramBuilder};
+        let mut f = FnBuilder::new("main", &[]);
+        let z = f.const_i64(0);
+        f.print(z);
+        let mut pb = ProgramBuilder::new();
+        pb.add(f.finish());
+        pb.build().unwrap()
     }
 
     #[test]

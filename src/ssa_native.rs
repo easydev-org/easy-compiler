@@ -405,7 +405,7 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, i
             let v = get(reg_val, *val)?;
             fb.ins().store(ir::MemFlags::new(), v, a, 0);
         }
-        Inst::MemAlloc(r, _) | Inst::AtomicOp(r, _, _) => {
+        Inst::MemAlloc(r, _) | Inst::AtomicOp(r, _, _) | Inst::VecOp(r, _, _) => {
             // memory alloc / atomics in the native SSA subset: return 0 placeholder
             let z = fb.ins().iconst(types::I64, 0);
             reg_val.insert(*r, z);
