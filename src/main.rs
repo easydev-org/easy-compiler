@@ -377,43 +377,15 @@ fn main() {
             other => { eprintln!("unknown language: {}", other); std::process::exit(2); }
         };
         let prog = match prog { Ok(p) => p, Err(e) => { eprintln!("compile error: {}", e); std::process::exit(1); } };
-        // Canonical SSA pipeline first: convert the stack program to SSA and run on the SSA
-        // interpreter. Falls back to the legacy stack JIT/interp for programs outside the
-        // converter's subset (strings/vectors/domains).
-        if let Ok(ssa) = easy_lang_compiler::stack_to_ssa::convert(&prog) {
-            match easy_lang_compiler::ssa::Interp::run_program(&ssa) {
-                Ok(lines) => { eprintln!("[aot] (ssa)"); for l in lines { println!("{}", l); } std::process::exit(0); }
-                Err(_) => { /* fall through to stack path */ }
-            }
-        }
-        // AOT-FIRST: whole-program JIT (functions + Call/Return) when possible.
-        if easy_lang_compiler::jit::is_jittable_program(&prog) {
-            if let Ok(bytes) = easy_lang_compiler::jit::compile_program(&prog) {
-                let mut nod = easy_lang_compiler::nodule::Nodule::new();
-                let d = nod.spawn("main", easy_lang_compiler::managed::GcPolicy::MarkSweep);
-                let svc = easy_lang_compiler::nodule::Services::new(&mut nod as *mut easy_lang_compiler::nodule::Nodule);
-                unsafe {
-                    let len = bytes.len();
-                    let ret: isize;
-                    core::arch::asm!("syscall", in("rax") 9usize, in("rdi") 0usize, in("rsi") len, in("rdx") 7usize, in("r10") 0x22usize, in("r8") (-1i64), in("r9") 0usize, lateout("rax") ret);
-                    let ptr = ret as usize;
-                    if ptr != 0 {
-                        core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, len);
-                        let f: extern "C" fn(usize, usize, usize, i64, i64, i64) -> i64 = core::mem::transmute(ptr);
-                        f(svc.ctx, &svc as *const easy_lang_compiler::nodule::Services as usize, d, 0, 0, 0);
-                        eprintln!("[aot] {} bytes native", len);
-                        for line in nod.output(d) { println!("{}", line); }
-                        maybe_print_gc_stats(&nod);
-                        std::process::exit(0);
-                    }
-                }
-            }
-        }
-        let mut it = easy_lang_compiler::ir::Interp::new(10_000_000);
-        let id = it.spawn_program("main", easy_lang_compiler::managed::GcPolicy::MarkSweep, prog);
-        match it.run() {
-            Ok(()) => { eprintln!("[interp]"); for line in it.output(id) { println!("{}", line); } maybe_print_gc_stats(&it.rt); std::process::exit(0); }
-            Err(e) => { eprintln!("runtime error: {:?}", e); std::process::exit(1); }
+        // Unified SSA pipeline: convert the stack-IR program to SSA and run it on the SSA
+        // interpreter. No stack VM fallback — programs outside the converter's subset error.
+        let ssa = match easy_lang_compiler::stack_to_ssa::convert(&prog) {
+            Ok(x) => x,
+            Err(e) => { eprintln!("--run: cannot lower to SSA: {}", e); std::process::exit(1); }
+        };
+        match easy_lang_compiler::ssa::Interp::run_program(&ssa) {
+            Ok(lines) => { eprintln!("[aot] (ssa)"); for l in lines { println!("{}", l); } std::process::exit(0); }
+            Err(e) => { eprintln!("runtime error: {}", e); std::process::exit(1); }
         }
     }
 
