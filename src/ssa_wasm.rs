@@ -66,6 +66,11 @@ const OP_I64_GT_S: u8 = 0x55;
 const OP_I64_LE_S: u8 = 0x57;
 const OP_I64_GE_S: u8 = 0x59;
 const BLOCK_EMPTY: u8 = 0x40;
+const OP_I64_STORE8: u8 = 0; // (unused)
+
+/// Fixed generator scratch area in linear memory: [count@G][cursor@G+8][values from G+16].
+/// Chosen high enough to stay clear of the bump allocator's low addresses and the 1 MiB memory.
+const GEN_SCRATCH: i32 = 0x10000;
 
 fn uleb(o: &mut Vec<u8>, mut v: u64) {
     loop {
@@ -284,10 +289,99 @@ fn emit_inst(out: &mut Vec<u8>, l: &Layout, f: &Func, ins: &Inst, clo: &mut allo
         Inst::LocalSet(_, _, _) => {}
         Inst::CtxSwitch(_, _) => {}
         Inst::MemStore(_, _) => {}
-        Inst::CollOp(r, _, _) => { i64c(out, 0); lset(out, lreg(l, *r)); }
-        Inst::GenNew(r, _, _) | Inst::SpawnTask(r, _, _) | Inst::Await(r, _) => { i64c(out, 0); lset(out, lreg(l, *r)); }
-        Inst::GenStep(v, f, _) | Inst::SpawnDyn(v, f, _) => { i64c(out, 0); lset(out, lreg(l, *v)); lset(out, lreg(l, *f)); }
-        Inst::Yield(_) => { }
+        Inst::CollOp(r, op, args) => {
+            use crate::ssa::CollOp;
+            match op {
+                CollOp::NewList => {
+                    // list = [len@0][cap@8][elements from 16]; bump-allocate (CAP+2) words.
+                    const CAP: i32 = 4096;
+                    let size = ((CAP + 2) * 8) as i32;
+                    // base = sp; sp += size
+                    out.push(OP_GLOBAL_GET); uleb(out, 0);          // [sp] (i32)
+                    out.push(OP_I64_EXTEND_I32_U);                 // widen to i64
+                    lset(out, lreg(l, *r));                         // save base in r (i64)
+                    // store len = nargs at base+0
+                    lget(out, lreg(l, *r));
+                    out.push(OP_I32_WRAP_I64);
+                    i64c(out, args.len() as i64); out.push(OP_I64_STORE); uleb(out, 3); uleb(out, 0);
+                    // store cap at base+8
+                    lget(out, lreg(l, *r));
+                    out.push(OP_I32_WRAP_I64);
+                    i64c(out, CAP as i64); out.push(OP_I64_STORE); uleb(out, 3); uleb(out, 8);
+                    // elements from 16
+                    for (i, a) in args.iter().enumerate() {
+                        lget(out, lreg(l, *r)); out.push(OP_I32_WRAP_I64);
+                        lget(out, lreg(l, *a)); out.push(OP_I64_STORE); uleb(out, 3); uleb(out, (16 + i*8) as u64);
+                    }
+                    // sp += size
+                    out.push(OP_GLOBAL_GET); uleb(out, 0);
+                    out.push(OP_I32_CONST); sleb(out, size as i64);
+                    out.push(OP_I32_ADD);
+                    out.push(OP_GLOBAL_SET); uleb(out, 0);
+                }
+                CollOp::Len => {
+                    lget(out, lreg(l, args[0])); out.push(OP_I32_WRAP_I64);
+                    out.push(OP_I64_LOAD); uleb(out, 3); uleb(out, 0);
+                    lset(out, lreg(l, *r));
+                }
+                CollOp::ListGet | CollOp::DictGet => {
+                    lget(out, lreg(l, args[0])); out.push(OP_I32_WRAP_I64); // base
+                    lget(out, lreg(l, args[1]));                            // idx (i64)
+                    i64c(out, 8); out.push(OP_I64_MUL);                     // idx*8
+                    i64c(out, 16); out.push(OP_I64_ADD);                    // +16
+                    out.push(OP_I32_WRAP_I64);                              // offset i32
+                    out.push(OP_I32_ADD);                                   // addr
+                    out.push(OP_I64_LOAD); uleb(out, 3); uleb(out, 0);
+                    lset(out, lreg(l, *r));
+                }
+                _ => { i64c(out, 0); lset(out, lreg(l, *r)); }
+            }
+        }
+        Inst::GenNew(r, fidx, args) => {
+            // Eager collection into GEN_SCRATCH: reset count/cursor, run the generator, dummy handle.
+            i32c(out, GEN_SCRATCH as i32); i64c(out, 0); out.push(OP_I64_STORE); uleb(out, 3); uleb(out, 0); // count=0
+            i32c(out, (GEN_SCRATCH + 8) as i32); i64c(out, 0); out.push(OP_I64_STORE); uleb(out, 3); uleb(out, 0); // cursor=0
+            for a in args { lget(out, lreg(l, *a)); }
+            out.push(OP_CALL); uleb(out, (1 + *fidx as u32) as u64);
+            i64c(out, 0); lset(out, lreg(l, *r));
+        }
+        Inst::GenStep(v, found, _gen) => {
+            // vin = values[cursor]; found = cursor < count; cursor += found
+            i32c(out, (GEN_SCRATCH + 8) as i32);
+            out.push(OP_I64_LOAD); uleb(out, 3); uleb(out, 0);          // cursor (i64) on stack
+            // duplicate cursor: recompute for comparison
+            i32c(out, (GEN_SCRATCH + 8) as i32);
+            out.push(OP_I64_LOAD); uleb(out, 3); uleb(out, 0);          // cursor
+            i32c(out, GEN_SCRATCH as i32); out.push(OP_I64_LOAD); uleb(out, 3); uleb(out, 0); // count
+            out.push(OP_I64_LT_S);                                     // cursor<count (i32 bool)
+            // has64 = uextend(bool)
+            out.push(OP_I64_EXTEND_I32_U);
+            lset(out, lreg(l, *found));
+            // vin = values[cursor]: cursor*8 + (GEN_SCRATCH+16)
+            i32c(out, (GEN_SCRATCH + 8) as i32); out.push(OP_I64_LOAD); uleb(out, 3); uleb(out, 0); // cursor
+            i64c(out, 8); out.push(OP_I64_MUL); i64c(out, (GEN_SCRATCH + 16) as i64); out.push(OP_I64_ADD);
+            out.push(OP_I32_WRAP_I64);
+            out.push(OP_I64_LOAD); uleb(out, 3); uleb(out, 0);
+            lset(out, lreg(l, *v));
+            // cursor += found
+            i32c(out, (GEN_SCRATCH + 8) as i32);
+            i32c(out, (GEN_SCRATCH + 8) as i32); out.push(OP_I64_LOAD); uleb(out, 3); uleb(out, 0);
+            lget(out, lreg(l, *found)); out.push(OP_I64_ADD);
+            out.push(OP_I64_STORE); uleb(out, 3); uleb(out, 0);
+        }
+        Inst::SpawnTask(r, _, _) | Inst::Await(r, _) | Inst::SpawnDyn(r, _, _) => { i64c(out, 0); lset(out, lreg(l, *r)); }
+        Inst::Yield(val) => {
+            // values[count] = val; count++
+            i32c(out, GEN_SCRATCH as i32); out.push(OP_I64_LOAD); uleb(out, 3); uleb(out, 0); // count
+            i64c(out, 8); out.push(OP_I64_MUL); i64c(out, (GEN_SCRATCH + 16) as i64); out.push(OP_I64_ADD);
+            out.push(OP_I32_WRAP_I64);
+            lget(out, lreg(l, *val));
+            out.push(OP_I64_STORE); uleb(out, 3); uleb(out, 0);
+            i32c(out, GEN_SCRATCH as i32);
+            i32c(out, GEN_SCRATCH as i32); out.push(OP_I64_LOAD); uleb(out, 3); uleb(out, 0);
+            i64c(out, 1); out.push(OP_I64_ADD);
+            out.push(OP_I64_STORE); uleb(out, 3); uleb(out, 0);
+        }
         Inst::TyOf(r, _) => { i64c(out, 0); lset(out, lreg(l, *r)); }
         Inst::SendMsgTo(_, _) => { }
         Inst::RecvMsg(r) => { i64c(out, 0); lset(out, lreg(l, *r)); }
@@ -325,7 +419,26 @@ fn emit_inst(out: &mut Vec<u8>, l: &Layout, f: &Func, ins: &Inst, clo: &mut allo
         }
         Inst::ObjSet(_, _, _) | Inst::ObjRelease(_)
         | Inst::ObjRoot(_) | Inst::Schedule(_) | Inst::SendMsg(_, _) => { /* gated out of wasm subset */ }
-        Inst::Builtin(r, _, _) => { i64c(out, 0); lset(out, lreg(l, *r)); } // builtins not in subset
+        Inst::Builtin(r, b, args) => {
+            if matches!(b, crate::ir::B::Append) && args.len() == 2 {
+                // store val at [base + 16 + len*8]:
+                lget(out, lreg(l, args[0])); out.push(OP_I32_WRAP_I64);   // base
+                lget(out, lreg(l, args[0])); out.push(OP_I32_WRAP_I64);   // base
+                out.push(OP_I64_LOAD); uleb(out, 3); uleb(out, 0);        // len (i64)
+                i64c(out, 8); out.push(OP_I64_MUL); i64c(out, 16); out.push(OP_I64_ADD);
+                out.push(OP_I32_WRAP_I64);                                // offset i32
+                out.push(OP_I32_ADD);                                     // addr
+                lget(out, lreg(l, args[1]));                              // val
+                out.push(OP_I64_STORE); uleb(out, 3); uleb(out, 0);
+                // len = [base] + 1
+                lget(out, lreg(l, args[0])); out.push(OP_I32_WRAP_I64);
+                lget(out, lreg(l, args[0])); out.push(OP_I32_WRAP_I64);
+                out.push(OP_I64_LOAD); uleb(out, 3); uleb(out, 0);
+                i64c(out, 1); out.push(OP_I64_ADD);
+                out.push(OP_I64_STORE); uleb(out, 3); uleb(out, 0);
+                lget(out, lreg(l, args[0])); lset(out, lreg(l, *r));
+            } else { i64c(out, 0); lset(out, lreg(l, *r)); }
+        }
         Inst::NewRec(r, fields) => {
             // bump-allocate nfields*8 bytes; base = sp; store each provided field at idx*8; sp += size.
             let size: i64 = (l.nfields.max(1) as i64) * 8;
@@ -444,7 +557,7 @@ pub fn ssa_wasm_supported(p: &Program) -> bool {
             | Inst::MakeThunk(..) | Inst::Force(..)
             | Inst::ArrOp(..)
             | Inst::NewObj(..) | Inst::ObjGet(..) | Inst::ObjSet(..) | Inst::ObjRelease(..) | Inst::ObjRoot(..) | Inst::Schedule(..) | Inst::SendMsg(..) | Inst::RecvTag(..) | Inst::RecvAny(..) | Inst::MapOp(..)
-            | Inst::Syscall(..) | Inst::MemLoad(..) | Inst::MemStore(..) | Inst::MemAlloc(..) | Inst::AtomicOp(..) | Inst::FnAddr(..) | Inst::CtxSwitch(..) | Inst::VecOp(..) | Inst::StrLenBytes(..) | Inst::StrCharCount(..) | Inst::LocalAlloc(..) | Inst::LocalGet(..) | Inst::LocalSet(..) | Inst::CollOp(..) | Inst::Builtin(..))))
+            | Inst::Syscall(..) | Inst::MemLoad(..) | Inst::MemStore(..) | Inst::MemAlloc(..) | Inst::AtomicOp(..) | Inst::FnAddr(..) | Inst::CtxSwitch(..) | Inst::VecOp(..) | Inst::StrLenBytes(..) | Inst::StrCharCount(..) | Inst::LocalAlloc(..) | Inst::LocalGet(..) | Inst::LocalSet(..))))
     })
 }
 

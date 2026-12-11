@@ -125,3 +125,50 @@ fn capturing_closure_wasm() {
         assert_eq!(run_wasm(&w, "clo1").expect("node run"), vec!["15"]);
     }
 }
+
+#[test]
+fn list_len_and_index_wasm() {
+    // list = [len,cap, e0, e1, e2] in linear memory; len + index-get work.
+    let mut f = FnBuilder::new("main", &[]);
+    let a = f.const_i64(10); let b = f.const_i64(20); let c = f.const_i64(30);
+    let xs = f.coll_op(CollOp::NewList, &[a, b, c]);
+    let l = f.coll_op(CollOp::Len, &[xs]); f.print(l);
+    let i0 = f.const_i64(0); let i2 = f.const_i64(2);
+    let e0 = f.coll_op(CollOp::ListGet, &[xs, i0]);
+    let e2 = f.coll_op(CollOp::ListGet, &[xs, i2]);
+    let sum = f.bin(BinOp::Add, e0, e2); f.print(sum);
+    let mut pb = ProgramBuilder::new(); pb.add(f.finish());
+    let p = pb.build().unwrap();
+    let w = easy_lang_compiler::ssa_wasm::SsaWasmBackend.compile_ssa(&p).expect("wasm");
+    if have_node() {
+        assert_eq!(run_wasm(&w, "list").expect("node run"), vec!["3", "40"]);
+    }
+}
+
+#[test]
+fn generator_yields_wasm() {
+    // g(n) yields 0..n into GEN_SCRATCH; GenNew runs it, GenStep drains by cursor.
+    let mut g = FnBuilder::new("g", &[("n", Ty::I64)]);
+    let z = g.const_i64(0); g.define("i", z);
+    g.while_loop(
+        |b| { let i = b.load("i")?; let n = b.load("n")?; Ok(b.bin(BinOp::Lt, i, n)) },
+        |b| {
+            let i = b.load("i")?; b.yield_val(i);
+            let i2 = b.load("i")?; let one = b.const_i64(1); let ni = b.bin(BinOp::Add, i2, one); b.define("i", ni); Ok(())
+        },
+    ).unwrap();
+    let r0 = g.const_i64(0); g.ret(r0);
+    let mut m = FnBuilder::new("main", &[]);
+    let n = m.const_i64(4);
+    let gen = m.gen_new(1, &[n]);
+    let (v1, _) = m.gen_step(gen); m.print(v1);
+    let (v2, _) = m.gen_step(gen); m.print(v2);
+    let (v3, _) = m.gen_step(gen); m.print(v3);
+    let s = m.bin(BinOp::Add, v1, v2); let s2 = m.bin(BinOp::Add, s, v3); m.print(s2);
+    let mut pb = ProgramBuilder::new(); pb.add(m.finish()); pb.add(g.finish());
+    let p = pb.build().unwrap();
+    let w = easy_lang_compiler::ssa_wasm::SsaWasmBackend.compile_ssa(&p).expect("wasm");
+    if have_node() {
+        assert_eq!(run_wasm(&w, "gen").expect("node run"), vec!["0", "1", "2", "3"]);
+    }
+}
