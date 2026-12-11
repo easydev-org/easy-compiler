@@ -129,6 +129,8 @@ enum Expr {
 #[derive(Clone, Debug)]
 enum Stmt {
     Val { name: String, ty: Option<Ty>, init: Expr, mutable: bool },
+    /// A statement group (used to desugar multi-binding destructuring).
+    Block(Vec<Stmt>),
     Assign(String, Expr),
     /// `name[idx] = val` — in-place list element write (base must be a `var`).
     IndexSet(String, Expr, Expr),
@@ -823,6 +825,34 @@ impl P {
                 let mutable = k == "var";
                 self.bump();
                 let kw = if mutable { "var" } else { "val" };
+                // Destructuring: `val (a, b, ...) = expr`. Desugared into a temp plus component
+                // vals: `val (a,b) = p` -> `val __ds = p; val a = __ds.first; val b = __ds.second`
+                // (Pair uses .first/.second; data-class/struct values use field names 1:1 sorted).
+                if self.at_sym("(") {
+                    self.bump();
+                    let mut names = alloc::vec::Vec::new();
+                    while !self.at_sym(")") {
+                        match self.bump() { Some(T::Id(n)) => names.push(n), o => return Err(format!("destructuring name, got {:?}", o)) }
+                        if self.at_sym(",") { self.bump(); }
+                    }
+                    self.eat_sym(")")?;
+                    let ty = if self.at_sym(":") { self.bump(); Some(self.parse_type()?) } else { None };
+                    self.eat_sym("=")?;
+                    let init = self.parse_expr()?;
+                    // Components: for a Pair use first/second; otherwise use the binding name as the
+                    // field (so `val (x, y) = point` reads point.x / point.y).
+                    let tmp = alloc::format!("__ds{}", self.i);
+                    let mut out: alloc::vec::Vec<Stmt> = Vec::new();
+                    out.push(Stmt::Val { name: tmp.clone(), ty: None, init, mutable: false });
+                    for (idx, n) in names.iter().enumerate() {
+                        let field = Expr::Field(Box::new(Expr::Var(tmp.clone())), alloc::format!("__comp{}", idx));
+                        out.push(Stmt::Val { name: n.clone(), ty: None, init: field, mutable });
+                    }
+                    // Return a block via a synthetic If-less sequence: we can't return multiple stmts
+                    // from parse_stmt, so wrap in a Stmt::If(true){...} ... instead use a dedicated
+                    // multi-val: easiest is to emit as a Stmt::Block. We add that variant below.
+                    return Ok(Some(Stmt::Block(out)));
+                }
                 let name = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("{} name, got {:?}", kw, o)) };
                 let ty = if self.at_sym(":") { self.bump(); Some(self.parse_type()?) } else { None };
                 self.eat_sym("=")?;
@@ -1800,6 +1830,18 @@ impl Checker {
                     }
                 }
                 let rt = self.check_expr(recv);
+                // Destructuring component: `__compN` -> the Nth component of the receiver.
+                if let Some(idx) = fname.strip_prefix("__comp").and_then(|x| x.parse::<usize>().ok()) {
+                    return match &rt {
+                        Ty::Pair(a, b) => if idx == 0 { *a.clone() } else { *b.clone() },
+                        Ty::List(t) => *t.clone(),
+                        Ty::Struct(sn) => {
+                            let flds = self.structs.get(sn).cloned().unwrap_or_default();
+                            match flds.get(idx) { Some((_, t)) => t.clone(), None => { self.fail(format!("destructuring `{}` has no component {}", sn, idx)); Ty::Int } }
+                        }
+                        other => { self.fail(format!("cannot destructure `{}`", other.show())); Ty::Int }
+                    };
+                }
                 match rt {
                     Ty::Map(k, v) => match fname.as_str() {
                         "keys" => Ty::List(k),
@@ -1932,6 +1974,7 @@ impl Checker {
             }
             Stmt::Print(e) => { self.check_expr(e); }
             Stmt::ExprStmt(e) => { self.check_expr(e); }
+            Stmt::Block(stmts) => { self.check_stmts(stmts); }
             Stmt::Break | Stmt::Continue => {}
             Stmt::If { cond, then, els } => {
                 let ct = self.check_expr(cond);
@@ -2254,6 +2297,7 @@ fn rewrite_object_stmts(stmts: &mut Vec<Stmt>, objs: &BTreeMap<String, BTreeMap<
             Stmt::Repeat { count, body } => { rewrite_object_expr(count, objs); rewrite_object_stmts(body, objs); }
             Stmt::ForIn { list, body, .. } => { rewrite_object_expr(list, objs); rewrite_object_stmts(body, objs); }
             Stmt::ForRange { lo, hi, step, body, .. } => { rewrite_object_expr(lo, objs); rewrite_object_expr(hi, objs); if let Some(s) = step { rewrite_object_expr(s, objs); } rewrite_object_stmts(body, objs); }
+            Stmt::Block(b) => rewrite_object_stmts(b, objs),
             Stmt::Break | Stmt::Continue => {}
         }
     }
@@ -2351,6 +2395,7 @@ fn normalize_calls_stmts(stmts: &mut Vec<Stmt>, defs: &BTreeMap<String, (Vec<Str
             Stmt::Repeat { count, body } => { normalize_calls_expr(count, defs)?; normalize_calls_stmts(body, defs)?; }
             Stmt::ForIn { list, body, .. } => { normalize_calls_expr(list, defs)?; normalize_calls_stmts(body, defs)?; }
             Stmt::ForRange { lo, hi, step, body, .. } => { normalize_calls_expr(lo, defs)?; normalize_calls_expr(hi, defs)?; if let Some(s) = step { normalize_calls_expr(s, defs)?; } normalize_calls_stmts(body, defs)?; }
+            Stmt::Block(b) => normalize_calls_stmts(b, defs)?,
             Stmt::Break | Stmt::Continue => {}
         }
     }
@@ -2491,6 +2536,9 @@ fn infer_recv_ty(e: &Expr, env: &BTreeMap<String, Ty>, structs: &BTreeMap<String
         Expr::Method(recv2, m, _) if m == "copy" => infer_recv_ty(recv2, env, structs),
         Expr::Method(recv2, m, _) => {
             // Methods that return a list: infer the element type where cheap, else assume [i64].
+            if m == "zip" {
+                return Some(Ty::List(Box::new(Ty::Pair(Box::new(Ty::Int), Box::new(Ty::Int)))));
+            }
             let list_ret = matches!(m.as_str(), "map" | "filter" | "sorted" | "reversed" | "distinct" | "take" | "drop" | "flatMap");
             if list_ret {
                 // For `.map{}`/`.filter{}` the element type is unknown here; use [i64] as a safe
@@ -2529,6 +2577,7 @@ fn rewrite_ext_typed_stmt(st: &mut Stmt, env: &mut BTreeMap<String, Ty>, exts: &
             if let Some(Ty::List(t)) = infer_recv_ty(list, env, structs) { e2.insert(var.clone(), *t); }
             rewrite_ext_typed_stmts(body, &mut e2, exts, structs); }
         Stmt::ForRange { lo, hi, step, body, .. } => { rewrite_ext_typed_expr(lo, env, exts, structs); rewrite_ext_typed_expr(hi, env, exts, structs); if let Some(s) = step { rewrite_ext_typed_expr(s, env, exts, structs); } let mut e2 = env.clone(); rewrite_ext_typed_stmts(body, &mut e2, exts, structs); }
+        Stmt::Block(b) => rewrite_ext_typed_stmts(b, env, exts, structs),
         Stmt::Break | Stmt::Continue => {}
     }
 }
@@ -2608,6 +2657,7 @@ fn rewrite_struct_methods_typed_stmt(st: &mut Stmt, env: &mut BTreeMap<String, T
             if let Some(Ty::List(t)) = infer_recv_ty(list, env, structs) { e2.insert(var.clone(), *t); }
             rewrite_struct_methods_typed_stmts(body, &mut e2, own, parents, structs); }
         Stmt::ForRange { lo, hi, step, body, .. } => { rewrite_struct_methods_typed_expr(lo, env, own, parents, structs); rewrite_struct_methods_typed_expr(hi, env, own, parents, structs); if let Some(s) = step { rewrite_struct_methods_typed_expr(s, env, own, parents, structs); } let mut e2 = env.clone(); rewrite_struct_methods_typed_stmts(body, &mut e2, own, parents, structs); }
+        Stmt::Block(b) => rewrite_struct_methods_typed_stmts(b, env, own, parents, structs),
         Stmt::Break | Stmt::Continue => {}
     }
 }
@@ -2634,7 +2684,24 @@ fn rewrite_struct_methods_typed_expr(e: &mut Expr, env: &mut BTreeMap<String, Ty
             }
         }
         Expr::Bin(_, a, b) => { rewrite_struct_methods_typed_expr(a, env, own, parents, structs); rewrite_struct_methods_typed_expr(b, env, own, parents, structs); }
-        Expr::Neg(a) | Expr::Not(a) | Expr::Ok(a) | Expr::Err(a) | Expr::Try(a) | Expr::IsType(a, _) | Expr::Field(a, _) => rewrite_struct_methods_typed_expr(a, env, own, parents, structs),
+        Expr::Field(recv, fname) => {
+            rewrite_struct_methods_typed_expr(recv, env, own, parents, structs);
+            if let Some(idx) = fname.strip_prefix("__comp").and_then(|x| x.parse::<usize>().ok()) {
+                // Resolve the component to a real field: Pair -> first/second, struct -> field[idx].
+                match infer_recv_ty(recv, env, structs) {
+                    Some(Ty::Pair(_, _)) => { *fname = if idx == 0 { "first".to_string() } else { "second".to_string() }; }
+                    Some(Ty::Struct(sn)) => {
+                        let flds: alloc::vec::Vec<String> = struct_chain(&sn, parents).iter().flat_map(|t| structs.get(t).cloned().unwrap_or_default().into_iter().map(|(n, _)| n)).collect();
+                        // Use effective field order of the struct itself.
+                        let eff = structs.get(&sn).cloned().unwrap_or_default();
+                        if let Some((n, _)) = eff.get(idx) { *fname = n.clone(); }
+                        let _ = flds;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Expr::Neg(a) | Expr::Not(a) | Expr::Ok(a) | Expr::Err(a) | Expr::Try(a) | Expr::IsType(a, _) => rewrite_struct_methods_typed_expr(a, env, own, parents, structs),
         Expr::Elvis(a, b) => { rewrite_struct_methods_typed_expr(a, env, own, parents, structs); rewrite_struct_methods_typed_expr(b, env, own, parents, structs); }
         Expr::Call(_, args) => { for a in args { rewrite_struct_methods_typed_expr(a, env, own, parents, structs); } }
         Expr::ListLit(items) => { for a in items { rewrite_struct_methods_typed_expr(a, env, own, parents, structs); } }
@@ -3407,6 +3474,7 @@ fn jssa_stmts(b: &mut Sb, stmts: &[Stmt], fns: &alloc::collections::BTreeMap<Str
                 let updated = b.field_set(recv, field, v);
                 b.define(n, updated); // value semantics: rebind the struct to its updated copy
             }
+            Stmt::Block(inner) => { jssa_stmts(b, inner, fns)?; }
             Stmt::Break => { b.break_loop()?; }
             Stmt::Continue => { b.continue_loop()?; }
             Stmt::Print(e) => {
@@ -3531,13 +3599,13 @@ pub fn lower_ssa(src: &str) -> Result<SP, String> {
     let method_map = resolve_method_map(&structs, &parents, &funcs);
     let _ = &method_map;
     {
+        // Always run: also resolves destructuring `__compN` markers by type (works even when the
+        // program defines no struct methods).
         let own = own_methods_map(&funcs);
-        if !own.is_empty() {
-            let efields = effective_fields(&structs, &parents)?;
-            for f in funcs.iter_mut() {
-                let mut env: BTreeMap<String, Ty> = f.params.iter().map(|(n, t)| (n.clone(), t.clone())).collect();
-                rewrite_struct_methods_typed_stmts(&mut f.body, &mut env, &own, &parents, &efields);
-            }
+        let efields = effective_fields(&structs, &parents)?;
+        for f in funcs.iter_mut() {
+            let mut env: BTreeMap<String, Ty> = f.params.iter().map(|(n, t)| (n.clone(), t.clone())).collect();
+            rewrite_struct_methods_typed_stmts(&mut f.body, &mut env, &own, &parents, &efields);
         }
     }
     // Type-aware extension rewrite: route remaining `recv.m(args)` to a prelude/std extension ONLY
@@ -3695,6 +3763,7 @@ fn lift_stmt(st: &mut Stmt, base: u16, env: &mut Vec<String>, lifted: &mut Vec<F
         Stmt::ForIn { var, list, body } => { lift_expr(list, base, env, lifted); let mut e2 = env.clone(); e2.push(var.clone()); lift_stmts(body, base, &mut e2, lifted); }
         Stmt::ForRange { var, lo, hi, step, body, .. } => { lift_expr(lo, base, env, lifted); lift_expr(hi, base, env, lifted); if let Some(s) = step { lift_expr(s, base, env, lifted); } let mut e2 = env.clone(); e2.push(var.clone()); lift_stmts(body, base, &mut e2, lifted); }
         Stmt::Repeat { count, body } => { lift_expr(count, base, env, lifted); let mut e2 = env.clone(); e2.push("it".to_string()); lift_stmts(body, base, &mut e2, lifted); }
+        Stmt::Block(b) => lift_stmts(b, base, env, lifted),
         Stmt::Break | Stmt::Continue => {}
     }
 }
@@ -3773,6 +3842,7 @@ fn rewrite_struct_methods_stmt(st: &mut Stmt, map: &alloc::collections::BTreeMap
         Stmt::ForIn { list, body, .. } => { rewrite_struct_methods_expr(list, map); rewrite_struct_methods_stmts(body, map); }
         Stmt::ForRange { lo, hi, step, body, .. } => { rewrite_struct_methods_expr(lo, map); rewrite_struct_methods_expr(hi, map); if let Some(s) = step { rewrite_struct_methods_expr(s, map); } rewrite_struct_methods_stmts(body, map); }
         Stmt::Repeat { count, body } => { rewrite_struct_methods_expr(count, map); rewrite_struct_methods_stmts(body, map); }
+        Stmt::Block(b) => rewrite_struct_methods_stmts(b, map),
         Stmt::Break | Stmt::Continue => {}
     }
 }
@@ -3860,6 +3930,7 @@ fn rewrite_enum_stmt(st: &mut Stmt, enums: &EnumMap) {
         Stmt::Repeat { count, body } => { rewrite_enum_expr(count, enums); rewrite_enum_stmts(body, enums); }
         Stmt::ForIn { list, body, .. } => { rewrite_enum_expr(list, enums); rewrite_enum_stmts(body, enums); }
         Stmt::ForRange { lo, hi, step, body, .. } => { rewrite_enum_expr(lo, enums); rewrite_enum_expr(hi, enums); if let Some(s) = step { rewrite_enum_expr(s, enums); } rewrite_enum_stmts(body, enums); }
+        Stmt::Block(b) => rewrite_enum_stmts(b, enums),
         Stmt::Break | Stmt::Continue => {}
     }
 }
@@ -3908,6 +3979,7 @@ fn rewrite_data_calls_stmt(st: &mut Stmt, dc: &alloc::collections::BTreeMap<Stri
         Stmt::Repeat { count, body } => { rewrite_data_calls_expr(count, dc); rewrite_data_calls_stmts(body, dc); }
         Stmt::ForIn { list, body, .. } => { rewrite_data_calls_expr(list, dc); rewrite_data_calls_stmts(body, dc); }
         Stmt::ForRange { lo, hi, step, body, .. } => { rewrite_data_calls_expr(lo, dc); rewrite_data_calls_expr(hi, dc); if let Some(s) = step { rewrite_data_calls_expr(s, dc); } rewrite_data_calls_stmts(body, dc); }
+        Stmt::Block(b) => rewrite_data_calls_stmts(b, dc),
         Stmt::Break | Stmt::Continue => {}
     }
 }
@@ -4002,6 +4074,7 @@ fn rewrite_ext_calls_stmt(st: &mut Stmt, exts: &BTreeMap<String, (Ty, Ty, String
         Stmt::Repeat { count, body } => { rewrite_ext_calls_expr(count, exts); rewrite_ext_calls_stmts(body, exts); }
         Stmt::ForIn { list, body, .. } => { rewrite_ext_calls_expr(list, exts); rewrite_ext_calls_stmts(body, exts); }
         Stmt::ForRange { lo, hi, step, body, .. } => { rewrite_ext_calls_expr(lo, exts); rewrite_ext_calls_expr(hi, exts); if let Some(s) = step { rewrite_ext_calls_expr(s, exts); } rewrite_ext_calls_stmts(body, exts); }
+        Stmt::Block(b) => rewrite_ext_calls_stmts(b, exts),
         Stmt::Break | Stmt::Continue => {}
     }
 }
