@@ -90,6 +90,8 @@ enum Expr {
     Call(String, Vec<Expr>),
     /// `await expr` — run a spawned async task to completion, yielding its result.
     Await(Box<Expr>),
+    /// `try { expr } catch e { handler }` — Ok(v) -> v, Err(x) -> handler(x) with x bound to e.
+    TryCatch(Box<Expr>, String, Box<Expr>),
     /// Result combinator: `recv.map(f)` / `recv.andThen(f)` on a Result receiver. (kind: 0=map, 1=andThen)
     ResultOp(u8, Box<Expr>, Box<Expr>),
     ListLit(Vec<Expr>),
@@ -281,7 +283,7 @@ fn lex(src: &str) -> Result<Vec<T>, String> {
         if c.is_ascii_alphabetic() || c == b'_' {
             let s = i; while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
             let w = core::str::from_utf8(&b[s..i]).unwrap_or("").to_string();
-            let kw = matches!(w.as_str(), "fun" | "val" | "var" | "return" | "if" | "else" | "while" | "for" | "in" | "break" | "continue" | "until" | "downTo" | "step" | "when" | "struct" | "interface" | "enum" | "class" | "data" | "object" | "companion" | "is" | "sealed" | "where" | "import" | "yield" | "async" | "await" | "null" | "true" | "false" | "Ok" | "Err");
+            let kw = matches!(w.as_str(), "fun" | "val" | "var" | "return" | "if" | "else" | "while" | "for" | "in" | "break" | "continue" | "until" | "downTo" | "step" | "when" | "struct" | "interface" | "enum" | "class" | "data" | "object" | "companion" | "is" | "sealed" | "where" | "import" | "yield" | "async" | "await" | "try" | "catch" | "null" | "true" | "false" | "Ok" | "Err");
             o.push(if kw { T::Kw(w) } else { T::Id(w) });
             continue;
         }
@@ -1193,6 +1195,18 @@ impl P {
                 self.eat_sym("{")?; let b = self.parse_expr()?; self.eat_sym("}")?;
                 Ok(Expr::If(Box::new(cond), Box::new(a), Box::new(b)))
             }
+            Some(T::Kw(k)) if k == "try" => {
+                self.eat_sym("{")?;
+                let e = self.parse_expr()?;
+                self.eat_sym("}")?;
+                if !self.at_kw("catch") { return Err("`try` needs a `catch` clause".into()); }
+                self.bump();
+                let var = match self.bump() { Some(T::Id(n)) => n, Some(T::Sym(x)) if x == "(" => { let n = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("catch var, got {:?}", o)) }; self.eat_sym(")")?; n }, o => return Err(format!("catch binding, got {:?}", o)) };
+                self.eat_sym("{")?;
+                let h = self.parse_expr()?;
+                self.eat_sym("}")?;
+                Ok(Expr::TryCatch(Box::new(e), var, Box::new(h)))
+            }
             Some(T::Kw(k)) if k == "when" => {
                 // Subject-less form: `when { cond -> expr ... else -> expr }`
                 if self.at_sym("{") {
@@ -1414,7 +1428,16 @@ impl Checker {
         match e {
             Expr::NamedArg(_, inner) => self.check_expr(inner),
             Expr::StmtBlock(st, t) => { self.check_stmts(st); self.check_expr(t) }
-            Expr::ResultOp(kind, recv, lam) => {
+            Expr::TryCatch(texpr, evar, handler) => {
+                let tt = self.check_expr(texpr);
+                let (ok, err) = match &tt { Ty::Result(o, e) => ((**o).clone(), (**e).clone()), _ => { self.fail(format!("`try` needs a Result, got `{}`", tt.show())); (Ty::Int, Ty::Int) } };
+                let prev = self.vars.insert(evar.clone(), (err, false));
+                let ht = self.check_expr(handler);
+                match prev { Some(p) => { self.vars.insert(evar.clone(), p); }, None => { self.vars.remove(evar); } }
+                if !self.assignable(&ht, &ok) && !self.assignable(&ok, &ht) { self.fail(format!("`catch` result `{}` vs `try` value `{}`", ht.show(), ok.show())); }
+                ok
+            }
+        Expr::ResultOp(kind, recv, lam) => {
                 let rt = self.check_expr(recv);
                 let lt = self.check_expr(lam);
                 match (&rt, &lt) {
@@ -2440,6 +2463,7 @@ fn rewrite_object_expr(e: &mut Expr, objs: &BTreeMap<String, BTreeMap<String, (O
         Expr::Call(_, args) => { for a in args { rewrite_object_expr(a, objs); } }
         Expr::Await(a) => rewrite_object_expr(a, objs),
         Expr::ResultOp(_, r, l) => { rewrite_object_expr(r, objs); rewrite_object_expr(l, objs); }
+        Expr::TryCatch(t, _, h) => { rewrite_object_expr(t, objs); rewrite_object_expr(h, objs); }
         Expr::ListLit(items) => { for a in items { rewrite_object_expr(a, objs); } }
         Expr::Index(a, b) => { rewrite_object_expr(a, objs); rewrite_object_expr(b, objs); }
         Expr::If(c, a, b) => { rewrite_object_expr(c, objs); rewrite_object_expr(a, objs); rewrite_object_expr(b, objs); }
@@ -2897,6 +2921,7 @@ fn rewrite_ext_typed_expr(e: &mut Expr, env: &mut BTreeMap<String, Ty>, exts: &B
         Expr::Call(_, args) => { for a in args { rewrite_ext_typed_expr(a, env, exts, structs, gens); } }
         Expr::Await(a) => rewrite_ext_typed_expr(a, env, exts, structs, gens),
         Expr::ResultOp(_, r, l) => { rewrite_ext_typed_expr(r, env, exts, structs, gens); rewrite_ext_typed_expr(l, env, exts, structs, gens); }
+        Expr::TryCatch(t, v, h) => { rewrite_ext_typed_expr(t, env, exts, structs, gens); let mut e2 = env.clone(); e2.insert(v.clone(), Ty::Int); rewrite_ext_typed_expr(h, &mut e2, exts, structs, gens); }
         Expr::ListLit(items) => { for a in items { rewrite_ext_typed_expr(a, env, exts, structs, gens); } }
         Expr::Index(a, b) => { rewrite_ext_typed_expr(a, env, exts, structs, gens); rewrite_ext_typed_expr(b, env, exts, structs, gens); }
         Expr::If(c, a, b) => { rewrite_ext_typed_expr(c, env, exts, structs, gens); rewrite_ext_typed_expr(a, env, exts, structs, gens); rewrite_ext_typed_expr(b, env, exts, structs, gens); }
@@ -3006,6 +3031,7 @@ fn rewrite_struct_methods_typed_expr(e: &mut Expr, env: &mut BTreeMap<String, Ty
         Expr::Call(_, args) => { for a in args { rewrite_struct_methods_typed_expr(a, env, own, parents, structs, gens); } }
         Expr::Await(a) => rewrite_struct_methods_typed_expr(a, env, own, parents, structs, gens),
         Expr::ResultOp(_, r, l) => { rewrite_struct_methods_typed_expr(r, env, own, parents, structs, gens); rewrite_struct_methods_typed_expr(l, env, own, parents, structs, gens); }
+        Expr::TryCatch(t, v, h) => { rewrite_struct_methods_typed_expr(t, env, own, parents, structs, gens); let mut e2 = env.clone(); e2.insert(v.clone(), Ty::Int); rewrite_struct_methods_typed_expr(h, &mut e2, own, parents, structs, gens); }
         Expr::ListLit(items) => { for a in items { rewrite_struct_methods_typed_expr(a, env, own, parents, structs, gens); } }
         Expr::Index(a, b) => { rewrite_struct_methods_typed_expr(a, env, own, parents, structs, gens); rewrite_struct_methods_typed_expr(b, env, own, parents, structs, gens); }
         Expr::If(c, a, b) => { rewrite_struct_methods_typed_expr(c, env, own, parents, structs, gens); rewrite_struct_methods_typed_expr(a, env, own, parents, structs, gens); rewrite_struct_methods_typed_expr(b, env, own, parents, structs, gens); }
@@ -3107,6 +3133,7 @@ fn collect_assigned_in_lambdas_expr(e: &Expr, out: &mut alloc::vec::Vec<String>)
         Expr::Neg(a) | Expr::Not(a) | Expr::Ok(a) | Expr::Err(a) | Expr::Try(a) | Expr::IsType(a, _) | Expr::Field(a, _) | Expr::Await(a) => collect_assigned_in_lambdas_expr(a, out),
         Expr::Elvis(a, b) => { collect_assigned_in_lambdas_expr(a, out); collect_assigned_in_lambdas_expr(b, out); }
         Expr::ResultOp(_, r, l) => { collect_assigned_in_lambdas_expr(r, out); collect_assigned_in_lambdas_expr(l, out); }
+        Expr::TryCatch(t, _, h) => { collect_assigned_in_lambdas_expr(t, out); collect_assigned_in_lambdas_expr(h, out); }
         Expr::Call(_, args) => { for a in args { collect_assigned_in_lambdas_expr(a, out); } }
         Expr::ListLit(items) => { for a in items { collect_assigned_in_lambdas_expr(a, out); } }
         Expr::Index(a, b) => { collect_assigned_in_lambdas_expr(a, out); collect_assigned_in_lambdas_expr(b, out); }
@@ -3130,6 +3157,7 @@ fn collect_assigned_names(body: &Expr, _b: AttrBody, out: &mut alloc::vec::Vec<S
             Expr::Neg(a) | Expr::Not(a) | Expr::Ok(a) | Expr::Err(a) | Expr::Try(a) | Expr::IsType(a, _) | Expr::Field(a, _) | Expr::Await(a) => walk_expr(a, out),
             Expr::Elvis(a, b) => { walk_expr(a, out); walk_expr(b, out); }
             Expr::ResultOp(_, r, l) => { walk_expr(r, out); walk_expr(l, out); }
+            Expr::TryCatch(t, _, h) => { walk_expr(t, out); walk_expr(h, out); }
             Expr::Call(_, args) => { for a in args { walk_expr(a, out); } }
             Expr::ListLit(items) => { for a in items { walk_expr(a, out); } }
             Expr::Index(a, b) => { walk_expr(a, out); walk_expr(b, out); }
@@ -3205,6 +3233,7 @@ fn box_scalars_expr(e: &mut Expr, boxed: &alloc::vec::Vec<String>) {
         Expr::Neg(a) | Expr::Not(a) | Expr::Ok(a) | Expr::Err(a) | Expr::Try(a) | Expr::IsType(a, _) | Expr::Field(a, _) | Expr::Await(a) => box_scalars_expr(a, boxed),
         Expr::Elvis(a, b) => { box_scalars_expr(a, boxed); box_scalars_expr(b, boxed); }
         Expr::ResultOp(_, r, l) => { box_scalars_expr(r, boxed); box_scalars_expr(l, boxed); }
+        Expr::TryCatch(t, _, h) => { box_scalars_expr(t, boxed); box_scalars_expr(h, boxed); }
         Expr::Call(_, args) => { for a in args { box_scalars_expr(a, boxed); } }
         Expr::ListLit(items) => { for a in items { box_scalars_expr(a, boxed); } }
         Expr::Index(a, b) => { box_scalars_expr(a, boxed); box_scalars_expr(b, boxed); }
@@ -3384,6 +3413,18 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
     Ok(match e {
         Expr::NamedArg(_, inner) => jssa_expr(b, inner, fns)?,
         Expr::StmtBlock(st, t) => { jssa_stmts(b, st, fns).map_err(|e| format!("{}", e))?; jssa_expr(b, t, fns)? }
+        Expr::TryCatch(texpr, evar, handler) => {
+            let t = jssa_expr(b, texpr, fns)?;
+            let is_ok = b.builtin(B::IsOk, &[t], STy::Bool);
+            let z = b.const_i64(0);
+            let out = b.ref_new(z);
+            let evar = evar.clone();
+            b.if_else(is_ok,
+                move |br| { let v = br.builtin(B::OkVal, &[t], STy::I64); br.ref_set(out, v); Ok(()) },
+                move |br| { let e = br.builtin(B::ErrVal, &[t], STy::I64); br.define(&evar, e); let h = jssa_expr(br, handler, fns).map_err(crate::ssa::SsaError::Msg)?; br.ref_set(out, h); Ok(()) },
+            ).map_err(|e| format!("{}", e))?;
+            b.ref_get(out)
+        }
         Expr::ResultOp(kind, recv, lam) => {
             let r = jssa_expr(b, recv, fns)?;
             let fv = jssa_expr(b, lam, fns)?;
@@ -4399,6 +4440,7 @@ fn lift_expr(e: &mut Expr, base: u16, env: &mut Vec<String>, lifted: &mut Vec<Fu
         Expr::Call(_, args) => { for a in args { lift_expr(a, base, env, lifted); } }
         Expr::Await(a) => lift_expr(a, base, env, lifted),
         Expr::ResultOp(_, r, l) => { lift_expr(r, base, env, lifted); lift_expr(l, base, env, lifted); }
+        Expr::TryCatch(t, v, h) => { lift_expr(t, base, env, lifted); let mut e2 = env.clone(); e2.push(v.clone()); lift_expr(h, base, &mut e2, lifted); }
         Expr::ListLit(items) => { for a in items { lift_expr(a, base, env, lifted); } }
         Expr::Index(a, b) => { lift_expr(a, base, env, lifted); lift_expr(b, base, env, lifted); }
         Expr::If(c, a, b) => { lift_expr(c, base, env, lifted); lift_expr(a, base, env, lifted); lift_expr(b, base, env, lifted); }
@@ -4422,6 +4464,7 @@ fn collect_vars_expr(e: &Expr, out: &mut Vec<String>) {
         Expr::Call(n, args) => { out.push(n.clone()); for a in args { collect_vars_expr(a, out); } }
         Expr::Await(a) => collect_vars_expr(a, out),
         Expr::ResultOp(_, r, l) => { collect_vars_expr(r, out); collect_vars_expr(l, out); }
+        Expr::TryCatch(t, _, h) => { collect_vars_expr(t, out); collect_vars_expr(h, out); }
         Expr::StmtBlock(st, t) => { for s in st { collect_vars_stmt(s, out); } collect_vars_expr(t, out); }
         Expr::ListLit(items) => { for a in items { collect_vars_expr(a, out); } }
         Expr::Index(a, b) => { collect_vars_expr(a, out); collect_vars_expr(b, out); }
@@ -4492,6 +4535,7 @@ fn rewrite_struct_methods_expr(e: &mut Expr, map: &alloc::collections::BTreeMap<
         Expr::Call(_, args) => { for a in args { rewrite_struct_methods_expr(a, map); } }
         Expr::Await(a) => rewrite_struct_methods_expr(a, map),
         Expr::ResultOp(_, r, l) => { rewrite_struct_methods_expr(r, map); rewrite_struct_methods_expr(l, map); }
+        Expr::TryCatch(t, _, h) => { rewrite_struct_methods_expr(t, map); rewrite_struct_methods_expr(h, map); }
         Expr::ListLit(items) => { for a in items { rewrite_struct_methods_expr(a, map); } }
         Expr::Index(a, b) => { rewrite_struct_methods_expr(a, map); rewrite_struct_methods_expr(b, map); }
         Expr::If(c, a, b) => { rewrite_struct_methods_expr(c, map); rewrite_struct_methods_expr(a, map); rewrite_struct_methods_expr(b, map); }
@@ -4581,6 +4625,7 @@ fn rewrite_enum_expr(e: &mut Expr, enums: &EnumMap) {
         Expr::Call(_, args) => { for a in args { rewrite_enum_expr(a, enums); } }
         Expr::Await(a) => rewrite_enum_expr(a, enums),
         Expr::ResultOp(_, r, l) => { rewrite_enum_expr(r, enums); rewrite_enum_expr(l, enums); }
+        Expr::TryCatch(t, _, h) => { rewrite_enum_expr(t, enums); rewrite_enum_expr(h, enums); }
         Expr::ListLit(items) => { for a in items { rewrite_enum_expr(a, enums); } }
         Expr::Index(a, b) => { rewrite_enum_expr(a, enums); rewrite_enum_expr(b, enums); }
         Expr::If(c, a, b) => { rewrite_enum_expr(c, enums); rewrite_enum_expr(a, enums); rewrite_enum_expr(b, enums); }
