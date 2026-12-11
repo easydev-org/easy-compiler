@@ -26,3 +26,4 @@ fn flint_full_switch_example() {
     let src = std::fs::read_to_string("examples/switch.fl").unwrap();
     assert_eq!(ret(&src), 36);
 }
+

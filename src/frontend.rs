@@ -24,6 +24,7 @@
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+#[derive(Clone)]
 pub struct Program {
     pub funcs: Vec<Func>,
     /// struct declarations: name -> ordered (field, type-name) where type-name is
@@ -40,6 +41,7 @@ pub struct StructDecl {
     pub fields: Vec<(String, String)>, // (field, type text like "i64","ref Vec","Pair")
 }
 
+#[derive(Clone)]
 pub struct Func {
     pub name: String,
     /// (param name, type text) — type text like "i64", "ref Vec".

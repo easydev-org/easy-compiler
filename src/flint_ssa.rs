@@ -37,6 +37,8 @@ struct Cx<'a> {
     fns: &'a BTreeMap<String, u16>,
     structs: &'a BTreeMap<String, Vec<String>>,
     aggs: Agg,
+    /// Function-wide defers (run LIFO before every return and at function end).
+    defers: Vec<Stmt>,
 }
 
 fn lower_expr(b: &mut Sb, e: &Expr, cx: &mut Cx) -> Result<Reg, String> {
@@ -90,12 +92,37 @@ fn lower_expr(b: &mut Sb, e: &Expr, cx: &mut Cx) -> Result<Reg, String> {
                 return Err(format!("flint ssa: unknown function `{}`", name));
             }
         }
-        Expr::PathCall { .. } => return Err("flint ssa: module path-call not in subset".into()),
+        Expr::PathCall { module, func, args } => {
+            let key = format!("{}.{}", module, func);
+            if let Some(fi) = cx.fns.get(&key) {
+                let mut regs = Vec::new();
+                for a in args { regs.push(lower_expr(b, a, cx)?); }
+                b.call(*fi, &regs, STy::I64)
+            } else {
+                return Err(format!("flint ssa: unknown module function `{}`", key));
+            }
+        }
     })
 }
 
+fn collect_defers(blk: &Block, out: &mut Vec<Stmt>) {
+    for s in &blk.stmts {
+        match s {
+            Stmt::Defer(inner) => out.push((**inner).clone()),
+            Stmt::If { then, els, .. } => { collect_defers(then, out); if let Some(e) = els { collect_defers(e, out); } }
+            Stmt::While { body, .. } | Stmt::For { body, .. } => collect_defers(body, out),
+            _ => {}
+        }
+    }
+}
+
 fn lower_block(b: &mut Sb, blk: &Block, cx: &mut Cx) -> Result<(), String> {
-    for s in &blk.stmts { lower_stmt(b, s, cx)?; }
+    for s in &blk.stmts {
+        match s {
+            Stmt::Defer(_) => { /* collected function-wide in lower_program */ }
+            _ => lower_stmt(b, s, cx)?,
+        }
+    }
     Ok(())
 }
 
@@ -159,8 +186,8 @@ fn lower_stmt(b: &mut Sb, s: &Stmt, cx: &mut Cx) -> Result<(), String> {
             let then_b = then.clone();
             let els_b = els.clone();
             // aggregates are identity (shared), so both branches can use the same agg map.
-            let mut then_cx = Cx { fns: cx.fns, structs: cx.structs, aggs: Agg { kinds: cx.aggs.kinds.clone() } };
-            let mut els_cx = Cx { fns: cx.fns, structs: cx.structs, aggs: Agg { kinds: cx.aggs.kinds.clone() } };
+            let mut then_cx = Cx { fns: cx.fns, structs: cx.structs, aggs: Agg { kinds: cx.aggs.kinds.clone() }, defers: cx.defers.clone() };
+            let mut els_cx = Cx { fns: cx.fns, structs: cx.structs, aggs: Agg { kinds: cx.aggs.kinds.clone() }, defers: cx.defers.clone() };
             b.if_else(c,
                 |bb| lower_block(bb, &then_b, &mut then_cx).map_err(crate::ssa::SsaError::Msg),
                 |bb| match &els_b { Some(e) => lower_block(bb, e, &mut els_cx).map_err(crate::ssa::SsaError::Msg), None => Ok(()) },
@@ -172,8 +199,8 @@ fn lower_stmt(b: &mut Sb, s: &Stmt, cx: &mut Cx) -> Result<(), String> {
             // scalars thread via the builder env; aggregates are identity regs (stable), so
             // each closure can hold its own copy of the (stable) agg map.
             let kinds = cx.aggs.kinds.clone();
-            let mut cond_cx = Cx { fns: cx.fns, structs: cx.structs, aggs: Agg { kinds: kinds.clone() } };
-            let mut body_cx = Cx { fns: cx.fns, structs: cx.structs, aggs: Agg { kinds } };
+            let mut cond_cx = Cx { fns: cx.fns, structs: cx.structs, aggs: Agg { kinds: kinds.clone() }, defers: cx.defers.clone() };
+            let mut body_cx = Cx { fns: cx.fns, structs: cx.structs, aggs: Agg { kinds }, defers: cx.defers.clone() };
             b.while_loop(
                 |bb| lower_expr(bb, &cond2, &mut cond_cx).map_err(crate::ssa::SsaError::Msg),
                 |bb| lower_block(bb, &body2, &mut body_cx).map_err(crate::ssa::SsaError::Msg),
@@ -182,6 +209,8 @@ fn lower_stmt(b: &mut Sb, s: &Stmt, cx: &mut Cx) -> Result<(), String> {
         }
         Stmt::Return(e) => {
             let r = match e { Some(x) => lower_expr(b, x, cx)?, None => b.const_i64(0) };
+            let ds = cx.defers.clone();
+            for d in ds.iter().rev() { lower_stmt(b, d, cx)?; }
             b.ret(r);
         }
         Stmt::Expr(e) => { let _ = lower_expr(b, e, cx)?; }
@@ -192,7 +221,7 @@ fn lower_stmt(b: &mut Sb, s: &Stmt, cx: &mut Cx) -> Result<(), String> {
             let body2 = body.clone();
             let incl = *inclusive;
             let kinds = cx.aggs.kinds.clone();
-            let mut body_cx = Cx { fns: cx.fns, structs: cx.structs, aggs: Agg { kinds } };
+            let mut body_cx = Cx { fns: cx.fns, structs: cx.structs, aggs: Agg { kinds }, defers: cx.defers.clone() };
             b.for_range(var, start_r,
                 |bb| {
                     let i = bb.load(var)?;
@@ -210,11 +239,10 @@ fn lower_stmt(b: &mut Sb, s: &Stmt, cx: &mut Cx) -> Result<(), String> {
             b.define("__sw", subj);
             lower_switch_arms(b, subject, arms, 0, cx)?;
         }
-        Stmt::Import { .. } =>
-            return Err("flint ssa: imports not in subset yet".into()),
+        Stmt::Import { .. } => { /* modules are linked up-front (lower_ssa_with_modules) */ }
         Stmt::Break => { b.break_loop().map_err(|e| format!("{}", e))?; }
         Stmt::Continue => { b.continue_loop().map_err(|e| format!("{}", e))?; }
-        Stmt::Defer(_) => return Err("flint ssa: defer not in subset yet".into()),
+        Stmt::Defer(_) => { /* collected by lower_block */ }
     }
     Ok(())
 }
@@ -252,8 +280,8 @@ fn lower_switch_arms(b: &mut Sb, subject: &Expr, arms: &[SwitchArm], i: usize, c
             let subject2 = subject.clone();
             let arms2: Vec<SwitchArm> = arms.to_vec();
             let kinds = cx.aggs.kinds.clone();
-            let mut then_cx = Cx { fns: cx.fns, structs: cx.structs, aggs: Agg { kinds: kinds.clone() } };
-            let mut els_cx = Cx { fns: cx.fns, structs: cx.structs, aggs: Agg { kinds } };
+            let mut then_cx = Cx { fns: cx.fns, structs: cx.structs, aggs: Agg { kinds: kinds.clone() }, defers: cx.defers.clone() };
+            let mut els_cx = Cx { fns: cx.fns, structs: cx.structs, aggs: Agg { kinds }, defers: cx.defers.clone() };
             b.if_else(cond,
                 |bb| lower_block(bb, &body, &mut then_cx).map_err(crate::ssa::SsaError::Msg),
                 |bb| lower_switch_arms(bb, &subject2, &arms2, i + 1, &mut els_cx).map_err(crate::ssa::SsaError::Msg),
@@ -265,7 +293,63 @@ fn lower_switch_arms(b: &mut Sb, subject: &Expr, arms: &[SwitchArm], i: usize, c
 
 /// Lower a Flint program to the canonical SSA IR.
 pub fn lower_ssa(src: &str) -> Result<SP, String> {
-    let prog: Program = crate::frontend::parse(src)?;
+    // Run the same front-end preprocessing the native path uses: string-literal expansion
+    // and generic monomorphisation, so the SSA path accepts the same source.
+    let expanded = crate::flint_str::expand(src)?;
+    let mut prog: Program = crate::frontend::parse(&expanded)?;
+    crate::mono::monomorphize(&mut prog).map_err(|e| format!("flint ssa: mono: {}", e))?;
+    lower_program(&prog)
+}
+
+/// Lower with imported modules linked in: each module's functions are prefixed `module.func`
+/// (matching `backend.rs`'s linking), so `module.func(...)` path-calls resolve.
+pub fn lower_ssa_with_modules(src: &str, modules: &[(String, String)]) -> Result<SP, String> {
+    let expanded = crate::flint_str::expand(src)?;
+    let mut prog: Program = crate::frontend::parse(&expanded)?;
+    // parse + qualify each imported module's functions
+    let mut merged = prog.clone();
+    for (name, msrc) in modules {
+        let mexp = crate::flint_str::expand(msrc)?;
+        let mut mp = crate::frontend::parse(&mexp)?;
+        for f in &mut mp.funcs {
+            f.name = format!("{}.{}", name, f.name);
+            // qualify internal calls too
+            qualify_calls(&mut f.body, name);
+        }
+        merged.funcs.extend(mp.funcs);
+        merged.structs.extend(mp.structs);
+    }
+    crate::mono::monomorphize(&mut merged).map_err(|e| format!("flint ssa: mono: {}", e))?;
+    prog = merged;
+    lower_program(&prog)
+}
+
+fn qualify_calls(blk: &mut Block, module: &str) {
+    for s in &mut blk.stmts {
+        match s {
+            Stmt::Expr(Expr::Call { name, .. }) => { *name = format!("{}.{}", module, name); }
+            Stmt::Expr(e) => qualify_expr(e, module),
+            Stmt::Return(Some(e)) => qualify_expr(e, module),
+            Stmt::Let { init, .. } => qualify_expr(init, module),
+            Stmt::Assign { value, .. } => qualify_expr(value, module),
+            Stmt::If { then, els, .. } => { qualify_calls_block(then, module); if let Some(e) = els { qualify_calls_block(e, module); } }
+            Stmt::While { body, .. } => qualify_calls_block(body, module),
+            Stmt::For { body, .. } => qualify_calls_block(body, module),
+            _ => {}
+        }
+    }
+}
+fn qualify_calls_block(b: &mut Block, m: &str) { qualify_calls(b, m); }
+fn qualify_expr(e: &mut Expr, module: &str) {
+    match e {
+        Expr::Call { name, args } => { *name = format!("{}.{}", module, name); for a in args { qualify_expr(a, module); } }
+        Expr::Binary { lhs, rhs, .. } => { qualify_expr(lhs, module); qualify_expr(rhs, module); }
+        Expr::Unary { e, .. } | Expr::Field { base: e, .. } | Expr::AddrOf(e) | Expr::Index { base: e, .. } => qualify_expr(e, module),
+        _ => {}
+    }
+}
+
+fn lower_program(prog: &Program) -> Result<SP, String> {
     let structs: BTreeMap<String, Vec<String>> =
         prog.structs.iter().map(|s| (s.name.clone(), s.fields.iter().map(|(f, _)| f.clone()).collect())).collect();
     let mut order: Vec<&Func> = prog.funcs.iter().collect();
@@ -279,8 +363,7 @@ pub fn lower_ssa(src: &str) -> Result<SP, String> {
     for f in &order {
         let params: Vec<(&str, STy)> = f.params.iter().map(|(n, _)| (n.as_str(), STy::I64)).collect();
         let mut b = Sb::new(&f.name, &params);
-        let mut cx = Cx { fns: &idx, structs: &structs, aggs: Agg { kinds: BTreeMap::new() } };
-        // bind params: struct/ref params are objects (identity regs); scalars are ints
+        let mut cx = Cx { fns: &idx, structs: &structs, aggs: Agg { kinds: BTreeMap::new() }, defers: { let mut d=Vec::new(); collect_defers(&f.body, &mut d); d } };
         for (i, (n, ty)) in f.params.iter().enumerate() {
             if ty.contains("ref") || structs.contains_key(ty.trim_start_matches("ref ").trim()) {
                 cx.aggs.kinds.insert(n.clone(), (i as Reg, Kind::Struct));
@@ -289,6 +372,12 @@ pub fn lower_ssa(src: &str) -> Result<SP, String> {
             }
         }
         lower_block(&mut b, &f.body, &mut cx)?;
+        if !b.is_terminated() {
+            let ds = cx.defers.clone();
+            for d in ds.iter().rev() { lower_stmt(&mut b, d, &mut cx)?; }
+            let z = b.const_i64(0);
+            b.ret(z);
+        }
         pb.add(b.finish());
     }
     pb.build()
