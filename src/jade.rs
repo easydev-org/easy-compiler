@@ -197,7 +197,7 @@ fn lex(src: &str) -> Result<Vec<T>, String> {
             continue;
         }
         let two = if i + 1 < b.len() { &src[i..i + 2] } else { "" };
-        if matches!(two, "->" | "==" | "!=" | "<=" | ">=" | "&&" | "||" | "+=" | "-=" | "*=" | "/=" | "%=" | ".." | "?:" | "?.") { o.push(T::Sym(two.to_string())); i += 2; continue; }
+        if matches!(two, "->" | "==" | "!=" | "<=" | ">=" | "&&" | "||" | "+=" | "-=" | "*=" | "/=" | "%=" | ".." | "?:" | "?." | "++" | "--") { o.push(T::Sym(two.to_string())); i += 2; continue; }
         o.push(T::Sym((c as char).to_string()));
         i += 1;
     }
@@ -410,6 +410,16 @@ impl P {
                     self.bump();
                     let e = self.parse_expr()?;
                     Ok(Some(Stmt::Assign(name, e)))
+                } else if self.at_sym("++") {
+                    self.bump();
+                    let lhs = Expr::Var(name.clone());
+                    let combined = Expr::Bin("+".into(), Box::new(lhs), Box::new(Expr::Int(1)));
+                    Ok(Some(Stmt::Assign(name, combined)))
+                } else if self.at_sym("--") {
+                    self.bump();
+                    let lhs = Expr::Var(name.clone());
+                    let combined = Expr::Bin("-".into(), Box::new(lhs), Box::new(Expr::Int(1)));
+                    Ok(Some(Stmt::Assign(name, combined)))
                 } else if let Some(op) = self.peek_compound_op() {
                     self.bump();
                     let rhs = self.parse_expr()?;
