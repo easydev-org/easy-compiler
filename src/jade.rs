@@ -14,10 +14,10 @@
 //! performs real propagation — on an `Err` it unwinds to the enclosing function, returning
 //! `Err(e)` from that function.
 //!
-//! **Focused design — one canonical form.** `fun` (not `fn`); `val` only — bindings are
-//! truly immutable (reassignment is a type error); no `var`, no `while` (control flow is
-//! `if` + recursion, since loops would need mutable state); `print(...)`; `Ok`/`Err` + `?`
-//! are the only error channel.
+//! **Kotlin/Swift-lineage bindings, ordinary imperative control flow.** One form per
+//! construct: `fun` (not `fn`); `val` = immutable binding, `var` = mutable binding (assign
+//! only to `var`); `if`/`while` as usual; `print(...)`; `Ok`/`Err` + `?` are the only error
+//! channel (no exceptions); `T?` + `if x != null { … }` for null-safety.
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -68,11 +68,12 @@ enum Expr {
 
 #[derive(Clone, Debug)]
 enum Stmt {
-    Val { name: String, ty: Ty, init: Expr },
+    Val { name: String, ty: Ty, init: Expr, mutable: bool },
     Assign(String, Expr),
     Return(Expr),
     Print(Expr),
     If { cond: Expr, then: Vec<Stmt>, els: Vec<Stmt> },
+    While { cond: Expr, body: Vec<Stmt> },
 }
 
 #[derive(Clone, Debug)]
@@ -108,7 +109,7 @@ fn lex(src: &str) -> Result<Vec<T>, String> {
         if c.is_ascii_alphabetic() || c == b'_' {
             let s = i; while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
             let w = core::str::from_utf8(&b[s..i]).unwrap_or("").to_string();
-            let kw = matches!(w.as_str(), "fun" | "val" | "var" | "return" | "if" | "else" | "null" | "true" | "false" | "Ok" | "Err");
+            let kw = matches!(w.as_str(), "fun" | "val" | "var" | "return" | "if" | "else" | "while" | "null" | "true" | "false" | "Ok" | "Err");
             o.push(if kw { T::Kw(w) } else { T::Id(w) });
             continue;
         }
@@ -172,10 +173,7 @@ impl P {
                     let body = self.parse_block()?;
                     funcs.push(Func { name, params, ret, body });
                 }
-                Some(T::Kw(k)) if k == "var" => {
-                    return Err("Jade uses `val` only (no `var`): bindings are immutable".into());
-                }
-                Some(T::Kw(k)) if k == "val" => {
+                Some(T::Kw(k)) if k == "val" || k == "var" => {
                     // top-level script: wrap into main later (reject for simplicity)
                     return Err("top-level statements: use `fun main() { ... }`".into());
                 }
@@ -196,17 +194,16 @@ impl P {
 
     fn parse_stmt(&mut self) -> Result<Option<Stmt>, String> {
         match self.peek().cloned() {
-            Some(T::Kw(k)) if k == "var" => {
-                return Err("Jade uses `val` only (no `var`): bindings are immutable".into());
-            }
-            Some(T::Kw(k)) if k == "val" => {
+            Some(T::Kw(k)) if k == "val" || k == "var" => {
+                let mutable = k == "var";
                 self.bump();
-                let name = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("val name, got {:?}", o)) };
+                let kw = if mutable { "var" } else { "val" };
+                let name = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("{} name, got {:?}", kw, o)) };
                 let ty = if self.at_sym(":") { self.bump(); self.parse_type()? }
-                    else { return Err(format!("val `{}` must have an explicit type annotation", name)); };
+                    else { return Err(format!("{} `{}` must have an explicit type annotation", kw, name)); };
                 self.eat_sym("=")?;
                 let init = self.parse_expr()?;
-                Ok(Some(Stmt::Val { name, ty, init }))
+                Ok(Some(Stmt::Val { name, ty, init, mutable }))
             }
             Some(T::Kw(k)) if k == "return" => {
                 self.bump();
@@ -222,7 +219,11 @@ impl P {
                 Ok(Some(Stmt::If { cond, then, els }))
             }
             Some(T::Kw(k)) if k == "while" => {
-                return Err("Jade has no `while`: use `if` + recursion (loops need mutable state, which Jade forbids)".into());
+                self.bump();
+                let cond = self.parse_expr()?;
+                self.eat_sym("{")?;
+                let body = self.parse_block()?;
+                Ok(Some(Stmt::While { cond, body }))
             }
             Some(T::Id(n)) if n == "print" => {
                 self.bump();
@@ -334,7 +335,7 @@ impl core::fmt::Display for TypeError {
 struct Checker {
     sigs: BTreeMap<String, (Vec<Ty>, Ty)>,
     cur_ret: Ty,
-    vars: BTreeMap<String, Ty>,
+    vars: BTreeMap<String, (Ty, bool)>, // (type, mutable?)
     err: Option<String>,
 }
 
@@ -357,7 +358,7 @@ impl Checker {
             Expr::Bool(_) => Ty::Bool,
             Expr::Null => Ty::Nullable(Box::new(Ty::Int)), // `null` has type `T?` for any T; we model as i64?
             Expr::Var(n) => match self.vars.get(n) {
-                Some(t) => t.clone(),
+                Some((t, _)) => t.clone(),
                 None => { self.fail(format!("unknown variable `{}`", n)); Ty::Int }
             },
             Expr::Neg(x) => { let t = self.check_expr(x); if t != Ty::Int { self.fail(format!("unary `-` on non-integer `{}`", t.show())); } Ty::Int }
@@ -427,18 +428,23 @@ impl Checker {
 
     fn check_stmt(&mut self, s: &Stmt) {
         match s {
-            Stmt::Val { name, ty, init } => {
+            Stmt::Val { name, ty, init, mutable } => {
                 let it = self.check_expr(init);
                 // `T?` accepts `null`; otherwise types must match exactly.
                 let ok = self.assignable(&it, ty) || (*ty == Ty::Nullable(Box::new(it.clone())) && matches!(init, Expr::Null));
                 if !ok {
                     self.fail(format!("cannot assign `{}` to `{}` of type `{}`", it.show(), name, ty.show()));
                 }
-                self.vars.insert(name.clone(), ty.clone());
+                self.vars.insert(name.clone(), (ty.clone(), *mutable));
             }
-            Stmt::Assign(name, _) => {
-                // `val` bindings are immutable: there is no reassignment in Jade.
-                self.fail(format!("cannot reassign `{}`: `val` bindings are immutable (use a new `val`)", name));
+            Stmt::Assign(name, e) => {
+                let t = self.check_expr(e);
+                match self.vars.get(name).cloned() {
+                    Some((decl, true)) if self.assignable(&t, &decl) => {}
+                    Some((decl, true)) => self.fail(format!("cannot assign `{}` to `var {}` of type `{}`", t.show(), name, decl.show())),
+                    Some((_, false)) => self.fail(format!("cannot reassign `{}`: it is a `val` (immutable); declare it `var` to allow reassignment", name)),
+                    None => self.fail(format!("assignment to unknown variable `{}`", name)),
+                }
             }
             Stmt::Return(e) => {
                 let t = self.check_expr(e);
@@ -451,7 +457,7 @@ impl Checker {
                 let ct = self.check_expr(cond);
                 if ct != Ty::Bool { self.fail(format!("`if` condition must be bool, got `{}`", ct.show())); }
                 // null narrowing: `if x != null { ... }` narrows x from T? to T inside `then`.
-                let mut narrowed: Vec<(String, Option<Ty>)> = Vec::new();
+                let mut narrowed: Vec<(String, Option<(Ty, bool)>)> = Vec::new();
                 if let Expr::Bin(op, a, b) = cond {
                     if op == "!=" {
                         let var = match (&**a, &**b) {
@@ -459,9 +465,9 @@ impl Checker {
                             _ => None,
                         };
                         if let Some(v) = var {
-                            if let Some(Ty::Nullable(inner)) = self.vars.get(&v).cloned() {
-                                narrowed.push((v.clone(), Some(*inner.clone())));
-                                self.vars.insert(v, *inner);
+                            if let Some((Ty::Nullable(inner), mutbl)) = self.vars.get(&v).cloned() {
+                                narrowed.push((v.clone(), Some((*inner.clone(), mutbl))));
+                                self.vars.insert(v, (*inner, mutbl));
                             }
                         }
                     }
@@ -470,6 +476,11 @@ impl Checker {
                 // restore narrowing before checking else
                 for (v, orig) in narrowed.drain(..).rev() { if let Some(t) = orig { self.vars.insert(v, t); } }
                 self.check_stmts(els);
+            }
+            Stmt::While { cond, body } => {
+                let ct = self.check_expr(cond);
+                if ct != Ty::Bool { self.fail(format!("`while` condition must be bool, got `{}`", ct.show())); }
+                self.check_stmts(body);
             }
         }
     }
@@ -487,7 +498,7 @@ pub fn check(src: &str) -> Result<(), TypeError> {
     let mut ck = Checker { sigs, cur_ret: Ty::Void, vars: BTreeMap::new(), err: None };
     for f in &funcs {
         ck.vars.clear();
-        for (n, t) in &f.params { ck.vars.insert(n.clone(), t.clone()); }
+        for (n, t) in &f.params { ck.vars.insert(n.clone(), (t.clone(), false)); }
         ck.cur_ret = f.ret.clone();
         ck.check_stmts(&f.body);
         if let Some(e) = ck.err.take() {
@@ -616,6 +627,13 @@ fn jssa_stmts(b: &mut Sb, stmts: &[Stmt], fns: &alloc::collections::BTreeMap<Str
                 b.if_else(c,
                     |bb| jssa_stmts(bb, then, fns),
                     |bb| jssa_stmts(bb, els, fns))?;
+            }
+            Stmt::While { cond, body } => {
+                let cond = cond.clone();
+                let body = body.to_vec();
+                b.while_loop(
+                    |bb| jssa_expr(bb, &cond, fns).map_err(crate::ssa::SsaError::Msg),
+                    |bb| jssa_stmts(bb, &body, fns))?;
             }
         }
     }
