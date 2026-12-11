@@ -1594,7 +1594,6 @@ impl Checker {
                         "sum" => { if !args.is_empty() { self.fail("`sum()` takes no args".into()); } if elem != Ty::Int { self.fail("`sum()` needs a [i64]".into()); } return Ty::Int; }
                         "sorted" => { if !args.is_empty() { self.fail("`sorted()` takes no args".into()); } return Ty::List(Box::new(elem)); }
                         "contains" => { if args.len() != 1 { self.fail("`contains(x)` takes 1 arg".into()); } let at = self.check_expr(&args[0]); if !self.assignable(&at, &elem) { self.fail(format!("`contains` arg `{}` vs [{}]", at.show(), elem.show())); } return Ty::Bool; }
-                        "join" => { if args.len() != 1 { self.fail("`join(sep)` takes 1 arg".into()); } let at = self.check_expr(&args[0]); if at != Ty::Str { self.fail("`join` needs a str separator".into()); } return Ty::Str; }
                         "first" | "last" => { if !args.is_empty() { self.fail(format!("`{}()` takes no args", mname)); } return Ty::Nullable(Box::new(elem)); }
                         "isEmpty" | "is_empty" => { if !args.is_empty() { self.fail(format!("`{}()` takes no args", mname)); } return Ty::Bool; }
                         "any" | "all" => {
@@ -2160,7 +2159,7 @@ fn data_copy(name: &str, fields: &[(String, Ty)]) -> Func {
 /// Set of names that resolve to builtin/struct methods and must take priority over extensions.
 fn is_builtin_method(name: &str) -> bool {
     matches!(name,
-        "len" | "sum" | "sorted" | "contains" | "join" | "first" | "last"
+        "len" | "sum" | "sorted" | "contains" | "first" | "last"
         | "isEmpty" | "is_empty" | "count" | "map" | "filter" | "forEach"
         | "upper" | "lower" | "trim" | "uppercase" | "lowercase" | "find" | "replace"
         | "split" | "starts_with" | "ends_with" | "substring" | "to_int" | "toString" | "to_string")
@@ -2366,6 +2365,12 @@ fun [i64].has(v: i64) -> bool { for x in self { if x == v { return true } }
 fun [i64].sumBy(fn1: (i64) -> i64) -> i64 { return self.fold(0) { acc, x -> acc + fn1(x) } }
 fun [i64].anyMatch(pred: (i64) -> bool) -> bool { for x in self { if pred(x) { return true } }
   return false }
+fun [i64].join(sep: str) -> str { var out = ""
+  var first = true
+  for x in self { if !first { out = out + sep }
+    out = out + x.toString()
+    first = false }
+  return out }
 fun [i64].reversed() -> [i64] { var r: [i64] = []
   var i = self.len() - 1
   while i >= 0 { r = r + [self[i]]
@@ -2712,13 +2717,12 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
                         }).map_err(|e| format!("{}", e))?;
                     b.ref_get(cnt)
                 }
-            } else if matches!(mname.as_str(), "len" | "sum" | "sorted" | "contains" | "join") {
+            } else if matches!(mname.as_str(), "len" | "sum" | "sorted" | "contains") {
                 let out = match mname.as_str() {
                     "len" => b.coll_op(CollOp::Len, &[r]),
                     "sum" => b.builtin(B::Sum, &[r], STy::I64),
                     "sorted" => b.builtin(B::Sorted, &[r], STy::Unit),
                     "contains" => { let a = jssa_expr(b, &args[0], fns)?; b.builtin(B::Contains, &[r, a], STy::Bool) }
-                    "join" => { let a = jssa_expr(b, &args[0], fns)?; b.builtin(B::Join, &[a, r], STy::Str) }
                     _ => unreachable!(),
                 };
                 out
