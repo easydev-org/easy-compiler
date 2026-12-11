@@ -222,6 +222,11 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, i
             let x = emit_bin(fb, *op, av, bv)?;
             reg_val.insert(*r, x);
         }
+        Inst::NewAgg(r, _) | Inst::AggGet(r, _, _) | Inst::AggSet(r, _, _, _)
+        | Inst::NewRec(r, _) | Inst::FieldGet(r, _, _) | Inst::FieldSet(r, _, _, _) => {
+            let z = fb.ins().iconst(types::I64, 0);
+            reg_val.insert(*r, z);
+        }
         Inst::Str(r, _) | Inst::Builtin(r, _, _) => {
             // strings/builtins not yet in the native SSA subset — emit 0 (kept simple; the
             // interpreter and wasm handle the full set, and frontends gate on support).

@@ -86,6 +86,18 @@ pub enum Inst {
     Builtin(Reg, crate::ir::B, Vec<Reg>),
     /// `dst = call func(args)`
     Call(Reg, u16, Vec<Reg>),
+    /// `dst = new aggregate [vals…]` (struct: by field index; array: by element)
+    NewAgg(Reg, Vec<Reg>),
+    /// `dst = agg[idx]`  (struct field / array element; out-of-range yields unit)
+    AggGet(Reg, Reg, Reg),
+    /// `agg[idx] = val` (functional update; produces a NEW aggregate in `dst`)
+    AggSet(Reg, Reg, Reg, Reg),
+    /// `dst = new record {name: val, …}` (named fields; object/struct)
+    NewRec(Reg, Vec<(String, Reg)>),
+    /// `dst = rec.name`  (field read; missing → unit)
+    FieldGet(Reg, Reg, String),
+    /// `dst = rec with .name = val` (functional update; new record)
+    FieldSet(Reg, Reg, String, Reg),
     /// `print a` (no result)
     Print(Reg),
 }
@@ -95,6 +107,8 @@ impl Inst {
     pub fn dst(&self) -> Option<Reg> {
         match self {
             Inst::Print(_) => None,
+            Inst::NewAgg(r, _) | Inst::AggGet(r, _, _) | Inst::AggSet(r, _, _, _) => Some(*r),
+            Inst::NewRec(r, _) | Inst::FieldGet(r, _, _) | Inst::FieldSet(r, _, _, _) => Some(*r),
             Inst::I64(r, _) | Inst::Bool(r, _) | Inst::Str(r, _)
             | Inst::Bin(r, _, _, _) | Inst::Neg(r, _) | Inst::Not(r, _)
             | Inst::Copy(r, _) | Inst::Builtin(r, _, _) | Inst::Call(r, _, _) => Some(*r),
@@ -161,6 +175,10 @@ pub enum SVal {
     Int(i64),
     Bool(bool),
     Str(String),
+    /// An aggregate: struct (fields by index) or array (elements). Value semantics.
+    Agg(alloc::vec::Vec<SVal>),
+    /// A named record (object): field name -> value. Value semantics; prints `{k: v, …}`.
+    Rec(alloc::vec::Vec<(String, SVal)>),
     Unit,
 }
 
@@ -170,6 +188,8 @@ impl SVal {
             SVal::Bool(b) => *b,
             SVal::Int(i) => *i != 0,
             SVal::Str(s) => !s.is_empty(),
+            SVal::Agg(v) => !v.is_empty(),
+            SVal::Rec(v) => !v.is_empty(),
             SVal::Unit => false,
         }
     }
@@ -185,6 +205,21 @@ impl SVal {
             SVal::Int(i) => alloc::format!("{}", i),
             SVal::Bool(b) => String::from(if *b { "true" } else { "false" }),
             SVal::Str(s) => s.clone(),
+            SVal::Agg(_) => String::from("[]"),
+            SVal::Rec(fields) => {
+                // sorted-by-key, matching Mica's map rendering `{k: v, …}`
+                let mut sorted: alloc::vec::Vec<&(String, SVal)> = fields.iter().collect();
+                sorted.sort_by(|a, b| a.0.cmp(&b.0));
+                let mut s = String::from("{");
+                for (i, (k, v)) in sorted.iter().enumerate() {
+                    if i > 0 { s.push_str(", "); }
+                    s.push_str(k);
+                    s.push_str(": ");
+                    s.push_str(&v.show());
+                }
+                s.push('}');
+                s
+            }
             SVal::Unit => String::new(),
         }
     }
@@ -355,6 +390,67 @@ impl Interp {
                 let s = self.get(regs, *a)?.show();
                 self.output.push(s);
                 Ok(())
+            }
+            Inst::NewAgg(r, vals) => {
+                let mut items = Vec::with_capacity(vals.len());
+                for v in vals {
+                    items.push(self.get(regs, *v)?.clone());
+                }
+                self.set(regs, *r, SVal::Agg(items))
+            }
+            Inst::AggGet(r, agg, idx) => {
+                let a = self.get(regs, *agg)?.clone();
+                let i = self.get(regs, *idx)?.as_int()?;
+                let out = match &a {
+                    SVal::Agg(items) => {
+                        if i >= 0 && (i as usize) < items.len() { items[i as usize].clone() } else { SVal::Unit }
+                    }
+                    _ => return Err(SsaError::Type("index into non-aggregate".into())),
+                };
+                self.set(regs, *r, out)
+            }
+            Inst::NewRec(r, fields) => {
+                let mut items = Vec::with_capacity(fields.len());
+                for (k, v) in fields {
+                    items.push((k.clone(), self.get(regs, *v)?.clone()));
+                }
+                self.set(regs, *r, SVal::Rec(items))
+            }
+            Inst::FieldGet(r, rec, name) => {
+                let a = self.get(regs, *rec)?.clone();
+                let out = match &a {
+                    SVal::Rec(fields) => fields.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone()).unwrap_or(SVal::Unit),
+                    _ => return Err(SsaError::Type("field access on non-record".into())),
+                };
+                self.set(regs, *r, out)
+            }
+            Inst::FieldSet(r, rec, name, val) => {
+                let a = self.get(regs, *rec)?.clone();
+                let v = self.get(regs, *val)?.clone();
+                let out = match a {
+                    SVal::Rec(mut fields) => {
+                        match fields.iter_mut().find(|(k, _)| k == name) {
+                            Some(slot) => slot.1 = v,
+                            None => fields.push((name.clone(), v)),
+                        }
+                        SVal::Rec(fields)
+                    }
+                    _ => return Err(SsaError::Type("field-store on non-record".into())),
+                };
+                self.set(regs, *r, out)
+            }
+            Inst::AggSet(r, agg, idx, val) => {
+                let a = self.get(regs, *agg)?.clone();
+                let i = self.get(regs, *idx)?.as_int()?;
+                let v = self.get(regs, *val)?.clone();
+                let out = match a {
+                    SVal::Agg(mut items) => {
+                        if i >= 0 && (i as usize) < items.len() { items[i as usize] = v; }
+                        SVal::Agg(items)
+                    }
+                    _ => return Err(SsaError::Type("index-store into non-aggregate".into())),
+                };
+                self.set(regs, *r, out)
             }
         }
     }
@@ -546,6 +642,43 @@ impl FnBuilder {
     }
     pub fn print(&mut self, a: Reg) {
         self.push(Inst::Print(a));
+    }
+    /// `dst = new aggregate [vals…]`.
+    pub fn new_agg(&mut self, vals: &[Reg]) -> Reg {
+        let r = self.fresh(Ty::Unit); // aggregates are dynamically-typed; type tracked loosely
+        self.push(Inst::NewAgg(r, vals.to_vec()));
+        r
+    }
+    /// `dst = agg[idx]`.
+    pub fn agg_get(&mut self, agg: Reg, idx: Reg) -> Reg {
+        let r = self.fresh(Ty::Unit);
+        self.push(Inst::AggGet(r, agg, idx));
+        r
+    }
+    /// `dst = rec with .name = val` (functional update).
+    pub fn agg_set(&mut self, agg: Reg, idx: Reg, val: Reg) -> Reg {
+        let r = self.fresh(Ty::Unit);
+        self.push(Inst::AggSet(r, agg, idx, val));
+        r
+    }
+    /// `dst = new record {name: val, …}`.
+    pub fn new_rec(&mut self, fields: &[(&str, Reg)]) -> Reg {
+        let r = self.fresh(Ty::Unit);
+        let v: Vec<(String, Reg)> = fields.iter().map(|(k, r)| (String::from(*k), *r)).collect();
+        self.push(Inst::NewRec(r, v));
+        r
+    }
+    /// `dst = rec.name`.
+    pub fn field_get(&mut self, rec: Reg, name: &str) -> Reg {
+        let r = self.fresh(Ty::Unit);
+        self.push(Inst::FieldGet(r, rec, String::from(name)));
+        r
+    }
+    /// `dst = rec with .name = val` (functional update).
+    pub fn field_set(&mut self, rec: Reg, name: &str, val: Reg) -> Reg {
+        let r = self.fresh(Ty::Unit);
+        self.push(Inst::FieldSet(r, rec, String::from(name), val));
+        r
     }
 
     /// Define a named variable as `reg` (straight-line SSA rename).

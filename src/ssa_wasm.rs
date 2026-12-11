@@ -242,6 +242,10 @@ fn emit_inst(out: &mut Vec<u8>, l: &Layout, f: &Func, ins: &Inst) -> Result<(), 
             uleb(out, 0);
         }
         Inst::Builtin(r, _, _) => { i64c(out, 0); lset(out, lreg(l, *r)); } // builtins not in subset
+        Inst::NewAgg(r, _) | Inst::AggGet(r, _, _) | Inst::AggSet(r, _, _, _)
+        | Inst::NewRec(r, _) | Inst::FieldGet(r, _, _) | Inst::FieldSet(r, _, _, _) => {
+            i64c(out, 0); lset(out, lreg(l, *r)); // aggregates are interpreter/native-only
+        }
     }
     let _ = (dst, f);
     Ok(())
@@ -309,7 +313,9 @@ impl Backend for SsaWasmBackend {
 /// Whether every function is in the wasm subset (ints/bools/locals/calls/print, no strings).
 fn ssa_wasm_supported(p: &Program) -> bool {
     !p.funcs.is_empty() && p.funcs.iter().all(|f| {
-        f.blocks.iter().all(|b| b.insts.iter().all(|i| !matches!(i, Inst::Str(..))))
+        f.blocks.iter().all(|b| b.insts.iter().all(|i| !matches!(i,
+            Inst::Str(..) | Inst::NewAgg(..) | Inst::AggGet(..) | Inst::AggSet(..)
+            | Inst::NewRec(..) | Inst::FieldGet(..) | Inst::FieldSet(..) | Inst::Builtin(..))))
     })
 }
 

@@ -432,3 +432,105 @@ pub fn run(src: &str) -> Result<Vec<String>, String> {
 
 // Language plugin (see src/plugin.rs).
 crate::plugin_typed_lang!(crate::mica::check, crate::mica::run, MicaLang, "mica", "mic", crate::managed::GcPolicy::MarkSweep);
+
+// ---------------- Unified lowering: Mica AST -> canonical SSA IR ----------------
+//
+// Architecture (A): a second template language lowering to the ONE SSA IR. Exercises
+// records (objects/fields) via NewRec/FieldGet/FieldSet.
+
+use crate::ssa::{BinOp, FnBuilder as Sb, Program as SP, ProgramBuilder as SPB, Reg, Ty as STy};
+
+fn ssa_expr_mica(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u16>) -> Result<Reg, String> {
+    Ok(match e {
+        Expr::Int(i) => b.const_i64(*i),
+        Expr::Bool(v) => b.const_bool(*v),
+        Expr::Str(s) => b.const_str(s),
+        Expr::Var(n) => b.load(n).map_err(|e| format!("{}", e))?,
+        Expr::Object(fields) => {
+            let mut regs: Vec<(String, Reg)> = Vec::new();
+            for (k, v) in fields {
+                let r = ssa_expr_mica(b, v, fns)?;
+                regs.push((k.clone(), r));
+            }
+            let refs: Vec<(&str, Reg)> = regs.iter().map(|(k, r)| (k.as_str(), *r)).collect();
+            b.new_rec(&refs)
+        }
+        Expr::Field(r, f) => {
+            let rr = ssa_expr_mica(b, r, fns)?;
+            b.field_get(rr, f)
+        }
+        Expr::Bin(op, x, y) => {
+            let a = ssa_expr_mica(b, x, fns)?;
+            let c = ssa_expr_mica(b, y, fns)?;
+            let o = match op.as_str() {
+                "+" => BinOp::Add, "-" => BinOp::Sub, "*" => BinOp::Mul, "/" => BinOp::Div,
+                "%" => BinOp::Mod, "==" => BinOp::Eq, "!=" => BinOp::Ne, "<" => BinOp::Lt,
+                ">" => BinOp::Gt, "<=" => BinOp::Le, ">=" => BinOp::Ge, "&&" => BinOp::And, "||" => BinOp::Or,
+                o => return Err(format!("mica ssa: bad op {}", o)),
+            };
+            b.bin(o, a, c)
+        }
+        Expr::Call(name, args) => {
+            let mut regs = Vec::new();
+            for a in args { regs.push(ssa_expr_mica(b, a, fns)?); }
+            let fi = *fns.get(name).ok_or_else(|| format!("mica ssa: unknown fn {}", name))?;
+            b.call(fi, &regs, STy::I64)
+        }
+    })
+}
+
+fn ssa_stmts_mica(b: &mut Sb, stmts: &[Stmt], fns: &alloc::collections::BTreeMap<String, u16>) -> Result<(), crate::ssa::SsaError> {
+    for s in stmts {
+        match s {
+            Stmt::Let { name, init, .. } => {
+                let r = ssa_expr_mica(b, init, fns).map_err(crate::ssa::SsaError::Msg)?;
+                b.define(name, r);
+            }
+            Stmt::Assign(n, e) => {
+                let r = ssa_expr_mica(b, e, fns).map_err(crate::ssa::SsaError::Msg)?;
+                b.define(n, r);
+            }
+            Stmt::Print(e) => {
+                let r = ssa_expr_mica(b, e, fns).map_err(crate::ssa::SsaError::Msg)?;
+                b.print(r);
+            }
+            Stmt::Return(e) => {
+                let r = ssa_expr_mica(b, e, fns).map_err(crate::ssa::SsaError::Msg)?;
+                b.ret(r);
+            }
+            Stmt::If { cond, then, els } => {
+                let c = ssa_expr_mica(b, cond, fns).map_err(crate::ssa::SsaError::Msg)?;
+                b.if_else(c,
+                    |bb| ssa_stmts_mica(bb, then, fns),
+                    |bb| ssa_stmts_mica(bb, els, fns))?;
+            }
+            Stmt::While { cond, body } => {
+                let cond = cond.clone();
+                let body = body.to_vec();
+                b.while_loop(
+                    |bb| ssa_expr_mica(bb, &cond, fns).map_err(crate::ssa::SsaError::Msg),
+                    |bb| ssa_stmts_mica(bb, &body, fns))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Lower a Mica program to the canonical SSA IR.
+pub fn lower_ssa(src: &str) -> Result<SP, String> {
+    check(src).map_err(|e| format!("{}", e))?;
+    let mut p = P { t: lex(src)?, i: 0 };
+    let funcs = p.parse_program()?;
+    let mut order: Vec<&Func> = funcs.iter().collect();
+    if let Some(pos) = order.iter().position(|f| f.name == "main") { order.swap(0, pos); }
+    let mut idx: alloc::collections::BTreeMap<String, u16> = alloc::collections::BTreeMap::new();
+    for (i, f) in order.iter().enumerate() { idx.insert(f.name.clone(), i as u16); }
+    let mut pb = SPB::new();
+    for f in &order {
+        let params: Vec<(&str, STy)> = f.params.iter().map(|(n, _)| (n.as_str(), STy::I64)).collect();
+        let mut b = Sb::new(&f.name, &params);
+        ssa_stmts_mica(&mut b, &f.body, &idx).map_err(|e| format!("{}", e))?;
+        pb.add(b.finish());
+    }
+    pb.build()
+}
