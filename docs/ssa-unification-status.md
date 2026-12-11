@@ -14,6 +14,7 @@ same three engines (interpreter / cranelift-native / wasm). This file is the sco
 | Diamond | `diamond::lower_ssa` | lazy `const`, type-class `show`/methods, lambdas, arith |
 | Tourmaline | `tourmaline::lower_ssa` | n-dim arrays (zeros/index/set/sum), `.op` broadcast, vars-as-cells, if/while/for |
 | Quartz | `quartz::lower_ssa` | identity objects + ARC (`live=`), struct value-copy, fields |
+| Graphite | `graphite::lower_ssa` | ownership-checked; int/bool/str moves, borrow `&x` (copy) + `*r`, drop is static |
 
 SSA feature coverage: scalars, aggregates/arrays, named records, Result, first-class
 closures, thunks (MakeThunk/Force), mutable cells (RefNew/RefGet/RefSet).
@@ -38,7 +39,7 @@ uses a feature SSA must gain first — this is the concrete migration queue:
 | Onyx | **actors** (`spawn`/`send`/selective `recv`) + supervision | concurrency + mailboxes |
 | Slate | **STM** (`dosync`/`alter`/invariant abort) + persistent maps | transactions + rollback |
 | Tourmaline | arrays done; **multiple dispatch** remains | array/broadcast subset on SSA; dispatch-by-type needs runtime tags |
-| Graphite | (already AOT via Flint path) | ownership-checked systems subset; migrate to SSA + ownership on regs |
+| Graphite | ~~AOT via Flint path~~ **runtime DONE** | runtime now lowers to SSA (check() still enforces ownership) |
 | Basalt | (already on legacy stack IR) | migrate `to_ir_program` → `lower_ssa` |
 | Flint | (own AST→cranelift backend `backend.rs`) | retire `backend.rs`; lower Flint AST → SSA (has structs/ref/defer/switch → needs SSA struct/ref/defer/switch) |
 | Opal | (private bytecode VM + partial stack IR) | migrate to SSA; needs dynamic objects/dicts |

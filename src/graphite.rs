@@ -665,3 +665,96 @@ impl crate::plugin::Language for GraphiteLang {
 }
 
 pub fn plugin() -> alloc::boxed::Box<dyn crate::plugin::Language> { alloc::boxed::Box::new(GraphiteLang) }
+
+// ---------------- Unified lowering: Graphite -> canonical SSA IR ----------------
+//
+// Graphite is ownership-checked (check() already rejects use-after-move etc). At runtime its
+// values are int/bool/str and `&x` is a *copy* wrapped as a ref (deref unwraps). SSA
+// expresses this directly: str is the SSA Str value, `&x` copies, `*r` is identity, `drop`
+// is a no-op at IR level (ownership is a static property, not a runtime effect). This
+// retires the graphine->Flint-text transpilation for runtime execution.
+
+use crate::ssa::{BinOp, FnBuilder as Sb, Program as SP, ProgramBuilder as SPB, Reg, Ty as STy};
+
+fn g_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u16>, vars: &alloc::collections::BTreeMap<String, Reg>) -> Result<Reg, String> {
+    Ok(match e {
+        Expr::Int(i) => b.const_i64(*i),
+        Expr::Bool(v) => b.const_bool(*v),
+        Expr::Str(s) => b.const_str(s),
+        Expr::Var(n) => *vars.get(n).ok_or_else(|| format!("graphite ssa: undefined `{}`", n))?,
+        Expr::Neg(x) => { let a = g_expr(b, x, fns, vars)?; b.neg(a) }
+        Expr::Borrow(n) => *vars.get(n).ok_or_else(|| format!("borrow undefined `{}`", n))?, // &x = copy
+        Expr::BorrowMut(n) => *vars.get(n).ok_or_else(|| format!("borrow undefined `{}`", n))?,
+        Expr::Deref(r) => g_expr(b, r, fns, vars)?, // *ref = identity (ref is a copy)
+        Expr::Bin(op, x, y) => {
+            let a = g_expr(b, x, fns, vars)?;
+            let c = g_expr(b, y, fns, vars)?;
+            let o = match op.as_str() {
+                "+" => BinOp::Add, "-" => BinOp::Sub, "*" => BinOp::Mul, "/" => BinOp::Div,
+                "%" => BinOp::Mod, "==" => BinOp::Eq, "!=" => BinOp::Ne, "<" => BinOp::Lt,
+                ">" => BinOp::Gt, "<=" => BinOp::Le, ">=" => BinOp::Ge, "&&" => BinOp::And, "||" => BinOp::Or,
+                o => return Err(format!("graphite ssa: bad op {}", o)),
+            };
+            b.bin(o, a, c)
+        }
+        Expr::Call(name, args) => {
+            let mut regs = alloc::vec::Vec::new();
+            for a in args { regs.push(g_expr(b, a, fns, vars)?); }
+            let fi = *fns.get(name).ok_or_else(|| format!("graphite ssa: unknown fn {}", name))?;
+            b.call(fi, &regs, STy::I64)
+        }
+    })
+}
+
+fn g_stmts(b: &mut Sb, stmts: &[Stmt], fns: &alloc::collections::BTreeMap<String, u16>, vars: &mut alloc::collections::BTreeMap<String, Reg>) -> Result<(), crate::ssa::SsaError> {
+    macro_rules! gf { ($e:expr) => { g_expr(b, $e, fns, vars).map_err(crate::ssa::SsaError::Msg)? }; }
+    for s in stmts {
+        match s {
+            Stmt::Let { name, init, .. } => { let r = gf!(init); vars.insert(name.clone(), r); }
+            Stmt::Assign(n, e) => { let r = gf!(e); vars.insert(n.clone(), r); }
+            Stmt::Drop(_n) => { /* ownership is static; no runtime effect */ }
+            Stmt::Print(e) => { let r = gf!(e); b.print(r); }
+            Stmt::Return(e) => { let r = gf!(e); b.ret(r); }
+            Stmt::If { cond, then, els } => {
+                let c = gf!(cond);
+                let then2 = then.clone(); let els2 = els.clone();
+                let snap = vars.clone();
+                b.if_else(c,
+                    |bb| { let mut v = snap.clone(); g_stmts(bb, &then2, fns, &mut v) },
+                    |bb| { let mut v = snap.clone(); g_stmts(bb, &els2, fns, &mut v) },
+                )?;
+            }
+            Stmt::While { cond, body } => {
+                let cond2 = cond.clone(); let body2 = body.clone();
+                let snap = vars.clone();
+                b.while_loop(
+                    |bb| { let v = snap.clone(); g_expr(bb, &cond2, fns, &v).map_err(crate::ssa::SsaError::Msg) },
+                    |bb| { let mut v = snap.clone(); g_stmts(bb, &body2, fns, &mut v) },
+                )?;
+            }
+            Stmt::Block(inner) => { g_stmts(b, inner, fns, vars)?; }
+        }
+    }
+    Ok(())
+}
+
+/// Lower a Graphite program to the canonical SSA IR.
+pub fn lower_ssa(src: &str) -> Result<SP, String> {
+    check(src).map_err(|e| format!("{}", e))?;
+    let mut p = P { t: lex(src)?, i: 0 };
+    let funcs = p.parse_program()?;
+    let mut order: alloc::vec::Vec<&Func> = funcs.iter().collect();
+    if let Some(pos) = order.iter().position(|f| f.name == "main") { order.swap(0, pos); }
+    let mut idx: alloc::collections::BTreeMap<String, u16> = alloc::collections::BTreeMap::new();
+    for (i, f) in order.iter().enumerate() { idx.insert(f.name.clone(), i as u16); }
+    let mut pb = SPB::new();
+    for f in &order {
+        let params: alloc::vec::Vec<(&str, STy)> = f.params.iter().map(|(n, _)| (n.as_str(), STy::I64)).collect();
+        let mut b = Sb::new(&f.name, &params);
+        let mut vars: alloc::collections::BTreeMap<String, Reg> = alloc::collections::BTreeMap::new();
+        for (i, (n, _)) in f.params.iter().enumerate() { vars.insert(n.clone(), i as Reg); }
+        g_stmts(&mut b, &f.body, &idx, &mut vars).map_err(|e| format!("{}", e))?;
+        pb.add(b.finish());
+    }
+    pb.build()
+}

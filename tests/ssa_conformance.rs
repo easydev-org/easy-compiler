@@ -38,3 +38,4 @@ fn quartz_conforms() {
     out.push(format!("live={}", it.live_objects()));
     assert_eq!(out, vec!["5".to_string(), "live=0".to_string()]);
 }
+conforms!(graphite, easy_lang_compiler::graphite::lower_ssa, "fn main() { let a: i64 = 40; let b: i64 = a; print(a + b); }", vec!["80".to_string()]);
