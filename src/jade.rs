@@ -16,8 +16,10 @@
 //!
 //! **Kotlin/Swift-lineage bindings, ordinary imperative control flow.** One form per
 //! construct: `fun` (not `fn`); `val` = immutable binding, `var` = mutable binding (assign
-//! only to `var`); `if`/`while` as usual; `print(...)`; `Ok`/`Err` + `?` are the only error
-//! channel (no exceptions); `T?` + `if x != null { … }` for null-safety.
+//! only to `var`); `if`/`while` as usual; lists `[T]`; user records `struct Name { f: T }`
+//! with `Name { f: e }`, `x.f`, and `x.f = e` (var only); `when`/`if` as expressions;
+//! `print(...)`; `Ok`/`Err` + `?` are the only error channel (no exceptions); `T?` +
+//! `if x != null { … }` for null-safety.
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -33,6 +35,8 @@ pub enum Ty {
     Bool,
     Str,
     List(Box<Ty>),
+    /// A user-defined record type: `struct Name { field: T, ... }`.
+    Struct(String),
     Nullable(Box<Ty>),
     Result(Box<Ty>, Box<Ty>),
     Void,
@@ -45,6 +49,7 @@ impl Ty {
             Ty::Bool => "bool".into(),
             Ty::Str => "str".into(),
             Ty::List(t) => format!("[{}]", t.show()),
+            Ty::Struct(n) => n.clone(),
             Ty::Nullable(t) => format!("{}?", t.show()),
             Ty::Result(a, b) => format!("Result<{}, {}>", a.show(), b.show()),
             Ty::Void => "void".into(),
@@ -70,6 +75,10 @@ enum Expr {
     /// `when subj { cond { expr } … else { expr } }` — first arm whose cond equals subj wins;
     /// `else` (cond = None) is the catch-all. All arms yield the same type.
     When(Box<Expr>, Vec<(Option<Expr>, Expr)>),
+    /// `Name { f: e, ... }` — construct a struct value.
+    StructLit(String, Vec<(String, Expr)>),
+    /// `expr.field` — read a struct field.
+    Field(Box<Expr>, String),
     Ok(Box<Expr>),
     Err(Box<Expr>),
     Try(Box<Expr>),
@@ -81,6 +90,8 @@ enum Stmt {
     Assign(String, Expr),
     /// `name[idx] = val` — in-place list element write (base must be a `var`).
     IndexSet(String, Expr, Expr),
+    /// `name.field = val` — struct field write (base must be a `var`).
+    FieldSet(String, String, Expr),
     Return(Expr),
     Print(Expr),
     If { cond: Expr, then: Vec<Stmt>, els: Vec<Stmt> },
@@ -93,6 +104,12 @@ struct Func {
     params: Vec<(String, Ty)>,
     ret: Ty,
     body: Vec<Stmt>,
+}
+
+#[derive(Clone, Debug)]
+pub struct StructDef {
+    pub name: String,
+    pub fields: Vec<(String, Ty)>,
 }
 
 // ---------------- Lexer ----------------
@@ -120,7 +137,7 @@ fn lex(src: &str) -> Result<Vec<T>, String> {
         if c.is_ascii_alphabetic() || c == b'_' {
             let s = i; while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
             let w = core::str::from_utf8(&b[s..i]).unwrap_or("").to_string();
-            let kw = matches!(w.as_str(), "fun" | "val" | "var" | "return" | "if" | "else" | "while" | "when" | "null" | "true" | "false" | "Ok" | "Err");
+            let kw = matches!(w.as_str(), "fun" | "val" | "var" | "return" | "if" | "else" | "while" | "when" | "struct" | "null" | "true" | "false" | "Ok" | "Err");
             o.push(if kw { T::Kw(w) } else { T::Id(w) });
             continue;
         }
@@ -171,14 +188,32 @@ impl P {
                 self.eat_sym(">")?;
                 Ty::Result(Box::new(a), Box::new(b))
             }
+            // Any other identifier is a user struct type.
+            Some(T::Id(n)) => Ty::Struct(n),
             o => return Err(format!("expected type, got {:?}", o)),
         })
     }
 
-    fn parse_program(&mut self) -> Result<Vec<Func>, String> {
+    fn parse_program(&mut self) -> Result<(Vec<StructDef>, Vec<Func>), String> {
         let mut funcs = Vec::new();
+        let mut structs: Vec<StructDef> = Vec::new();
         while self.peek().is_some() {
             match self.bump() {
+                Some(T::Kw(k)) if k == "struct" => {
+                    let name = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("struct name, got {:?}", o)) };
+                    self.eat_sym("{")?;
+                    let mut fields = Vec::new();
+                    while !self.at_sym("}") {
+                        let fname = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("field name, got {:?}", o)) };
+                        self.eat_sym(":")?;
+                        let ft = self.parse_type()?;
+                        fields.push((fname, ft));
+                        if self.at_sym(",") { self.bump(); }
+                    }
+                    self.eat_sym("}")?;
+                    if structs.iter().any(|s| s.name == name) { return Err(format!("duplicate struct `{}`", name)); }
+                    structs.push(StructDef { name, fields });
+                }
                 Some(T::Kw(k)) if k == "fun" => {
                     let name = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("fun name, got {:?}", o)) };
                     self.eat_sym("(")?;
@@ -203,7 +238,7 @@ impl P {
                 other => return Err(format!("unexpected at top level: {:?}", other)),
             }
         }
-        Ok(funcs)
+        Ok((structs, funcs))
     }
 
     fn parse_block(&mut self) -> Result<Vec<Stmt>, String> {
@@ -265,6 +300,12 @@ impl P {
                     self.eat_sym("=")?;
                     let val = self.parse_expr()?;
                     Ok(Some(Stmt::IndexSet(name, idx, val)))
+                } else if self.at_sym(".") {
+                    self.bump();
+                    let field = match self.bump() { Some(T::Id(x)) => x, o => return Err(format!("field name, got {:?}", o)) };
+                    self.eat_sym("=")?;
+                    let val = self.parse_expr()?;
+                    Ok(Some(Stmt::FieldSet(name, field, val)))
                 } else if self.at_sym("=") {
                     self.bump();
                     let e = self.parse_expr()?;
@@ -325,6 +366,7 @@ impl P {
         loop {
             if self.at_sym("?") { self.bump(); e = Expr::Try(Box::new(e)); }
             else if self.at_sym("[") { self.bump(); let idx = self.parse_expr()?; self.eat_sym("]")?; e = Expr::Index(Box::new(e), Box::new(idx)); }
+            else if self.at_sym(".") { self.bump(); let f = match self.bump() { Some(T::Id(x)) => x, o => return Err(format!("field name, got {:?}", o)) }; e = Expr::Field(Box::new(e), f); }
             else { break; }
         }
         Ok(e)
@@ -378,6 +420,19 @@ impl P {
                     }
                     self.eat_sym(")")?;
                     Ok(Expr::Call(n, args))
+                } else if self.at_sym("{") && matches!(self.t.get(self.i + 1), Some(T::Id(_))) && matches!(self.t.get(self.i + 2), Some(T::Sym(x)) if x == ":") {
+                    // struct construction: `Name { f: e, ... }`  (guard: `{ Id :` to not shadow `when x { ... }`)
+                    self.bump();
+                    let mut fields = Vec::new();
+                    while !self.at_sym("}") {
+                        let fname = match self.bump() { Some(T::Id(x)) => x, o => return Err(format!("field name, got {:?}", o)) };
+                        self.eat_sym(":")?;
+                        let e = self.parse_expr()?;
+                        fields.push((fname, e));
+                        if self.at_sym(",") { self.bump(); }
+                    }
+                    self.eat_sym("}")?;
+                    Ok(Expr::StructLit(n, fields))
                 } else { Ok(Expr::Var(n)) }
             }
             Some(T::Sym(s)) if s == "(" => { let e = self.parse_expr()?; self.eat_sym(")")?; Ok(e) }
@@ -406,6 +461,7 @@ impl core::fmt::Display for TypeError {
 
 struct Checker {
     sigs: BTreeMap<String, (Vec<Ty>, Ty)>,
+    structs: BTreeMap<String, Vec<(String, Ty)>>,
     cur_ret: Ty,
     vars: BTreeMap<String, (Ty, bool)>, // (type, mutable?)
     err: Option<String>,
@@ -530,6 +586,34 @@ impl Checker {
                 }
                 result.unwrap_or(Ty::Void)
             }
+            Expr::StructLit(name, fields) => {
+                let def = match self.structs.get(name).cloned() {
+                    Some(d) => d,
+                    None => { self.fail(format!("unknown struct `{}`", name)); return Ty::Struct(name.clone()); }
+                };
+                // every declared field must be provided exactly once, with the right type
+                for (fname, fty) in &def {
+                    match fields.iter().find(|(n, _)| n == fname) {
+                        Some((_, e)) => {
+                            let et = self.check_expr(e);
+                            if !self.assignable(&et, fty) { self.fail(format!("field `{}` of `{}`: expected `{}`, got `{}`", fname, name, fty.show(), et.show())); }
+                        }
+                        None => self.fail(format!("missing field `{}` in `{}` literal", fname, name)),
+                    }
+                }
+                for (n, e) in fields { if !def.iter().any(|(d, _)| d == n) { self.fail(format!("unknown field `{}` in `{}`", n, name)); } self.check_expr(e); }
+                Ty::Struct(name.clone())
+            }
+            Expr::Field(recv, fname) => {
+                let rt = self.check_expr(recv);
+                match rt {
+                    Ty::Struct(sname) => match self.structs.get(&sname).and_then(|fs| fs.iter().find(|(n, _)| n == fname)).cloned() {
+                        Some((_, fty)) => fty,
+                        None => { self.fail(format!("struct `{}` has no field `{}`", sname, fname)); Ty::Int }
+                    },
+                    other => { self.fail(format!("field access on non-struct `{}`", other.show())); Ty::Int }
+                }
+            }
             Expr::Ok(x) => { let t = self.check_expr(x); Ty::Result(Box::new(t), Box::new(Ty::Str)) }
             Expr::Err(x) => { let t = self.check_expr(x); Ty::Result(Box::new(Ty::Int), Box::new(t)) }
             Expr::Try(x) => {
@@ -586,6 +670,20 @@ impl Checker {
                     None => self.fail(format!("assignment to unknown variable `{}`", name)),
                 }
             }
+            Stmt::FieldSet(name, field, val) => {
+                let vt = self.check_expr(val);
+                match self.vars.get(name).cloned() {
+                    Some((Ty::Struct(sname), true)) => {
+                        match self.structs.get(&sname).and_then(|fs| fs.iter().find(|(n, _)| n == field)).cloned() {
+                            Some((_, fty)) => if !self.assignable(&vt, &fty) { self.fail(format!("field `{}` of `{}`: expected `{}`, got `{}`", field, sname, fty.show(), vt.show())); },
+                            None => self.fail(format!("struct `{}` has no field `{}`", sname, field)),
+                        }
+                    }
+                    Some((Ty::Struct(_), false)) => self.fail(format!("cannot mutate `{}`: it is a `val`; declare it `var`", name)),
+                    Some((other, _)) => self.fail(format!("field-assign on non-struct `{}`", other.show())),
+                    None => self.fail(format!("assignment to unknown variable `{}`", name)),
+                }
+            }
             Stmt::Return(e) => {
                 let t = self.check_expr(e);
                 if !self.assignable(&t, &self.cur_ret) {
@@ -629,13 +727,15 @@ impl Checker {
 /// Type-check a Jade program. Returns `Err(TypeError)` if any rule is violated.
 pub fn check(src: &str) -> Result<(), TypeError> {
     let mut p = P { t: lex(src).map_err(TypeError)?, i: 0 };
-    let funcs = p.parse_program().map_err(TypeError)?;
+    let (struct_defs, funcs) = p.parse_program().map_err(TypeError)?;
+    let mut structs = BTreeMap::new();
+    for sd in &struct_defs { structs.insert(sd.name.clone(), sd.fields.clone()); }
     let mut sigs = BTreeMap::new();
     for f in &funcs {
         if sigs.contains_key(&f.name) { return Err(TypeError(format!("duplicate function `{}`", f.name))); }
         sigs.insert(f.name.clone(), (f.params.iter().map(|(_, t)| t.clone()).collect(), f.ret.clone()));
     }
-    let mut ck = Checker { sigs, cur_ret: Ty::Void, vars: BTreeMap::new(), err: None };
+    let mut ck = Checker { sigs, structs, cur_ret: Ty::Void, vars: BTreeMap::new(), err: None };
     for f in &funcs {
         ck.vars.clear();
         for (n, t) in &f.params { ck.vars.insert(n.clone(), (t.clone(), false)); }
@@ -751,6 +851,17 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
             jssa_when(b, sv, arms, 0, out, fns)?;
             b.ref_get(out)
         }
+        Expr::StructLit(_name, fields) => {
+            let mut fs: alloc::vec::Vec<(&str, Reg)> = alloc::vec::Vec::new();
+            let mut vals: alloc::vec::Vec<(alloc::string::String, Reg)> = alloc::vec::Vec::new();
+            for (n, e) in fields { let r = jssa_expr(b, e, fns)?; vals.push((n.clone(), r)); }
+            for (n, r) in &vals { fs.push((n.as_str(), *r)); }
+            b.new_rec(&fs)
+        }
+        Expr::Field(recv, fname) => {
+            let r = jssa_expr(b, recv, fns)?;
+            b.field_get(r, fname)
+        }
         Expr::ListLit(items) => {
             let mut regs = Vec::new();
             for it in items { regs.push(jssa_expr(b, it, fns)?); }
@@ -794,6 +905,12 @@ fn jssa_stmts(b: &mut Sb, stmts: &[Stmt], fns: &alloc::collections::BTreeMap<Str
                 // DictSet dispatches by runtime kind: for a list it sets list[idx]=v in place.
                 b.coll_op(CollOp::DictSet, &[coll, i, v]);
             }
+            Stmt::FieldSet(n, field, val) => {
+                let recv = b.load(n).map_err(|e| crate::ssa::SsaError::Msg(format!("{}", e)))?;
+                let v = jssa_expr(b, val, fns).map_err(crate::ssa::SsaError::Msg)?;
+                let updated = b.field_set(recv, field, v);
+                b.define(n, updated); // value semantics: rebind the struct to its updated copy
+            }
             Stmt::Print(e) => {
                 let r = jssa_expr(b, e, fns).map_err(crate::ssa::SsaError::Msg)?;
                 b.print(r);
@@ -824,7 +941,7 @@ fn jssa_stmts(b: &mut Sb, stmts: &[Stmt], fns: &alloc::collections::BTreeMap<Str
 pub fn lower_ssa(src: &str) -> Result<SP, String> {
     check(src).map_err(|e| format!("{}", e))?;
     let mut p = P { t: lex(src)?, i: 0 };
-    let funcs = p.parse_program()?;
+    let (_structs, funcs) = p.parse_program()?;
     let mut order: Vec<&Func> = funcs.iter().collect();
     if let Some(pos) = order.iter().position(|f| f.name == "main") { order.swap(0, pos); }
     let mut idx: alloc::collections::BTreeMap<String, u16> = alloc::collections::BTreeMap::new();
