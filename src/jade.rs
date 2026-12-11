@@ -160,6 +160,8 @@ pub struct StructDef {
     pub implements: Vec<String>,
     /// `data class`/`data struct`: auto-derived toString/equals/copy.
     pub is_data: bool,
+    /// `sealed struct/class`: subclasses restricted to this file; enables exhaustive `when`.
+    pub is_sealed: bool,
 }
 
 /// An `object` singleton: members are accessed statically (`Config.x`, `Config.f()`).
@@ -228,7 +230,7 @@ fn lex(src: &str) -> Result<Vec<T>, String> {
                         let mut depth = 1;
                         while i < b.len() && depth > 0 { if b[i] == b'{' { depth += 1; } else if b[i] == b'}' { depth -= 1; if depth == 0 { break; } } i += 1; }
                         let inner = core::str::from_utf8(&b[es..i]).unwrap_or("");
-                        let mut sub = P { t: lex(inner)?, i: 0, type_params: Vec::new(), type_bounds: BTreeMap::new() };
+                        let mut sub = P { t: lex(inner)?, i: 0, type_params: Vec::new(), type_bounds: BTreeMap::new(), no_is: false };
                         let e = sub.parse_expr()?;
                         parts.push(StrPart::Expr(Box::new(e)));
                         i += 1; // consume '}'
@@ -250,7 +252,7 @@ fn lex(src: &str) -> Result<Vec<T>, String> {
         if c.is_ascii_alphabetic() || c == b'_' {
             let s = i; while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
             let w = core::str::from_utf8(&b[s..i]).unwrap_or("").to_string();
-            let kw = matches!(w.as_str(), "fun" | "val" | "var" | "return" | "if" | "else" | "while" | "for" | "in" | "break" | "continue" | "until" | "downTo" | "step" | "when" | "struct" | "interface" | "enum" | "class" | "data" | "object" | "companion" | "is" | "null" | "true" | "false" | "Ok" | "Err");
+            let kw = matches!(w.as_str(), "fun" | "val" | "var" | "return" | "if" | "else" | "while" | "for" | "in" | "break" | "continue" | "until" | "downTo" | "step" | "when" | "struct" | "interface" | "enum" | "class" | "data" | "object" | "companion" | "is" | "sealed" | "null" | "true" | "false" | "Ok" | "Err");
             o.push(if kw { T::Kw(w) } else { T::Id(w) });
             continue;
         }
@@ -264,7 +266,7 @@ fn lex(src: &str) -> Result<Vec<T>, String> {
 
 // ---------------- Parser ----------------
 
-struct P { t: Vec<T>, i: usize, type_params: Vec<String>, type_bounds: BTreeMap<String, String> }
+struct P { t: Vec<T>, i: usize, type_params: Vec<String>, type_bounds: BTreeMap<String, String>, no_is: bool }
 impl P {
     fn peek(&self) -> Option<&T> { self.t.get(self.i) }
     /// `+=` `-=` `*=` `/=` `%=` -> the underlying binary op as a String.
@@ -548,7 +550,51 @@ impl P {
                     // auto-derived methods: toString() and copy(...)
                     funcs.push(data_to_string(&name, &fields));
                     funcs.push(data_copy(&name, &fields));
-                    structs.push(StructDef { name, fields, implements, is_data: true });
+                    structs.push(StructDef { name, fields, implements, is_data: true, is_sealed: false });
+                    self.type_params = saved_tp;
+                    self.type_bounds = saved_bounds;
+                }
+                Some(T::Kw(k)) if k == "sealed" => {
+                    // `sealed struct X { ... }` / `sealed class X`
+                    let kw2 = match self.bump() { Some(T::Kw(x)) if x == "struct" || x == "class" => x, o => return Err(format!("expected `struct`/`class` after `sealed`, got {:?}", o)) };
+                    let _ = kw2;
+                    let name = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("sealed name, got {:?}", o)) };
+                    let (tparams, tbounds) = self.parse_type_params()?;
+                    let saved_tp = core::mem::replace(&mut self.type_params, tparams);
+                    let saved_bounds = core::mem::replace(&mut self.type_bounds, tbounds);
+                    let mut implements: Vec<String> = Vec::new();
+                    if self.at_sym(":") { self.bump(); loop { match self.bump() { Some(T::Id(n)) => implements.push(n), o => return Err(format!("interface name, got {:?}", o)) } if self.at_sym(",") { self.bump(); } else { break; } } }
+                    self.eat_sym("{")?;
+                    let mut fields = Vec::new();
+                    while !self.at_sym("}") {
+                        if self.at_kw("fun") {
+                            self.bump();
+                            let mname = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("method name, got {:?}", o)) };
+                            self.eat_sym("(")?;
+                            let mut mparams: Vec<(String, Ty)> = alloc::vec![("self".to_string(), Ty::Struct(name.clone()))];
+                            while !self.at_sym(")") {
+                                let pn = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("param name, got {:?}", o)) };
+                                self.eat_sym(":")?;
+                                let pt = self.parse_type()?;
+                                mparams.push((pn, pt));
+                                if self.at_sym(",") { self.bump(); }
+                            }
+                            self.eat_sym(")")?;
+                            let ret = if self.at_sym("->") { self.bump(); self.parse_type()? } else { Ty::Void };
+                            self.eat_sym("{")?;
+                            let body = self.parse_block()?;
+                            funcs.push(Func { name: alloc::format!("{}_{}", name, mname), params: mparams, ret, body, bounds: self.type_bounds.clone(), defaults: Vec::new(), ext_recv: None });
+                            continue;
+                        }
+                        let fname = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("field name, got {:?}", o)) };
+                        self.eat_sym(":")?;
+                        let ft = self.parse_type()?;
+                        fields.push((fname, ft));
+                        if self.at_sym(",") { self.bump(); }
+                    }
+                    self.eat_sym("}")?;
+                    if structs.iter().any(|s| s.name == name) { return Err(format!("duplicate struct `{}`", name)); }
+                    structs.push(StructDef { name, fields, implements, is_data: false, is_sealed: true });
                     self.type_params = saved_tp;
                     self.type_bounds = saved_bounds;
                 }
@@ -605,7 +651,7 @@ impl P {
                     }
                     self.eat_sym("}")?;
                     if structs.iter().any(|s| s.name == name) { return Err(format!("duplicate struct `{}`", name)); }
-                    structs.push(StructDef { name, fields, implements, is_data });
+                    structs.push(StructDef { name, fields, implements, is_data, is_sealed: false });
                     self.type_params = saved_tp;
                     self.type_bounds = saved_bounds;
                 }
@@ -817,6 +863,13 @@ impl P {
         }
     }
 
+    /// Parse an expression that must NOT consume a following `is` (when-arm body).
+    fn parse_expr_no_is(&mut self) -> Result<Expr, String> {
+        let saved = self.no_is; self.no_is = true;
+        let r = self.parse_expr();
+        self.no_is = saved; r
+    }
+
     fn parse_expr(&mut self) -> Result<Expr, String> {
         let mut l = self.parse_or()?;
         while self.at_sym("?:") { self.bump(); let r = self.parse_or()?; l = Expr::Elvis(Box::new(l), Box::new(r)); }
@@ -835,7 +888,7 @@ impl P {
     fn parse_cmp(&mut self) -> Result<Expr, String> {
         let mut l = self.parse_add()?;
         loop {
-            if self.at_kw("is") {
+            if !self.no_is && self.at_kw("is") {
                 self.bump();
                 let t = self.parse_type()?;
                 l = Expr::IsType(Box::new(l), t);
@@ -973,21 +1026,33 @@ impl P {
                         seen_else = true;
                     } else {
                         if seen_else { return Err("`else` must be the last arm of `when`".into()); }
-                        // one or more conditions: `a, b -> expr`  or  `c { expr }`
-                        let mut conds = alloc::vec![self.parse_expr()?];
-                        while self.at_sym(",") { self.bump(); conds.push(self.parse_expr()?); }
+                        // one or more conditions: `a, b -> expr`  or  `c { expr }`, or a type
+                        // test `is T -> expr` (subject tested against T).
+                        let parse_arm_cond = |p: &mut P| -> Result<Expr, String> {
+                            if p.at_kw("is") {
+                                p.bump();
+                                let t = p.parse_type()?;
+                                Ok(Expr::IsType(Box::new(Expr::Var("__when_subject".to_string())), t))
+                            } else { p.parse_expr() }
+                        };
+                        let mut conds = alloc::vec![parse_arm_cond(self)?];
+                        while self.at_sym(",") { self.bump(); conds.push(parse_arm_cond(self)?); }
                         if self.at_sym("->") {
                             self.bump();
-                            let e = self.parse_expr()?;
+                            let e = self.parse_expr_no_is()?;
                             for c in conds { arms.push((Some(c), e.clone())); }
                         } else {
-                            self.eat_sym("{")?; let e = self.parse_expr()?; self.eat_sym("}")?;
+                            self.eat_sym("{")?; let e = self.parse_expr_no_is()?; self.eat_sym("}")?;
                             for c in conds { arms.push((Some(c), e.clone())); }
                         }
                     }
                 }
                 self.eat_sym("}")?;
-                if !seen_else { return Err("`when`-expression needs an `else` arm".into()); }
+                // `else` is required for ordinary `when`; it may be omitted only when every arm is
+                // a type test (`is T ->`), i.e. a sealed-exhaustive match (checked later).
+                if !seen_else && !arms.iter().all(|(c, _)| matches!(c, Some(Expr::IsType(..)))) {
+                    return Err("`when`-expression needs an `else` arm".into());
+                }
                 Ok(Expr::When(Box::new(subject), arms))
             }
             Some(T::Id(n)) => {
@@ -1054,6 +1119,8 @@ struct Checker {
     enums: BTreeMap<String, alloc::vec::Vec<String>>,
     data_classes: BTreeMap<String, alloc::vec::Vec<(String, Ty)>>,
     exts: BTreeMap<String, (Ty, Ty, String)>,
+    /// For each sealed base: the set of concrete descendants (direct+transitive subclasses).
+    sealed: BTreeMap<String, alloc::vec::Vec<String>>,
     structs: BTreeMap<String, Vec<(String, Ty)>>,
     parents: BTreeMap<String, String>,
     cur_ret: Ty,
@@ -1090,6 +1157,10 @@ impl Checker {
         // T is assignable to T? (a non-null value widens to nullable).
         if let Ty::Nullable(inner) = to {
             if &**inner == from || self.assignable(from, inner) { return true; }
+        }
+        // Subtype widening: a struct is assignable to any ancestor struct in its chain.
+        if let (Ty::Struct(a), Ty::Struct(b)) = (from, to) {
+            if struct_chain(a, &self.parents).iter().skip(1).any(|x| x == b) { return true; }
         }
         false
     }
@@ -1269,12 +1340,26 @@ impl Checker {
             Expr::When(subj, arms) => {
                 let st = self.check_expr(subj);
                 let mut result: Option<Ty> = None;
+                // sealed exhaustiveness: gather the tested subtypes, and whether an `else` exists.
+                let mut covered: alloc::vec::Vec<String> = alloc::vec::Vec::new();
+                let mut has_else = false;
                 for (cond, body) in arms {
-                    if let Some(c) = cond {
-                        let ct = self.check_expr(c);
-                        if !self.assignable(&ct, &st) && !self.assignable(&st, &ct) {
-                            self.fail(format!("`when` arm value `{}` cannot match subject `{}`", ct.show(), st.show()));
+                    match cond {
+                        Some(c) => {
+                            if let Expr::IsType(_, Ty::Struct(tn)) = c {
+                                // type-test arm: `is Sub`; validate the type name exists.
+                                if !self.structs.contains_key(tn) && !self.enums.contains_key(tn) {
+                                    self.fail(format!("`is` unknown type `{}`", tn));
+                                }
+                                covered.push(tn.clone());
+                            } else {
+                                let ct = self.check_expr(c);
+                                if !self.assignable(&ct, &st) && !self.assignable(&st, &ct) {
+                                    self.fail(format!("`when` arm value `{}` cannot match subject `{}`", ct.show(), st.show()));
+                                }
+                            }
                         }
+                        None => has_else = true,
                     }
                     let bt = self.check_expr(body);
                     match &result {
@@ -1283,6 +1368,18 @@ impl Checker {
                             if self.assignable(&bt, rt) { }
                             else if self.assignable(rt, &bt) { result = Some(bt); }
                             else { self.fail(format!("`when` arms have incompatible types `{}` vs `{}`", rt.show(), bt.show())); }
+                        }
+                    }
+                }
+                // If the subject is a sealed type and there's no `else`, require every descendant.
+                if !has_else {
+                    if let Ty::Struct(sn) = &st {
+                        if let Some(desc) = self.sealed.get(sn).cloned() {
+                            for d in &desc {
+                                if !covered.contains(d) {
+                                    self.fail(format!("non-exhaustive `when` on sealed `{}`: missing `is {}` (add it or an `else`)", sn, d));
+                                }
+                            }
                         }
                     }
                 }
@@ -2016,7 +2113,7 @@ fn normalize_calls_stmts(stmts: &mut Vec<Stmt>, defs: &BTreeMap<String, (Vec<Str
 
 /// Type-check a Jade program. Returns `Err(TypeError)` if any rule is violated.
 pub fn check(src: &str) -> Result<(), TypeError> {
-    let mut p = P { t: lex(src).map_err(TypeError)?, i: 0, type_params: Vec::new(), type_bounds: BTreeMap::new() };
+    let mut p = P { t: lex(src).map_err(TypeError)?, i: 0, type_params: Vec::new(), type_bounds: BTreeMap::new(), no_is: false };
     let (enum_defs, interface_defs, struct_defs, object_defs, funcs) = p.parse_program().map_err(TypeError)?;
     let iface_names: BTreeMap<String, ()> = interface_defs.iter().map(|i| (i.name.clone(), ())).collect();
     let parents = classify_parents(&struct_defs, &iface_names).map_err(TypeError)?;
@@ -2059,7 +2156,21 @@ pub fn check(src: &str) -> Result<(), TypeError> {
     let enums: BTreeMap<String, alloc::vec::Vec<String>> = enum_defs.iter().map(|e| (e.name.clone(), e.variants.clone())).collect();
     let data_classes: BTreeMap<String, alloc::vec::Vec<(String, Ty)>> = struct_defs.iter().filter(|s| s.is_data).map(|s| (s.name.clone(), s.fields.clone())).collect();
     let exts = build_ext_map(&funcs);
-    let mut ck = Checker { sigs, bounds: BTreeMap::new(), enums, data_classes, exts, structs, parents, cur_ret: Ty::Void, vars: BTreeMap::new(), err: None };
+    // Sealed hierarchies: collect the transitive descendants of each sealed base.
+    let mut sealed: BTreeMap<String, alloc::vec::Vec<String>> = BTreeMap::new();
+    for sd in &struct_defs {
+        if sd.is_sealed {
+            let mut desc: alloc::vec::Vec<String> = alloc::vec::Vec::new();
+            for other in &struct_defs {
+                if other.name == sd.name { continue; }
+                // is `other` a (transitive) subclass of sd.name?
+                let chain = struct_chain(&other.name, &parents);
+                if chain.len() > 1 && chain.iter().skip(1).any(|a| a == &sd.name) { desc.push(other.name.clone()); }
+            }
+            sealed.insert(sd.name.clone(), desc);
+        }
+    }
+    let mut ck = Checker { sigs, bounds: BTreeMap::new(), enums, data_classes, exts, sealed, structs, parents, cur_ret: Ty::Void, vars: BTreeMap::new(), err: None };
     for f in &funcs {
         ck.vars.clear();
         for (n, t) in &f.params { ck.vars.insert(n.clone(), (t.clone(), false)); }
@@ -2546,7 +2657,7 @@ fn jssa_stmts(b: &mut Sb, stmts: &[Stmt], fns: &alloc::collections::BTreeMap<Str
 /// Lower a Jade program to the canonical SSA IR.
 pub fn lower_ssa(src: &str) -> Result<SP, String> {
     check(src).map_err(|e| format!("{}", e))?;
-    let mut p = P { t: lex(src)?, i: 0, type_params: Vec::new(), type_bounds: BTreeMap::new() };
+    let mut p = P { t: lex(src)?, i: 0, type_params: Vec::new(), type_bounds: BTreeMap::new(), no_is: false };
     let (enums, interfaces, structs, object_defs, funcs) = p.parse_program()?;
     // Own the funcs so we can rewrite lambda nodes in place.
     let mut funcs: Vec<Func> = funcs.into_iter().collect();
@@ -2622,6 +2733,11 @@ fn jssa_when(
     out: Reg,
     fns: &alloc::collections::BTreeMap<String, u16>,
 ) -> Result<(), String> {
+    if idx >= arms.len() {
+        // Exhaustive sealed `when` with no `else` and no runtime match: leave the result cell
+        // at its default (the compiler proved all cases covered, so this is unreachable).
+        return Ok(());
+    }
     let (cond, body) = &arms[idx];
     let body2 = body.clone();
     match cond {
@@ -2632,9 +2748,16 @@ fn jssa_when(
             Ok(())
         }
         Some(c) => {
-            let cv = jssa_expr(b, c, fns)?;
-            // equality: subj == cv  (BinOp::Eq handles int/str/bool)
-            let eq = b.bin(BinOp::Eq, subj, cv);
+            // `when (x) { is T -> ... }` — a type-test arm: compare subj.__type to "T".
+            let eq = if let Expr::IsType(_, Ty::Struct(tn)) = c {
+                let tag = b.const_str(tn);
+                let ty = b.field_get(subj, "__type");
+                b.bin(BinOp::Eq, ty, tag)
+            } else {
+                let cv = jssa_expr(b, c, fns)?;
+                // equality: subj == cv  (BinOp::Eq handles int/str/bool)
+                b.bin(BinOp::Eq, subj, cv)
+            };
             let rest: alloc::vec::Vec<(Option<Expr>, Expr)> = arms.to_vec();
             let next = idx + 1;
             b.if_else(
