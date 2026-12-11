@@ -354,13 +354,13 @@ fn main() {
             "golike" => Some(easy_lang_compiler::mini_ssa::golike_with_std(&src)),
             "kotlinlike" => Some(easy_lang_compiler::mini_ssa::kotlinlike_with_std(&src)),
             "dartlike" => Some(easy_lang_compiler::mini_ssa::dartlike_with_std(&src)),
+            "basalt" => Some(easy_lang_compiler::basalt::to_ssa(&src)),
             _ => None,
         };
         let ssa = if let Some(d) = direct_ssa {
             match d { Ok(x) => x, Err(e) => { eprintln!("compile error: {}", e); std::process::exit(1); } }
         } else {
             let prog = match lang.as_str() {
-                "basalt" => easy_lang_compiler::basalt::to_ir_program(&src),
                 "opal" => easy_lang_compiler::opal::to_ir_program(&src),
                 "flint" | "jade" | "quartz" | "amber" | "graphite" | "mica" | "spinel"
                 | "obsidian" | "onyx" | "slate" | "fluorite" | "tourmaline" | "diamond"
@@ -400,8 +400,7 @@ fn main() {
             "slate" => easy_lang_compiler::slate::lower_ssa(&src),
             // Basalt and Opal already lower to the stack IR; route them through the shared
             // stack->SSA converter so they run on the same SSA pipeline.
-            "basalt" => easy_lang_compiler::basalt::to_ir_program(&src)
-                .and_then(|st| easy_lang_compiler::stack_to_ssa::convert(&st)),
+            "basalt" => easy_lang_compiler::basalt::to_ssa(&src),
             "opal" => easy_lang_compiler::opal::to_ir_program(&src)
                 .and_then(|st| easy_lang_compiler::stack_to_ssa::convert(&st)),
             "golike" => easy_lang_compiler::mini_ssa::golike_with_std(&src),
@@ -446,7 +445,7 @@ fn main() {
         let file = match argv.get(2) { Some(f) => f.clone(), None => { eprintln!("usage: easyc --wasm <lang> <file> [-o out.wasm]"); std::process::exit(2); } };
         let src = std::fs::read_to_string(&file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
         let ssa: Result<easy_lang_compiler::ssa::Program, String> = match lang.as_str() {
-            "basalt" => easy_lang_compiler::basalt::to_ir_program(&src).and_then(|s| easy_lang_compiler::stack_to_ssa::convert(&s)),
+            "basalt" => easy_lang_compiler::basalt::to_ssa(&src),
             "opal" => easy_lang_compiler::opal::to_ir_program(&src).and_then(|s| easy_lang_compiler::stack_to_ssa::convert(&s)),
             "flint" => easy_lang_compiler::flint_ssa::lower_ssa(&src),
             "jade" => easy_lang_compiler::jade::lower_ssa(&src),

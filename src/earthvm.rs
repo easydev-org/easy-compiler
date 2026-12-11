@@ -209,7 +209,7 @@ impl EarthVm {
 /// languages that have no SSA lowering (currently only the script VM, Opal).
 pub fn lower_ssa_for(lang: &str, src: &str) -> Option<Result<crate::ssa::Program, String>> {
     let r = match lang {
-        "basalt" => crate::basalt::to_ir_program(src).and_then(|st| crate::stack_to_ssa::convert(&st)),
+        "basalt" => crate::basalt::to_ssa(src),
         "golike" => crate::mini_ssa::golike_with_std(src),
         "kotlinlike" => crate::mini_ssa::kotlinlike_with_std(src),
         "dartlike" => crate::mini_ssa::dartlike_with_std(src),
