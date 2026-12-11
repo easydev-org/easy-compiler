@@ -1404,12 +1404,6 @@ impl Checker {
                 self.check_expr(&args[0]);
                 Ty::Void
             }
-        Expr::Call(name, args) if name == "abs" || name == "min" || name == "max" => {
-                let want = if name == "abs" { 1 } else { 2 };
-                if args.len() != want { self.fail(format!("`{}` takes {} arg(s)", name, want)); }
-                for a in args { let t = self.check_expr(a); if t != Ty::Int { self.fail(format!("`{}` needs i64 args, got `{}`", name, t.show())); } }
-                Ty::Int
-            }
             Expr::Call(name, args) if name == "mapOf" => {
                 if args.len() % 2 != 0 { self.fail("`mapOf` takes an even number of args (k, v, ...)".into()); }
                 let mut kt = Ty::Int; let mut vt = Ty::Int;
@@ -2403,13 +2397,27 @@ fun [i64].reversed() -> [i64] { var r: [i64] = []
   while i >= 0 { r = r + [self[i]]
     i = i - 1 }
   return r }
+fun abs(x: i64) -> i64 { if x < 0 { return 0 - x } else { return x } }
+fun min(a: i64, b: i64) -> i64 { if a < b { return a } else { return b } }
+fun max(a: i64, b: i64) -> i64 { if a > b { return a } else { return b } }
+"#;
+
+/// The `math` module (opt-in via `import math`): extra integer math helpers in Jade.
+const MATH_SRC: &str = r#"
+fun gcd(a: i64, b: i64) -> i64 { var x = abs(a)
+  var y = abs(b)
+  while y != 0 { val t = y
+    y = x % y
+    x = t }
+  return x }
+fun clamp(x: i64, lo: i64, hi: i64) -> i64 { if x < lo { return lo } else { if x > hi { return hi } else { return x } } }
 "#;
 
 /// The available std modules (name -> Jade source). `std` is imported implicitly; others must
 /// be requested with `import <name>`. This is the language-level standard library: everything a
 /// module provides is ordinary Jade source (extension functions / helpers), not VM builtins.
 fn std_modules() -> alloc::vec::Vec<(&'static str, &'static str)> {
-    alloc::vec![("std", STD_SRC)]
+    alloc::vec![("std", STD_SRC), ("math", MATH_SRC)]
 }
 
 /// Validate requested module names against the known modules.
@@ -3359,12 +3367,6 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
             let mut regs = Vec::new();
             for a in args { regs.push(jssa_expr(b, a, fns)?); }
             b.coll_op(CollOp::NewDict, &regs)
-        }
-        Expr::Call(name, args) if name == "abs" || name == "min" || name == "max" => {
-            let mut regs = Vec::new();
-            for a in args { regs.push(jssa_expr(b, a, fns)?); }
-            let op = match name.as_str() { "abs" => B::Abs, "min" => B::Min, _ => B::Max };
-            b.builtin(op, &regs, STy::I64)
         }
         Expr::Call(name, args) => {
             let mut regs = Vec::new();
