@@ -15,7 +15,6 @@
 //! `Print` (host import), `Ret`/`Halt`. Strings/builtins stay on native for now.
 
 use crate::ssa::{BinOp, Block, Func, Inst, Program, Reg, Term, Ty};
-use crate::target::{Backend, Output, Tier};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -309,18 +308,9 @@ impl SsaWasmBackend {
     }
 }
 
-impl Backend for SsaWasmBackend {
-    fn id(&self) -> &'static str { "ssa-wasm32" }
-    fn output(&self) -> Output { Output::Wasm }
-    fn tier(&self) -> Tier { Tier::Aot }
-    fn supports(&self, _instr: &crate::ir::Instr) -> bool { true }
-    fn compile(&self, _program: &crate::ir::Program) -> Result<Vec<u8>, String> {
-        Err("ssa-wasm32 compiles SSA programs; use compile_ssa".into())
-    }
-}
 
 /// Whether every function is in the wasm subset (ints/bools/locals/calls/print, no strings).
-fn ssa_wasm_supported(p: &Program) -> bool {
+pub fn ssa_wasm_supported(p: &Program) -> bool {
     !p.funcs.is_empty() && p.funcs.iter().all(|f| {
         f.blocks.iter().all(|b| b.insts.iter().all(|i| !matches!(i,
             Inst::Str(..) | Inst::NewAgg(..) | Inst::AggGet(..) | Inst::AggSet(..)
