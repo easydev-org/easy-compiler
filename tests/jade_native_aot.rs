@@ -83,9 +83,9 @@ fn zero_capture_closure_native() {
 }
 
 #[test]
-fn capturing_closure_rejected_natively() {
-    // A capturing closure is outside the native subset: native compilation must fail (so callers
-    // use the interpreter) rather than silently miscompute.
+fn capturing_closure_native() {
+    // A capturing closure passes its captured values as leading args to the statically-dispatched
+    // lambda (params = [captures..., arg]). k=10; f(5) -> 15.
     let src = "fun main() -> i64 { val k = 10\nval f = { x -> x + k }\nreturn f(5) }";
-    assert!(compile_native(src).is_err(), "capturing closure must be rejected by native backend");
+    assert_eq!(run_native(src), 15);
 }

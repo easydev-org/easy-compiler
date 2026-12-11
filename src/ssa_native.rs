@@ -145,7 +145,7 @@ pub fn compile_program_at_base(p: &Program, base: u64) -> Result<Vec<u8>, String
         while let Some(fi) = st.pop() {
             if !reachable.insert(fi) { continue; }
             if let Some(f) = p.funcs.get(fi) {
-                for b in &f.blocks { for ins in &b.insts { match ins { Inst::Call(_, t, _) => st.push(*t as usize), Inst::MakeClosure(_, t, caps) => { if caps.is_empty() { st.push(*t as usize); } }, Inst::FnAddr(_, t) => st.push(*t as usize), _ => {} } } }
+                for b in &f.blocks { for ins in &b.insts { match ins { Inst::Call(_, t, _) => st.push(*t as usize), Inst::MakeClosure(_, t, _) => st.push(*t as usize), Inst::FnAddr(_, t) => st.push(*t as usize), _ => {} } } }
             }
         }
     }
@@ -317,7 +317,7 @@ fn compile_one(isa: &dyn TargetIsa, f: &Func, all: &[Func], field_index: &BTreeM
     // Ref cells (RefNew) map to per-register stack slots (8 bytes, i64).
     let mut slots: BTreeMap<u32, ir::StackSlot> = BTreeMap::new();
     // Zero-capture closures: register holding a code pointer -> its static target func index.
-    let mut clo_target: BTreeMap<u32, u16> = BTreeMap::new();
+    let mut clo_target: BTreeMap<u32, (u16, Vec<u32>)> = BTreeMap::new();
 
     // Emit blocks. Entry gets the function params as its block params.
     for (bi, b) in f.blocks.iter().enumerate() {
@@ -395,7 +395,7 @@ fn load_args(reg_val: &BTreeMap<u32, ir::Value>, args: &[u32]) -> Result<Vec<ir:
     args.iter().map(|r| get(reg_val, *r)).collect()
 }
 
-fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, slots: &mut BTreeMap<u32, ir::StackSlot>, clo_target: &mut BTreeMap<u32, u16>, ins: &Inst, funcrefs: &[ir::FuncRef], field_index: &BTreeMap<String, u32>, nfields: u32) -> Result<(), String> {
+fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, slots: &mut BTreeMap<u32, ir::StackSlot>, clo_target: &mut BTreeMap<u32, (u16, Vec<u32>)>, ins: &Inst, funcrefs: &[ir::FuncRef], field_index: &BTreeMap<String, u32>, nfields: u32) -> Result<(), String> {
     match ins {
         Inst::Null(r) => { let z = fb.ins().iconst(types::I64, 0); reg_val.insert(*r, z); }
         Inst::I64(r, v) => {
@@ -529,39 +529,40 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, s
         Inst::ObjSet(_, _, _) | Inst::ObjRelease(_)
         | Inst::ObjRoot(_) | Inst::Schedule(_) | Inst::SendMsg(_, _) | Inst::LocalSet(_, _, _) => { /* gated out of native subset */ }
         Inst::MakeClosure(r, fidx, caps) => {
-            if !caps.is_empty() {
-                return Err(alloc::format!(
-                    "native: capturing closures are outside the native subset ({} captured); use the interpreter",
-                    caps.len()));
-            }
-            // Zero-capture closure: record its static target and materialise the code pointer
-            // (sentinel patched to base+starts[fidx], same mechanism as FnAddr/fibers).
-            clo_target.insert(*r, *fidx);
+            // Record the static target + its captured registers; materialise a code pointer (sentinel
+            // patched to base+starts[fidx]). Captures are passed as leading args on Apply (the lifted
+            // lambda's params are [captures..., arg]).
+            clo_target.insert(*r, (*fidx, caps.clone()));
             let sentinel = 0xAA00_0000_0000_0000u64 | (*fidx as u64);
             let x = fb.ins().iconst(types::I64, sentinel as i64);
             reg_val.insert(*r, x);
         }
         Inst::CallInd(r, f, arg) => {
-            let tgt = *clo_target.get(f).ok_or_else(|| String::from("native: CallInd on non-static closure; use the interpreter"))?;
+            let (tgt, caps) = clo_target.get(f).cloned().ok_or_else(|| String::from("native: CallInd on non-static closure; use the interpreter"))?;
             let fr = *funcrefs.get(tgt as usize).ok_or_else(|| alloc::format!("call target {} out of range", tgt))?;
-            let a = get(reg_val, *arg)?;
-            let c = fb.ins().call(fr, &[a]);
+            let mut cargs = Vec::with_capacity(caps.len() + 1);
+            for cr in &caps { cargs.push(get(reg_val, *cr)?); }
+            cargs.push(get(reg_val, *arg)?);
+            let c = fb.ins().call(fr, &cargs);
             let v = fb.inst_results(c)[0];
             reg_val.insert(*r, v);
         }
         Inst::CallInd2(r, f, a1, a2) => {
-            let tgt = *clo_target.get(f).ok_or_else(|| String::from("native: CallInd2 on non-static closure; use the interpreter"))?;
+            let (tgt, caps) = clo_target.get(f).cloned().ok_or_else(|| String::from("native: CallInd2 on non-static closure; use the interpreter"))?;
             let fr = *funcrefs.get(tgt as usize).ok_or_else(|| alloc::format!("call target {} out of range", tgt))?;
-            let x = get(reg_val, *a1)?;
-            let y = get(reg_val, *a2)?;
-            let c = fb.ins().call(fr, &[x, y]);
+            let mut cargs = Vec::with_capacity(caps.len() + 2);
+            for cr in &caps { cargs.push(get(reg_val, *cr)?); }
+            cargs.push(get(reg_val, *a1)?);
+            cargs.push(get(reg_val, *a2)?);
+            let c = fb.ins().call(fr, &cargs);
             let v = fb.inst_results(c)[0];
             reg_val.insert(*r, v);
         }
         Inst::Apply(r, f, args) => {
-            let tgt = *clo_target.get(f).ok_or_else(|| String::from("native: Apply on non-static closure; use the interpreter"))?;
+            let (tgt, caps) = clo_target.get(f).cloned().ok_or_else(|| String::from("native: Apply on non-static closure; use the interpreter"))?;
             let fr = *funcrefs.get(tgt as usize).ok_or_else(|| alloc::format!("call target {} out of range", tgt))?;
-            let mut cargs = Vec::with_capacity(args.len());
+            let mut cargs = Vec::with_capacity(caps.len() + args.len());
+            for cr in &caps { cargs.push(get(reg_val, *cr)?); }
             for a in args { cargs.push(get(reg_val, *a)?); }
             let c = fb.ins().call(fr, &cargs);
             let v = fb.inst_results(c)[0];
