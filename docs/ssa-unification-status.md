@@ -21,6 +21,7 @@ same three engines (interpreter / cranelift-native / wasm). This file is the sco
 | Slate | `slate::lower_ssa` | persistent maps (MapOp assoc/get/count), STM refs + commit/abort with invariant rollback + txn log |
 | Basalt | `stack_to_ssa::convert` | reuses its stack `ir::Program` -> SSA (scalars, locals, control flow, calls) |
 | Opal | `stack_to_ssa::convert` | reuses its stack `ir::Program` -> SSA |
+| Flint | `flint_ssa::lower_ssa` | scalar subset (arith/if/while/fn/return/print) lowers to SSA; rich features still use backend.rs |
 
 SSA feature coverage: scalars, aggregates/arrays, named records, Result, first-class
 closures, thunks (MakeThunk/Force), mutable cells (RefNew/RefGet/RefSet).
@@ -47,7 +48,7 @@ uses a feature SSA must gain first — this is the concrete migration queue:
 | Tourmaline | arrays done; **multiple dispatch** remains | array/broadcast subset on SSA; dispatch-by-type needs runtime tags |
 | Graphite | ~~AOT via Flint path~~ **runtime DONE** | runtime now lowers to SSA (check() still enforces ownership) |
 | Basalt | ~~stack IR~~ **DONE via converter** | `stack_to_ssa::convert` maps its ir::Program to SSA |
-| Flint | (own AST→cranelift backend `backend.rs`) | retire `backend.rs`; lower Flint AST → SSA (has structs/ref/defer/switch → needs SSA struct/ref/defer/switch) |
+| Flint | **scalar subset DONE**; structs/refs/arrays/switch/defer remain | `flint_ssa::lower_ssa` covers scalars; backend.rs retained for rich features until they lower too |
 | Opal | ~~VM/stack IR~~ **DONE via converter (scalar subset)** | `stack_to_ssa::convert`; dynamic objects/dicts still fall back |
 
 ## What "unified" requires (ordered)

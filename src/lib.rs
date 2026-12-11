@@ -79,6 +79,7 @@ pub mod ssa;
 pub mod ssa_wasm;
 pub mod ssa_native;
 pub mod stack_to_ssa;
+pub mod flint_ssa;
 
 use alloc::string::String;
 use alloc::vec::Vec;
