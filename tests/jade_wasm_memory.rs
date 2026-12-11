@@ -172,3 +172,23 @@ fn generator_yields_wasm() {
         assert_eq!(run_wasm(&w, "gen").expect("node run"), vec!["0", "1", "2", "3"]);
     }
 }
+
+#[test]
+fn async_task_await_wasm() {
+    // async task: SpawnTask bump-allocates an 8-byte cell, runs the task, stores its result; Await loads.
+    // inc(41) == 42.
+    let mut tf = FnBuilder::new("inc", &[("x", Ty::I64)]);
+    let x = tf.load("x").unwrap(); let one = tf.const_i64(1);
+    let r = tf.bin(BinOp::Add, x, one); tf.ret(r);
+    let mut m = FnBuilder::new("main", &[]);
+    let a = m.const_i64(41);
+    let h = m.spawn_task(1, &[a]);
+    let v = m.await_task(h);
+    m.print(v);
+    let mut pb = ProgramBuilder::new(); pb.add(m.finish()); pb.add(tf.finish());
+    let p = pb.build().unwrap();
+    let w = easy_lang_compiler::ssa_wasm::SsaWasmBackend.compile_ssa(&p).expect("wasm");
+    if have_node() {
+        assert_eq!(run_wasm(&w, "async").expect("node run"), vec!["42"]);
+    }
+}

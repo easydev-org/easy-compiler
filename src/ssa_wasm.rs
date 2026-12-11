@@ -369,7 +369,27 @@ fn emit_inst(out: &mut Vec<u8>, l: &Layout, f: &Func, ins: &Inst, clo: &mut allo
             lget(out, lreg(l, *found)); out.push(OP_I64_ADD);
             out.push(OP_I64_STORE); uleb(out, 3); uleb(out, 0);
         }
-        Inst::SpawnTask(r, _, _) | Inst::Await(r, _) | Inst::SpawnDyn(r, _, _) => { i64c(out, 0); lset(out, lreg(l, *r)); }
+        Inst::SpawnTask(r, fidx, args) => {
+            // Eager task: base = sp (save as handle in r); sp += 8. Run task; store result at base.
+            out.push(OP_GLOBAL_GET); uleb(out, 0);          // base (i32)
+            out.push(OP_I64_EXTEND_I32_U);
+            lset(out, lreg(l, *r));                         // r = base (i64 handle)
+            out.push(OP_GLOBAL_GET); uleb(out, 0);          // [addr:i32]
+            for a in args { lget(out, lreg(l, *a)); }       // [addr, arg...]
+            out.push(OP_CALL); uleb(out, (1 + *fidx as u32) as u64); // [addr, result]
+            out.push(OP_I64_STORE); uleb(out, 3); uleb(out, 0);      // []
+            // sp += 8
+            out.push(OP_GLOBAL_GET); uleb(out, 0);
+            out.push(OP_I32_CONST); sleb(out, 8);
+            out.push(OP_I32_ADD);
+            out.push(OP_GLOBAL_SET); uleb(out, 0);
+        }
+        Inst::Await(r, h) => {
+            lget(out, lreg(l, *h)); out.push(OP_I32_WRAP_I64);
+            out.push(OP_I64_LOAD); uleb(out, 3); uleb(out, 0);
+            lset(out, lreg(l, *r));
+        }
+        Inst::SpawnDyn(r, _, _) => { i64c(out, 0); lset(out, lreg(l, *r)); }
         Inst::Yield(val) => {
             // values[count] = val; count++
             i32c(out, GEN_SCRATCH as i32); out.push(OP_I64_LOAD); uleb(out, 3); uleb(out, 0); // count
