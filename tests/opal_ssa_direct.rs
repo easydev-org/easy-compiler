@@ -27,19 +27,7 @@ fn opal_ssa_containers() {
 }
 
 #[test]
-fn opal_ssa_matches_old_stack_path() {
-    // Parity with the former Opal -> stack IR -> SSA pipeline, for the shared subset.
-    for src in [
-        "let x = 6 * 7\nprint(x)",
-        "fn add(a, b) { return a + b }\nfn mul(a, b) { return a * b }\nprint(add(mul(2,3), 4))",
-        "let a = [1,2]\nlet b = a\nb[0] = 99\nprint(a[0])",
-    ] {
-        let direct = run(src);
-        let old = {
-            let st = opal::to_ir_program(src).unwrap();
-            let ssa = easy_lang_compiler::stack_to_ssa::convert(&st).unwrap();
-            Interp::run_program(&ssa).unwrap()
-        };
-        assert_eq!(direct, old, "parity for {:?}", src);
-    }
+fn opal_ssa_alias_semantics() {
+    // List aliasing is value-identity through the SSA cell arena.
+    assert_eq!(run("let a = [1,2]\nlet b = a\nb[0] = 99\nprint(a[0])"), vec!["99".to_string()]);
 }

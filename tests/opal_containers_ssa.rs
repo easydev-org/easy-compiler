@@ -1,11 +1,9 @@
 // Opal container programs (list/dict/len/index/index-set) lower to the canonical SSA IR and
 // run on the SSA interpreter — no legacy ir::Interp path.
-use easy_lang_compiler::{opal, stack_to_ssa, ssa::Interp};
+use easy_lang_compiler::{opal, ssa::Interp};
 
 fn run(src: &str) -> Vec<String> {
-    let stack = opal::to_ir_program(src).unwrap();
-    let ssa = stack_to_ssa::convert(&stack).expect("convert to SSA");
-    Interp::run_program(&ssa).unwrap()
+    Interp::run_program(&opal::to_ssa(src).expect("opal->ssa")).unwrap()
 }
 
 #[test]

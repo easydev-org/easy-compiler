@@ -1,6 +1,6 @@
 //! **Direct SSA compiler for the golike / kotlinlike / dartlike dialects** — the same
 //! surface as `ir::mini`, but it emits the canonical [`crate::ssa::Program`] directly (no
-//! intermediate stack IR). This lets the script dialects reach SSA without `stack_to_ssa`.
+//! intermediate stack IR). This lets the script dialects reach SSA without a stack-IR round trip.
 //!
 //! It reuses the `FnBuilder` (virtual registers + block params) so `if`/`while`/`for`/
 //! `break`/`continue` thread live variables through phis automatically.

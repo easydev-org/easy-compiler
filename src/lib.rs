@@ -73,7 +73,6 @@ pub mod target;
 pub mod ssa;
 pub mod ssa_wasm;
 pub mod ssa_native;
-pub mod stack_to_ssa;
 pub mod mini_ssa;
 pub mod opal_ssa;
 pub mod flint_ssa;
