@@ -112,6 +112,8 @@ enum Stmt {
     FieldSet(String, String, Expr),
     Return(Expr),
     Print(Expr),
+    /// A bare expression statement, e.g. `xs.forEach { x -> ... }`.
+    ExprStmt(Expr),
     Break,
     Continue,
     If { cond: Expr, then: Vec<Stmt>, els: Vec<Stmt> },
@@ -400,6 +402,25 @@ impl P {
             }
             Some(T::Id(_)) => {
                 let name = match self.bump() { Some(T::Id(n)) => n, _ => unreachable!() };
+                // method-call statement: `name.method(...)` or `name.method { ... }`
+                if self.at_sym(".") && matches!(self.t.get(self.i + 2), Some(T::Sym(x)) if x == "(" || x == "{") {
+                    let mut e = Expr::Var(name.clone());
+                    while self.at_sym(".") {
+                        self.bump();
+                        let f = match self.bump() { Some(T::Id(x)) => x, o => return Err(format!("method name, got {:?}", o)) };
+                        if self.at_sym("(") {
+                            self.bump();
+                            let mut args = Vec::new();
+                            while !self.at_sym(")") { args.push(self.parse_expr()?); if self.at_sym(",") { self.bump(); } }
+                            self.eat_sym(")")?;
+                            e = Expr::Method(Box::new(e), f, args);
+                        } else if self.at_sym("{") {
+                            let lam = self.parse_primary()?;
+                            e = Expr::Method(Box::new(e), f, alloc::vec![lam]);
+                        } else { break; }
+                    }
+                    return Ok(Some(Stmt::ExprStmt(e)));
+                }
                 // `name[idx,...] = expr`  (single index)  or  `name = expr`
                 if self.at_sym("[") {
                     self.bump();
@@ -513,6 +534,10 @@ impl P {
                     while !self.at_sym(")") { args.push(self.parse_expr()?); if self.at_sym(",") { self.bump(); } }
                     self.eat_sym(")")?;
                     e = Expr::Method(Box::new(e), f, args);
+                } else if self.at_sym("{") {
+                    // trailing-lambda method call: `xs.map { x -> ... }`
+                    let lam = self.parse_primary()?; // parses the `{ x -> ... }` lambda
+                    e = Expr::Method(Box::new(e), f, alloc::vec![lam]);
                 } else {
                     e = Expr::Field(Box::new(e), f);
                 }
@@ -751,7 +776,12 @@ impl Checker {
                 match t { Ty::List(_) | Ty::Str => {}, other => self.fail(format!("`len` needs a list or string, got `{}`", other.show())) }
                 Ty::Int
             }
-            Expr::Call(name, args) if name == "abs" || name == "min" || name == "max" => {
+            Expr::Call(name, args) if name == "print" || name == "println" => {
+                if args.len() != 1 { self.fail(format!("`{}` takes 1 arg in expression position", name)); }
+                self.check_expr(&args[0]);
+                Ty::Void
+            }
+        Expr::Call(name, args) if name == "abs" || name == "min" || name == "max" => {
                 let want = if name == "abs" { 1 } else { 2 };
                 if args.len() != want { self.fail(format!("`{}` takes {} arg(s)", name, want)); }
                 for a in args { let t = self.check_expr(a); if t != Ty::Int { self.fail(format!("`{}` needs i64 args, got `{}`", name, t.show())); } }
@@ -870,8 +900,30 @@ impl Checker {
             }
         Expr::Method(recv, mname, args) => {
                 let rt = self.check_expr(recv);
+                // List higher-order methods take a lambda argument.
+                if let Ty::List(elem) = &rt {
+                    let elem = (**elem).clone();
+                    match mname.as_str() {
+                        "map" | "filter" | "forEach" => {
+                            if args.len() != 1 { self.fail(format!("`{}` takes 1 lambda argument", mname)); }
+                            let at = self.check_expr(&args[0]);
+                            match &at {
+                                Ty::Fn(a, r) => {
+                                    if **a != elem { self.fail(format!("`{}` lambda must take `{}`, got `{}`", mname, elem.show(), a.show())); }
+                                    match mname.as_str() {
+                                        "map" => return Ty::List(r.clone()),
+                                        "filter" => { if **r != Ty::Bool { self.fail(format!("`filter` lambda must return bool, got `{}`", r.show())); } return Ty::List(Box::new(elem)); }
+                                        _ => return Ty::Void, // forEach
+                                    }
+                                }
+                                other => { self.fail(format!("`{}` needs a lambda, got `{}`", mname, other.show())); return Ty::Int; }
+                            }
+                        }
+                        _ => { self.fail(format!("unknown list method `{}`", mname)); return Ty::Int; }
+                    }
+                }
                 if rt != Ty::Str {
-                    self.fail(format!("method `{}` is only defined on str, got `{}`", mname, rt.show()));
+                    self.fail(format!("method `{}` is only defined on str or list, got `{}`", mname, rt.show()));
                 }
                 self.check_string_method(mname, args)
             }
@@ -993,6 +1045,7 @@ impl Checker {
                 }
             }
             Stmt::Print(e) => { self.check_expr(e); }
+            Stmt::ExprStmt(e) => { self.check_expr(e); }
             Stmt::Break | Stmt::Continue => {}
             Stmt::If { cond, then, els } => {
                 let ct = self.check_expr(cond);
@@ -1236,6 +1289,38 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
         }
         Expr::Method(recv, mname, args) => {
             let r = jssa_expr(b, recv, fns)?;
+            // List higher-order methods: map/filter/forEach over a lambda.
+            if matches!(mname.as_str(), "map" | "filter" | "forEach") {
+                let fv = jssa_expr(b, &args[0], fns)?;
+                let len = b.coll_op(CollOp::Len, &[r]);
+                let zero = b.const_i64(0);
+                let icell = b.ref_new(zero);
+                let acc = b.coll_op(CollOp::NewList, &[]); // result list (cell)
+                let is_map = mname == "map";
+                let is_filter = mname == "filter";
+                let r2 = r;
+                b.while_loop(
+                    |bb| { let i = bb.ref_get(icell); Ok(bb.bin(BinOp::Lt, i, len)) },
+                    |bb| {
+                        let i = bb.ref_get(icell);
+                        let elem = bb.coll_op(CollOp::ListGet, &[r2, i]);
+                        let res = bb.call_ind(fv, elem);
+                        if is_map {
+                            bb.builtin(B::Append, &[acc, res], STy::Unit);
+                        } else if is_filter {
+                            // if res { acc.append(elem) }
+                            bb.if_else(res,
+                                |c| { c.builtin(B::Append, &[acc, elem], STy::Unit); Ok(()) },
+                                |_| Ok(()))?;
+                        }
+                        // forEach: the call's side effect stands; nothing to accumulate
+                        let one = bb.const_i64(1);
+                        let ni = bb.bin(BinOp::Add, i, one);
+                        bb.ref_set(icell, ni);
+                        Ok(())
+                    }).map_err(|e| format!("{}", e))?;
+                if mname == "forEach" { b.const_i64(0) } else { acc }
+            } else {
             match mname.as_str() {
                 "len" => b.coll_op(CollOp::Len, &[r]),
                 "upper" => b.builtin(B::Upper, &[r], STy::Str),
@@ -1255,6 +1340,7 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
                 }
                 "substring" => { let a = jssa_expr(b, &args[0], fns)?; let c = jssa_expr(b, &args[1], fns)?; b.coll_op(CollOp::Slice, &[r, a, c]) }
                 other => return Err(format!("jade ssa: unknown method {}", other)),
+            }
             }
         }
         Expr::Interp(parts) => {
@@ -1282,6 +1368,11 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
         Expr::Call(name, args) if name == "len" => {
             let a = jssa_expr(b, &args[0], fns)?;
             b.coll_op(CollOp::Len, &[a])
+        }
+        Expr::Call(name, args) if name == "print" || name == "println" => {
+            let a = jssa_expr(b, &args[0], fns)?;
+            b.print(a);
+            b.const_i64(0)
         }
         Expr::Call(name, args) if name == "abs" || name == "min" || name == "max" => {
             let mut regs = Vec::new();
@@ -1334,6 +1425,7 @@ fn jssa_stmts(b: &mut Sb, stmts: &[Stmt], fns: &alloc::collections::BTreeMap<Str
                 let r = jssa_expr(b, e, fns).map_err(crate::ssa::SsaError::Msg)?;
                 b.print(r);
             }
+            Stmt::ExprStmt(e) => { let _ = jssa_expr(b, e, fns).map_err(crate::ssa::SsaError::Msg)?; }
             Stmt::Return(e) => {
                 let r = jssa_expr(b, e, fns).map_err(crate::ssa::SsaError::Msg)?;
                 b.ret(r);
@@ -1521,7 +1613,7 @@ fn lift_stmt(st: &mut Stmt, base: u16, env: &mut Vec<String>, lifted: &mut Vec<F
         Stmt::Assign(_, e) => lift_expr(e, base, env, lifted),
         Stmt::IndexSet(_, a, b) => { lift_expr(a, base, env, lifted); lift_expr(b, base, env, lifted); }
         Stmt::FieldSet(_, _, e) => lift_expr(e, base, env, lifted),
-        Stmt::Return(e) | Stmt::Print(e) => lift_expr(e, base, env, lifted),
+        Stmt::Return(e) | Stmt::Print(e) | Stmt::ExprStmt(e) => lift_expr(e, base, env, lifted),
         Stmt::If { cond, then, els } => { lift_expr(cond, base, env, lifted);
             let mut e2 = env.clone(); lift_stmts(then, base, &mut e2, lifted);
             let mut e3 = env.clone(); lift_stmts(els, base, &mut e3, lifted); }
