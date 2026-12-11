@@ -108,6 +108,8 @@ enum Expr {
     ClosureFn(u16, Vec<String>),
     /// Internal: an enum variant literal `Color.RED` (enum, variant, ordinal).
     EnumLit(String, String, i64),
+    /// A named argument in a call: `name = expr` (used by data-class `copy`).
+    NamedArg(String, Box<Expr>),
 }
 
 #[derive(Clone, Debug)]
@@ -150,6 +152,8 @@ pub struct StructDef {
     pub fields: Vec<(String, Ty)>,
     /// Interfaces this struct implements (`struct X : I`).
     pub implements: Vec<String>,
+    /// `data class`/`data struct`: auto-derived toString/equals/copy.
+    pub is_data: bool,
 }
 
 /// An enum declaration: `enum Color { RED, GREEN, BLUE }`.
@@ -231,7 +235,7 @@ fn lex(src: &str) -> Result<Vec<T>, String> {
         if c.is_ascii_alphabetic() || c == b'_' {
             let s = i; while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
             let w = core::str::from_utf8(&b[s..i]).unwrap_or("").to_string();
-            let kw = matches!(w.as_str(), "fun" | "val" | "var" | "return" | "if" | "else" | "while" | "for" | "in" | "break" | "continue" | "until" | "downTo" | "step" | "when" | "struct" | "interface" | "enum" | "null" | "true" | "false" | "Ok" | "Err");
+            let kw = matches!(w.as_str(), "fun" | "val" | "var" | "return" | "if" | "else" | "while" | "for" | "in" | "break" | "continue" | "until" | "downTo" | "step" | "when" | "struct" | "interface" | "enum" | "class" | "data" | "null" | "true" | "false" | "Ok" | "Err");
             o.push(if kw { T::Kw(w) } else { T::Id(w) });
             continue;
         }
@@ -377,7 +381,65 @@ impl P {
                     if interfaces.iter().any(|i| i.name == name) { return Err(format!("duplicate interface `{}`", name)); }
                     interfaces.push(InterfaceDef { name, methods });
                 }
-                Some(T::Kw(k)) if k == "struct" => {
+                Some(T::Kw(k)) if k == "data" => {
+                    // `data class X(f1: T1, f2: T2) { ... }`  (also `data struct`). The leading
+                    // `data` was already consumed by the enclosing `match self.bump()`.
+                    let kw2 = match self.bump() { Some(T::Kw(x)) if x == "class" || x == "struct" => x, o => return Err(format!("expected `class` after `data`, got {:?}", o)) };
+                    let _ = kw2;
+                    let name = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("data class name, got {:?}", o)) };
+                    let (tparams, tbounds) = self.parse_type_params()?;
+                    let saved_tp = core::mem::replace(&mut self.type_params, tparams);
+                    let saved_bounds = core::mem::replace(&mut self.type_bounds, tbounds);
+                    // primary constructor params become the data fields: `(x: T, y: U)`
+                    let mut fields: alloc::vec::Vec<(String, Ty)> = alloc::vec::Vec::new();
+                    self.eat_sym("(")?;
+                    while !self.at_sym(")") {
+                        let pn = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("data field name, got {:?}", o)) };
+                        self.eat_sym(":")?;
+                        let pt = self.parse_type()?;
+                        fields.push((pn, pt));
+                        if self.at_sym(",") { self.bump(); }
+                    }
+                    self.eat_sym(")")?;
+                    // optional body with extra methods
+                    let mut implements: Vec<String> = Vec::new();
+                    if self.at_sym(":") { self.bump(); loop { match self.bump() { Some(T::Id(n)) => implements.push(n), o => return Err(format!("interface name, got {:?}", o)) } if self.at_sym(",") { self.bump(); } else { break; } } }
+                    if self.at_sym("{") {
+                        self.bump();
+                        while !self.at_sym("}") {
+                            if self.at_kw("fun") {
+                                self.bump();
+                                let mname = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("method name, got {:?}", o)) };
+                                self.eat_sym("(")?;
+                                let mut mparams: Vec<(String, Ty)> = alloc::vec![("self".to_string(), Ty::Struct(name.clone()))];
+                                while !self.at_sym(")") {
+                                    let pn = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("param name, got {:?}", o)) };
+                                    self.eat_sym(":")?;
+                                    let pt = self.parse_type()?;
+                                    mparams.push((pn, pt));
+                                    if self.at_sym(",") { self.bump(); }
+                                }
+                                self.eat_sym(")")?;
+                                let ret = if self.at_sym("->") { self.bump(); self.parse_type()? } else { Ty::Void };
+                                self.eat_sym("{")?;
+                                let body = self.parse_block()?;
+                                funcs.push(Func { name: alloc::format!("{}_{}", name, mname), params: mparams, ret, body, bounds: self.type_bounds.clone() });
+                                continue;
+                            }
+                            self.bump();
+                        }
+                        self.eat_sym("}")?;
+                    }
+                    if structs.iter().any(|s| s.name == name) { return Err(format!("duplicate struct `{}`", name)); }
+                    // auto-derived methods: toString() and copy(...)
+                    funcs.push(data_to_string(&name, &fields));
+                    funcs.push(data_copy(&name, &fields));
+                    structs.push(StructDef { name, fields, implements, is_data: true });
+                    self.type_params = saved_tp;
+                    self.type_bounds = saved_bounds;
+                }
+                Some(T::Kw(k)) if k == "struct" || k == "class" => {
+                    let is_data = false;
                     let name = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("struct name, got {:?}", o)) };
                     let (tparams, tbounds) = self.parse_type_params()?;
                     let saved_tp = core::mem::replace(&mut self.type_params, tparams);
@@ -423,7 +485,7 @@ impl P {
                     }
                     self.eat_sym("}")?;
                     if structs.iter().any(|s| s.name == name) { return Err(format!("duplicate struct `{}`", name)); }
-                    structs.push(StructDef { name, fields, implements });
+                    structs.push(StructDef { name, fields, implements, is_data });
                     self.type_params = saved_tp;
                     self.type_bounds = saved_bounds;
                 }
@@ -560,7 +622,7 @@ impl P {
                         if self.at_sym("(") {
                             self.bump();
                             let mut args = Vec::new();
-                            while !self.at_sym(")") { args.push(self.parse_expr()?); if self.at_sym(",") { self.bump(); } }
+                            while !self.at_sym(")") { args.push(self.parse_call_arg()?); if self.at_sym(",") { self.bump(); } }
                             self.eat_sym(")")?;
                             e = Expr::Method(Box::new(e), f, args);
                         } else if self.at_sym("{") {
@@ -658,6 +720,19 @@ impl P {
         }
         Ok(l)
     }
+    /// Parse a call argument: either `expr` or `name = expr` (a named argument).
+    fn parse_call_arg(&mut self) -> Result<Expr, String> {
+        if let Some(T::Id(n)) = self.peek().cloned() {
+            // only treat `Id = ...` as a named arg if `=` (not `==`) follows
+            if matches!(self.t.get(self.i + 1), Some(T::Sym(x)) if x == "=") {
+                self.bump(); self.bump();
+                let e = self.parse_expr()?;
+                return Ok(Expr::NamedArg(n, Box::new(e)));
+            }
+        }
+        self.parse_expr()
+    }
+
     fn parse_unary(&mut self) -> Result<Expr, String> {
         if self.at_sym("-") { self.bump(); return Ok(Expr::Neg(Box::new(self.parse_unary()?))); }
         if self.at_sym("!") { self.bump(); return Ok(Expr::Not(Box::new(self.parse_unary()?))); }
@@ -668,7 +743,7 @@ impl P {
                 let f = match self.bump() { Some(T::Id(x)) => x, o => return Err(format!("safe-call name, got {:?}", o)) };
                 self.eat_sym("(")?;
                 let mut args = Vec::new();
-                while !self.at_sym(")") { args.push(self.parse_expr()?); if self.at_sym(",") { self.bump(); } }
+                while !self.at_sym(")") { args.push(self.parse_call_arg()?); if self.at_sym(",") { self.bump(); } }
                 self.eat_sym(")")?;
                 e = Expr::SafeMethod(Box::new(e), f, args);
             }
@@ -680,7 +755,7 @@ impl P {
                 if self.at_sym("(") {
                     self.bump();
                     let mut args = Vec::new();
-                    while !self.at_sym(")") { args.push(self.parse_expr()?); if self.at_sym(",") { self.bump(); } }
+                    while !self.at_sym(")") { args.push(self.parse_call_arg()?); if self.at_sym(",") { self.bump(); } }
                     self.eat_sym(")")?;
                     e = Expr::Method(Box::new(e), f, args);
                 } else if self.at_sym("{") {
@@ -829,6 +904,7 @@ struct Checker {
     sigs: BTreeMap<String, (Vec<Ty>, Ty)>,
     bounds: BTreeMap<String, String>,
     enums: BTreeMap<String, alloc::vec::Vec<String>>,
+    data_classes: BTreeMap<String, alloc::vec::Vec<(String, Ty)>>,
     structs: BTreeMap<String, Vec<(String, Ty)>>,
     parents: BTreeMap<String, String>,
     cur_ret: Ty,
@@ -894,6 +970,7 @@ impl Checker {
 
     fn check_expr(&mut self, e: &Expr) -> Ty {
         match e {
+            Expr::NamedArg(_, inner) => self.check_expr(inner),
             Expr::Int(_) => Ty::Int,
             Expr::Str(_) => Ty::Str,
             Expr::Bool(_) => Ty::Bool,
@@ -965,6 +1042,15 @@ impl Checker {
                 Ty::Int
             }
             Expr::Call(name, args) => {
+                // Data-class positional construction: `Point(1, 2)`.
+                if let Some(fields) = self.data_classes.get(name).cloned() {
+                    if fields.len() != args.len() { self.fail(format!("`{}` expects {} field(s), got {}", name, fields.len(), args.len())); }
+                    for (i, a) in args.iter().enumerate() {
+                        let at = self.check_expr(a);
+                        if let Some((_, ft)) = fields.get(i) { if !self.assignable(&at, ft) { self.fail(format!("field {} of `{}`: expected `{}`, got `{}`", i + 1, name, ft.show(), at.show())); } }
+                    }
+                    return Ty::Struct(name.clone());
+                }
                 // Calling a function-valued variable?  f(arg)
                 if let Some((Ty::Fn(pty, rty), _)) = self.vars.get(name).cloned() {
                     if args.len() != 1 { self.fail(format!("`{}` is a function value; call it with 1 arg", name)); }
@@ -1121,6 +1207,26 @@ impl Checker {
                 }
                 // Struct method: `S_m(self, ...)`, including inherited methods (walk the chain).
                 if let Ty::Struct(sname) = &rt {
+                    // `p.copy()` — an equal copy; keeps the receiver type.
+                    if mname == "copy" && self.data_classes.contains_key(sname) {
+                        // Named/partial copy: validate each named arg against the field type.
+                        let fields = self.data_classes.get(sname).cloned().unwrap_or_default();
+                        let mut seen_ok = true;
+                        for a in args {
+                            match a {
+                                Expr::NamedArg(n, v) => {
+                                    let ft = fields.iter().find(|(f, _)| f == n).map(|(_, t)| t.clone());
+                                    match ft {
+                                        Some(ft) => { let at = self.check_expr(v); if !self.assignable(&at, &ft) { self.fail(format!("copy `{}`: expected `{}`, got `{}`", n, ft.show(), at.show())); } }
+                                        None => { self.fail(format!("`{}` has no field `{}`", sname, n)); seen_ok = false; }
+                                    }
+                                }
+                                other => { let _ = self.check_expr(other); }
+                            }
+                        }
+                        let _ = seen_ok;
+                        return rt.clone();
+                    }
                     let mut mangled: Option<String> = None;
                     for t in struct_chain(sname, &self.parents) {
                         let cand = alloc::format!("{}_{}", t, mname);
@@ -1476,6 +1582,45 @@ fn subst_ty(t: &Ty, sub: &BTreeMap<String, Ty>) -> Ty {
     }
 }
 
+
+/// `data` toString(): build a string `Point(x=1, y=2)` via interpolation.
+fn data_to_string(name: &str, fields: &[(String, Ty)]) -> Func {
+    // Build parts: "Name(", then for each field `f=`, the field value, then ", " between.
+    let mut parts: alloc::vec::Vec<StrPart> = alloc::vec::Vec::new();
+    parts.push(StrPart::Lit(alloc::format!("{}(", name)));
+    for (i, (f, _)) in fields.iter().enumerate() {
+        if i > 0 { parts.push(StrPart::Lit(", ".to_string())); }
+        parts.push(StrPart::Lit(alloc::format!("{}=", f)));
+        parts.push(StrPart::Expr(Box::new(Expr::Field(Box::new(Expr::Var("self".to_string())), f.clone()))));
+    }
+    parts.push(StrPart::Lit(")".to_string()));
+    Func {
+        name: alloc::format!("{}_toString", name),
+        params: alloc::vec![("self".to_string(), Ty::Struct(name.to_string()))],
+        ret: Ty::Str,
+        body: alloc::vec![Stmt::Return(Expr::Interp(parts))],
+        bounds: BTreeMap::new(),
+    }
+}
+
+/// `data` copy(): `copy(x = ..., y = ...)` with every field defaulting to `self.field`.
+/// Modelled as a method taking all fields positionally plus a `__copy` marker; callers use
+/// `.copy()` / `.copy(f = v)` handled at the call site (see checker/lowering).
+fn data_copy(name: &str, fields: &[(String, Ty)]) -> Func {
+    // copy(<all fields in order>) -> Name { f1: arg1, ... }
+    let mut params: alloc::vec::Vec<(String, Ty)> = alloc::vec![("self".to_string(), Ty::Struct(name.to_string()))];
+    for (f, t) in fields { params.push((f.clone(), t.clone())); }
+    let mut lit_fields: alloc::vec::Vec<(String, Expr)> = alloc::vec::Vec::new();
+    for (f, _) in fields { lit_fields.push((f.clone(), Expr::Var(f.clone()))); }
+    Func {
+        name: alloc::format!("{}_copy", name),
+        params,
+        ret: Ty::Struct(name.to_string()),
+        body: alloc::vec![Stmt::Return(Expr::StructLit(name.to_string(), lit_fields))],
+        bounds: BTreeMap::new(),
+    }
+}
+
 /// Type-check a Jade program. Returns `Err(TypeError)` if any rule is violated.
 pub fn check(src: &str) -> Result<(), TypeError> {
     let mut p = P { t: lex(src).map_err(TypeError)?, i: 0, type_params: Vec::new(), type_bounds: BTreeMap::new() };
@@ -1504,7 +1649,8 @@ pub fn check(src: &str) -> Result<(), TypeError> {
         sigs.insert(f.name.clone(), (f.params.iter().map(|(_, t)| t.clone()).collect(), f.ret.clone()));
     }
     let enums: BTreeMap<String, alloc::vec::Vec<String>> = enum_defs.iter().map(|e| (e.name.clone(), e.variants.clone())).collect();
-    let mut ck = Checker { sigs, bounds: BTreeMap::new(), enums, structs, parents, cur_ret: Ty::Void, vars: BTreeMap::new(), err: None };
+    let data_classes: BTreeMap<String, alloc::vec::Vec<(String, Ty)>> = struct_defs.iter().filter(|s| s.is_data).map(|s| (s.name.clone(), s.fields.clone())).collect();
+    let mut ck = Checker { sigs, bounds: BTreeMap::new(), enums, data_classes, structs, parents, cur_ret: Ty::Void, vars: BTreeMap::new(), err: None };
     for f in &funcs {
         ck.vars.clear();
         for (n, t) in &f.params { ck.vars.insert(n.clone(), (t.clone(), false)); }
@@ -1566,6 +1712,7 @@ use crate::ssa::{BinOp, CollOp, FnBuilder as Sb, Program as SP, ProgramBuilder a
 
 fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u16>) -> Result<Reg, String> {
     Ok(match e {
+        Expr::NamedArg(_, inner) => jssa_expr(b, inner, fns)?,
         Expr::Int(i) => b.const_i64(*i),
         Expr::Str(s) => b.const_str(s),
         Expr::Bool(v) => b.const_bool(*v),
@@ -1984,6 +2131,11 @@ pub fn lower_ssa(src: &str) -> Result<SP, String> {
     let (enums, interfaces, structs, funcs) = p.parse_program()?;
     // Own the funcs so we can rewrite lambda nodes in place.
     let mut funcs: Vec<Func> = funcs.into_iter().collect();
+    // Data-class construction rewrite: `Point(1,2)` -> `Point { x: 1, y: 2 }`.
+    let data_classes: alloc::collections::BTreeMap<String, alloc::vec::Vec<(String, Ty)>> = structs.iter().filter(|s| s.is_data).map(|s| (s.name.clone(), s.fields.clone())).collect();
+    if !data_classes.is_empty() {
+        for f in funcs.iter_mut() { rewrite_data_calls_stmts(&mut f.body, &data_classes); }
+    }
     // Enum rewrite: `Color.RED` (Field(Var, variant)) -> EnumLit(enum, variant, ordinal).
     let enum_map: alloc::collections::BTreeMap<String, alloc::vec::Vec<String>> = enums.iter().map(|e| (e.name.clone(), e.variants.clone())).collect();
     if !enum_map.is_empty() {
@@ -2126,6 +2278,7 @@ fn lift_stmt(st: &mut Stmt, base: u16, env: &mut Vec<String>, lifted: &mut Vec<F
 }
 fn lift_expr(e: &mut Expr, base: u16, env: &mut Vec<String>, lifted: &mut Vec<Func>) {
     match e {
+        Expr::NamedArg(_, inner) => lift_expr(inner, base, env, lifted),
         Expr::Lambda(param, body) => {
             let id = base + lifted.len() as u16;
             let param = param.clone();
@@ -2313,6 +2466,100 @@ fn rewrite_enum_expr(e: &mut Expr, enums: &alloc::collections::BTreeMap<String, 
         Expr::Method(a, _, args) | Expr::SafeMethod(a, _, args) => { rewrite_enum_expr(a, enums); for x in args { rewrite_enum_expr(x, enums); } }
         Expr::Interp(parts) => { for p in parts { if let StrPart::Expr(x) = p { rewrite_enum_expr(x, enums); } } }
         Expr::Lambda(_, body) => rewrite_enum_expr(body, enums),
+        _ => {}
+    }
+}
+
+/// Rewrite positional data-class construction `Call(DataClass, [a,b,...])` into a StructLit.
+fn rewrite_data_calls_stmts(stmts: &mut Vec<Stmt>, dc: &alloc::collections::BTreeMap<String, alloc::vec::Vec<(String, Ty)>>) {
+    for st in stmts.iter_mut() { rewrite_data_calls_stmt(st, dc); }
+}
+fn rewrite_data_calls_stmt(st: &mut Stmt, dc: &alloc::collections::BTreeMap<String, alloc::vec::Vec<(String, Ty)>>) {
+    match st {
+        Stmt::Val { init, .. } => rewrite_data_calls_expr(init, dc),
+        Stmt::Assign(_, e) | Stmt::FieldSet(_, _, e) | Stmt::Return(e) | Stmt::Print(e) | Stmt::ExprStmt(e) => rewrite_data_calls_expr(e, dc),
+        Stmt::IndexSet(_, a, b) => { rewrite_data_calls_expr(a, dc); rewrite_data_calls_expr(b, dc); }
+        Stmt::If { cond, then, els } => { rewrite_data_calls_expr(cond, dc); rewrite_data_calls_stmts(then, dc); rewrite_data_calls_stmts(els, dc); }
+        Stmt::While { cond, body } => { rewrite_data_calls_expr(cond, dc); rewrite_data_calls_stmts(body, dc); }
+        Stmt::Repeat { count, body } => { rewrite_data_calls_expr(count, dc); rewrite_data_calls_stmts(body, dc); }
+        Stmt::ForIn { list, body, .. } => { rewrite_data_calls_expr(list, dc); rewrite_data_calls_stmts(body, dc); }
+        Stmt::ForRange { lo, hi, step, body, .. } => { rewrite_data_calls_expr(lo, dc); rewrite_data_calls_expr(hi, dc); if let Some(s) = step { rewrite_data_calls_expr(s, dc); } rewrite_data_calls_stmts(body, dc); }
+        Stmt::Break | Stmt::Continue => {}
+    }
+}
+fn rewrite_data_calls_expr(e: &mut Expr, dc: &alloc::collections::BTreeMap<String, alloc::vec::Vec<(String, Ty)>>) {
+    // Recurse first.
+    match e {
+        Expr::Bin(_, a, b) => { rewrite_data_calls_expr(a, dc); rewrite_data_calls_expr(b, dc); }
+        Expr::Neg(a) | Expr::Not(a) | Expr::Ok(a) | Expr::Err(a) | Expr::Try(a) | Expr::Field(a, _) => rewrite_data_calls_expr(a, dc),
+        Expr::Elvis(a, b) => { rewrite_data_calls_expr(a, dc); rewrite_data_calls_expr(b, dc); }
+        Expr::Call(n, args) => {
+            for a in args.iter_mut() { rewrite_data_calls_expr(a, dc); }
+            if let Some(fields) = dc.get(n) {
+                if fields.len() == args.len() {
+                    let lit: alloc::vec::Vec<(String, Expr)> = fields.iter().map(|(f, _)| f.clone()).zip(args.iter().cloned()).collect();
+                    let cname = n.clone();
+                    *e = Expr::StructLit(cname, lit);
+                    return;
+                }
+            }
+        }
+        Expr::ListLit(items) => { for a in items { rewrite_data_calls_expr(a, dc); } }
+        Expr::Index(a, b) => { rewrite_data_calls_expr(a, dc); rewrite_data_calls_expr(b, dc); }
+        Expr::If(c, a, b) => { rewrite_data_calls_expr(c, dc); rewrite_data_calls_expr(a, dc); rewrite_data_calls_expr(b, dc); }
+        Expr::When(subj, arms) => { rewrite_data_calls_expr(subj, dc); for (c, b) in arms { if let Some(c) = c { rewrite_data_calls_expr(c, dc); } rewrite_data_calls_expr(b, dc); } }
+        Expr::WhenCond(arms, els) => { for (c, b) in arms { rewrite_data_calls_expr(c, dc); rewrite_data_calls_expr(b, dc); } rewrite_data_calls_expr(els, dc); }
+        Expr::StructLit(_, fields) => { for (_, v) in fields { rewrite_data_calls_expr(v, dc); } }
+        Expr::Method(a, mname, args) => {
+            rewrite_data_calls_expr(a, dc);
+            for x in args.iter_mut() { rewrite_data_calls_expr(x, dc); }
+            if mname == "copy" {
+                // Determine the receiver's data-class from the fields, if statically known.
+                // Build Name { f: given_or_self.field, ... }. Named args override by name;
+                // positional args fill fields in order.
+                if let Expr::Var(rv) = &**a {
+                    let _ = rv;
+                }
+                // Try to find a data class whose field count matches a positional copy; else
+                // use named args only. We need the type — search dc for a match by name when
+                // the receiver is a known typed variable is unavailable here, so use named
+                // argument structure: `copy(x=.., y=..)`.
+                let mut named: alloc::vec::Vec<(String, Expr)> = alloc::vec::Vec::new();
+                let mut any_named = false;
+                for arg in args.iter() {
+                    if let Expr::NamedArg(n, v) = arg { any_named = true; named.push((n.clone(), (**v).clone())); }
+                }
+                if any_named {
+                    // find the data class by trying each; pick one whose fields include all named keys
+                    let keys: alloc::vec::Vec<&String> = named.iter().map(|(n, _)| n).collect();
+                    let mut chosen: Option<alloc::vec::Vec<(String, Ty)>> = None;
+                    for (_, fields) in dc.iter() {
+                        if keys.iter().all(|k| fields.iter().any(|(f, _)| f == *k)) { chosen = Some(fields.clone()); break; }
+                    }
+                    if let Some(fields) = chosen {
+                        let recv_e = (**a).clone();
+                        let cls = dc.iter().find(|(_, f)| f.len() == fields.len()).map(|(n, _)| n.clone());
+                        let mut lit: alloc::vec::Vec<(String, Expr)> = alloc::vec::Vec::new();
+                        for (f, _) in &fields {
+                            let val = named.iter().find(|(n, _)| n == f).map(|(_, v)| v.clone())
+                                .unwrap_or_else(|| Expr::Field(Box::new(recv_e.clone()), f.clone()));
+                            lit.push((f.clone(), val));
+                        }
+                        let cname = cls.unwrap_or_else(|| "copy".to_string());
+                        *e = Expr::StructLit(cname, lit);
+                        return;
+                    }
+                }
+                // copy() with no args: identity
+                if args.is_empty() {
+                    let recv = (**a).clone();
+                    *e = recv;
+                }
+            }
+        }
+        Expr::SafeMethod(a, _, args) => { rewrite_data_calls_expr(a, dc); for x in args { rewrite_data_calls_expr(x, dc); } }
+        Expr::Interp(parts) => { for p in parts { if let StrPart::Expr(x) = p { rewrite_data_calls_expr(x, dc); } } }
+        Expr::Lambda(_, body) => rewrite_data_calls_expr(body, dc),
         _ => {}
     }
 }
