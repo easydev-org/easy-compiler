@@ -17,8 +17,11 @@
 //! - control flow (blocks, `Jmp/Br/Ret/Halt`) and `Call` to other functions
 //! - ref cells (`RefNew/RefGet/RefSet`) via cranelift stack slots — used by `for..range` counters
 //! - records (`NewRec/FieldGet/FieldSet`) via a program-wide field layout + stack slots
-//! - lists (`NewList/ListGet/DictGet/Len`) via an mmap heap: a list is a block [len, e0, e1, ...];
-//!   index-get loads element at base+8*(idx+1), len loads word 0 (Concat/Dict ops still interpreter)
+//! - lists (`NewList/ListGet/DictGet/Len`) via an mmap heap: a list is a block [len, cap, e0, ...];
+//!   Append mutates in place, index-get/len read from it (Concat/Dict ops still interpreter)
+//! - generators (GenNew/GenStep/Yield) via EAGER collection into a fixed writable data segment
+//!   (base + DATA_OFFSET): Yield appends, GenNew runs the generator, GenStep drains by cursor
+//!   (async SpawnTask/Await still interpreter)
 //!
 //! Anything else (closures `MakeClosure/CallInd/Apply`, coroutines `GenNew/Yield/SpawnTask/Await`,
 //! dynamic objects/aggregates, string builtins) currently emits a 0 stub here. Such programs are
@@ -147,7 +150,7 @@ pub fn compile_program_at_base(p: &Program, base: u64) -> Result<Vec<u8>, String
         while let Some(fi) = st.pop() {
             if !reachable.insert(fi) { continue; }
             if let Some(f) = p.funcs.get(fi) {
-                for b in &f.blocks { for ins in &b.insts { match ins { Inst::Call(_, t, _) => st.push(*t as usize), Inst::MakeClosure(_, t, _) => st.push(*t as usize), Inst::FnAddr(_, t) => st.push(*t as usize), _ => {} } } }
+                for b in &f.blocks { for ins in &b.insts { match ins { Inst::Call(_, t, _) => st.push(*t as usize), Inst::MakeClosure(_, t, _) => st.push(*t as usize), Inst::FnAddr(_, t) => st.push(*t as usize), Inst::GenNew(_, t, _) => st.push(*t as usize), _ => {} } } }
             }
         }
     }
@@ -155,9 +158,9 @@ pub fn compile_program_at_base(p: &Program, base: u64) -> Result<Vec<u8>, String
     let mut compiled: Vec<CompiledFn> = Vec::with_capacity(p.funcs.len());
     for (i, f) in p.funcs.iter().enumerate() {
         if reachable.contains(&i) {
-            compiled.push(compile_one(&*isa, f, &p.funcs, &field_index, nfields)?);
+            compiled.push(compile_one(&*isa, f, &p.funcs, &field_index, nfields, base)?);
         } else {
-            compiled.push(compile_one(&*isa, &stub, &p.funcs, &field_index, nfields)?);
+            compiled.push(compile_one(&*isa, &stub, &p.funcs, &field_index, nfields, base)?);
         }
     }
     let mut starts = Vec::with_capacity(compiled.len());
@@ -240,13 +243,20 @@ pub fn compile_program_elf_for(p: &Program, target: easy_elf::Target) -> Result<
             code.extend_from_slice(&[0x0f, 0x05]); // syscall
             debug_assert_eq!(code.len(), STUB);
             code.extend_from_slice(&body);
-            // entry_off = 0 (the stub), which calls main then exits.
-            Ok(easy_elf::build_for(target, &code, 0))
+            // entry_off = 0 (the stub), which calls main then exits. If the program has generators,
+            // reserve a writable data segment for the yield buffer.
+            let has_gen = p.funcs.iter().any(|f| f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::GenNew(..) | Inst::Yield(..)))));
+            if has_gen {
+                // Room for up to 1M yielded i64 at DATA_OFFSET+16.
+                Ok(easy_elf::build_for_data(target, &code, 0, 8 * 1024 * 1024))
+            } else {
+                Ok(easy_elf::build_for(target, &code, 0))
+            }
         }
     }
 }
 
-fn compile_one(isa: &dyn TargetIsa, f: &Func, all: &[Func], field_index: &BTreeMap<String, u32>, nfields: u32) -> Result<CompiledFn, String> {
+fn compile_one(isa: &dyn TargetIsa, f: &Func, all: &[Func], field_index: &BTreeMap<String, u32>, nfields: u32, base: u64) -> Result<CompiledFn, String> {
     let nparams = f.blocks.get(0).map(|b| b.params.len()).unwrap_or(0);
     let mut sig = Signature::new(isa.default_call_conv());
     for _ in 0..nparams {
@@ -331,7 +341,7 @@ fn compile_one(isa: &dyn TargetIsa, f: &Func, all: &[Func], field_index: &BTreeM
             reg_val.insert(*p, *v);
         }
         for ins in &b.insts {
-            emit_inst(&mut fb, &mut reg_val, &mut slots, &mut clo_target, ins, &funcrefs, field_index, nfields)?;
+            emit_inst(&mut fb, &mut reg_val, &mut slots, &mut clo_target, ins, &funcrefs, field_index, nfields, base)?;
         }
         match &b.term {
             Term::Jmp(t, args) => {
@@ -397,7 +407,7 @@ fn load_args(reg_val: &BTreeMap<u32, ir::Value>, args: &[u32]) -> Result<Vec<ir:
     args.iter().map(|r| get(reg_val, *r)).collect()
 }
 
-fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, slots: &mut BTreeMap<u32, ir::StackSlot>, clo_target: &mut BTreeMap<u32, (u16, Vec<u32>)>, ins: &Inst, funcrefs: &[ir::FuncRef], field_index: &BTreeMap<String, u32>, nfields: u32) -> Result<(), String> {
+fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, slots: &mut BTreeMap<u32, ir::StackSlot>, clo_target: &mut BTreeMap<u32, (u16, Vec<u32>)>, ins: &Inst, funcrefs: &[ir::FuncRef], field_index: &BTreeMap<String, u32>, nfields: u32, base: u64) -> Result<(), String> {
     match ins {
         Inst::Null(r) => { let z = fb.ins().iconst(types::I64, 0); reg_val.insert(*r, z); }
         Inst::I64(r, v) => {
@@ -515,9 +525,25 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, s
                 }
             }
         }
-        Inst::Str(r, _) | Inst::Builtin(r, _, _) => {
-            // strings/builtins not yet in the native SSA subset — emit 0 (kept simple; the
-            // interpreter and wasm handle the full set, and frontends gate on support).
+        Inst::Builtin(r, b, args) => {
+            if matches!(b, crate::ir::B::Append) && args.len() == 2 {
+                let base = get(reg_val, args[0])?;
+                let v = get(reg_val, args[1])?;
+                let len = fb.ins().load(types::I64, ir::MemFlags::new(), base, 0);
+                let off = fb.ins().imul_imm(len, 8);
+                let o16 = fb.ins().iadd_imm(off, 16);
+                let addr = fb.ins().iadd(base, o16);
+                fb.ins().store(ir::MemFlags::new(), v, addr, 0);
+                let nl = fb.ins().iadd_imm(len, 1);
+                fb.ins().store(ir::MemFlags::new(), nl, base, 0);
+                reg_val.insert(*r, base);
+            } else {
+                // other builtins not in the native subset — emit 0 (interpreter handles them).
+                let z = fb.ins().iconst(types::I64, 0);
+                reg_val.insert(*r, z);
+            }
+        }
+        Inst::Str(r, _) => {
             let z = fb.ins().iconst(types::I64, 0);
             reg_val.insert(*r, z);
         }
@@ -691,24 +717,28 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, s
                 // Bounded list model in native: a list is a heap block [len, e0, e1, ...] (i64 words).
                 CollOp::NewList => {
                     let n = args.len() as i64;
-                    // allocate (n+1) words via mmap (syscall stub, same as MemAlloc)
+                    // allocate a FIXED capacity (CAP elements) so Append has room, laid out as
+                    // [len @0][cap @8][elements from 16]. mmap (CAP+2)*8 bytes.
+                    const CAP: i64 = 4096;
                     let nf = funcrefs.len();
                     let fr = funcrefs[nf - 2];
                     let nr = fb.ins().iconst(types::I64, 9);
                     let addr0 = fb.ins().iconst(types::I64, 0);
-                    let len_b = fb.ins().iconst(types::I64, ((n + 1) * 8).max(8));
+                    let len_b = fb.ins().iconst(types::I64, (CAP + 2) * 8);
                     let prot = fb.ins().iconst(types::I64, 3);
                     let flags = fb.ins().iconst(types::I64, 34);
                     let fd = fb.ins().iconst(types::I64, -1);
                     let off = fb.ins().iconst(types::I64, 0);
                     let c = fb.ins().call(fr, &[nr, addr0, len_b, prot, flags, fd, off]);
                     let base = fb.inst_results(c)[0];
-                    // store len at offset 0
+                    // store len @0, cap @8, elements from 16
                     let nval = fb.ins().iconst(types::I64, n);
                     fb.ins().store(ir::MemFlags::new(), nval, base, 0);
+                    let capv = fb.ins().iconst(types::I64, CAP);
+                    fb.ins().store(ir::MemFlags::new(), capv, base, 8);
                     for (i, a) in args.iter().enumerate() {
                         let v = get(reg_val, *a)?;
-                        fb.ins().store(ir::MemFlags::new(), v, base, ((i as i32) + 1) * 8);
+                        fb.ins().store(ir::MemFlags::new(), v, base, 16 + (i as i32) * 8);
                     }
                     reg_val.insert(*r, base);
                 }
@@ -718,12 +748,12 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, s
                     reg_val.insert(*r, v);
                 }
                 CollOp::ListGet | CollOp::DictGet => {
-                    // list index: load element at [base + 8*(idx+1)]
+                    // list index: load element at [base + 16 + 8*idx]
                     let base = get(reg_val, args[0])?;
                     let idx = get(reg_val, args[1])?;
                     let byteoff = fb.ins().imul_imm(idx, 8);
-                    let plus8 = fb.ins().iadd_imm(byteoff, 8);
-                    let addr = fb.ins().iadd(base, plus8);
+                    let plus16 = fb.ins().iadd_imm(byteoff, 16);
+                    let addr = fb.ins().iadd(base, plus16);
                     let v = fb.ins().load(types::I64, ir::MemFlags::new(), addr, 0);
                     reg_val.insert(*r, v);
                 }
@@ -732,14 +762,54 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, s
                 }
             }
         }
-        Inst::GenNew(_, _, _) | Inst::SpawnTask(_, _, _) | Inst::Await(_, _)
-        | Inst::GenStep(_, _, _) | Inst::SpawnDyn(_, _, _) => {
-            return Err(String::from(
-                "native backend: generators/coroutines (GenNew/GenStep/SpawnTask/Await/Yield) are not yet in the native subset; use the interpreter"));
+        Inst::GenNew(r, fidx, args) => {
+            // Eager generator collection into the fixed writable data area at base+DATA_OFFSET.
+            // Layout: [count @0][cursor @8][values from 16]. Reset, run the generator (its Yields
+            // append), then the handle is unused (GenStep drains the buffer by cursor).
+            let data = base + easy_elf::DATA_OFFSET;
+            let dconst = fb.ins().iconst(types::I64, data as i64);
+            let zero = fb.ins().iconst(types::I64, 0);
+            fb.ins().store(ir::MemFlags::new(), zero, dconst, 0);
+            fb.ins().store(ir::MemFlags::new(), zero, dconst, 8);
+            let fr = *funcrefs.get(*fidx as usize).ok_or_else(|| alloc::format!("gen target {} out of range", fidx))?;
+            let mut cargs = Vec::with_capacity(args.len());
+            for a in args { cargs.push(get(reg_val, *a)?); }
+            let _ = fb.ins().call(fr, &cargs);
+            reg_val.insert(*r, zero);
         }
-        Inst::SpawnDyn(r, _, _) => { let z = fb.ins().iconst(types::I64, 0); reg_val.insert(*r, z); }
-        Inst::Yield(_) => {
-            return Err(String::from("native backend: generators/coroutines (Yield) are not yet in the native subset; use the interpreter"));
+        Inst::GenStep(vr, found, _gen) => {
+            // Branchless drain: vin = buffer[cursor]; found = (cursor < count); cursor += found.
+            let data = base + easy_elf::DATA_OFFSET;
+            let dconst = fb.ins().iconst(types::I64, data as i64);
+            let count = fb.ins().load(types::I64, ir::MemFlags::new(), dconst, 0);
+            let cursor = fb.ins().load(types::I64, ir::MemFlags::new(), dconst, 8);
+            let has = fb.ins().icmp(ir::condcodes::IntCC::SignedLessThan, cursor, count);
+            let has64 = fb.ins().uextend(types::I64, has);
+            let off = fb.ins().imul_imm(cursor, 8);
+            let o16 = fb.ins().iadd_imm(off, 16);
+            let addr = fb.ins().iadd(dconst, o16);
+            let vin = fb.ins().load(types::I64, ir::MemFlags::new(), addr, 0);
+            let ncur = fb.ins().iadd(cursor, has64);
+            fb.ins().store(ir::MemFlags::new(), ncur, dconst, 8);
+            reg_val.insert(*vr, vin);
+            reg_val.insert(*found, has64);
+        }
+        Inst::SpawnTask(_, _, _) | Inst::Await(_, _) | Inst::SpawnDyn(_, _, _) => {
+            return Err(String::from(
+                "native backend: async tasks (SpawnTask/Await) are not yet in the native subset; use the interpreter"));
+        }
+        Inst::Yield(val) => {
+            // Append the yielded value to the data-area buffer: values[count] = val; count++.
+            let data = base + easy_elf::DATA_OFFSET;
+            let dconst = fb.ins().iconst(types::I64, data as i64);
+            let count = fb.ins().load(types::I64, ir::MemFlags::new(), dconst, 0);
+            let v = get(reg_val, *val)?;
+            let off = fb.ins().imul_imm(count, 8);
+            let o16 = fb.ins().iadd_imm(off, 16);
+            let addr = fb.ins().iadd(dconst, o16);
+            fb.ins().store(ir::MemFlags::new(), v, addr, 0);
+            let nc = fb.ins().iadd_imm(count, 1);
+            fb.ins().store(ir::MemFlags::new(), nc, dconst, 0);
         }
         Inst::TyOf(r, _) => { let z = fb.ins().iconst(types::I64, 0); reg_val.insert(*r, z); }
         Inst::SendMsgTo(_, _) => { }

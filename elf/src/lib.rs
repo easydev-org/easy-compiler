@@ -22,6 +22,11 @@ pub const PT_LOAD: u32 = 1;
 /// Base virtual address easyos maps user programs at (matches the toolchain).
 pub const USER_BASE: u64 = 0x80_0000_0000;
 
+/// Offset (relative to the program base) of an optional writable data segment used for runtime
+/// scratch (e.g. the native generator yield buffer). Fixed so codegen can reference it as an
+/// absolute constant without knowing the code size.
+pub const DATA_OFFSET: u64 = 0x0100_0000;
+
 /// Target OS for the produced executable — only the base address / entry
 /// convention differ; the ELF machinery is identical (the "thin OS adaptation").
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -46,6 +51,59 @@ impl Target {
 pub fn build_for(target: Target, blob: &[u8], entry_off: u64) -> Vec<u8> {
     build_elf(blob, entry_off, target.base())
 }
+
+/// Like `build_for`, but also maps a zero-filled writable data segment of `data_len` bytes at
+/// `target.base() + DATA_OFFSET` (R|W). Used for runtime scratch such as the native generator
+/// yield buffer. `codegen` references that area via `base + DATA_OFFSET`.
+pub fn build_for_data(target: Target, blob: &[u8], entry_off: u64, data_len: u64) -> Vec<u8> {
+    if data_len == 0 { return build_for(target, blob, entry_off); }
+    let base = target.base();
+    let phoff = EHDR_SIZE as u64;
+    let phnum: u16 = 2;
+    let code_off = (phoff + (phnum as u64) * PHDR_SIZE as u64) as usize; // 64 + 2*56 = 176
+    let total = code_off + blob.len();
+    let entry = base + code_off as u64 + entry_off;
+    let data_vaddr = base + DATA_OFFSET;
+
+    let mut out = Vec::with_capacity(total);
+    // ELF header
+    out.extend_from_slice(&[0x7f, b'E', b'L', b'F', ELFCLASS64, ELFDATA2LSB, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    w16(&mut out, ET_EXEC);
+    w16(&mut out, EM_X86_64);
+    w32(&mut out, 1);
+    w64(&mut out, entry);
+    w64(&mut out, phoff);
+    w64(&mut out, 0);
+    w32(&mut out, 0);
+    w16(&mut out, EHDR_SIZE as u16);
+    w16(&mut out, PHDR_SIZE as u16);
+    w16(&mut out, phnum);
+    w16(&mut out, 64);
+    w16(&mut out, 0);
+    w16(&mut out, 0);
+    // PT_LOAD #0: R|X covering the whole file image [0,total) at base.
+    w32(&mut out, PT_LOAD);
+    w32(&mut out, 5);
+    w64(&mut out, 0);
+    w64(&mut out, base);
+    w64(&mut out, base);
+    w64(&mut out, total as u64);
+    w64(&mut out, total as u64);
+    w64(&mut out, 0x1000);
+    // PT_LOAD #1: R|W zero-filled data segment at data_vaddr.
+    w32(&mut out, PT_LOAD);
+    w32(&mut out, 6);
+    w64(&mut out, 0);
+    w64(&mut out, data_vaddr);
+    w64(&mut out, data_vaddr);
+    w64(&mut out, 0);          // p_filesz = 0
+    w64(&mut out, data_len);   // p_memsz
+    w64(&mut out, 0x1000);
+    assert_eq!(out.len(), code_off);
+    out.extend_from_slice(blob);
+    out
+}
+
 const EHDR_SIZE: usize = 64;
 const PHDR_SIZE: usize = 56;
 

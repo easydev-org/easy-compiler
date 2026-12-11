@@ -91,12 +91,25 @@ fn capturing_closure_native() {
 }
 
 #[test]
-fn coroutine_rejected_natively() {
-    // Generators/coroutines are outside the native subset; native compilation of reachable coroutine
-    // code must ERROR (so callers use the interpreter) instead of silently returning 0.
-    let src = "fun g(n: i64) -> i64 { var i = 0\nwhile i < n { yield(i)\ni = i + 1 }\nreturn 0 }\nfun main() -> i64 { var s = 0\nfor x in g(3) { s = s + x }\nreturn s }";
-    let e = compile_native(src).unwrap_err();
-    assert!(e.contains("coroutine") || e.contains("generator"), "got: {}", e);
+fn generator_len_native() {
+    // Native generators: a function with `yield` is collected eagerly into a writable data-area
+    // buffer; GenNew runs it, GenStep drains by cursor. g(5) yields 0..5 -> len 5.
+    let src = "fun g(n: i64) -> i64 { var i = 0\nwhile i < n { yield(i)\ni = i + 1 }\nreturn 0 }\nfun main() -> i64 { var xs = g(5)\nreturn xs.len() }";
+    assert_eq!(run_native(src), 5);
+}
+
+#[test]
+fn generator_sum_native() {
+    // Sum a generator's yielded values by index+len: 0+1+2 = 3.
+    let src = "fun g(n: i64) -> i64 { var i = 0\nwhile i < n { yield(i)\ni = i + 1 }\nreturn 0 }\nfun main() -> i64 { var s = 0\nvar xs = g(3)\nvar i = 0\nwhile i < xs.len() { s = s + xs[i]\ni = i + 1 }\nreturn s }";
+    assert_eq!(run_native(src), 3);
+}
+
+#[test]
+fn generator_conditional_yields_native() {
+    // Yield only even i in 0..7 -> 0,2,4,6 -> len 4.
+    let src = "fun g(n: i64) -> i64 { var i = 0\nwhile i < n { if i % 2 == 0 { yield(i) }\ni = i + 1 }\nreturn 0 }\nfun main() -> i64 { var xs = g(7)\nreturn xs.len() }";
+    assert_eq!(run_native(src), 4);
 }
 
 #[test]
