@@ -1665,10 +1665,7 @@ impl FnBuilder {
             let body_regs: Vec<Reg> = pre_names.iter().map(|(n, _)| *self.env.get(n).unwrap_or(&0)).collect();
             self.set_term(Term::Jmp(head_id, body_regs));
         }
-        // exit: restore env to just the pre-loop variables (drop body-introduced names)
-        self.env.retain(|k, _| pre_names.iter().any(|(n, _)| n == k));
-
-        // exit
+        // exit: enter_block resets env to exactly the pre-loop variables.
         self.enter_block(exit_id, &pre_names, &exit_params);
         Ok(())
     }
