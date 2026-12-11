@@ -1,6 +1,6 @@
 # Language plugins
 
-Each subdirectory is a **language plugin**: a self-contained unit the core (`easyc`/Geode)
+Each subdirectory is a **language plugin**: a self-contained unit the core (`easyc`/EarthVm)
 loads without recompiling. A language plugin provides the five pieces behind the
 `Language` trait (`src/plugin.rs`): front-end, checker, lowering, runtime profile, caps.
 

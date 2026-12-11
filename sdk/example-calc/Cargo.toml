@@ -2,7 +2,7 @@
 name = "example-calc"
 version = "0.1.0"
 edition = "2021"
-description = "Example easy-compiler language plugin: a tiny arithmetic language (wasm32)"
+description = "Example easy-lang-compiler language plugin: a tiny arithmetic language (wasm32)"
 
 [lib]
 crate-type = ["cdylib"]

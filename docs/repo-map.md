@@ -13,7 +13,7 @@ It contains, in one Cargo workspace:
 * **Core foundation** (not plugins): the shared `ir::Instr`, the cranelift backend/ELF
   writer, the `Nodule` runtime (per-domain heap + GC dispatch + `caps` interop) and the
   type ABI (`types` / `marshal` / `boundary`).
-* **`earthvm`** (formerly `geode`): the external host VM that runs every language as a
+* **`earthvm`**: the external host VM that runs every language as a
   domain, with `Mode::Jit` / `Mode::Aot`.
 * **Language frontends** — all 15: Flint, Basalt, Opal + Jade, Graphite, Quartz, Diamond,
   Amber, Fluorite, Onyx, Tourmaline, Slate, Mica, Spinel, Obsidian.

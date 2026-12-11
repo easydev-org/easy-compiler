@@ -1,4 +1,4 @@
-//! `easy-lang-sdk` — write an easy-compiler **language plugin** in Rust, compile to `wasm32`.
+//! `easy-lang-sdk` — write an easy-lang-compiler **language plugin** in Rust, compile to `wasm32`.
 //!
 //! A plugin implements [`Plugin`]; the SDK exports the C-free WASM plugin ABI the core calls
 //! (see `src/wasm.rs` in the compiler): `easy_abi`, `easy_check`, `easy_lower`. **All data is
