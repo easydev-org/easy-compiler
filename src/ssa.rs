@@ -153,6 +153,11 @@ pub enum Inst {
     /// `dst = atomic op(args…)` — see [`AtomicOp`]. Interpreter performs a plain
     /// read-modify-write (single-threaded); native does a real locked atomic.
     AtomicOp(Reg, AtomicOp, Vec<Reg>),
+    /// `dst = &func` — the absolute code address of function `idx` (for fibers / `faddr_of`).
+    FnAddr(Reg, u16),
+    /// `ctx_switch(&save_slot, next_sp)` — save callee-saved regs + rsp into `save_slot`,
+    /// switch to `next_sp`, restore (fiber context switch). No result.
+    CtxSwitch(Reg, Reg),
     /// `print a` (no result)
     Print(Reg),
 }
@@ -223,8 +228,8 @@ impl Inst {
             Inst::RecvTag(r, _) => Some(*r),
             Inst::RecvAny(r) => Some(*r),
             Inst::MapOp(r, _, _) => Some(*r),
-            Inst::Syscall(r, _) | Inst::MemLoad(r, _) | Inst::MemAlloc(r, _) | Inst::AtomicOp(r, _, _) => Some(*r),
-            Inst::MemStore(_, _) => None,
+            Inst::Syscall(r, _) | Inst::MemLoad(r, _) | Inst::MemAlloc(r, _) | Inst::AtomicOp(r, _, _) | Inst::FnAddr(r, _) => Some(*r),
+            Inst::MemStore(_, _) | Inst::CtxSwitch(_, _) => None,
             Inst::I64(r, _) | Inst::Bool(r, _) | Inst::Str(r, _)
             | Inst::Bin(r, _, _, _) | Inst::Neg(r, _) | Inst::Not(r, _)
             | Inst::Copy(r, _) | Inst::Builtin(r, _, _) | Inst::Call(r, _, _) => Some(*r),
@@ -989,6 +994,8 @@ impl Interp {
                 };
                 self.set(regs, *r, SVal::Int(out))
             }
+            Inst::FnAddr(r, _) => { self.set(regs, *r, SVal::Int(0)) }
+            Inst::CtxSwitch(_, _) => { /* fibers are native-only; interpreter no-ops */ Ok(()) }
             Inst::Force(r, t) => {
                 let tv = self.get(regs, *t)?.clone();
                 match tv {
@@ -1420,6 +1427,16 @@ impl FnBuilder {
         let r = self.fresh(Ty::I64);
         self.push(Inst::AtomicOp(r, op, args.to_vec()));
         r
+    }
+    /// `dst = &func`.
+    pub fn fn_addr(&mut self, fidx: u16) -> Reg {
+        let r = self.fresh(Ty::I64);
+        self.push(Inst::FnAddr(r, fidx));
+        r
+    }
+    /// `ctx_switch(save_slot, next_sp)`.
+    pub fn ctx_switch(&mut self, save: Reg, sp: Reg) {
+        self.push(Inst::CtxSwitch(save, sp));
     }
 
     /// Define a named variable as `reg` (straight-line SSA rename).

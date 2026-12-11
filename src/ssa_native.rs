@@ -30,6 +30,30 @@ struct CompiledFn {
     call_fixups: Vec<(usize, u16)>,
 }
 
+/// x86-64 syscall trampoline: SysV in (rdi=nr,rsi=a,rdx=b,rcx=c,r8=d,r9=e,stack=f) ->
+/// syscall ABI (rax=nr,rdi=a,rsi=b,rdx=c,r10=d,r8=e,r9=f) -> ret.
+const SYSCALL_STUB: &[u8] = &[
+    0x4d, 0x89, 0xc2,             // mov r10, r8
+    0x4d, 0x89, 0xcb,             // mov r11, r9
+    0x4c, 0x8b, 0x4c, 0x24, 0x08, // mov r9, [rsp+8]
+    0x4d, 0x89, 0xd8,             // mov r8, r11
+    0x49, 0x89, 0xfb,             // mov r11, rdi  (nr)
+    0x48, 0x89, 0xf7,             // mov rdi, rsi  (a1)
+    0x48, 0x89, 0xd6,             // mov rsi, rdx  (a2)
+    0x48, 0x89, 0xca,             // mov rdx, rcx  (a3)
+    0x4c, 0x89, 0xd8,             // mov rax, r11  (nr)
+    0x0f, 0x05,                   // syscall
+    0xc3,                         // ret
+];
+/// Fiber context switch: ctx_switch(&save, next_sp).
+const CTX_SWITCH_STUB: &[u8] = &[
+    0x55, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, // push rbp,rbx,r12..r15
+    0x48, 0x89, 0x27,             // mov [rdi], rsp
+    0x48, 0x89, 0xf4,             // mov rsp, rsi
+    0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5b, 0x5d, // pop r15..rbp
+    0xc3,                         // ret
+];
+
 /// Compile a whole SSA program to native machine code. Entry = func 0. Returns the code
 /// blob; function starts are laid out in original order. Inter-function call relocations are
 /// patched (relative), like `jit::compile_program`.
@@ -50,7 +74,15 @@ pub fn compile_program(p: &Program) -> Result<Vec<u8>, String> {
     for cf in &compiled {
         body.extend_from_slice(&cf.bytes);
     }
-    // patch relative calls
+    // Append stubs: index nfuncs = syscall, index nfuncs+1 = ctx_switch.
+    let nfuncs = compiled.len();
+    let syscall_off = body.len();
+    starts.push(syscall_off);
+    body.extend_from_slice(SYSCALL_STUB);
+    let ctx_off = body.len();
+    starts.push(ctx_off);
+    body.extend_from_slice(CTX_SWITCH_STUB);
+    // patch relative calls (target indices include the stubs)
     for (ci, cf) in compiled.iter().enumerate() {
         for &(field_off, target) in &cf.call_fixups {
             let field_pos = starts[ci] + field_off;
@@ -91,6 +123,26 @@ fn compile_one(isa: &dyn TargetIsa, f: &Func, all: &[Func]) -> Result<CompiledFn
         csig.returns.push(AbiParam::new(types::I64));
         let sr = fb.import_signature(csig);
         let nref = fb.func.declare_imported_user_function(ir::UserExternalName { namespace: 0, index: j as u32 });
+        let fr = fb.import_function(ir::ExtFuncData { name: ir::ExternalName::user(nref), signature: sr, colocated: true });
+        funcrefs.push(fr);
+    }
+    // syscall stub (index all.len()): 7 i64 args -> i64.
+    {
+        let mut csig = Signature::new(isa.default_call_conv());
+        for _ in 0..7 { csig.params.push(AbiParam::new(types::I64)); }
+        csig.returns.push(AbiParam::new(types::I64));
+        let sr = fb.import_signature(csig);
+        let nref = fb.func.declare_imported_user_function(ir::UserExternalName { namespace: 0, index: all.len() as u32 });
+        let fr = fb.import_function(ir::ExtFuncData { name: ir::ExternalName::user(nref), signature: sr, colocated: true });
+        funcrefs.push(fr);
+    }
+    // ctx_switch stub (index all.len()+1): 2 i64 args -> i64.
+    {
+        let mut csig = Signature::new(isa.default_call_conv());
+        for _ in 0..2 { csig.params.push(AbiParam::new(types::I64)); }
+        csig.returns.push(AbiParam::new(types::I64));
+        let sr = fb.import_signature(csig);
+        let nref = fb.func.declare_imported_user_function(ir::UserExternalName { namespace: 0, index: all.len() as u32 + 1 });
         let fr = fb.import_function(ir::ExtFuncData { name: ir::ExternalName::user(nref), signature: sr, colocated: true });
         funcrefs.push(fr);
     }
@@ -246,9 +298,47 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, i
         }
         Inst::RefSet(_, _) | Inst::ObjSet(_, _, _) | Inst::ObjRelease(_)
         | Inst::ObjRoot(_) | Inst::Schedule(_) | Inst::SendMsg(_, _) => { /* gated out of native subset */ }
-        Inst::RecvTag(r, _) | Inst::RecvAny(r) | Inst::MapOp(r, _, _)
-        | Inst::Syscall(r, _) | Inst::MemLoad(r, _) | Inst::MemAlloc(r, _) | Inst::AtomicOp(r, _, _) => { let z = fb.ins().iconst(types::I64, 0); reg_val.insert(*r, z); }
-        Inst::MemStore(_, _) => {}
+        Inst::RecvTag(r, _) | Inst::RecvAny(r) | Inst::MapOp(r, _, _) | Inst::FnAddr(r, _)
+        | Inst::MakeClosure(r, _, _) | Inst::CallInd(r, _, _)
+        | Inst::MakeThunk(r, _, _) | Inst::Force(r, _) | Inst::RefNew(r, _) | Inst::RefGet(r, _)
+        | Inst::ArrOp(r, _, _) | Inst::NewObj(r, _) | Inst::ObjGet(r, _, _) | Inst::NewAgg(r, _)
+        | Inst::AggGet(r, _, _) | Inst::AggSet(r, _, _, _) | Inst::NewRec(r, _)
+        | Inst::FieldGet(r, _, _) | Inst::FieldSet(r, _, _, _) | Inst::Str(r, _) | Inst::Builtin(r, _, _) => {
+            let z = fb.ins().iconst(types::I64, 0);
+            reg_val.insert(*r, z);
+        }
+        Inst::Syscall(r, args) => {
+            // call the syscall stub (func index = funcrefs.len()-2) with 7 SysV args
+            let n = funcrefs.len();
+            let fr = funcrefs[n - 2];
+            let mut cargs = Vec::new();
+            for a in args { cargs.push(get(reg_val, *a)?); }
+            while cargs.len() < 7 { let z = fb.ins().iconst(types::I64, 0); cargs.push(z); }
+            let c = fb.ins().call(fr, &cargs);
+            reg_val.insert(*r, fb.inst_results(c)[0]);
+        }
+        Inst::CtxSwitch(save, sp) => {
+            let n = funcrefs.len();
+            let fr = funcrefs[n - 1];
+            let a = get(reg_val, *save)?;
+            let b = get(reg_val, *sp)?;
+            fb.ins().call(fr, &[a, b]);
+        }
+        Inst::MemLoad(r, addr) => {
+            let a = get(reg_val, *addr)?;
+            let x = fb.ins().load(types::I64, ir::MemFlags::new(), a, 0);
+            reg_val.insert(*r, x);
+        }
+        Inst::MemStore(addr, val) => {
+            let a = get(reg_val, *addr)?;
+            let v = get(reg_val, *val)?;
+            fb.ins().store(ir::MemFlags::new(), v, a, 0);
+        }
+        Inst::MemAlloc(r, _) | Inst::AtomicOp(r, _, _) => {
+            // memory alloc / atomics in the native SSA subset: return 0 placeholder
+            let z = fb.ins().iconst(types::I64, 0);
+            reg_val.insert(*r, z);
+        }
         Inst::Print(a) => {
             // Emit a return-with-value boundary marker is not needed; the native runner
             // treats print via services. For the SSA subset we no-op print here (the

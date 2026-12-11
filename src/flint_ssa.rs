@@ -110,6 +110,16 @@ fn lower_expr(b: &mut Sb, e: &Expr, cx: &mut Cx) -> Result<Reg, String> {
                 let mut regs = Vec::new();
                 for a in args { regs.push(lower_expr(b, a, cx)?); }
                 b.syscall(&regs)
+            } else if name == "faddr_of" {
+                // faddr_of(func) -> &func (absolute code address)
+                let fname = match args.get(0) { Some(Expr::Var(n)) => n.clone(), _ => return Err("faddr_of needs a function name".into()) };
+                let fi = *cx.fns.get(&fname).ok_or_else(|| format!("faddr_of unknown fn `{}`", fname))?;
+                b.fn_addr(fi)
+            } else if name == "ctx_switch" {
+                let save = lower_expr(b, args.get(0).ok_or("ctx_switch needs save slot")?, cx)?;
+                let sp = lower_expr(b, args.get(1).ok_or("ctx_switch needs sp")?, cx)?;
+                b.ctx_switch(save, sp);
+                b.const_i64(0)
             } else if name.starts_with("atomic_") {
                 use crate::ssa::AtomicOp;
                 let mut regs = Vec::new();
