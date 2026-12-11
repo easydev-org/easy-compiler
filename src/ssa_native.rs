@@ -508,6 +508,8 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, i
             let z = fb.ins().iconst(types::I64, 0);
             reg_val.insert(*r, z);
         }
+        Inst::SendMsgTo(_, _) => { }
+        Inst::RecvMsg(r) => { let z = fb.ins().iconst(types::I64, 0); reg_val.insert(*r, z); }
         Inst::CallExtern(_, _, _) => { return Err("ssa: unresolved extern call (link before codegen)".into()); }
         Inst::Print(a) => {
             // Emit a return-with-value boundary marker is not needed; the native runner

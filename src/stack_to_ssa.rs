@@ -53,6 +53,8 @@ fn convert_func(name: &str, code: &[Instr], nparams: u8, nlocals: u16) -> Result
                 | Instr::And | Instr::Or | Instr::StrConcat | Instr::StrCmp | Instr::StrEq => (hi - 1, alloc::vec![i + 1]),
                 Instr::StrLen | Instr::StrCharCount => (hi, alloc::vec![i + 1]),
                 Instr::Stash(_) => (hi, alloc::vec![i + 1]),
+                Instr::Send(_) => (hi - 1, alloc::vec![i + 1]),
+                Instr::Recv => (hi + 1, alloc::vec![i + 1]),
                 Instr::VecNew => (hi, alloc::vec![i + 1]),      // pop cap, push handle
                 Instr::VecPush => (hi - 1, alloc::vec![i + 1]), // pop handle+val, push handle
                 Instr::VecLen => (hi, alloc::vec![i + 1]),      // pop handle, push len
@@ -339,6 +341,17 @@ fn convert_func(name: &str, code: &[Instr], nparams: u8, nlocals: u16) -> Result
                     stack.push(r);
                 }
                 Instr::Collect => { /* no-op */ }
+                Instr::Send(to) => {
+                    let v = stack.pop().ok_or("send value")?;
+                    let tor = fresh(&mut types, Ty::I64);
+                    insts.push(SInst::I64(tor, *to as i64));
+                    insts.push(SInst::SendMsgTo(tor, v));
+                }
+                Instr::Recv => {
+                    let r = fresh(&mut types, Ty::I64);
+                    insts.push(SInst::RecvMsg(r));
+                    stack.push(r);
+                }
                 Instr::Print => {
                     let v = stack.pop().ok_or("print underflow")?;
                     insts.push(SInst::Print(v));

@@ -206,6 +206,27 @@ impl EarthVm {
         Ok(dom)
     }
 
+    /// Host several language programs as concurrent domains over ONE shared Nodule, lowering
+    /// each to SSA and running the SSA multi-domain scheduler (cross-domain send/recv). This
+    /// is the SSA-native replacement for the old stack-VM `--earthvm-demo` messaging path.
+    pub fn submit_domains(&mut self, jobs: &[(&str, &str, &str)]) -> Result<Vec<usize>, String> {
+        let mut progs = alloc::vec::Vec::new();
+        let mut doms = alloc::vec::Vec::new();
+        for (lang, name, src) in jobs {
+            let policy = *self.policies.get(*lang).unwrap_or(&GcPolicy::MarkSweep);
+            let lowering = lower_ssa_for(lang, src).ok_or_else(|| format!("no SSA lowering for `{}`", lang))?;
+            let prog = lowering?;
+            let dom = self.vm.rt.spawn(name, policy);
+            progs.push(prog);
+            doms.push(dom);
+        }
+        crate::ssa::Interp::run_domains(&progs, &mut self.vm.rt, &doms).map_err(|e| format!("ssa: {}", e))?;
+        for (i, d) in doms.iter().enumerate() {
+            self.jobs.push(Job { language: jobs[i].0.to_string(), name: jobs[i].1.to_string(), native: true, native_bytes: 0, dom: *d, elf: alloc::vec::Vec::new() });
+        }
+        Ok(doms)
+    }
+
     /// Submit a pre-compiled multi-function Program to run as a domain (used for
     /// programs with user functions / recursion, beyond the single-func Frontend ABI).
     pub fn submit_program(&mut self, lang: &str, name: &str, prog: crate::ir::Program) -> usize {
