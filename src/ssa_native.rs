@@ -22,7 +22,8 @@
 //!   detected via list_regs) concatenates (Dict/map mutation still interpreter)
 //! - generators (GenNew/GenStep/Yield) via EAGER collection into a fixed writable data segment
 //!   (base + DATA_OFFSET): Yield appends, GenNew runs the generator, GenStep drains by cursor
-//!   (async SpawnTask/Await still interpreter)
+//! - async tasks (SpawnTask/Await): SpawnTask runs the task eagerly, stores its result in an mmap
+//!   heap cell, returns the cell as the handle; Await loads it (SpawnDyn still interpreter)
 //!
 //! Anything else (closures `MakeClosure/CallInd/Apply`, coroutines `GenNew/Yield/SpawnTask/Await`,
 //! dynamic objects/aggregates, string builtins) currently emits a 0 stub here. Such programs are
@@ -151,7 +152,7 @@ pub fn compile_program_at_base(p: &Program, base: u64) -> Result<Vec<u8>, String
         while let Some(fi) = st.pop() {
             if !reachable.insert(fi) { continue; }
             if let Some(f) = p.funcs.get(fi) {
-                for b in &f.blocks { for ins in &b.insts { match ins { Inst::Call(_, t, _) => st.push(*t as usize), Inst::MakeClosure(_, t, _) => st.push(*t as usize), Inst::FnAddr(_, t) => st.push(*t as usize), Inst::GenNew(_, t, _) => st.push(*t as usize), _ => {} } } }
+                for b in &f.blocks { for ins in &b.insts { match ins { Inst::Call(_, t, _) => st.push(*t as usize), Inst::MakeClosure(_, t, _) => st.push(*t as usize), Inst::FnAddr(_, t) => st.push(*t as usize), Inst::GenNew(_, t, _) => st.push(*t as usize), Inst::SpawnTask(_, t, _) => st.push(*t as usize), _ => {} } } }
             }
         }
     }
@@ -904,9 +905,36 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, s
             reg_val.insert(*vr, vin);
             reg_val.insert(*found, has64);
         }
-        Inst::SpawnTask(_, _, _) | Inst::Await(_, _) | Inst::SpawnDyn(_, _, _) => {
+        Inst::SpawnTask(r, fidx, args) => {
+            // Eager task: allocate an 8-byte heap cell (mmap), run the task function now, store its
+            // result in the cell, and return the cell address as the handle. Await loads it.
+            let nf = funcrefs.len();
+            let fr = funcrefs[nf - 2];
+            let nr = fb.ins().iconst(types::I64, 9);
+            let addr0 = fb.ins().iconst(types::I64, 0);
+            let len_b = fb.ins().iconst(types::I64, 8);
+            let prot = fb.ins().iconst(types::I64, 3);
+            let flags = fb.ins().iconst(types::I64, 34);
+            let fd = fb.ins().iconst(types::I64, -1);
+            let off = fb.ins().iconst(types::I64, 0);
+            let c = fb.ins().call(fr, &[nr, addr0, len_b, prot, flags, fd, off]);
+            let cell = fb.inst_results(c)[0];
+            let tf = *funcrefs.get(*fidx as usize).ok_or_else(|| alloc::format!("task target {} out of range", fidx))?;
+            let mut cargs = Vec::with_capacity(args.len());
+            for a in args { cargs.push(get(reg_val, *a)?); }
+            let tc = fb.ins().call(tf, &cargs);
+            let res = fb.inst_results(tc)[0];
+            fb.ins().store(ir::MemFlags::new(), res, cell, 0);
+            reg_val.insert(*r, cell);
+        }
+        Inst::Await(r, h) => {
+            let cell = get(reg_val, *h)?;
+            let v = fb.ins().load(types::I64, ir::MemFlags::new(), cell, 0);
+            reg_val.insert(*r, v);
+        }
+        Inst::SpawnDyn(_, _, _) => {
             return Err(String::from(
-                "native backend: async tasks (SpawnTask/Await) are not yet in the native subset; use the interpreter"));
+                "native backend: dynamic spawn (SpawnDyn) is not in the native subset; use the interpreter"));
         }
         Inst::Yield(val) => {
             // Append the yielded value to the data-area buffer: values[count] = val; count++.

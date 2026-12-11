@@ -144,3 +144,18 @@ fn list_append_build_native() {
     let src = "fun main() -> i64 { var xs = []\nvar i = 0\nwhile i < 4 { xs = xs + [i]\ni = i + 1 }\nreturn xs.len() }";
     assert_eq!(run_native(src), 4);
 }
+
+#[test]
+fn async_await_native() {
+    // `async fun` tasks: SpawnTask runs the task now and stores its result in a heap cell (mmap);
+    // Await loads it. dbl(10)+inc(5) == 26.
+    let src = "async fun inc(x: i64) -> i64 { return x + 1 }\nasync fun dbl(x: i64) -> i64 { return x * 2 }\nfun main() -> i64 { var a = await dbl(10)\nvar b = await inc(5)\nreturn a + b }";
+    assert_eq!(run_native(src), 26);
+}
+
+#[test]
+fn async_await_loop_native() {
+    // await a task containing a loop: fact(5) == 120.
+    let src = "async fun fact(n: i64) -> i64 { var r = 1\nvar i = 1\nwhile i <= n { r = r * i\ni = i + 1 }\nreturn r }\nfun main() -> i64 { return await fact(5) }";
+    assert_eq!(run_native(src), 120);
+}
