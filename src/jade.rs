@@ -1,8 +1,8 @@
-//! Jade (`.jad`) — the modern nominal-OO family language: **static strong typing** with
-//! `T?` nullability, `Result<T,E>`-only error handling and the `?` propagation operator.
+//! Jade (`.jad`) — the family's **null-safety + Result** language (Kotlin/Swift lineage).
+//! Its single focus: turn the two classic runtime bombs — `null` and errors — into values the
+//! type system forces you to handle.
 //!
-//! Unlike the surface-only dialects in `dialects.rs`, Jade has a **real type checker**
-//! that runs before execution and rejects ill-typed programs:
+//! Jade has a **real type checker** that runs before execution and rejects ill-typed programs:
 //!   * arithmetic/comparison operands must be `i64`/`bool`,
 //!   * a value of type `T?` cannot be used where `T` is required (must be null-checked,
 //!     which *narrows* it inside `if x != null { ... }`),
@@ -10,8 +10,12 @@
 //!     error), and `?` is only legal inside a function returning a `Result`,
 //!   * function call arity/argument types and `return` types are checked.
 //!
-//! Runtime: a typed tree-walking evaluator. `?` performs real propagation — on an `Err`
-//! it unwinds to the enclosing function, returning `Err(e)` from that function.
+//! Runtime: lowers to the canonical SSA IR and runs on `ssa::Interp` (one engine). `?`
+//! performs real propagation — on an `Err` it unwinds to the enclosing function, returning
+//! `Err(e)` from that function.
+//!
+//! **Focused design — one canonical form.** `fun` (not `fn`); `val` only (bindings are
+//! immutable, there is no `var`); `print(...)`; `Ok`/`Err` + `?` are the only error channel.
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -167,7 +171,10 @@ impl P {
                     let body = self.parse_block()?;
                     funcs.push(Func { name, params, ret, body });
                 }
-                Some(T::Kw(k)) if k == "val" || k == "var" => {
+                Some(T::Kw(k)) if k == "var" => {
+                    return Err("Jade uses `val` only (no `var`): bindings are immutable".into());
+                }
+                Some(T::Kw(k)) if k == "val" => {
                     // top-level script: wrap into main later (reject for simplicity)
                     return Err("top-level statements: use `fun main() { ... }`".into());
                 }
@@ -188,7 +195,10 @@ impl P {
 
     fn parse_stmt(&mut self) -> Result<Option<Stmt>, String> {
         match self.peek().cloned() {
-            Some(T::Kw(k)) if k == "val" || k == "var" => {
+            Some(T::Kw(k)) if k == "var" => {
+                return Err("Jade uses `val` only (no `var`): bindings are immutable".into());
+            }
+            Some(T::Kw(k)) if k == "val" => {
                 self.bump();
                 let name = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("val name, got {:?}", o)) };
                 let ty = if self.at_sym(":") { self.bump(); self.parse_type()? }
