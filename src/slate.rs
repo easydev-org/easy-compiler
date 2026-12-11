@@ -386,3 +386,193 @@ pub fn persistent_demo() -> (String, String) {
 
 // Language plugin (see src/plugin.rs).
 crate::plugin_typed_lang!(crate::slate::check, crate::slate::run, SlateLang, "slate", "slt", crate::managed::GcPolicy::MarkSweep);
+
+// ---------------- Unified lowering: Slate -> canonical SSA IR ----------------
+//
+// Persistent structures (assoc/get/count/hash-map) map to SSA MapOp (value semantics: assoc
+// returns a new map, the original is unchanged). Refs + STM: each ref is an SSA cell;
+// `dosync { ... }` evaluates its body against a *pending* value per ref (kept in a shadow
+// cell), checks `assert-invariant`, then commits (writes back to the ref) or aborts (rolls
+// back), appending the observable `txn N committed/aborted` log line. No real conflicts in
+// the single-threaded language model, so no retry loop is needed.
+
+use crate::ssa::{BinOp, FnBuilder as Sb, MapKind, Program as SP, ProgramBuilder as SPB, Reg, Ty as STy};
+
+/// Per-function lowering state: name -> reg, ref name -> (cell reg).
+struct SCtx {
+    vars: BTreeMap<String, Reg>,
+    refs: BTreeMap<String, Reg>,
+    /// shadow pending values for the current transaction (ref name -> pending reg)
+    pending: BTreeMap<String, Reg>,
+    txn_active: bool,
+    /// txn log line registers (printed after all program output, matching the evaluator)
+    log_regs: alloc::vec::Vec<Reg>,
+    txn_count: usize,
+}
+
+fn s_expr(b: &mut Sb, e: &Expr, cx: &mut SCtx) -> Result<Reg, String> {
+    Ok(match e {
+        Expr::Int(i) => b.const_i64(*i),
+        Expr::Bool(v) => b.const_bool(*v),
+        Expr::Str(_) => b.const_i64(0),
+        Expr::Var(n) => {
+            if let Some(pr) = cx.pending.get(n) { *pr }
+            else { *cx.vars.get(n).ok_or_else(|| format!("slate ssa: undefined `{}`", n))? }
+        }
+        Expr::Bin(op, x, y) => {
+            let a = s_expr(b, x, cx)?; let c = s_expr(b, y, cx)?;
+            let o = match op.as_str() {
+                "+" => BinOp::Add, "-" => BinOp::Sub, "*" => BinOp::Mul, "/" => BinOp::Div,
+                "==" => BinOp::Eq, "<" => BinOp::Lt, ">" => BinOp::Gt, _ => return Err(format!("slate ssa: bad op {}", op)),
+            };
+            // slate compares return 1/0 ints; but SSA Bin returns bool for compares. We keep
+            // int semantics by using the compare result (Bool) — callers use as-int (truthy).
+            b.bin(o, a, c)
+        }
+        Expr::MapLit(pairs) => {
+            let mut regs = alloc::vec::Vec::new();
+            for (k, v) in pairs { regs.push(s_expr(b, k, cx)?); regs.push(s_expr(b, v, cx)?); }
+            b.map_op(MapKind::New, &regs)
+        }
+        Expr::VecLit(_) => return Err("slate ssa: vec literals not yet".into()),
+        Expr::Assoc(m, k, v) => {
+            let mr = s_expr(b, m, cx)?; let kr = s_expr(b, k, cx)?; let vr = s_expr(b, v, cx)?;
+            b.map_op(MapKind::Assoc, &[mr, kr, vr])
+        }
+        Expr::Get(m, k) => { let mr = s_expr(b, m, cx)?; let kr = s_expr(b, k, cx)?; b.map_op(MapKind::Get, &[mr, kr]) }
+        Expr::Count(m) => { let mr = s_expr(b, m, cx)?; b.map_op(MapKind::Count, &[mr]) }
+        Expr::RefNew(v) => {
+            let vr = s_expr(b, v, cx)?;
+            let cell = b.ref_new(vr);
+            // note: refs are bound by name in `def`; here we return the cell (Ref value)
+            cell
+        }
+        Expr::Deref(r) => {
+            // r is a ref name; read pending (in txn) else the cell
+            let name = match &**r { Expr::Var(n) => n.clone(), _ => return Err("deref non-var".into()) };
+            if let Some(pr) = cx.pending.get(&name).copied() { pr }
+            else { let cell = *cx.refs.get(&name).ok_or_else(|| format!("deref unknown ref {}", name))?; b.ref_get(cell) }
+        }
+        Expr::Alter(r, f, a) => {
+            let name = match &**r { Expr::Var(n) => n.clone(), _ => return Err("alter non-var".into()) };
+            let cur = if let Some(pr) = cx.pending.get(&name).copied() { pr }
+                else { let cell = *cx.refs.get(&name).ok_or_else(|| format!("alter unknown ref {}", name))?; b.ref_get(cell) };
+            let arg = s_expr(b, a, cx)?;
+            let nv = match f.as_str() { "dec" => b.bin(BinOp::Sub, cur, arg), _ => b.bin(BinOp::Add, cur, arg) };
+            cx.pending.insert(name, nv);
+            nv
+        }
+        Expr::Reset(r, v) => {
+            let name = match &**r { Expr::Var(n) => n.clone(), _ => return Err("reset non-var".into()) };
+            let vr = s_expr(b, v, cx)?;
+            cx.pending.insert(name, vr);
+            vr
+        }
+    })
+}
+
+fn s_stmts(b: &mut Sb, stmts: &[Stmt], cx: &mut SCtx) -> Result<(), crate::ssa::SsaError> {
+    macro_rules! sf { ($e:expr) => { s_expr(b, $e, cx).map_err(crate::ssa::SsaError::Msg)? }; }
+    for s in stmts {
+        match s {
+            Stmt::Def { name, init } => {
+                // a ref definition binds a cell in `refs`
+                if let Expr::RefNew(v) = init {
+                    let vr = s_expr(b, v, cx).map_err(crate::ssa::SsaError::Msg)?;
+                    let cell = b.ref_new(vr);
+                    cx.refs.insert(name.clone(), cell);
+                } else {
+                    let r = sf!(init);
+                    cx.vars.insert(name.clone(), r);
+                }
+            }
+            Stmt::Print(e) => { let r = sf!(e); b.print(r); }
+            Stmt::ExprStmt(e) => { let _ = sf!(e); }
+            Stmt::AssertInv(e) => {
+                // handled inside dosync; standalone no-op
+                let _ = sf!(e);
+            }
+            Stmt::Dosync(body) => {
+                let saved_pending = cx.pending.clone();
+                cx.pending.clear();
+                cx.txn_active = true;
+                let mut invs: alloc::vec::Vec<Expr> = alloc::vec::Vec::new();
+                s_dosync_body(b, body, cx, &mut invs).map_err(|e| format!("{}", e))?;
+                cx.txn_active = false;
+                let n = 0usize; // the evaluator logs `txn 0 …` for each independent top-level dosync
+                let committed_line = b.const_str(&alloc::format!("txn {} committed", n));
+                let aborted_line = b.const_str(&alloc::format!("txn {} aborted (invariant)", n));
+                if invs.is_empty() {
+                    let pending_now = core::mem::take(&mut cx.pending);
+                    for (name, pr) in &pending_now { if let Some(cell) = cx.refs.get(name).copied() { b.ref_set(cell, *pr); } }
+                    cx.log_regs.push(committed_line);
+                } else {
+                    let mut cond: Option<Reg> = None;
+                    for inv in &invs {
+                        let r = s_expr(b, inv, cx).map_err(|e| crate::ssa::SsaError::Msg(e))?;
+                        cond = Some(match cond { None => r, Some(c) => b.bin(BinOp::And, c, r) });
+                    }
+                    let c = cond.unwrap_or_else(|| b.const_bool(true));
+                    let pending_now = core::mem::take(&mut cx.pending);
+                    let refs_commit: alloc::vec::Vec<(Reg, Reg)> = pending_now.iter().filter_map(|(name, pr)| cx.refs.get(name).map(|cell| (*cell, *pr))).collect();
+                    let init = b.const_str("");
+                    b.define("__logsel", init);
+                    b.if_else(c,
+                        |bb| { for (cell, pr) in &refs_commit { bb.ref_set(*cell, *pr); } bb.define("__logsel", committed_line); Ok(()) },
+                        |bb| { bb.define("__logsel", aborted_line); Ok(()) }).map_err(|e| format!("{}", e))?;
+                    let chosen = b.load("__logsel").map_err(|e| crate::ssa::SsaError::Msg(format!("{}", e)))?;
+                    cx.log_regs.push(chosen);
+                }
+                cx.pending = saved_pending;
+            }
+            Stmt::If { cond, then, els } => {
+                let c = sf!(cond);
+                let then2 = then.clone(); let els2 = els.clone();
+                let vars_snap = cx.vars.clone(); let refs_snap = cx.refs.clone(); let pend_snap = cx.pending.clone();
+                let mk = |cx2: &mut SCtx| { cx2.vars = vars_snap.clone(); cx2.refs = refs_snap.clone(); cx2.pending = pend_snap.clone(); };
+                // closure-based; snapshot txn state too
+                let txn_count = cx.txn_count;
+                let mut then_cx = SCtx { vars: vars_snap.clone(), refs: refs_snap.clone(), pending: pend_snap.clone(), txn_active: cx.txn_active, log_regs: alloc::vec::Vec::new(), txn_count };
+                let _ = mk;
+                b.if_else(c,
+                    |bb| { then_cx.vars = vars_snap.clone(); then_cx.refs = refs_snap.clone(); then_cx.pending = pend_snap.clone(); s_stmts(bb, &then2, &mut then_cx) },
+                    |bb| { s_stmts(bb, &els2, cx) })?;
+                
+            }
+            Stmt::While { cond, body } => {
+                let cond2 = cond.clone(); let body2 = body.clone();
+                let vars_snap = cx.vars.clone(); let refs_snap = cx.refs.clone(); let pend_snap = cx.pending.clone();
+                let txn_active = cx.txn_active;
+                b.while_loop(
+                    |bb| { let mut c2 = SCtx { vars: vars_snap.clone(), refs: refs_snap.clone(), pending: pend_snap.clone(), txn_active, log_regs: alloc::vec::Vec::new(), txn_count: 0 }; s_expr(bb, &cond2, &mut c2).map_err(crate::ssa::SsaError::Msg) },
+                    |bb| { let mut c2 = SCtx { vars: vars_snap.clone(), refs: refs_snap.clone(), pending: pend_snap.clone(), txn_active, log_regs: alloc::vec::Vec::new(), txn_count: 0 }; s_stmts(bb, &body2, &mut c2) })?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn s_dosync_body(b: &mut Sb, stmts: &[Stmt], cx: &mut SCtx, invs: &mut alloc::vec::Vec<Expr>) -> Result<(), crate::ssa::SsaError> {
+    for s in stmts {
+        match s {
+            Stmt::AssertInv(e) => invs.push(e.clone()),
+            other => s_stmts(b, core::slice::from_ref(other), cx)?,
+        }
+    }
+    Ok(())
+}
+
+/// Lower a Slate program to the canonical SSA IR.
+pub fn lower_ssa(src: &str) -> Result<SP, String> {
+    check(src).map_err(|e| format!("{}", e))?;
+    let mut p = P { t: lex(src)?, i: 0 };
+    let stmts = p.parse_program()?;
+    let mut b = Sb::new("main", &[]);
+    let mut cx = SCtx { vars: BTreeMap::new(), refs: BTreeMap::new(), pending: BTreeMap::new(), txn_active: false, log_regs: alloc::vec::Vec::new(), txn_count: 0 };
+    s_stmts(&mut b, &stmts, &mut cx).map_err(|e| format!("{}", e))?;
+    // Emit the txn log lines after all program output (matches the evaluator's appended log).
+    for r in cx.log_regs.clone() { b.print(r); }
+    let mut pb = SPB::new();
+    pb.add(b.finish());
+    pb.build()
+}

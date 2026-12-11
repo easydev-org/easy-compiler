@@ -236,7 +236,7 @@ fn emit_inst(out: &mut Vec<u8>, l: &Layout, f: &Func, ins: &Inst) -> Result<(), 
             uleb(out, (1 + *fi as u32) as u64); // import env.print = 0; funcs from 1
             lset(out, lreg(l, *r));
         }
-        Inst::RecvTag(r, _) | Inst::RecvAny(r) => { i64c(out, 0); lset(out, lreg(l, *r)); }
+        Inst::RecvTag(r, _) | Inst::RecvAny(r) | Inst::MapOp(r, _, _) => { i64c(out, 0); lset(out, lreg(l, *r)); }
         Inst::Print(a) => {
             lget(out, lreg(l, *a));
             out.push(OP_CALL);
@@ -326,7 +326,7 @@ fn ssa_wasm_supported(p: &Program) -> bool {
             | Inst::MakeClosure(..) | Inst::CallInd(..)
             | Inst::MakeThunk(..) | Inst::Force(..)
             | Inst::RefNew(..) | Inst::RefGet(..) | Inst::RefSet(..) | Inst::ArrOp(..)
-            | Inst::NewObj(..) | Inst::ObjGet(..) | Inst::ObjSet(..) | Inst::ObjRelease(..) | Inst::ObjRoot(..) | Inst::Schedule(..) | Inst::SendMsg(..) | Inst::RecvTag(..) | Inst::RecvAny(..) | Inst::Builtin(..))))
+            | Inst::NewObj(..) | Inst::ObjGet(..) | Inst::ObjSet(..) | Inst::ObjRelease(..) | Inst::ObjRoot(..) | Inst::Schedule(..) | Inst::SendMsg(..) | Inst::RecvTag(..) | Inst::RecvAny(..) | Inst::MapOp(..) | Inst::Builtin(..))))
     })
 }
 

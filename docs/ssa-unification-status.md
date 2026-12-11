@@ -18,6 +18,7 @@ same three engines (interpreter / cranelift-native / wasm). This file is the sco
 | Amber | `amber::lower_ssa` | event loop (microtask queue via Schedule), generational GC (`young=/old=` from minor collection) |
 | Onyx | `onyx::lower_ssa` | actor mailbox (SendMsg/RecvTag/RecvAny, selective receive), supervision restart/escalate logs |
 | Fluorite | `fluorite::lower_ssa` | algebraic effects: single-op handler, perform/resume (continue with value) and no-resume (discard continuation) |
+| Slate | `slate::lower_ssa` | persistent maps (MapOp assoc/get/count), STM refs + commit/abort with invariant rollback + txn log |
 
 SSA feature coverage: scalars, aggregates/arrays, named records, Result, first-class
 closures, thunks (MakeThunk/Force), mutable cells (RefNew/RefGet/RefSet).
@@ -40,7 +41,7 @@ uses a feature SSA must gain first — this is the concrete migration queue:
 | Amber | ~~event loop + generational GC~~ **DONE** | microtask queue (Schedule) runs after sync; minor GC promotes roots (`young=/old=`) |
 | Fluorite | ~~algebraic effects~~ **DONE** | handler split at perform; resume continues inner with value, no-resume discards |
 | Onyx | ~~actors + supervision~~ **DONE** | mailbox (SendMsg/RecvTag/RecvAny) + selective recv; supervision logs reproduced |
-| Slate | **STM** (`dosync`/`alter`/invariant abort) + persistent maps | transactions + rollback |
+| Slate | ~~persistent maps + STM~~ **DONE** | MapOp + ref cells; dosync commit/abort-branch, invariant rollback, txn log |
 | Tourmaline | arrays done; **multiple dispatch** remains | array/broadcast subset on SSA; dispatch-by-type needs runtime tags |
 | Graphite | ~~AOT via Flint path~~ **runtime DONE** | runtime now lowers to SSA (check() still enforces ownership) |
 | Basalt | (already on legacy stack IR) | migrate `to_ir_program` → `lower_ssa` |

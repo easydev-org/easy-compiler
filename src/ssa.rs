@@ -138,8 +138,23 @@ pub enum Inst {
     RecvTag(Reg, Reg),
     /// `dst = recv` (any) — pop the most recent message value (or 0 if empty).
     RecvAny(Reg),
+    /// Persistent-collection operation producing `dst`: see [`MapKind`].
+    MapOp(Reg, MapKind, Vec<Reg>),
     /// `print a` (no result)
     Print(Reg),
+}
+
+/// Persistent collection ops (immutable; produce a NEW value).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MapKind {
+    /// assoc(map, k, v) -> a new map with k→v (original unchanged)
+    Assoc,
+    /// get(map, k) -> value or 0
+    Get,
+    /// count(map) -> number of entries
+    Count,
+    /// hash-map(k0, v0, k1, v1, …) -> a map
+    New,
 }
 
 /// Numeric-array operations (n-dimensional, row-major). 1-based indexing like Julia.
@@ -177,6 +192,7 @@ impl Inst {
             Inst::SendMsg(_, _) => None,
             Inst::RecvTag(r, _) => Some(*r),
             Inst::RecvAny(r) => Some(*r),
+            Inst::MapOp(r, _, _) => Some(*r),
             Inst::I64(r, _) | Inst::Bool(r, _) | Inst::Str(r, _)
             | Inst::Bin(r, _, _, _) | Inst::Neg(r, _) | Inst::Not(r, _)
             | Inst::Copy(r, _) | Inst::Builtin(r, _, _) | Inst::Call(r, _, _) => Some(*r),
@@ -264,6 +280,10 @@ pub enum SVal {
     Obj(usize),
     /// A received message: `Some((tag, value))` shows as `tag=value`, `None` shows as `none`.
     Msg(Option<(String, i64)>),
+    /// A persistent association map (ordered key→value); prints `{k v, k v}`.
+    Map(alloc::vec::Vec<(i64, i64)>),
+    /// A persisted i64 vector; prints `[a b c]`.
+    Vec(alloc::vec::Vec<i64>),
     Unit,
 }
 
@@ -282,6 +302,8 @@ impl SVal {
             SVal::Arr { data, .. } => !data.is_empty(),
             SVal::Obj(_) => true,
             SVal::Msg(m) => m.is_some(),
+            SVal::Map(m) => !m.is_empty(),
+            SVal::Vec(v) => !v.is_empty(),
             SVal::Unit => false,
         }
     }
@@ -345,6 +367,14 @@ impl SVal {
             SVal::Obj(i) => alloc::format!("obj#{}", i),
             SVal::Msg(Some((tag, val))) => alloc::format!("{}={}", tag, val),
             SVal::Msg(None) => String::from("none"),
+            SVal::Map(m) => {
+                let parts: alloc::vec::Vec<String> = m.iter().map(|(k, v)| alloc::format!("{} {}", k, v)).collect();
+                alloc::format!("{{{}}}", parts.join(", "))
+            }
+            SVal::Vec(vs) => {
+                let parts: alloc::vec::Vec<String> = vs.iter().map(|x| alloc::format!("{}", x)).collect();
+                alloc::format!("[{}]", parts.join(" "))
+            }
             SVal::Unit => String::new(),
         }
     }
@@ -795,6 +825,46 @@ impl Interp {
                 };
                 self.set(regs, *r, out)
             }
+            Inst::MapOp(r, op, args) => {
+                use crate::ssa::MapKind::*;
+                let out = match op {
+                    New => {
+                        let mut m: alloc::vec::Vec<(i64, i64)> = alloc::vec::Vec::new();
+                        let mut i = 0;
+                        while i + 1 < args.len() {
+                            let k = self.get(regs, args[i])?.as_int()?;
+                            let v = self.get(regs, args[i + 1])?.as_int()?;
+                            if let Some(slot) = m.iter_mut().find(|(kk, _)| *kk == k) { slot.1 = v; } else { m.push((k, v)); }
+                            i += 2;
+                        }
+                        SVal::Map(m)
+                    }
+                    Assoc => {
+                        let mv = self.get(regs, args[0])?.clone();
+                        let k = self.get(regs, args[1])?.as_int()?;
+                        let v = self.get(regs, args[2])?.as_int()?;
+                        let mut m = match mv { SVal::Map(m) => m, _ => return Err(SsaError::Type("assoc on non-map".into())) };
+                        if let Some(slot) = m.iter_mut().find(|(kk, _)| *kk == k) { slot.1 = v; } else { m.push((k, v)); }
+                        SVal::Map(m)
+                    }
+                    Get => {
+                        let mv = self.get(regs, args[0])?.clone();
+                        let k = self.get(regs, args[1])?.as_int()?;
+                        let val = match mv {
+                            SVal::Map(m) => m.iter().find(|(kk, _)| *kk == k).map(|(_, v)| *v).unwrap_or(0),
+                            SVal::Vec(vs) => vs.get(k as usize).copied().unwrap_or(0),
+                            _ => 0,
+                        };
+                        SVal::Int(val)
+                    }
+                    Count => {
+                        let mv = self.get(regs, args[0])?.clone();
+                        let n = match mv { SVal::Map(m) => m.len(), SVal::Vec(v) => v.len(), _ => 0 };
+                        SVal::Int(n as i64)
+                    }
+                };
+                self.set(regs, *r, out)
+            }
             Inst::ObjGet(r, obj, name) => {
                 let ov = self.get(regs, *obj)?.clone();
                 let out = match ov {
@@ -1214,6 +1284,12 @@ impl FnBuilder {
     pub fn recv_any(&mut self) -> Reg {
         let r = self.fresh(Ty::Unit);
         self.push(Inst::RecvAny(r));
+        r
+    }
+    /// persistent map/collection op.
+    pub fn map_op(&mut self, op: MapKind, args: &[Reg]) -> Reg {
+        let r = self.fresh(Ty::Unit);
+        self.push(Inst::MapOp(r, op, args.to_vec()));
         r
     }
 
