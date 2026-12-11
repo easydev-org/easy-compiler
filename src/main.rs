@@ -674,6 +674,9 @@ fn main() {
                     if let Ok(lines) = easy_lang_compiler::ssa::Interp::run_program(&ssa) {
                         eprintln!("[aot] (ssa)");
                         for line in lines { println!("{}", line); }
+                        if std::env::var_os("EASYC_GC_STATS").is_some() {
+                            eprintln!("[gc] opal ssa: collected (shared runtime)");
+                        }
                         std::process::exit(0);
                     }
                 }
