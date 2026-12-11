@@ -1692,6 +1692,15 @@ impl Checker {
                             }
                         }
                     }
+                    // Map methods: containsKey(k) / getOrDefault(k, default) / getOrNull(k).
+                    if let Ty::Map(k, v) = &rt {
+                        match mname.as_str() {
+                            "containsKey" => { if args.len() != 1 { self.fail("`containsKey(k)` takes 1 arg".into()); } let at = self.check_expr(&args[0]); if !self.assignable(&at, k) { self.fail(format!("`containsKey` key `{}` vs `{}`", at.show(), k.show())); } return Ty::Bool; }
+                            "getOrDefault" => { if args.len() != 2 { self.fail("`getOrDefault(k, d)` takes 2 args".into()); } let _kt = self.check_expr(&args[0]); let dt = self.check_expr(&args[1]); if !self.assignable(&dt, v) && !self.assignable(v, &dt) { self.fail("`getOrDefault` default type mismatch".into()); } return (**v).clone(); }
+                            "getOrNull" => { if args.len() != 1 { self.fail("`getOrNull(k)` takes 1 arg".into()); } self.check_expr(&args[0]); return Ty::Nullable(v.clone()); }
+                            _ => {}
+                        }
+                    }
                     self.fail(format!("method `{}` is only defined on str or list, got `{}`", mname, rt.show()));
                 }
                 self.check_string_method(mname, args)
@@ -2661,6 +2670,19 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
                         Ok(())
                     }).map_err(|e| format!("{}", e))?;
                 acc
+            } else if mname == "containsKey" {
+                let key = jssa_expr(b, &args[0], fns)?;
+                let ks = b.builtin(B::Keys, &[r], STy::Unit);
+                let idx = b.builtin(B::IndexOf, &[ks, key], STy::I64);
+                let zero = b.const_i64(0);
+                b.bin(BinOp::Ge, idx, zero)
+            } else if mname == "getOrDefault" {
+                let key = jssa_expr(b, &args[0], fns)?;
+                let dflt = jssa_expr(b, &args[1], fns)?;
+                b.coll_op(CollOp::DictGetOr, &[r, key, dflt])
+            } else if mname == "getOrNull" {
+                let key = jssa_expr(b, &args[0], fns)?;
+                b.coll_op(CollOp::DictGet, &[r, key])
             } else if mname == "associateBy" {
                 let fv = jssa_expr(b, &args[0], fns)?;
                 let len = b.coll_op(CollOp::Len, &[r]);
