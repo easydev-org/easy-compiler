@@ -255,18 +255,41 @@ impl core::fmt::Display for EffErr { fn fmt(&self, f: &mut core::fmt::Formatter<
 fn effects_performed(stmts: &[Stmt], handled: &mut Vec<String>, out: &mut Vec<String>) {
     for s in stmts {
         match s {
-            Stmt::Perform(op, _) => {
-                // which effect owns this op? We record the op; matching to effect done later.
+            Stmt::Perform(op, arg) => {
                 out.push(op.clone());
+                effects_in_expr(arg, out);
             }
             Stmt::With { effect, inner, .. } => {
                 handled.push(effect.clone());
                 effects_performed(inner, handled, out);
                 handled.pop();
             }
-            Stmt::If { then, els, .. } => { effects_performed(then, handled, out); effects_performed(els, handled, out); }
-            Stmt::While { body, .. } => effects_performed(body, handled, out),
-            _ => {}
+            Stmt::If { cond, then, els } => {
+                effects_in_expr(cond, out);
+                effects_performed(then, handled, out);
+                effects_performed(els, handled, out);
+            }
+            Stmt::While { cond, body } => { effects_in_expr(cond, out); effects_performed(body, handled, out); }
+            // `perform` may also appear inside an expression position: `let a = perform op(x)`,
+            // `return perform op(x)`, `print(perform op())`, assignments, conditions, args.
+            Stmt::Var { init, .. } => effects_in_expr(init, out),
+            Stmt::Assign(_, e) | Stmt::Print(e) | Stmt::Return(e) => effects_in_expr(e, out),
+        }
+    }
+}
+
+/// Collect every `perform op` nested anywhere inside an expression.
+fn effects_in_expr(e: &Expr, out: &mut Vec<String>) {
+    match e {
+        Expr::Perform(op, arg) => { out.push(op.clone()); effects_in_expr(arg, out); }
+        Expr::Resume(_, v) => effects_in_expr(v, out),
+        Expr::Call(_, args) => { for a in args { effects_in_expr(a, out); } }
+        Expr::Bin(_, a, b) => { effects_in_expr(a, out); effects_in_expr(b, out); }
+        Expr::Int(_) | Expr::Bool(_) | Expr::Str(_) | Expr::Var(_) => {}
+        Expr::Handle(_, _, body) => {
+            let mut hh = Vec::new(); let mut oo = Vec::new();
+            effects_performed(body, &mut hh, &mut oo);
+            out.extend(oo);
         }
     }
 }
