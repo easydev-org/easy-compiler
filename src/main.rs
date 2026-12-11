@@ -377,6 +377,15 @@ fn main() {
             other => { eprintln!("unknown language: {}", other); std::process::exit(2); }
         };
         let prog = match prog { Ok(p) => p, Err(e) => { eprintln!("compile error: {}", e); std::process::exit(1); } };
+        // Canonical SSA pipeline first: convert the stack program to SSA and run on the SSA
+        // interpreter. Falls back to the legacy stack JIT/interp for programs outside the
+        // converter's subset (strings/vectors/domains).
+        if let Ok(ssa) = easy_lang_compiler::stack_to_ssa::convert(&prog) {
+            match easy_lang_compiler::ssa::Interp::run_program(&ssa) {
+                Ok(lines) => { eprintln!("[aot] (ssa)"); for l in lines { println!("{}", l); } std::process::exit(0); }
+                Err(_) => { /* fall through to stack path */ }
+            }
+        }
         // AOT-FIRST: whole-program JIT (functions + Call/Return) when possible.
         if easy_lang_compiler::jit::is_jittable_program(&prog) {
             if let Ok(bytes) = easy_lang_compiler::jit::compile_program(&prog) {
