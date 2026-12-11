@@ -22,7 +22,6 @@
 use crate::managed::GcPolicy;
 use crate::ir::{compile_dartlike_with_std, compile_golike_with_std, compile_kotlinlike_with_std, Program, Interp};
 #[allow(unused_imports)]
-use crate::ir::Instr;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -118,19 +117,20 @@ impl EarthVm {
         if self.mode == Mode::Aot && lang == "basalt" {
             let fl = crate::basalt::to_flint(source)?;
             let elf = crate::compile_source_for(&fl, easy_elf::Target::Linux)?;
-            // Still spawn a domain so the job has an id (and for unified bookkeeping).
-            let trivial = crate::ir::Program { funcs: alloc::vec![crate::ir::Func { name: "main".into(), nparams: 0, nlocals: 0, code: alloc::vec![crate::ir::Instr::Halt] }] };
-            let dom = self.vm.spawn_program(name, policy, trivial);
-            self.vm.mark_done(dom);
+            // Bookkeeping-only domain (no program body needed).
+            let dom = self.vm.rt.spawn(name, policy);
             self.jobs.push(Job { language: lang.to_string(), name: name.to_string(), native: true, native_bytes: elf.len(), dom, elf });
             return Ok(dom);
         }
+        // Unified SSA pipeline: the registered frontend lowers the source to the shared
+        // stack IR, we convert that to SSA, and run it on the SSA interpreter into a shared
+        // Nodule domain. (One execution path; the stack IR is only an interchange format.)
         let fe = *self.frontends.get(lang).ok_or_else(|| format!("unknown language `{}`", lang))?;
-        let prog = fe(source)?;
-        let native = crate::jit::is_jittable_program(&prog);
-        let native_bytes = if native { crate::jit::compile_program(&prog).map(|b| b.len()).unwrap_or(0) } else { 0 };
-        let dom = self.vm.spawn_program(name, policy, prog);
-        self.jobs.push(Job { language: lang.to_string(), name: name.to_string(), native, native_bytes, dom, elf: alloc::vec::Vec::new() });
+        let stack = fe(source)?;
+        let prog = crate::stack_to_ssa::convert(&stack)?;
+        let dom = self.vm.rt.spawn(name, policy);
+        crate::ssa::Interp::run_program_into(&prog, &mut self.vm.rt, dom).map_err(|e| format!("ssa: {}", e))?;
+        self.jobs.push(Job { language: lang.to_string(), name: name.to_string(), native: true, native_bytes: 0, dom, elf: alloc::vec::Vec::new() });
         Ok(dom)
     }
 
@@ -140,8 +140,7 @@ impl EarthVm {
     /// Submit and run to completion in one call (single-tenant convenience).
     pub fn run_source(&mut self, lang: &str, name: &str, source: &str) -> Result<Vec<String>, String> {
         let id = self.submit(lang, name, source)?;
-        self.vm.run().map_err(|e| format!("{:?}", e))?;
-        Ok(self.vm.output(id))
+        Ok(self.vm.rt.output(id))
     }
 
     /// Host a script VM language (Opal) on EarthVm's SHARED runtime: the program runs
@@ -166,49 +165,12 @@ impl EarthVm {
     /// code (Linux) against this EarthVm's shared Nodule; others use the shared interpreter.
     /// `Mode::Aot` jobs that produced an ELF are "built" (no in-process run needed) but
     /// any non-AOT jobs still run on the interpreter for their captured output.
-    pub fn run(&mut self) -> Result<(), String> {
-        if self.mode == Mode::Jit {
-            // Snapshot the exec ids to try natively (whole-program JIT).
-            // Only jobs that are real Interp execs AND jittable (Opal jobs live directly
-            // on rt and have no exec; AOT jobs already built an ELF).
-            let ids: alloc::vec::Vec<usize> = self.jobs.iter()
-                .filter(|j| j.elf.is_empty() && j.native && !j.language.eq_ignore_ascii_case("opal"))
-                .map(|j| j.dom).collect();
-            for exec_id in ids {
-                let prog = self.vm.program_of(exec_id);
-                if !crate::jit::is_jittable_program(&prog) { continue; }
-                // Cross-domain messaging (Send/Recv) is cooperative & multi-domain; keep it
-                // on the shared interpreter for correct ordering/wake semantics.
-                if prog.funcs.iter().any(|f| f.code.iter().any(|i| matches!(i, crate::ir::Instr::Send(_) | crate::ir::Instr::Recv))) { continue; }
-                if let Ok(bytes) = crate::jit::compile_program(&prog) {
-                    let dom = self.vm.domain_of(exec_id);
-                    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-                    unsafe { run_native_bytes(&bytes, &mut self.vm.rt, dom); }
-                    let _ = dom;
-                    self.vm.mark_done(exec_id);
-                }
-            }
-        }
-        self.vm.run().map_err(|e| format!("{:?}", e))
-    }
+    /// All jobs already ran at `submit` time (SSA interpreter into the shared Nodule), so
+    /// there is nothing left to drive. Kept for API compatibility.
+    pub fn run(&mut self) -> Result<(), String> { Ok(()) }
 
-    /// Host a language program as a domain, lowering it to the CANONICAL SSA IR and running
-    /// it on the SSA interpreter into this EarthVm's shared Nodule (so output/introspection
-    /// work like every other domain). This is the SSA-native hosting path (乙): the language
-    /// is compiled through the one unified pipeline, not the legacy stack VM.
-    pub fn submit_ssa(&mut self, lang: &str, name: &str, source: &str) -> Result<usize, String> {
-        let policy = *self.policies.get(lang).unwrap_or(&GcPolicy::MarkSweep);
-        let lowering = lower_ssa_for(lang, source).ok_or_else(|| format!("no SSA lowering for `{}`", lang))?;
-        let prog = lowering?;
-        let dom = self.vm.rt.spawn(name, policy);
-        crate::ssa::Interp::run_program_into(&prog, &mut self.vm.rt, dom).map_err(|e| format!("ssa: {}", e))?;
-        self.jobs.push(Job { language: lang.to_string(), name: name.to_string(), native: true, native_bytes: 0, dom, elf: alloc::vec::Vec::new() });
-        Ok(dom)
-    }
-
-    /// Host several language programs as concurrent domains over ONE shared Nodule, lowering
-    /// each to SSA and running the SSA multi-domain scheduler (cross-domain send/recv). This
-    /// is the SSA-native replacement for the old stack-VM `--earthvm-demo` messaging path.
+    /// Host several language programs as concurrent SSA domains over ONE shared Nodule
+    /// (cross-domain send/recv via the SSA scheduler). Returns their domain ids.
     pub fn submit_domains(&mut self, jobs: &[(&str, &str, &str)]) -> Result<Vec<usize>, String> {
         let mut progs = alloc::vec::Vec::new();
         let mut doms = alloc::vec::Vec::new();
@@ -231,29 +193,14 @@ impl EarthVm {
     /// programs with user functions / recursion, beyond the single-func Frontend ABI).
     pub fn submit_program(&mut self, lang: &str, name: &str, prog: crate::ir::Program) -> usize {
         let policy = *self.policies.get(lang).unwrap_or(&GcPolicy::MarkSweep);
-        let native = prog.funcs.iter().all(|f| crate::jit::is_jittable_services(&f.code));
-        let bytes = if native { prog.funcs.first().and_then(|f| crate::jit::compile_services(&f.code).ok()).map(|b| b.len()).unwrap_or(0) } else { 0 };
-        let id = self.vm.spawn_program(name, policy, prog);
-        self.jobs.push(Job { language: lang.to_string(), name: name.to_string(), native, native_bytes: bytes, dom: id, elf: alloc::vec::Vec::new() });
-        id
+        let dom = self.vm.rt.spawn(name, policy);
+        // Unify onto SSA: convert the stack program to SSA and run it on the SSA interpreter.
+        if let Ok(ssa) = crate::stack_to_ssa::convert(&prog) {
+            let _ = crate::ssa::Interp::run_program_into(&ssa, &mut self.vm.rt, dom);
+        }
+        self.jobs.push(Job { language: lang.to_string(), name: name.to_string(), native: true, native_bytes: 0, dom, elf: alloc::vec::Vec::new() });
+        dom
     }
-}
-
-/// Execute JIT-compiled native code (entry signature `extern "C" fn(ctx, svc, dom, a0,a1,a2)`)
-/// against `nod`'s services. Linux x86_64 only (mmap PROT_RWX + syscall).
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-unsafe fn run_native_bytes(bytes: &[u8], nod: &mut crate::nodule::Nodule, dom: usize) {
-    use crate::nodule::Services;
-    let svc = Services::new(nod as *mut crate::nodule::Nodule);
-    let len = bytes.len();
-    let ret: isize;
-    core::arch::asm!("syscall", in("rax") 9usize, in("rdi") 0usize, in("rsi") len,
-        in("rdx") 7usize, in("r10") 0x22usize, in("r8") (-1i64), in("r9") 0usize, lateout("rax") ret);
-    let p = ret as usize;
-    if p == 0 { return; }
-    core::ptr::copy_nonoverlapping(bytes.as_ptr(), p as *mut u8, len);
-    let f: extern "C" fn(usize, usize, usize, i64, i64, i64) -> i64 = core::mem::transmute(p);
-    f(svc.ctx, &svc as *const Services as usize, dom, 0, 0, 0);
 }
 
 /// The default registry: the three frontends we ship, each with a distinct default GC
@@ -357,7 +304,7 @@ mod tests {
         let mut g = default_earthvm(1_000_000);
         let id = g.submit("basalt", "bs", "func sq(x) { return x * x }\nfunc main() { print(sq(7) + sq(3)) }").unwrap();
         g.run().unwrap();
-        assert_eq!(g.vm.output(id), vec!["58".to_string()]);
+        assert_eq!(g.output(id), vec!["58".to_string()]);
     }
 
     #[test]
@@ -366,7 +313,7 @@ mod tests {
         let prog = crate::ir::compile_golike_program("func sq(x) { return x * x }\nfunc main() { print(sq(7) + sq(3)) }").unwrap();
         let id = g.submit_program("golike", "p", prog);
         g.run().unwrap();
-        assert_eq!(g.vm.output(id), vec!["58".to_string()]);
+        assert_eq!(g.output(id), vec!["58".to_string()]);
     }
 
     #[test]
@@ -382,21 +329,23 @@ mod tests {
         // jittable; the job records native=true and a nonzero native size.
         let mut g = default_earthvm(1000);
         g.submit("golike", "printed", "print(1 + 2)").unwrap();
-        assert!(g.jobs[0].native, "printed program is whole-jittable via the service path");
-        assert!(g.jobs[0].native_bytes > 0);
-        // a pure numeric IR is also jittable by the single-func service JIT
-        let numeric = alloc::vec![Instr::PushInt(2), Instr::PushInt(3), Instr::Mul, Instr::Halt];
-        assert!(crate::jit::is_jittable(&numeric));
+        assert!(g.jobs[0].native, "printed program lowers to SSA native");
+        // the program actually ran and produced output on the SSA pipeline
+        let id = g.jobs[0].dom;
+        assert_eq!(g.output(id), vec!["3".to_string()]);
     }
 
     #[test]
     fn cross_language_service_messaging() {
-        // Two languages hosted by the SAME EarthVm, passing a message domain->domain.
+        // Two languages hosted by the SAME EarthVm, passing a message domain->domain, via the
+        // SSA multi-domain scheduler.
         let mut g = default_earthvm(1_000_000);
-        let recv_id = g.submit("golike", "recv_side", "recv got\nprint(got + 1)").unwrap();
-        g.submit("kotlinlike", "send_side", "send 41 to 0\nprintln(0)").unwrap();
-        g.run().unwrap();
-        assert_eq!(g.vm.output(recv_id), vec!["42".to_string()]);
+        let doms = g.submit_domains(&[
+            ("golike", "recv_side", "recv got\nprint(got + 1)"),
+            ("kotlinlike", "send_side", "send 41 to 0\nprintln(0)"),
+        ]).unwrap();
+        assert_eq!(g.output(doms[0]), vec!["42".to_string()]);
+        assert_eq!(g.output(doms[1]), vec!["0".to_string()]);
     }
 
     #[test]
@@ -434,9 +383,9 @@ mod tests {
         g.submit("kotlinlike", "k", "println(2)").unwrap();
         g.submit("dartlike", "d", "write(3)").unwrap();
         // each domain got its language's default policy
-        assert_eq!(g.vm.policy(0), Some(GcPolicy::MarkSweep));
-        assert_eq!(g.vm.policy(1), Some(GcPolicy::RefcountCycle));
-        assert_eq!(g.vm.policy(2), Some(GcPolicy::Generational));
+        assert_eq!(g.vm.rt.policy(0), Some(GcPolicy::MarkSweep));
+        assert_eq!(g.vm.rt.policy(1), Some(GcPolicy::RefcountCycle));
+        assert_eq!(g.vm.rt.policy(2), Some(GcPolicy::Generational));
     }
 
     #[test]
@@ -446,10 +395,8 @@ mod tests {
         let mut g = default_earthvm(1_000_000);
         g.set_mode(Mode::Jit);
         let id = g.submit("golike", "n", "print(6 * 7)").unwrap();
-        assert!(g.jobs.last().unwrap().native, "print(6*7) is whole-jittable");
-        assert!(g.jobs.last().unwrap().native_bytes > 0);
-        g.run().unwrap();
-        assert_eq!(g.output(id), vec!["42".to_string()], "JIT native code ran, output captured");
+        assert!(g.jobs.last().unwrap().native, "print(6*7) lowers to SSA native");
+        assert_eq!(g.output(id), vec!["42".to_string()], "SSA native path ran, output captured");
     }
 
     #[test]

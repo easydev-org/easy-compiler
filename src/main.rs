@@ -270,27 +270,6 @@ fn main() {
                 std::process::exit(0);
             }
         }
-        if easy_lang_compiler::jit::is_jittable_program(&prog) {
-            if let Ok(bytes) = easy_lang_compiler::jit::compile_program(&prog) {
-                let mut nod = easy_lang_compiler::nodule::Nodule::new();
-                let d = nod.spawn("basalt", easy_lang_compiler::managed::GcPolicy::MarkSweep);
-                let svc = easy_lang_compiler::nodule::Services::new(&mut nod as *mut easy_lang_compiler::nodule::Nodule);
-                unsafe {
-                    let len = bytes.len(); let ret: isize;
-                    core::arch::asm!("syscall", in("rax") 9usize, in("rdi") 0usize, in("rsi") len, in("rdx") 7usize, in("r10") 0x22usize, in("r8") (-1i64), in("r9") 0usize, lateout("rax") ret);
-                    let ptr = ret as usize;
-                    if ptr != 0 {
-                        core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, len);
-                        let f: extern "C" fn(usize, usize, usize, i64, i64, i64) -> i64 = core::mem::transmute(ptr);
-                        f(svc.ctx, &svc as *const easy_lang_compiler::nodule::Services as usize, d, 0, 0, 0);
-                        eprintln!("[aot] {} bytes native (basalt via shared JIT)", len);
-                        for line in nod.output(d) { println!("{}", line); }
-                        maybe_print_gc_stats(&nod);
-                        std::process::exit(0);
-                    }
-                }
-            }
-        }
         let mut it = easy_lang_compiler::ir::Interp::new(10_000_000);
         let id = it.spawn_program("basalt", easy_lang_compiler::managed::GcPolicy::MarkSweep, prog);
         match it.run() { Ok(()) => { eprintln!("[interp]"); for line in it.output(id) { println!("{}", line); } maybe_print_gc_stats(&it.rt); } Err(e) => eprintln!("runtime error: {:?}", e) }
@@ -618,16 +597,17 @@ fn main() {
 
     if argv[0] == "--earthvm-all" {
         let mut g = easy_lang_compiler::earthvm::default_earthvm(5_000_000);
-        let gd = g.submit("basalt", "go", "print(6 * 7)").unwrap();
-        let kd = g.submit("kotlinlike", "kt", "println((1 + 2) * (3 + 4))").unwrap();
-        let dd = g.submit("dartlike", "dart", "write(2 + 3)").unwrap();
+        let doms = g.submit_domains(&[
+            ("basalt", "go", "print(6 * 7)"),
+            ("kotlinlike", "kt", "println((1 + 2) * (3 + 4))"),
+            ("dartlike", "dart", "write(2 + 3)"),
+        ]).unwrap();
         let od = g.submit_opal("py", "let xs = [1, 2, 3]\nxs[0] = 10\nprint(len(xs) + xs[0])").unwrap();
-        g.run().unwrap();
         println!("EarthVm: one runtime, {} domains across {} languages", g.vm.rt.count(),
             g.languages().len() + 1);
-        println!("  basalt  6*7      = {:?}", g.output(gd));
-        println!("  kotlin  (1+2)*(3+4) = {:?}", g.output(kd));
-        println!("  dart    2+3      = {:?}", g.output(dd));
+        println!("  basalt  6*7      = {:?}", g.output(doms[0]));
+        println!("  kotlin  (1+2)*(3+4) = {:?}", g.output(doms[1]));
+        println!("  dart    2+3      = {:?}", g.output(doms[2]));
         println!("  opal    len+[0]  = {:?} (live objs={})", g.output(od), g.live_objects(od));
         return;
     }
@@ -636,13 +616,14 @@ fn main() {
         let mut g = easy_lang_compiler::earthvm::default_earthvm(1_000_000);
         println!("EarthVm hosts: {:?}", g.languages());
         // submit ALL jobs, then run once (the VM sees them together; messaging works)
-        let gid = g.submit("golike", "go", "recv got\nprint(got + 1)").unwrap(); // domain 0
-        let kid = g.submit("kotlinlike", "kt", "send 41 to 0\nprintln(100 - 1)").unwrap(); // domain 1
-        let did = g.submit("dartlike", "dart", "write(2 + 3)").unwrap(); // domain 2
-        g.run().unwrap();
-        println!("golike (recv 41 +1): {:?}", g.vm.output(gid));
-        println!("kotlinlike (100-1): {:?}", g.vm.output(kid));
-        println!("dartlike (2+3): {:?}", g.vm.output(did));
+        let doms = g.submit_domains(&[
+            ("golike", "go", "recv got\nprint(got + 1)"),
+            ("kotlinlike", "kt", "send 41 to 0\nprintln(100 - 1)"),
+            ("dartlike", "dart", "write(2 + 3)"),
+        ]).unwrap();
+        println!("golike (recv 41 +1): {:?}", g.output(doms[0]));
+        println!("kotlinlike (100-1): {:?}", g.output(doms[1]));
+        println!("dartlike (2+3): {:?}", g.output(doms[2]));
         return;
     }
 
@@ -650,18 +631,16 @@ fn main() {
     // shared runtime services (this is EarthVm's dev-mode execution engine; Nodule
     // itself has no interpreter — only heaps/GC/mailbox).
     if argv[0] == "--interp-demo" {
-        use easy_lang_compiler::ir::{Interp, compile_golike, compile_kotlinlike, compile_dartlike};
-        use easy_lang_compiler::managed::GcPolicy;
-        let mut it = Interp::new(1_000_000);
-        let (n0, c0) = compile_golike("recv got\nprint(got + 1)").unwrap();
-        let (n1, c1) = compile_kotlinlike("send 41 to 0\nprintln(100 + 21)").unwrap();
-        let (n2, c2) = compile_dartlike("write(6 * 7)").unwrap();
-        it.spawn("golike", GcPolicy::MarkSweep, n0, c0);
-        it.spawn("kotlinlike", GcPolicy::RefcountCycle, n1, c1);
-        it.spawn("dartlike", GcPolicy::Generational, n2, c2);
-        it.run().unwrap();
-        for i in 0..it.count() {
-            for line in it.output(i) { println!("{}: {}", it.domain_name(i), line); }
+        // Three frontends on the SSA multi-domain scheduler (one Nodule), messaging + GC.
+        let mut g = easy_lang_compiler::earthvm::default_earthvm(1_000_000);
+        let doms = g.submit_domains(&[
+            ("golike", "golike", "recv got\nprint(got + 1)"),
+            ("kotlinlike", "kotlinlike", "send 41 to 0\nprintln(100 + 21)"),
+            ("dartlike", "dartlike", "write(6 * 7)"),
+        ]).unwrap();
+        for d in doms {
+            let name = g.vm.rt.domains.get(d).map(|x| x.name.clone()).unwrap_or_default();
+            for line in g.output(d) { println!("{}: {}", name, line); }
         }
         return;
     }
@@ -696,31 +675,6 @@ fn main() {
                         eprintln!("[aot] (ssa)");
                         for line in lines { println!("{}", line); }
                         std::process::exit(0);
-                    }
-                }
-            }
-        }
-        // AOT-FIRST: lower Opal to the SHARED ir::Instr and run via the shared JIT when
-        // the program is in the JIT-able subset (and not a network program).
-        if let Some(prog) = &prog_opt {
-            if !uses_net && easy_lang_compiler::jit::is_jittable_program(prog) {
-                if let Ok(bytes) = easy_lang_compiler::jit::compile_program(&prog) {
-                    let mut nod = easy_lang_compiler::nodule::Nodule::new();
-                    let d = nod.spawn("opal", easy_lang_compiler::managed::GcPolicy::RefcountCycle);
-                    let svc = easy_lang_compiler::nodule::Services::new(&mut nod as *mut easy_lang_compiler::nodule::Nodule);
-                    unsafe {
-                        let len = bytes.len(); let ret: isize;
-                        core::arch::asm!("syscall", in("rax") 9usize, in("rdi") 0usize, in("rsi") len, in("rdx") 7usize, in("r10") 0x22usize, in("r8") (-1i64), in("r9") 0usize, lateout("rax") ret);
-                        let ptr = ret as usize;
-                        if ptr != 0 {
-                            core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, len);
-                            let f: extern "C" fn(usize, usize, usize, i64, i64, i64) -> i64 = core::mem::transmute(ptr);
-                            f(svc.ctx, &svc as *const easy_lang_compiler::nodule::Services as usize, d, 0, 0, 0);
-                            eprintln!("[aot] {} bytes native (opal via shared JIT)", len);
-                            for line in nod.output(d) { println!("{}", line); }
-                            maybe_print_gc_stats(&nod);
-                            std::process::exit(0);
-                        }
                     }
                 }
             }
@@ -1979,7 +1933,7 @@ mod integration_tests {
         let mut g = default_earthvm(1_000_000);
         let id = g.submit("basalt", "bs", "func sq(x) { return x * x }\nfunc main() { print(sq(7) + sq(3)) }").unwrap();
         g.run().unwrap();
-        assert_eq!(g.vm.output(id), vec!["58".to_string()], "Basalt runs on EarthVm's shared IR tier");
+        assert_eq!(g.output(id), vec!["58".to_string()], "Basalt runs on EarthVm's shared IR tier");
         // AOT tier: the same language also emits a standalone ELF.
         let mut g2 = default_earthvm(1000);
         g2.set_mode(Mode::Aot);
@@ -2712,7 +2666,7 @@ mod integration_tests {
             let mut g = default_earthvm(1_000_000);
             let id = g.submit(lang, "m", src).unwrap_or_else(|e| panic!("{} failed to compile: {}", lang, e));
             g.run().unwrap_or_else(|e| panic!("{} failed to run: {:?}", lang, e));
-            assert_eq!(g.vm.output(id), vec![want.to_string()], "language `{}` produced wrong output", lang);
+            assert_eq!(g.output(id), vec![want.to_string()], "language `{}` produced wrong output", lang);
         }
         // opal (separate frontend) — prove it also runs on the shared IR.
         let prog = easy_lang_compiler::opal::to_ir_program("print(6*7)").unwrap();

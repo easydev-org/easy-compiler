@@ -56,6 +56,34 @@ const CTX_SWITCH_STUB: &[u8] = &[
     0xc3,                         // ret
 ];
 
+/// Process-global lock serializing cranelift compiles (the vendored cranelift's timing uses
+/// a process-global RefCell). This is the ONE compiler lock for the SSA native backend.
+static COMPILE_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+struct CompileGuard;
+impl CompileGuard {
+    fn acquire() -> Self {
+        use core::sync::atomic::Ordering;
+        while COMPILE_LOCK.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            core::hint::spin_loop();
+        }
+        CompileGuard
+    }
+}
+impl Drop for CompileGuard {
+    fn drop(&mut self) { COMPILE_LOCK.store(false, core::sync::atomic::Ordering::Release); }
+}
+
+/// Build the x86-64 target ISA (cranelift). `is_pic=false` so `func_addr` yields absolute VAs.
+fn make_isa() -> Result<alloc::sync::Arc<dyn cranelift_codegen::isa::TargetIsa>, String> {
+    use cranelift_codegen::settings::{self, Configurable};
+    let mut b = settings::builder();
+    b.set("is_pic", "false").map_err(|e| alloc::format!("{}", e))?;
+    let flags = settings::Flags::new(b);
+    use core::str::FromStr;
+    let triple = target_lexicon::Triple::from_str("x86_64-unknown-none").map_err(|e| alloc::format!("{}", e))?;
+    cranelift_codegen::isa::lookup(triple).map_err(|e| alloc::format!("{}", e))?.finish(flags).map_err(|e| alloc::format!("{}", e))
+}
+
 /// Compile a whole SSA program to native machine code. Entry = func 0. Returns the code
 /// blob; function starts are laid out in original order. Inter-function call relocations are
 /// patched (relative), like `jit::compile_program`.
@@ -66,8 +94,8 @@ pub fn compile_program(p: &Program) -> Result<Vec<u8>, String> {
 /// Compile with absolute addresses (func_addr/FnAddr) patched to `base + starts[target]`.
 /// `base` is the runtime address where the blob is loaded.
 pub fn compile_program_at_base(p: &Program, base: u64) -> Result<Vec<u8>, String> {
-    let _guard = crate::jit::guard();
-    let isa = crate::jit::make_isa()?;
+    let _guard = CompileGuard::acquire();
+    let isa = make_isa()?;
     let mut compiled: Vec<CompiledFn> = Vec::with_capacity(p.funcs.len());
     for f in &p.funcs {
         compiled.push(compile_one(&*isa, f, &p.funcs)?);
