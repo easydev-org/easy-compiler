@@ -247,7 +247,7 @@ fn emit_inst(out: &mut Vec<u8>, l: &Layout, f: &Func, ins: &Inst) -> Result<(), 
         | Inst::NewRec(r, _) | Inst::FieldGet(r, _, _) | Inst::FieldSet(r, _, _, _)
         | Inst::MakeClosure(r, _, _) | Inst::CallInd(r, _, _)
         | Inst::MakeThunk(r, _, _) | Inst::Force(r, _)
-        | Inst::RefNew(r, _) | Inst::RefGet(r, _) => {
+        | Inst::RefNew(r, _) | Inst::RefGet(r, _) | Inst::ArrOp(r, _, _) => {
             i64c(out, 0); lset(out, lreg(l, *r)); // aggregates/closures are interpreter-only
         }
     }
@@ -322,7 +322,7 @@ fn ssa_wasm_supported(p: &Program) -> bool {
             | Inst::NewRec(..) | Inst::FieldGet(..) | Inst::FieldSet(..)
             | Inst::MakeClosure(..) | Inst::CallInd(..)
             | Inst::MakeThunk(..) | Inst::Force(..)
-            | Inst::RefNew(..) | Inst::RefGet(..) | Inst::RefSet(..) | Inst::Builtin(..))))
+            | Inst::RefNew(..) | Inst::RefGet(..) | Inst::RefSet(..) | Inst::ArrOp(..) | Inst::Builtin(..))))
     })
 }
 

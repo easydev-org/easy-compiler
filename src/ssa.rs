@@ -114,8 +114,25 @@ pub enum Inst {
     RefGet(Reg, Reg),
     /// `*cell = val` (mutate the cell in place; no result register).
     RefSet(Reg, Reg),
+    /// Numeric-array operation producing `dst`: see [`ArrOp`].
+    ArrOp(Reg, ArrOp, Vec<Reg>),
     /// `print a` (no result)
     Print(Reg),
+}
+
+/// Numeric-array operations (n-dimensional, row-major). 1-based indexing like Julia.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ArrOp {
+    /// zeros(d0, d1, …) — a fresh array of the given shape.
+    Zeros,
+    /// a[i, j, …] — element read (1-based).
+    Index,
+    /// a[i, j, …] = v — in-place element write (cell-free: mutates the array value).
+    Set,
+    /// sum(a) — sum of the flat data.
+    Sum,
+    /// a .op b — element-wise broadcast (scalar or same-shape array); `op` selects the binop.
+    Bcast(BinOp),
 }
 
 impl Inst {
@@ -129,6 +146,7 @@ impl Inst {
             Inst::MakeThunk(r, _, _) | Inst::Force(r, _) => Some(*r),
             Inst::RefNew(r, _) | Inst::RefGet(r, _) => Some(*r),
             Inst::RefSet(_, _) => None,
+            Inst::ArrOp(r, _, _) => Some(*r),
             Inst::I64(r, _) | Inst::Bool(r, _) | Inst::Str(r, _)
             | Inst::Bin(r, _, _, _) | Inst::Neg(r, _) | Inst::Not(r, _)
             | Inst::Copy(r, _) | Inst::Builtin(r, _, _) | Inst::Call(r, _, _) => Some(*r),
@@ -209,6 +227,9 @@ pub enum SVal {
     Thunk(u16, alloc::vec::Vec<SVal>),
     /// A mutable cell: an index into the interpreter's cell arena (identity semantics).
     Cell(usize),
+    /// An n-dimensional integer array: shape + flat row-major data. Prints `[a b c]` (1-D)
+    /// or `[[..], [..]]` (2-D) — the numeric-array value type.
+    Arr { shape: alloc::vec::Vec<usize>, data: alloc::vec::Vec<i64> },
     Unit,
 }
 
@@ -224,6 +245,7 @@ impl SVal {
             SVal::Clo(..) => true,
             SVal::Thunk(..) => true,
             SVal::Cell(_) => true,
+            SVal::Arr { data, .. } => !data.is_empty(),
             SVal::Unit => false,
         }
     }
@@ -264,6 +286,26 @@ impl SVal {
             SVal::Clo(..) => String::from("<closure>"),
             SVal::Thunk(..) => String::from("<thunk>"),
             SVal::Cell(_) => String::from("<cell>"),
+            SVal::Arr { shape, data } => {
+                // match Tourmaline: 1-D `[a b c]`, 2-D `[[..], [..]]`
+                if shape.len() == 1 {
+                    let parts: alloc::vec::Vec<String> = data.iter().map(|x| alloc::format!("{}", x)).collect();
+                    alloc::format!("[{}]", parts.join(" "))
+                } else if shape.len() == 2 {
+                    let cols = shape[1];
+                    let mut rows = alloc::vec::Vec::new();
+                    let mut r = 0;
+                    while r * cols < data.len() {
+                        let row: alloc::vec::Vec<String> = data[r*cols..core::cmp::min((r+1)*cols, data.len())].iter().map(|x| alloc::format!("{}", x)).collect();
+                        rows.push(alloc::format!("[{}]", row.join(" ")));
+                        r += 1;
+                    }
+                    alloc::format!("[{}]", rows.join(", "))
+                } else {
+                    let parts: alloc::vec::Vec<String> = data.iter().map(|x| alloc::format!("{}", x)).collect();
+                    alloc::format!("[{}]", parts.join(" "))
+                }
+            }
             SVal::Unit => String::new(),
         }
     }
@@ -432,7 +474,11 @@ impl Interp {
                 self.set(regs, *r, out)
             }
             Inst::Print(a) => {
-                let s = self.get(regs, *a)?.show();
+                let v = self.get(regs, *a)?.clone();
+                let s = match &v {
+                    SVal::Cell(i) => self.cells.get(*i).cloned().map(|x| x.show()).unwrap_or_else(|| v.show()),
+                    _ => v.show(),
+                };
                 self.output.push(s);
                 Ok(())
             }
@@ -527,6 +573,83 @@ impl Interp {
                 }
                 Ok(())
             }
+            Inst::ArrOp(r, op, args) => {
+                use crate::ssa::ArrOp::*;
+                let out = match op {
+                    Zeros => {
+                        let mut shape = Vec::with_capacity(args.len());
+                        for a in args {
+                            let d = self.get(regs, *a)?.as_int()?;
+                            shape.push(if d < 0 { 0 } else { d as usize });
+                        }
+                        let n: usize = shape.iter().product();
+                        self.cells.push(SVal::Arr { shape, data: alloc::vec![0; n] });
+                        SVal::Cell(self.cells.len() - 1)
+                    }
+                    Index => {
+                        // args[0] = array value, args[1..] = indices (1-based)
+                        let arr = self.get(regs, args[0])?.clone();
+                        let (shape, data) = match arr {
+                            SVal::Arr { shape, data } => (shape, data),
+                            SVal::Cell(i) => match self.cells.get(i).cloned() {
+                                Some(SVal::Arr { shape, data }) => (shape, data),
+                                _ => return Err(SsaError::Type("index on non-array".into())),
+                            },
+                            _ => return Err(SsaError::Type("index on non-array".into())),
+                        };
+                        let mut idxs = Vec::new();
+                        for a in &args[1..] { idxs.push(self.get(regs, *a)?.as_int()? as usize); }
+                        if idxs.len() != shape.len() { return Err(SsaError::Msg("index rank mismatch".into())); }
+                        let mut flat = 0usize;
+                        for (d, &k) in idxs.iter().enumerate() {
+                            if k < 1 || k > shape[d] { return Err(SsaError::Msg("index out of bounds".into())); }
+                            flat = flat * shape[d] + (k - 1);
+                        }
+                        SVal::Int(*data.get(flat).unwrap_or(&0))
+                    }
+                    Set => {
+                        // args[0]=cell(array), args[1..n]=indices, last=value
+                        let cellv = self.get(regs, args[0])?.clone();
+                        let ci = match cellv { SVal::Cell(i) => i, _ => return Err(SsaError::Type("array store needs a cell".into())) };
+                        let value = self.get(regs, *args.last().unwrap())?.as_int()?;
+                        let idx_ids = &args[1..args.len() - 1];
+                        let (shape,) = match self.cells.get(ci) { Some(SVal::Arr { shape, .. }) => (shape.clone(),), _ => return Err(SsaError::Type("store on non-array".into())) };
+                        let mut idxs = Vec::new();
+                        for a in idx_ids { idxs.push(self.get(regs, *a)?.as_int()? as usize); }
+                        if idxs.len() != shape.len() { return Err(SsaError::Msg("index rank mismatch".into())); }
+                        let mut flat = 0usize;
+                        for (d, &k) in idxs.iter().enumerate() {
+                            if k < 1 || k > shape[d] { return Err(SsaError::Msg("index out of bounds".into())); }
+                            flat = flat * shape[d] + (k - 1);
+                        }
+                        if let Some(SVal::Arr { data, .. }) = self.cells.get_mut(ci) {
+                            if let Some(slot) = data.get_mut(flat) { *slot = value; }
+                        }
+                        return Ok(()); // in-place store: no result register
+                    }
+                    Sum => {
+                        let arr = self.get(regs, args[0])?.clone();
+                        match arr {
+                            SVal::Arr { data, .. } => SVal::Int(data.iter().sum()),
+                            SVal::Cell(i) => match self.cells.get(i).cloned() {
+                                Some(SVal::Arr { data, .. }) => SVal::Int(data.iter().sum()),
+                                _ => return Err(SsaError::Type("sum on non-array".into())),
+                            },
+                            SVal::Int(iv) => SVal::Int(iv),
+                            _ => return Err(SsaError::Type("sum on non-array".into())),
+                        }
+                    }
+                    Bcast(bop) => {
+                        let deref = |v: SVal, cells: &Vec<SVal>| -> SVal {
+                            match v { SVal::Cell(i) => cells.get(i).cloned().unwrap_or(SVal::Unit), other => other }
+                        };
+                        let a0 = deref(self.get(regs, args[0])?.clone(), &self.cells);
+                        let b0 = deref(self.get(regs, args[1])?.clone(), &self.cells);
+                        bcast_values(*bop, a0, b0)?
+                    }
+                };
+                self.set(regs, *r, out)
+            }
             Inst::Force(r, t) => {
                 let tv = self.get(regs, *t)?.clone();
                 match tv {
@@ -578,6 +701,27 @@ fn eval_builtin(b: crate::ir::B, args: &[SVal]) -> Result<SVal, SsaError> {
         },
         _ => return Err(SsaError::Msg(alloc::format!("builtin {:?} not in SSA eval subset", b))),
     })
+}
+
+fn bcast_values(op: BinOp, a: SVal, b: SVal) -> Result<SVal, SsaError> {
+    match (&a, &b) {
+        (SVal::Int(_), SVal::Int(_)) => eval_bin(op, a, b),
+        _ => {
+            let (shape_a, da) = match &a { SVal::Arr { shape, data } => (shape.clone(), data.clone()), SVal::Int(i) => (alloc::vec::Vec::new(), alloc::vec![*i]), _ => return Err(SsaError::Type("bcast operand".into())) };
+            let (shape_b, db) = match &b { SVal::Arr { shape, data } => (shape.clone(), data.clone()), SVal::Int(i) => (alloc::vec::Vec::new(), alloc::vec![*i]), _ => return Err(SsaError::Type("bcast operand".into())) };
+            let out_shape = if !shape_a.is_empty() { shape_a } else { shape_b };
+            let n = out_shape.iter().product::<usize>().max(1);
+            let av = if da.len() == 1 && n > 1 { alloc::vec![da[0]; n] } else { da };
+            let bv = if db.len() == 1 && n > 1 { alloc::vec![db[0]; n] } else { db };
+            if av.len() != bv.len() { return Err(SsaError::Msg("broadcast shape mismatch".into())); }
+            let mut out = alloc::vec::Vec::with_capacity(n);
+            for i in 0..n {
+                let r = eval_bin(op, SVal::Int(av[i]), SVal::Int(bv[i]))?;
+                out.push(match r { SVal::Int(x) => x, SVal::Bool(bb) => if bb { 1 } else { 0 }, _ => 0 });
+            }
+            Ok(SVal::Arr { shape: out_shape, data: out })
+        }
+    }
 }
 
 fn eval_bin(op: BinOp, a: SVal, b: SVal) -> Result<SVal, SsaError> {
@@ -829,6 +973,34 @@ impl FnBuilder {
     /// `*cell = val`.
     pub fn ref_set(&mut self, cell: Reg, val: Reg) {
         self.push(Inst::RefSet(cell, val));
+    }
+    /// `dst = zeros(d0, …)`.
+    pub fn zeros(&mut self, dims: &[Reg]) -> Reg {
+        let r = self.fresh(Ty::Unit);
+        self.push(Inst::ArrOp(r, ArrOp::Zeros, dims.to_vec()));
+        r
+    }
+    /// `dst = a[i, j, …]` (args = array then indices).
+    pub fn arr_index(&mut self, args: &[Reg]) -> Reg {
+        let r = self.fresh(Ty::Unit);
+        self.push(Inst::ArrOp(r, ArrOp::Index, args.to_vec()));
+        r
+    }
+    /// `a[i, j, …] = v` (args = array, indices…, value).
+    pub fn arr_set(&mut self, args: &[Reg]) {
+        self.push(Inst::ArrOp(u32::MAX, ArrOp::Set, args.to_vec()));
+    }
+    /// `dst = sum(a)`.
+    pub fn arr_sum(&mut self, a: Reg) -> Reg {
+        let r = self.fresh(Ty::Unit);
+        self.push(Inst::ArrOp(r, ArrOp::Sum, alloc::vec![a]));
+        r
+    }
+    /// `dst = a .op b`.
+    pub fn arr_bcast(&mut self, op: BinOp, a: Reg, b: Reg) -> Reg {
+        let r = self.fresh(Ty::Unit);
+        self.push(Inst::ArrOp(r, ArrOp::Bcast(op), alloc::vec![a, b]));
+        r
     }
 
     /// Define a named variable as `reg` (straight-line SSA rename).
