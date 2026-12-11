@@ -119,6 +119,8 @@ pub enum Inst {
     MakeClosure(Reg, u16, Vec<Reg>),
     /// `dst = f(arg)` — call a closure value.
     CallInd(Reg, Reg, Reg),
+    /// `dst = f(a, b)` — call a 2-argument closure (fold/zip-style); caps first.
+    CallInd2(Reg, Reg, Reg, Reg),
     /// `dst = thunk` — a lazy, memoized suspended computation: function `func` applied to
     /// captured env values (evaluated on `Force`, at most once). Call-by-need.
     MakeThunk(Reg, u16, Vec<Reg>),
@@ -297,7 +299,7 @@ impl Inst {
             Inst::Print(_) => None,
             Inst::NewAgg(r, _) | Inst::AggGet(r, _, _) | Inst::AggSet(r, _, _, _) => Some(*r),
             Inst::NewRec(r, _) | Inst::FieldGet(r, _, _) | Inst::FieldSet(r, _, _, _) => Some(*r),
-            Inst::MakeClosure(r, _, _) | Inst::CallInd(r, _, _) => Some(*r),
+            Inst::MakeClosure(r, _, _) | Inst::CallInd(r, _, _) | Inst::CallInd2(r, _, _, _) => Some(*r),
             Inst::MakeThunk(r, _, _) | Inst::Force(r, _) => Some(*r),
             Inst::RefNew(r, _) | Inst::RefGet(r, _) => Some(*r),
             Inst::RefSet(_, _) => None,
@@ -1212,6 +1214,19 @@ impl Interp {
                     _ => return Err(SsaError::Type("apply non-closure".into())),
                 };
                 args.push(a);
+                let out = self.call(prog, fi, &args)?;
+                self.set(regs, *r, out)
+            }
+            Inst::CallInd2(r, f, a1, a2) => {
+                let fv = self.get(regs, *f)?.clone();
+                let v1 = self.get(regs, *a1)?.clone();
+                let v2 = self.get(regs, *a2)?.clone();
+                let (fi, mut args) = match fv {
+                    SVal::Clo(fi, caps) => (fi, caps),
+                    _ => return Err(SsaError::Type("apply non-closure".into())),
+                };
+                args.push(v1);
+                args.push(v2);
                 let out = self.call(prog, fi, &args)?;
                 self.set(regs, *r, out)
             }
@@ -2328,6 +2343,11 @@ impl FnBuilder {
     pub fn call_ind(&mut self, f: Reg, arg: Reg) -> Reg {
         let r = self.fresh(Ty::Unit);
         self.push(Inst::CallInd(r, f, arg));
+        r
+    }
+    pub fn call_ind2(&mut self, f: Reg, a: Reg, b: Reg) -> Reg {
+        let r = self.fresh(Ty::Unit);
+        self.push(Inst::CallInd2(r, f, a, b));
         r
     }
     /// `dst = thunk(func, captured…)`.

@@ -260,7 +260,7 @@ fn emit_inst(out: &mut Vec<u8>, l: &Layout, f: &Func, ins: &Inst) -> Result<(), 
         Inst::Builtin(r, _, _) => { i64c(out, 0); lset(out, lreg(l, *r)); } // builtins not in subset
         Inst::NewAgg(r, _) | Inst::AggGet(r, _, _) | Inst::AggSet(r, _, _, _)
         | Inst::NewRec(r, _) | Inst::FieldGet(r, _, _) | Inst::FieldSet(r, _, _, _)
-        | Inst::MakeClosure(r, _, _) | Inst::CallInd(r, _, _)
+        | Inst::MakeClosure(r, _, _) | Inst::CallInd(r, _, _) | Inst::CallInd2(r, _, _, _)
         | Inst::MakeThunk(r, _, _) | Inst::Force(r, _)
         | Inst::RefNew(r, _) | Inst::RefGet(r, _) | Inst::ArrOp(r, _, _)
         | Inst::NewObj(r, _) | Inst::ObjGet(r, _, _) => {
@@ -337,7 +337,7 @@ pub fn ssa_wasm_supported(p: &Program) -> bool {
         f.blocks.iter().all(|b| b.insts.iter().all(|i| !matches!(i,
             Inst::Str(..) | Inst::NewAgg(..) | Inst::AggGet(..) | Inst::AggSet(..)
             | Inst::NewRec(..) | Inst::FieldGet(..) | Inst::FieldSet(..)
-            | Inst::MakeClosure(..) | Inst::CallInd(..)
+            | Inst::MakeClosure(..) | Inst::CallInd(..) | Inst::CallInd2(..)
             | Inst::MakeThunk(..) | Inst::Force(..)
             | Inst::RefNew(..) | Inst::RefGet(..) | Inst::RefSet(..) | Inst::ArrOp(..)
             | Inst::NewObj(..) | Inst::ObjGet(..) | Inst::ObjSet(..) | Inst::ObjRelease(..) | Inst::ObjRoot(..) | Inst::Schedule(..) | Inst::SendMsg(..) | Inst::RecvTag(..) | Inst::RecvAny(..) | Inst::MapOp(..)

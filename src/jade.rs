@@ -41,6 +41,10 @@ pub enum Ty {
     Result(Box<Ty>, Box<Ty>),
     /// A function value: `Fn(arg) -> ret`. (single argument, matching CallInd)
     Fn(Box<Ty>, Box<Ty>),
+    /// A two-argument function value: `Fn2(a, b) -> ret` (used by fold).
+    Fn2(Box<Ty>, Box<Ty>, Box<Ty>),
+    /// A pair `(A, B)` produced by `zip`. Fields: `.first` / `.second`.
+    Pair(Box<Ty>, Box<Ty>),
     /// A generic type parameter (`T` in `fun id<T>(x: T) -> T`). Erased at runtime; the
     /// checker treats it as a wildcard (assignable both ways).
     Param(String),
@@ -58,6 +62,8 @@ impl Ty {
             Ty::Nullable(t) => format!("{}?", t.show()),
             Ty::Result(a, b) => format!("Result<{}, {}>", a.show(), b.show()),
             Ty::Fn(a, b) => format!("({}) -> {}", a.show(), b.show()),
+            Ty::Fn2(a, b, r) => format!("({}, {}) -> {}", a.show(), b.show(), r.show()),
+            Ty::Pair(a, b) => format!("({}, {})", a.show(), b.show()),
             Ty::Param(n) => n.clone(),
             Ty::Void => "void".into(),
         }
@@ -103,7 +109,7 @@ enum Expr {
     Err(Box<Expr>),
     Try(Box<Expr>),
     /// `{ x -> expr }` — a single-argument lambda.
-    Lambda(String, Box<Expr>),
+    Lambda(alloc::vec::Vec<String>, Box<Expr>),
     /// Internal (post-lift): a lambda already lifted to SSA function `fidx` (no captures).
     ClosureFn(u16, Vec<String>),
     /// Internal: an enum variant literal `Color.RED` (enum, variant, ordinal).
@@ -986,6 +992,11 @@ impl P {
                     let mut args = Vec::new();
                     while !self.at_sym(")") { args.push(self.parse_call_arg()?); if self.at_sym(",") { self.bump(); } }
                     self.eat_sym(")")?;
+                    // trailing lambda after parens: `xs.fold(0) { acc, x -> ... }`
+                    if self.at_sym("{") {
+                        let lam = self.parse_primary()?;
+                        args.push(lam);
+                    }
                     e = Expr::Method(Box::new(e), f, args);
                 } else if self.at_sym("{") {
                     // trailing-lambda method call: `xs.map { x -> ... }`
@@ -1119,13 +1130,17 @@ impl P {
                 Ok(Expr::ListLit(items))
             }
             Some(T::Sym(s)) if s == "{" => {
-                // lambda: `{ x -> expr }`
-                let param = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("lambda param, got {:?}", o)) };
-                if !self.at_sym("->") { return Err("expected `->` in lambda".into()); }
-                self.bump();
+                // lambda: `{ x -> expr }` or `{ a, b -> expr }` (multi-param, for fold)
+                let mut params = alloc::vec::Vec::new();
+                while !self.at_sym("->") {
+                    match self.bump() { Some(T::Id(n)) => params.push(n), o => return Err(format!("lambda param, got {:?}", o)) }
+                    if self.at_sym(",") { self.bump(); }
+                }
+                if params.is_empty() { return Err("lambda needs at least one parameter".into()); }
+                self.bump(); // consume `->`
                 let body = self.parse_expr()?;
                 self.eat_sym("}")?;
-                Ok(Expr::Lambda(param, Box::new(body)))
+                Ok(Expr::Lambda(params, Box::new(body)))
             }
             o => Err(format!("unexpected in expression: {:?}", o)),
         }
@@ -1180,6 +1195,7 @@ impl Checker {
         match (from, to) {
             (Ty::List(a), Ty::List(b)) => return self.assignable(a, b),
             (Ty::Fn(a1, r1), Ty::Fn(a2, r2)) => return self.assignable(a1, a2) && self.assignable(r1, r2),
+            (Ty::Fn2(a1, b1, r1), Ty::Fn2(a2, b2, r2)) => return self.assignable(a1, a2) && self.assignable(b1, b2) && self.assignable(r1, r2),
             _ => {}
         }
         // T is assignable to T? (a non-null value widens to nullable).
@@ -1498,6 +1514,26 @@ impl Checker {
                         "distinct" => { if !args.is_empty() { self.fail("`distinct()` takes no args".into()); } return Ty::List(Box::new(elem)); }
                         "indexOf" => { if args.len() != 1 { self.fail("`indexOf(x)` takes 1 arg".into()); } let at = self.check_expr(&args[0]); if !self.assignable(&at, &elem) { self.fail(format!("`indexOf` arg `{}` vs [{}]", at.show(), elem.show())); } return Ty::Int; }
                         "take" | "drop" => { if args.len() != 1 { self.fail(format!("`{}`(n) takes 1 arg", mname)); } let at = self.check_expr(&args[0]); if at != Ty::Int { self.fail(format!("`{}` needs an i64", mname)); } return Ty::List(Box::new(elem)); }
+                        "zip" => {
+                            if args.len() != 1 { self.fail("`zip(other)` takes 1 list".into()); }
+                            let ot = self.check_expr(&args[0]);
+                            match ot { Ty::List(other) => return Ty::List(Box::new(Ty::Pair(Box::new(elem.clone()), other))), other => { self.fail(format!("`zip` needs a list, got `{}`", other.show())); return Ty::List(Box::new(elem)); } }
+                        }
+                        "fold" => {
+                            if args.len() != 2 { self.fail("`fold(init, f)` takes 2 args".into()); }
+                            let init_t = self.check_expr(&args[0]);
+                            let at = self.check_expr(&args[1]);
+                            match &at {
+                                Ty::Fn2(a, b, r) => {
+                                    // f: (Acc, T) -> Acc
+                                    if !self.assignable(&init_t, a) { self.fail(format!("`fold` init `{}` vs acc `{}`", init_t.show(), a.show())); }
+                                    if **b != elem { self.fail(format!("`fold` lambda 2nd arg must be `{}`, got `{}`", elem.show(), b.show())); }
+                                    if !self.assignable(r, &init_t) && !self.assignable(&init_t, r) { self.fail(format!("`fold` result `{}` vs init `{}`", r.show(), init_t.show())); }
+                                    return init_t;
+                                }
+                                other => { self.fail(format!("`fold` needs a 2-arg lambda (acc, x), got `{}`", other.show())); return init_t; }
+                            }
+                        }
                         "count" => {
                             if args.is_empty() { return Ty::Int; } // count() = len
                             if args.len() != 1 { self.fail("`count(pred)` takes 0 or 1 lambda".into()); }
@@ -1629,6 +1665,11 @@ impl Checker {
                 }
                 let rt = self.check_expr(recv);
                 match rt {
+                    Ty::Pair(a, b) => match fname.as_str() {
+                        "first" => *a,
+                        "second" => *b,
+                        other => { self.fail(format!("pair has no field `{}` (use first/second)", other)); Ty::Int }
+                    },
                     // Enum instance members: .name (str) / .ordinal (i64) / constructor params.
                     Ty::Struct(sname) if self.enums.contains_key(&sname) => {
                         match fname.as_str() {
@@ -1655,11 +1696,15 @@ impl Checker {
             }
             Expr::EnumLit(ename, _, _, _, _) => Ty::Struct(ename.clone()),
             Expr::ClosureFn(..) => Ty::Fn(Box::new(Ty::Int), Box::new(Ty::Int)),
-            Expr::Lambda(param, body) => {
-                let prev = self.vars.insert(param.clone(), (Ty::Int, false));
+            Expr::Lambda(params, body) => {
+                let mut prevs = alloc::vec::Vec::new();
+                for p in params.iter() { prevs.push((p.clone(), self.vars.insert(p.clone(), (Ty::Int, false)))); }
                 let bt = self.check_expr(body);
-                match prev { Some(p) => { self.vars.insert(param.clone(), p); }, None => { self.vars.remove(param); } }
-                Ty::Fn(Box::new(Ty::Int), Box::new(bt))
+                for (p, prev) in prevs.into_iter().rev() { match prev { Some(x) => { self.vars.insert(p, x); }, None => { self.vars.remove(&p); } } }
+                match params.len() {
+                    2 => Ty::Fn2(Box::new(Ty::Int), Box::new(Ty::Int), Box::new(bt)),
+                    _ => Ty::Fn(Box::new(Ty::Int), Box::new(bt)),
+                }
             }
             Expr::Ok(x) => { let t = self.check_expr(x); Ty::Result(Box::new(t), Box::new(Ty::Str)) }
             Expr::Err(x) => { let t = self.check_expr(x); Ty::Result(Box::new(Ty::Int), Box::new(t)) }
@@ -1910,6 +1955,7 @@ fn unify_param(decl: &Ty, actual: &Ty, sub: &mut BTreeMap<String, Ty>) {
         (Ty::Nullable(d), Ty::Nullable(a)) => unify_param(d, a, sub),
         (Ty::Nullable(d), a) => unify_param(d, a, sub),
         (Ty::Fn(d1, d2), Ty::Fn(a1, a2)) => { unify_param(d1, a1, sub); unify_param(d2, a2, sub); }
+        (Ty::Fn2(d1, d2, d3), Ty::Fn2(a1, a2, a3)) => { unify_param(d1, a1, sub); unify_param(d2, a2, sub); unify_param(d3, a3, sub); }
         _ => {}
     }
 }
@@ -1922,6 +1968,8 @@ fn subst_ty(t: &Ty, sub: &BTreeMap<String, Ty>) -> Ty {
         Ty::Nullable(x) => Ty::Nullable(Box::new(subst_ty(x, sub))),
         Ty::Result(a, b) => Ty::Result(Box::new(subst_ty(a, sub)), Box::new(subst_ty(b, sub))),
         Ty::Fn(a, b) => Ty::Fn(Box::new(subst_ty(a, sub)), Box::new(subst_ty(b, sub))),
+        Ty::Fn2(a, b, r) => Ty::Fn2(Box::new(subst_ty(a, sub)), Box::new(subst_ty(b, sub)), Box::new(subst_ty(r, sub))),
+        Ty::Pair(a, b) => Ty::Pair(Box::new(subst_ty(a, sub)), Box::new(subst_ty(b, sub))),
         _ => t.clone(),
     }
 }
@@ -2503,6 +2551,55 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
                     _ => unreachable!(),
                 };
                 out
+            } else if mname == "zip" {
+                let other = jssa_expr(b, &args[0], fns)?;
+                let len_a = b.coll_op(CollOp::Len, &[r]);
+                let len_b = b.coll_op(CollOp::Len, &[other]);
+                // n = min(len_a, len_b)
+                let lt = b.bin(BinOp::Lt, len_a, len_b);
+                let nc = b.ref_new(len_b);
+                b.if_else(lt, |c| { c.ref_set(nc, len_a); Ok(()) }, |c| { c.ref_set(nc, len_b); Ok(()) }).map_err(|e| format!("{}", e))?;
+                let n = b.ref_get(nc);
+                let zero = b.const_i64(0);
+                let icell = b.ref_new(zero);
+                let acc = b.coll_op(CollOp::NewList, &[]);
+                let list_a = r; let list_b = other;
+                b.while_loop(
+                    |bb| { let i = bb.ref_get(icell); Ok(bb.bin(BinOp::Lt, i, n)) },
+                    |bb| {
+                        let i = bb.ref_get(icell);
+                        let ea = bb.coll_op(CollOp::ListGet, &[list_a, i]);
+                        let eb = bb.coll_op(CollOp::ListGet, &[list_b, i]);
+                        let pair = bb.new_rec(&[("first", ea), ("second", eb)]);
+                        bb.builtin(B::Append, &[acc, pair], STy::Unit);
+                        let one = bb.const_i64(1);
+                        let ni = bb.bin(BinOp::Add, i, one);
+                        bb.ref_set(icell, ni);
+                        Ok(())
+                    }).map_err(|e| format!("{}", e))?;
+                acc
+            } else if mname == "fold" {
+                let init = jssa_expr(b, &args[0], fns)?;
+                let fv = jssa_expr(b, &args[1], fns)?;
+                let len = b.coll_op(CollOp::Len, &[r]);
+                let zero = b.const_i64(0);
+                let icell = b.ref_new(zero);
+                let acc = b.ref_new(init);
+                let list = r;
+                b.while_loop(
+                    |bb| { let i = bb.ref_get(icell); Ok(bb.bin(BinOp::Lt, i, len)) },
+                    |bb| {
+                        let i = bb.ref_get(icell);
+                        let elem = bb.coll_op(CollOp::ListGet, &[list, i]);
+                        let cur = bb.ref_get(acc);
+                        let nv = bb.call_ind2(fv, cur, elem);
+                        bb.ref_set(acc, nv);
+                        let one = bb.const_i64(1);
+                        let ni = bb.bin(BinOp::Add, i, one);
+                        bb.ref_set(icell, ni);
+                        Ok(())
+                    }).map_err(|e| format!("{}", e))?;
+                b.ref_get(acc)
             } else if matches!(mname.as_str(), "any" | "all") {
                 // any/all: short-circuit loop with CallInd predicate.
                 let fv = jssa_expr(b, &args[0], fns)?;
@@ -3028,24 +3125,24 @@ fn lift_stmt(st: &mut Stmt, base: u16, env: &mut Vec<String>, lifted: &mut Vec<F
 fn lift_expr(e: &mut Expr, base: u16, env: &mut Vec<String>, lifted: &mut Vec<Func>) {
     match e {
         Expr::NamedArg(_, inner) => lift_expr(inner, base, env, lifted),
-        Expr::Lambda(param, body) => {
+        Expr::Lambda(lam_params, body) => {
             let id = base + lifted.len() as u16;
-            let param = param.clone();
-            // inner env = outer env + the lambda param + any lets inside its body
+            let lam_params = lam_params.clone();
+            // inner env = outer env + the lambda params + any lets inside its body
             let mut inner_env = env.clone();
-            inner_env.push(param.clone());
+            for p in &lam_params { inner_env.push(p.clone()); }
             let mut body_expr = (**body).clone();
             lift_expr(&mut body_expr, base, &mut inner_env, lifted);
-            // free variables: used in body but not the param and not locally bound
+            // free variables: used in body but not a lambda param and bound in the outer scope
             let mut used: Vec<String> = Vec::new();
             collect_vars_expr(&body_expr, &mut used);
             let mut caps: Vec<String> = Vec::new();
             for u in used {
-                if u != param && env.contains(&u) && !caps.contains(&u) { caps.push(u); }
+                if !lam_params.contains(&u) && env.contains(&u) && !caps.contains(&u) { caps.push(u); }
             }
-            // synthesized params: captures first, then the lambda arg (CallInd appends it).
+            // synthesized params: captures first, then the lambda args (CallInd/2 appends them).
             let mut params: Vec<(String, Ty)> = caps.iter().map(|c| (c.clone(), Ty::Int)).collect();
-            params.push((param.clone(), Ty::Int));
+            for p in &lam_params { params.push((p.clone(), Ty::Int)); }
             lifted.push(Func { name: alloc::format!("__lambda{}", id), params, ret: Ty::Int, body: alloc::vec![Stmt::Return(body_expr)], bounds: BTreeMap::new(), defaults: Vec::new(), ext_recv: None });
             *e = Expr::ClosureFn(id, caps);
         }
