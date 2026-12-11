@@ -246,22 +246,22 @@ pub fn default_earthvm(max_steps: u64) -> EarthVm {
     g.register("kotlinlike", crate::mini_ssa::kotlinlike_with_std, GcPolicy::RefcountCycle);
     g.register("dartlike", crate::mini_ssa::dartlike_with_std, GcPolicy::Generational);
     // The 15-language family (first batch: flint/basalt/opal; second batch: 12 new).
-    // Each has its own surface (src/dialects.rs) that lowers to the shared IR, and its
-    // own default GC policy per the design table.
-    use crate::dialects::make_frontend;
-    g.register("flint", make_frontend("flint"), GcPolicy::MarkSweep);
-    g.register("jade", make_frontend("jade"), GcPolicy::MarkSweep);
-    g.register("quartz", make_frontend("quartz"), GcPolicy::RefcountCycle);
-    g.register("amber", make_frontend("amber"), GcPolicy::Generational);
-    g.register("graphite", make_frontend("graphite"), GcPolicy::MarkSweep);
-    g.register("mica", make_frontend("mica"), GcPolicy::MarkSweep);
-    g.register("spinel", make_frontend("spinel"), GcPolicy::MarkSweep);
-    g.register("obsidian", make_frontend("obsidian"), GcPolicy::MarkSweep);
-    g.register("onyx", make_frontend("onyx"), GcPolicy::MarkSweep);
-    g.register("slate", make_frontend("slate"), GcPolicy::MarkSweep);
-    g.register("fluorite", make_frontend("fluorite"), GcPolicy::MarkSweep);
-    g.register("tourmaline", make_frontend("tourmaline"), GcPolicy::MarkSweep);
-    g.register("diamond", make_frontend("diamond"), GcPolicy::MarkSweep);
+    // Each registers its OWN real frontend (`::lower_ssa`) — the language's genuine parser,
+    // type checker and SSA lowering — not a keyword-reskin shell. A language exists here
+    // precisely because it carries distinct semantics (ownership, effects, actors, HM, ...).
+    g.register("flint", crate::flint_ssa::lower_ssa, GcPolicy::MarkSweep);
+    g.register("jade", crate::jade::lower_ssa, GcPolicy::MarkSweep);
+    g.register("quartz", crate::quartz::lower_ssa, GcPolicy::RefcountCycle);
+    g.register("amber", crate::amber::lower_ssa, GcPolicy::Generational);
+    g.register("graphite", crate::graphite::lower_ssa, GcPolicy::MarkSweep);
+    g.register("mica", crate::mica::lower_ssa, GcPolicy::MarkSweep);
+    g.register("spinel", crate::spinel::lower_ssa, GcPolicy::MarkSweep);
+    g.register("obsidian", crate::obsidian::lower_ssa, GcPolicy::MarkSweep);
+    g.register("onyx", crate::onyx::lower_ssa, GcPolicy::MarkSweep);
+    g.register("slate", crate::slate::lower_ssa, GcPolicy::MarkSweep);
+    g.register("fluorite", crate::fluorite::lower_ssa, GcPolicy::MarkSweep);
+    g.register("tourmaline", crate::tourmaline::lower_ssa, GcPolicy::MarkSweep);
+    g.register("diamond", crate::diamond::lower_ssa, GcPolicy::MarkSweep);
     // Self-contained language PLUGINS (src/plugin.rs): they carry their own parser/checker/
     // lowering/runtime — the core registers them through the Language trait, no per-language
     // knowledge here.

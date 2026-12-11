@@ -56,7 +56,6 @@ pub mod wasm;
 pub mod earthvm;
 pub mod conformance;
 pub mod typecheck;
-pub mod dialects;
 pub mod jade;
 pub mod graphite;
 pub mod quartz;
