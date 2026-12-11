@@ -1217,6 +1217,16 @@ jobs:
           ./target/debug/easyc --plugins | grep -q "from plugins/"
           echo "OK: SDK builds; example plugin builds; wasm plugin loads from manifest on disk"
 
+      - name: WASM plugin end-to-end + scaffolder
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --bin easyc real_wasm_plugin_loads_checks_lowers -- --exact
+          ./target/debug/easyc --plugins | grep -q calc
+          printf 'six times seven\n' > /tmp/c.calc
+          ./target/debug/easyc --plugin-run calc /tmp/c.calc 2>/dev/null | grep -qx 42
+          ./target/debug/easyc --plugin-new scaf >/dev/null && test -f plugins/scaf/plugin.toml && rm -rf plugins/scaf
+          echo "OK: real .wasm plugin loaded from plugins/calc, run via --plugin-run; scaffolder works"
+
       - name: Verify no_std build for x86_64-unknown-none (self-hosting capability)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

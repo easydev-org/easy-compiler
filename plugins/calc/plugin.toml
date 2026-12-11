@@ -1,0 +1,8 @@
+# example WASM language plugin (sdk/example-calc) — a bare-arithmetic language.
+name = calc
+ext = calc
+version = "0.1.0"
+abi = 1
+gc = mark-sweep
+kind = shared-ir
+entry = example_calc.wasm

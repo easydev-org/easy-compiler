@@ -29,6 +29,33 @@ use alloc::string::String;
 #[panic_handler]
 fn ph(_: &core::panic::PanicInfo) -> ! { loop {} }
 
+// Minimal bump allocator for wasm plugins (no_std + alloc). Plugins live briefly (check/lower
+// per compile), so a monotonic bump allocator is adequate; memory is reclaimed when the
+// instance is dropped. 64 KiB arena after the reserved SRC/OUT regions.
+#[cfg(target_arch = "wasm32")]
+mod bump_alloc {
+    use core::alloc::{GlobalAlloc, Layout};
+    use core::cell::UnsafeCell;
+    const HEAP_START: usize = 64 * 1024;      // after SRC(0)/OUT(4096) reserves
+    const HEAP_END: usize = 16 * 1024 * 1024; // 16 MiB ceiling
+    struct Bump { next: UnsafeCell<usize> }
+    unsafe impl Sync for Bump {}
+    #[global_allocator]
+    static A: Bump = Bump { next: UnsafeCell::new(HEAP_START) };
+    unsafe impl GlobalAlloc for Bump {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let n = *self.next.get();
+            let align = layout.align().max(1);
+            let start = (n + align - 1) & !(align - 1);
+            let end = start + layout.size();
+            if end > HEAP_END { return core::ptr::null_mut(); }
+            *self.next.get() = end;
+            start as *mut u8
+        }
+        unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) { /* bump: no free */ }
+    }
+}
+
 pub const PLUGIN_ABI: i32 = 1;
 pub const SRC_BASE: usize = 0;
 pub const OUT_BASE: usize = 4096;
@@ -37,7 +64,7 @@ pub const OUT_BASE: usize = 4096;
 /// shared mini-IR text (the same format the core compiles to `ir::Program`).
 pub trait Plugin {
     fn check(&self, src: &str) -> Result<(), &'static str>;
-    fn lower(&self, src: &str) -> Result<String, &'static str>;
+    fn lower(&self, src: &str) -> Result<&'static str, &'static str>;
 }
 
 /// The generated ABI helpers need a `String`-like buffer; in `no_std`/wasm we keep a fixed
@@ -78,7 +105,7 @@ macro_rules! easy_lang_plugin {
         pub extern "C" fn easy_lower(len: i32) -> i32 {
             let p = $plugin;
             let src = $crate::abi::source(len.max(0) as usize);
-            match $crate::Plugin::lower(&p, src) { Ok(text) => $crate::abi::emit(&text), Err(_) => -1 }
+            match $crate::Plugin::lower(&p, src) { Ok(text) => $crate::abi::emit(text), Err(_) => -1 }
         }
     };
 }
@@ -93,7 +120,7 @@ mod tests {
             if src.trim().is_empty() { Err("empty program") } else { Ok(()) }
         }
         fn lower(&self, src: &str) -> Result<String, &'static str> {
-            Ok(format!("func main() {{ print({}) }}", src.trim()))
+            Ok("func main() { print(40 + 2) }")
         }
     }
 

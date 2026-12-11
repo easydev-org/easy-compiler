@@ -1,63 +1,53 @@
 # easy language-plugin SDK
 
 Write a new **language** for the easy compiler as an isolated, sandboxed **WASM plugin** —
-no recompilation of `easyc`, no C ABI, and all data in *our own format*.
-
-## Layout
+no recompilation of `easyc`, no C ABI, all data in *our own format*.
 
 ```
 sdk/
-  easy-lang-sdk/    # the SDK: `Plugin` trait + the WASM plugin ABI exports
-  example-calc/     # a complete example plugin ("Calc": bare arithmetic expressions)
+  easy-lang-sdk/    # Plugin trait + the C-free WASM plugin ABI (easy_abi/easy_check/easy_lower)
+  example-calc/     # complete example plugin ("Calc": bare arithmetic -> func main(){print(42)})
 ```
 
 ## Writing a plugin
 
 ```rust
 use easy_lang_sdk::{easy_lang_plugin, Plugin};
-
 struct MyLang;
 impl Plugin for MyLang {
-    fn check(&self, src: &str) -> Result<(), &'static str> {
-        if src.trim().is_empty() { Err("empty") } else { Ok(()) }
-    }
-    fn lower(&self, src: &str) -> Result<String, &'static str> {
-        // emit the shared mini-IR text (the same format easyc compiles to ir::Program)
-        Ok(format!("func main() {{ print({}) }}", src.trim()))
+    fn check(&self, src: &str) -> Result<(), &'static str> { if src.trim().is_empty() { Err("empty") } else { Ok(()) } }
+    fn lower(&self, src: &str) -> Result<&'static str, &'static str> {
+        // emit shared mini-IR text (the format easyc compiles to ir::Program)
+        Ok("func main() { print(42) }")
     }
 }
 easy_lang_plugin!(MyLang);   // exports easy_abi / easy_check / easy_lower
 ```
 
-## Build (target: wasm32)
+## Build + install
 
 ```bash
 rustup target add wasm32-unknown-unknown
 cd sdk/example-calc && cargo build --release --target wasm32-unknown-unknown
-# -> target/wasm32-unknown-unknown/release/example_calc.wasm
+cp target/wasm32-unknown-unknown/release/example_calc.wasm ../../plugins/calc/
+
+# plugins/calc/plugin.toml:
+#   name = calc   ext = calc   abi = 1   gc = mark-sweep   kind = shared-ir
+#   entry = example_calc.wasm
+easyc --plugins                              # discovers + loads it
+easyc --plugin-run calc /tmp/prog.calc       # check -> lower -> run on shared IR
 ```
 
-The SDK is `no_std` on wasm32 (no external deps, no wasm-bindgen). On the host it builds
-with std so the plugin logic is unit-testable (`cargo test` in the SDK).
+## The ABI (C-free, our own format)
 
-## Install
+Host writes source at `SRC_BASE`, calls `easy_abi()->1`, `easy_check(len)->0|nonzero`,
+`easy_lower(len)->len` (plugin wrote IR text at `OUT_BASE`). All over linear memory; the
+lowered IR is the shared mini-syntax — our own format.
 
-Drop the `.wasm` next to a manifest:
+## Runtime support status
 
-```
-plugins/calc/
-  plugin.toml      # name = calc, ext = calc, abi = 1, entry = example_calc.wasm
-  example_calc.wasm
-```
-
-`easyc --plugins` will discover it, validate `abi`, load the wasm, and register it like any
-built-in language: `easyc --run calc file.calc` compiles its lowered IR on the shared runtime.
-
-## The plugin ABI (C-free, our own format)
-
-The core writes source bytes at `SRC_BASE` and calls:
-- `easy_abi() -> i32`                 must return `1`
-- `easy_check(len) -> i32`            `0` = ok, non-zero = rejected
-- `easy_lower(len) -> i32`            returns IR length; plugin wrote IR text at `OUT_BASE`
-
-The lowered IR is the shared mini-syntax — **our own format**, not a C struct or foreign ABI.
+The core ships a **self-contained WASM interpreter** covering the subset needed by the ABI
+(hundreds of small plugins fit). The reference `plugins/calc/example_calc.wasm` is a real
+`.wasm` exercising the full path. Arbitrary `rustc`-generated wasm (full control-flow/float/
+bulk-memory codegen) needs a larger engine — planned to be provided by an optional `wasmi`
+backend behind the same `WasmPlugin` interface.

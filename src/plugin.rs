@@ -318,7 +318,7 @@ mod wasm_host_tests {
         let manifests = vec![("demo.toml".to_string(), "name = demo\next = dm\nabi = 1\ngc = mark-sweep\nkind = shared-ir\nentry = demo.wasm".to_string())];
         let host = PluginHost::from_manifests(&manifests).unwrap();
         // reuse the hand-assembled demo wasm from the wasm module tests
-        let bytes = crate::wasm::tests::build_demo_plugin_public();
+        let bytes = crate::wasm::build_demo_plugin();
         let mut reg = Registry::new();
         host.register_all(&mut reg, &[("demo".to_string(), bytes)]);
         let p = reg.get("demo").expect("wasm plugin registered via manifest");
