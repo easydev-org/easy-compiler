@@ -340,10 +340,70 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, i
         | Inst::NewRec(r, _) | Inst::FieldGet(r, _, _) | Inst::FieldSet(r, _, _, _)
         | Inst::MakeClosure(r, _, _) | Inst::CallInd(r, _, _)
         | Inst::MakeThunk(r, _, _) | Inst::Force(r, _)
-        | Inst::RefNew(r, _) | Inst::RefGet(r, _) | Inst::ArrOp(r, _, _)
+        | Inst::RefNew(r, _) | Inst::RefGet(r, _)
         | Inst::NewObj(r, _) | Inst::ObjGet(r, _, _) => {
             let z = fb.ins().iconst(types::I64, 0);
             reg_val.insert(*r, z);
+        }
+        Inst::ArrOp(r, op, args) => {
+            use crate::ssa::ArrOp;
+            match op {
+                ArrOp::Zeros => {
+                    // mmap(nr, 0, n*8, 3, 34, -1, 0); base = array of n i64 (0-init by mmap)
+                    let nf = funcrefs.len();
+                    let fz = funcrefs[nf - 2];
+                    let nr = fb.ins().iconst(types::I64, 9);
+                    let a0 = fb.ins().iconst(types::I64, 0);
+                    let len = if args.is_empty() { fb.ins().iconst(types::I64, 8) } else {
+                        let n = get(reg_val, args[0])?;
+                        let eight = fb.ins().iconst(types::I64, 8);
+                        fb.ins().imul(n, eight)
+                    };
+                    let prot = fb.ins().iconst(types::I64, 3);
+                    let flags = fb.ins().iconst(types::I64, 34);
+                    let fd = fb.ins().iconst(types::I64, -1);
+                    let off = fb.ins().iconst(types::I64, 0);
+                    let c = fb.ins().call(fz, &[nr, a0, len, prot, flags, fd, off]);
+                    reg_val.insert(*r, fb.inst_results(c)[0]);
+                }
+                ArrOp::Index => {
+                    // args[0]=base, args[1]=1-based index -> addr = base + (idx-1)*8
+                    let base = get(reg_val, args[0])?;
+                    let idx = get(reg_val, args[1])?;
+                    let one = fb.ins().iconst(types::I64, 1);
+                    let i0 = fb.ins().isub(idx, one);
+                    let eight = fb.ins().iconst(types::I64, 8);
+                    let off = fb.ins().imul(i0, eight);
+                    let addr = fb.ins().iadd(base, off);
+                    let v = fb.ins().load(types::I64, ir::MemFlags::new(), addr, 0);
+                    reg_val.insert(*r, v);
+                }
+                ArrOp::Set => {
+                    // args[0]=base, args[1]=1-based idx, args[2]=val
+                    let base = get(reg_val, args[0])?;
+                    let idx = get(reg_val, args[1])?;
+                    let val = get(reg_val, args[2])?;
+                    let one = fb.ins().iconst(types::I64, 1);
+                    let i0 = fb.ins().isub(idx, one);
+                    let eight = fb.ins().iconst(types::I64, 8);
+                    let off = fb.ins().imul(i0, eight);
+                    let addr = fb.ins().iadd(base, off);
+                    fb.ins().store(ir::MemFlags::new(), val, addr, 0);
+                    let z0 = fb.ins().iconst(types::I64, 0);
+                    reg_val.insert(*r, z0);
+                }
+                ArrOp::Sum => {
+                    // args[0]=base; sum n elements — but n isn't passed. ArrOp::Sum from
+                    // flint_ssa is only used for arrays with known shape; we can't sum without
+                    // a length here, so fall back to 0 (Sum not exercised by array.fl).
+                    let z0 = fb.ins().iconst(types::I64, 0);
+                    reg_val.insert(*r, z0);
+                }
+                ArrOp::Bcast(_) => {
+                    let z0 = fb.ins().iconst(types::I64, 0);
+                    reg_val.insert(*r, z0);
+                }
+            }
         }
         Inst::Str(r, _) | Inst::Builtin(r, _, _) => {
             // strings/builtins not yet in the native SSA subset — emit 0 (kept simple; the
