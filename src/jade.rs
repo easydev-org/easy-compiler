@@ -144,6 +144,8 @@ struct Func {
     body: Vec<Stmt>,
     /// Upper bounds for generic params: `T : Number` -> {"T": "Number"}.
     bounds: BTreeMap<String, String>,
+    /// Default expressions for params that declare them (`x: i64 = 0`), parallel to `params`.
+    defaults: Vec<Option<Expr>>,
 }
 
 #[derive(Clone, Debug)]
@@ -423,7 +425,7 @@ impl P {
                                 let ret = if self.at_sym("->") { self.bump(); self.parse_type()? } else { Ty::Void };
                                 self.eat_sym("{")?;
                                 let body = self.parse_block()?;
-                                funcs.push(Func { name: alloc::format!("{}_{}", name, mname), params: mparams, ret, body, bounds: self.type_bounds.clone() });
+                                funcs.push(Func { name: alloc::format!("{}_{}", name, mname), params: mparams, ret, body, bounds: self.type_bounds.clone(), defaults: Vec::new() });
                                 continue;
                             }
                             self.bump();
@@ -474,7 +476,7 @@ impl P {
                             let ret = if self.at_sym("->") { self.bump(); self.parse_type()? } else { Ty::Void };
                             self.eat_sym("{")?;
                             let body = self.parse_block()?;
-                            funcs.push(Func { name: alloc::format!("{}_{}", name, mname), params: mparams, ret, body, bounds: self.type_bounds.clone() });
+                            funcs.push(Func { name: alloc::format!("{}_{}", name, mname), params: mparams, ret, body, bounds: self.type_bounds.clone(), defaults: Vec::new() });
                             continue;
                         }
                         let fname = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("field name, got {:?}", o)) };
@@ -496,11 +498,15 @@ impl P {
                     let saved_bounds = core::mem::replace(&mut self.type_bounds, tbounds.clone());
                     self.eat_sym("(")?;
                     let mut params = Vec::new();
+                    let mut defaults: Vec<Option<Expr>> = Vec::new();
                     while !self.at_sym(")") {
                         let pn = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("param name, got {:?}", o)) };
                         self.eat_sym(":")?;
                         let pt = self.parse_type()?;
+                        // optional default: `x: i64 = 0`
+                        let d = if self.at_sym("=") { self.bump(); Some(self.parse_expr()?) } else { None };
                         params.push((pn, pt));
+                        defaults.push(d);
                         if self.at_sym(",") { self.bump(); }
                     }
                     self.eat_sym(")")?;
@@ -509,7 +515,7 @@ impl P {
                     let body = self.parse_block()?;
                     self.type_params = saved;
                     self.type_bounds = saved_bounds;
-                    funcs.push(Func { name, params, ret, body, bounds: tbounds });
+                    funcs.push(Func { name, params, ret, body, bounds: tbounds, defaults });
                 }
                 Some(T::Kw(k)) if k == "val" || k == "var" => {
                     // top-level script: wrap into main later (reject for simplicity)
@@ -847,7 +853,7 @@ impl P {
                     self.bump();
                     let mut args = Vec::new();
                     while !self.at_sym(")") {
-                        args.push(self.parse_expr()?);
+                        args.push(self.parse_call_arg()?);
                         if self.at_sym(",") { self.bump(); }
                     }
                     self.eat_sym(")")?;
@@ -1600,6 +1606,7 @@ fn data_to_string(name: &str, fields: &[(String, Ty)]) -> Func {
         ret: Ty::Str,
         body: alloc::vec![Stmt::Return(Expr::Interp(parts))],
         bounds: BTreeMap::new(),
+        defaults: Vec::new(),
     }
 }
 
@@ -1618,7 +1625,107 @@ fn data_copy(name: &str, fields: &[(String, Ty)]) -> Func {
         ret: Ty::Struct(name.to_string()),
         body: alloc::vec![Stmt::Return(Expr::StructLit(name.to_string(), lit_fields))],
         bounds: BTreeMap::new(),
+        defaults: Vec::new(),
     }
+}
+
+
+/// Map of function name -> (param names, per-param defaults) for default/named-arg filling.
+fn build_defaults(funcs: &[Func]) -> BTreeMap<String, (Vec<String>, Vec<Option<Expr>>)> {
+    let mut m = BTreeMap::new();
+    for f in funcs {
+        // methods (mangled `S_m`) keep their own entry too; harmless.
+        let names: Vec<String> = f.params.iter().map(|(n, _)| n.clone()).collect();
+        m.insert(f.name.clone(), (names, f.defaults.clone()));
+    }
+    m
+}
+
+/// Normalize a call's arguments to full positional form: reorder named args into their
+/// parameter positions and fill any omitted params from their defaults.
+fn normalize_call_args(name: &str, args: &[Expr], defs: &BTreeMap<String, (Vec<String>, Vec<Option<Expr>>)>) -> Result<alloc::vec::Vec<Expr>, String> {
+    let (names, defaults) = match defs.get(name) {
+        Some(x) => x.clone(),
+        None => return Ok(args.to_vec()), // unknown/external: leave as-is
+    };
+    let n = names.len();
+    let mut slots: alloc::vec::Vec<Option<Expr>> = alloc::vec![None; n];
+    let mut pos = 0usize;
+    let mut saw_named = false;
+    for a in args {
+        match a {
+            Expr::NamedArg(nm, v) => {
+                saw_named = true;
+                match names.iter().position(|x| x == nm) {
+                    Some(idx) => {
+                        if slots[idx].is_some() { return Err(format!("duplicate argument `{}` in call to `{}`", nm, name)); }
+                        slots[idx] = Some((**v).clone());
+                    }
+                    None => return Err(format!("`{}` has no parameter `{}`", name, nm)),
+                }
+            }
+            other => {
+                if saw_named { return Err(format!("positional argument after named argument in call to `{}`", name)); }
+                if pos >= n { return Err(format!("too many arguments in call to `{}`", name)); }
+                slots[pos] = Some(other.clone());
+                pos += 1;
+            }
+        }
+    }
+    let mut out = alloc::vec::Vec::with_capacity(n);
+    for i in 0..n {
+        match slots[i].take() {
+            Some(e) => out.push(e),
+            None => match defaults.get(i).and_then(|d| d.clone()) {
+                Some(d) => out.push(d),
+                None => return Err(format!("missing argument `{}` in call to `{}`", names[i], name)),
+            },
+        }
+    }
+    Ok(out)
+}
+
+/// Rewrite every `Call` so its args are fully positional with defaults filled in.
+fn normalize_calls_expr(e: &mut Expr, defs: &BTreeMap<String, (Vec<String>, Vec<Option<Expr>>)>) -> Result<(), String> {
+    // recurse first
+    match e {
+        Expr::Bin(_, a, b) => { normalize_calls_expr(a, defs)?; normalize_calls_expr(b, defs)?; }
+        Expr::Neg(a) | Expr::Not(a) | Expr::Ok(a) | Expr::Err(a) | Expr::Try(a) | Expr::Field(a, _) => normalize_calls_expr(a, defs)?,
+        Expr::Elvis(a, b) => { normalize_calls_expr(a, defs)?; normalize_calls_expr(b, defs)?; }
+        Expr::ListLit(items) => { for a in items { normalize_calls_expr(a, defs)?; } }
+        Expr::Index(a, b) => { normalize_calls_expr(a, defs)?; normalize_calls_expr(b, defs)?; }
+        Expr::If(c, a, b) => { normalize_calls_expr(c, defs)?; normalize_calls_expr(a, defs)?; normalize_calls_expr(b, defs)?; }
+        Expr::When(subj, arms) => { normalize_calls_expr(subj, defs)?; for (c, b) in arms { if let Some(c) = c { normalize_calls_expr(c, defs)?; } normalize_calls_expr(b, defs)?; } }
+        Expr::WhenCond(arms, els) => { for (c, b) in arms { normalize_calls_expr(c, defs)?; normalize_calls_expr(b, defs)?; } normalize_calls_expr(els, defs)?; }
+        Expr::StructLit(_, fields) => { for (_, v) in fields { normalize_calls_expr(v, defs)?; } }
+        Expr::Method(a, _, args) | Expr::SafeMethod(a, _, args) => { normalize_calls_expr(a, defs)?; for x in args { normalize_calls_expr(x, defs)?; } }
+        Expr::Interp(parts) => { for p in parts { if let StrPart::Expr(x) = p { normalize_calls_expr(x, defs)?; } } }
+        Expr::Lambda(_, body) => normalize_calls_expr(body, defs)?,
+        Expr::NamedArg(_, inner) => normalize_calls_expr(inner, defs)?,
+        _ => {}
+    }
+    if let Expr::Call(name, args) = e {
+        for a in args.iter_mut() { normalize_calls_expr(a, defs)?; }
+        let newargs = normalize_call_args(name, args, defs)?;
+        *args = newargs;
+    }
+    Ok(())
+}
+fn normalize_calls_stmts(stmts: &mut Vec<Stmt>, defs: &BTreeMap<String, (Vec<String>, Vec<Option<Expr>>)>) -> Result<(), String> {
+    for st in stmts.iter_mut() {
+        match st {
+            Stmt::Val { init, .. } => normalize_calls_expr(init, defs)?,
+            Stmt::Assign(_, e) | Stmt::FieldSet(_, _, e) | Stmt::Return(e) | Stmt::Print(e) | Stmt::ExprStmt(e) => normalize_calls_expr(e, defs)?,
+            Stmt::IndexSet(_, a, b) => { normalize_calls_expr(a, defs)?; normalize_calls_expr(b, defs)?; }
+            Stmt::If { cond, then, els } => { normalize_calls_expr(cond, defs)?; normalize_calls_stmts(then, defs)?; normalize_calls_stmts(els, defs)?; }
+            Stmt::While { cond, body } => { normalize_calls_expr(cond, defs)?; normalize_calls_stmts(body, defs)?; }
+            Stmt::Repeat { count, body } => { normalize_calls_expr(count, defs)?; normalize_calls_stmts(body, defs)?; }
+            Stmt::ForIn { list, body, .. } => { normalize_calls_expr(list, defs)?; normalize_calls_stmts(body, defs)?; }
+            Stmt::ForRange { lo, hi, step, body, .. } => { normalize_calls_expr(lo, defs)?; normalize_calls_expr(hi, defs)?; if let Some(s) = step { normalize_calls_expr(s, defs)?; } normalize_calls_stmts(body, defs)?; }
+            Stmt::Break | Stmt::Continue => {}
+        }
+    }
+    Ok(())
 }
 
 /// Type-check a Jade program. Returns `Err(TypeError)` if any rule is violated.
@@ -1642,6 +1749,12 @@ pub fn check(src: &str) -> Result<(), TypeError> {
                 }
             }
         }
+    }
+    // Normalize default/named arguments into full positional calls (shared with lowering).
+    let mut funcs = funcs;
+    let defs = build_defaults(&funcs);
+    for f in funcs.iter_mut() {
+        normalize_calls_stmts(&mut f.body, &defs).map_err(TypeError)?;
     }
     let mut sigs = BTreeMap::new();
     for f in &funcs {
@@ -2131,6 +2244,11 @@ pub fn lower_ssa(src: &str) -> Result<SP, String> {
     let (enums, interfaces, structs, funcs) = p.parse_program()?;
     // Own the funcs so we can rewrite lambda nodes in place.
     let mut funcs: Vec<Func> = funcs.into_iter().collect();
+    // Normalize default/named arguments into full positional calls (shared with check()).
+    {
+        let defs = build_defaults(&funcs);
+        for f in funcs.iter_mut() { normalize_calls_stmts(&mut f.body, &defs)?; }
+    }
     // Data-class construction rewrite: `Point(1,2)` -> `Point { x: 1, y: 2 }`.
     let data_classes: alloc::collections::BTreeMap<String, alloc::vec::Vec<(String, Ty)>> = structs.iter().filter(|s| s.is_data).map(|s| (s.name.clone(), s.fields.clone())).collect();
     if !data_classes.is_empty() {
@@ -2297,7 +2415,7 @@ fn lift_expr(e: &mut Expr, base: u16, env: &mut Vec<String>, lifted: &mut Vec<Fu
             // synthesized params: captures first, then the lambda arg (CallInd appends it).
             let mut params: Vec<(String, Ty)> = caps.iter().map(|c| (c.clone(), Ty::Int)).collect();
             params.push((param.clone(), Ty::Int));
-            lifted.push(Func { name: alloc::format!("__lambda{}", id), params, ret: Ty::Int, body: alloc::vec![Stmt::Return(body_expr)], bounds: BTreeMap::new() });
+            lifted.push(Func { name: alloc::format!("__lambda{}", id), params, ret: Ty::Int, body: alloc::vec![Stmt::Return(body_expr)], bounds: BTreeMap::new(), defaults: Vec::new() });
             *e = Expr::ClosureFn(id, caps);
         }
         Expr::Bin(_, a, b) => { lift_expr(a, base, env, lifted); lift_expr(b, base, env, lifted); }
