@@ -1772,6 +1772,21 @@ impl Checker {
                         other => { self.fail(format!("`{}` needs a lambda, got `{}`", mname, other.show())); return rt.clone(); }
                     }
                 }
+                // `takeIf` / `takeUnless`: recv.takeIf { p -> .. } -> recv if p(recv) else null.
+                if mname == "takeIf" || mname == "takeUnless" {
+                    if args.len() != 1 { self.fail(format!("`{}` takes 1 lambda", mname)); }
+                    if let Expr::Lambda(params, body) = &args[0] {
+                        let mut prevs = alloc::vec::Vec::new();
+                        for p in params.iter() { prevs.push((p.clone(), self.vars.insert(p.clone(), (rt.clone(), false)))); }
+                        let bt = self.check_expr(body);
+                        for (p, prev) in prevs.into_iter().rev() { match prev { Some(x) => { self.vars.insert(p, x); }, None => { self.vars.remove(&p); } } }
+                        if bt != Ty::Bool { self.fail(format!("`{}` lambda must return bool", mname)); }
+                        return Ty::Nullable(Box::new(rt.clone()));
+                    }
+                    let at = self.check_expr(&args[0]);
+                    if let Ty::Fn(_, r) = &at { if **r != Ty::Bool { self.fail(format!("`{}` lambda must return bool", mname)); } }
+                    return Ty::Nullable(Box::new(rt.clone()));
+                }
                 // List higher-order methods take a lambda argument.
                 if let Ty::List(elem) = &rt {
                     let elem = (**elem).clone();
@@ -3657,6 +3672,20 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
                 let fv = jssa_expr(b, &args[0], fns)?;
                 let _ = b.call_ind(fv, r);
                 return Ok(r);
+            }
+            if mname == "takeIf" || mname == "takeUnless" {
+                // if pred(recv) [xor takeUnless] then recv else null
+                let fv = jssa_expr(b, &args[0], fns)?;
+                let cond = b.call_ind(fv, r);
+                let is_unless = mname == "takeUnless";
+                let keep = if is_unless { let t = b.const_bool(true); b.bin(BinOp::Sub, t, cond) } else { cond };
+                let nul = b.const_null();
+                let out = b.ref_new(nul);
+                b.if_else(keep,
+                    move |br| { br.ref_set(out, r); Ok(()) },
+                    move |br| { let n = br.const_null(); br.ref_set(out, n); Ok(()) },
+                ).map_err(|e| format!("{}", e))?;
+                return Ok(b.ref_get(out));
             }
             if mname == "toString" || mname == "to_string" { return Ok(b.builtin(B::Str, &[r], STy::Str)); }
             if mname == "to_int" { return Ok(b.builtin(B::StrToInt, &[r], STy::I64)); }
