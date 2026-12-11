@@ -376,65 +376,16 @@ pub fn run(src: &str) -> Result<Vec<String>, String> {
     Ok(ev.out)
 }
 
-// ---------------- Unified lowering: Spinel AST -> shared ir::Program ----------------
+// ---------------- Unified lowering to the canonical SSA IR ----------------
 //
-// This is the canonical pipeline: parse + check (language-specific) then lower to the
-// ONE shared stack IR, which every engine (Interp / cranelift-native / wasm) runs.
-// `given` instances are resolved at the call site (type-directed) and their body is
-// evaluated into `__dict`, exactly matching the typed evaluator's semantics.
+// The (A) architecture: languages lower to `ssa::Program` (virtual registers + basic blocks
+// + block params), the ONE canonical IR, and the same program runs on all three engines
+// (ssa::Interp / ssa_native cranelift / ssa_wasm). This is the `lower_ssa` path; the older
+// stack-IR `lower` above is retained only for the legacy CLI fallback during migration.
 
-use crate::ir::Instr;
-use crate::lower::{FnBuilder, ProgramBuilder};
+use crate::ssa::{BinOp, FnBuilder as SsaBuilder, Program as SsaProgram, ProgramBuilder as SsaProgramBuilder, Reg, Ty as STy};
 
-fn lower_expr(b: &mut FnBuilder, e: &Expr, fns: &BTreeMap<String, u16>, sigs: &BTreeMap<String, Func>, givens: &[Given]) -> Result<(), String> {
-    match e {
-        Expr::Int(i) => b.int(*i),
-        Expr::Bool(v) => b.bool(*v),
-        Expr::Str(s) => b.str_lit(s),
-        Expr::Var(n) => {
-            if n == "__dict" { b.load("__dict"); } else { b.load(n); }
-        }
-        Expr::Bin(op, a, c) => {
-            lower_expr(b, a, fns, sigs, givens)?;
-            lower_expr(b, c, fns, sigs, givens)?;
-            let ins = match op.as_str() {
-                "+" => Instr::Add,
-                "-" => Instr::Sub,
-                "*" => Instr::Mul,
-                "/" => Instr::Div,
-                "%" => Instr::Mod,
-                "==" => Instr::Eq,
-                "!=" => Instr::Ne,
-                "<" => Instr::Lt,
-                ">" => Instr::Gt,
-                "<=" => Instr::Le,
-                ">=" => Instr::Ge,
-                o => return Err(format!("spinel lower: bad op {}", o)),
-            };
-            b.emit(ins);
-        }
-        Expr::Call(name, args) => {
-            for a in args { lower_expr(b, a, fns, sigs, givens)?; }
-            let mut argc = args.len();
-            // implicit instance resolution: if the callee needs a `using`, evaluate the
-            // matching given and pass it as an ADDITIONAL trailing argument (the callee's
-            // `__dict` parameter), exactly like the interpreter injects `__dict`.
-            if let Some(f) = sigs.get(name) {
-                if let Some((class, tidx)) = &f.using {
-                    let ty = infer_ty(&args[*tidx]);
-                    if let Some(g) = givens.iter().find(|g| g.class == *class && g.ty == ty) {
-                        lower_expr(b, &g.body, fns, sigs, givens)?;
-                        argc += 1;
-                    }
-                }
-            }
-            let fi = *fns.get(name).ok_or_else(|| format!("spinel lower: unknown fn {}", name))?;
-            b.emit(Instr::Call(fi, argc as u8));
-        }
-    }
-    Ok(())
-}
-
+/// Static element type of an expression (drives `given` resolution at the call site).
 fn infer_ty(e: &Expr) -> Ty {
     match e {
         Expr::Int(_) => Ty::Int,
@@ -448,83 +399,6 @@ fn infer_ty(e: &Expr) -> Ty {
         Expr::Call(_, _) => Ty::Int,
     }
 }
-
-fn lower_stmts(b: &mut FnBuilder, stmts: &[Stmt], fns: &BTreeMap<String, u16>, sigs: &BTreeMap<String, Func>, givens: &[Given]) -> Result<(), String> {
-    for s in stmts {
-        match s {
-            Stmt::Var { name, init } => {
-                lower_expr(b, init, fns, sigs, givens)?;
-                b.declare(name);
-            }
-            Stmt::Print(e) => {
-                lower_expr(b, e, fns, sigs, givens)?;
-                b.emit(Instr::Print);
-            }
-            Stmt::Return(e) => {
-                lower_expr(b, e, fns, sigs, givens)?;
-                b.emit(Instr::Return);
-            }
-            Stmt::If { cond, then, els } => {
-                let (l_else, l_end) = (b.fresh_label(), b.fresh_label());
-                lower_expr(b, cond, fns, sigs, givens)?;
-                b.jump_if_false(l_else);
-                lower_stmts(b, then, fns, sigs, givens)?;
-                b.jump(l_end);
-                b.bind(l_else);
-                lower_stmts(b, els, fns, sigs, givens)?;
-                b.bind(l_end);
-            }
-            Stmt::While { cond, body } => {
-                let (l_top, l_end) = (b.fresh_label(), b.fresh_label());
-                b.push_loop(l_end, l_top);
-                b.bind(l_top);
-                lower_expr(b, cond, fns, sigs, givens)?;
-                b.jump_if_false(l_end);
-                lower_stmts(b, body, fns, sigs, givens)?;
-                b.jump(l_top);
-                b.bind(l_end);
-                b.pop_loop();
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Lower a Spinel program to the shared IR (canonical execution path).
-pub fn lower(src: &str) -> Result<crate::ir::Program, String> {
-    check(src).map_err(|e| format!("{}", e))?;
-    let mut p = P { t: lex(src)?, i: 0 };
-    let (givens, funcs) = p.parse_program()?;
-    let sigmap: BTreeMap<String, Func> = funcs.iter().map(|f| (f.name.clone(), f.clone())).collect();
-
-    // declare all functions first so call targets are known; entry (`main`) index 0.
-    let mut pb = ProgramBuilder::new();
-    let mut idx = BTreeMap::new();
-    // ensure main is index 0
-    let mut order: Vec<&Func> = funcs.iter().collect();
-    if let Some(pos) = order.iter().position(|f| f.name == "main") { order.swap(0, pos); }
-    for f in &order { idx.insert(f.name.clone(), pb.declare(&f.name, f.params.len() as u8)); }
-
-    for f in &order {
-        let mut b = FnBuilder::new();
-        // parameters occupy the first slots, in order
-        for (pn, _) in &f.params { b.slot(pn); }
-        if f.using.is_some() { b.slot("__dict"); }
-        lower_stmts(&mut b, &f.body, &idx, &sigmap, &givens)?;
-        let (code, nlocals) = b.finish();
-        pb.define(idx[&f.name], code, nlocals);
-    }
-    pb.build()
-}
-
-// ---------------- Unified lowering to the canonical SSA IR ----------------
-//
-// The (A) architecture: languages lower to `ssa::Program` (virtual registers + basic blocks
-// + block params), the ONE canonical IR, and the same program runs on all three engines
-// (ssa::Interp / ssa_native cranelift / ssa_wasm). This is the `lower_ssa` path; the older
-// stack-IR `lower` above is retained only for the legacy CLI fallback during migration.
-
-use crate::ssa::{BinOp, FnBuilder as SsaBuilder, Program as SsaProgram, ProgramBuilder as SsaProgramBuilder, Reg, Ty as STy};
 
 fn ssa_expr(b: &mut SsaBuilder, e: &Expr, fns: &BTreeMap<String, u16>, sigs: &BTreeMap<String, Func>, givens: &[Given]) -> Result<Reg, String> {
     Ok(match e {
@@ -634,8 +508,8 @@ impl crate::plugin::Language for SpinelLang {
     fn check(&self, src: &str) -> Result<(), crate::plugin::LangError> {
         check(src).map_err(|e| crate::plugin::LangError::new(crate::plugin::Phase::TypeCheck, alloc::format!("{}", e)))
     }
-    fn lower(&self, src: &str) -> Result<crate::ir::Program, crate::plugin::LangError> {
-        lower(src).map_err(|e| crate::plugin::LangError::new(crate::plugin::Phase::Lower, e))
+    fn lower(&self, _src: &str) -> Result<crate::ir::Program, crate::plugin::LangError> {
+        Err(crate::plugin::LangError::new(crate::plugin::Phase::Lower, "spinel is on the SSA IR; use lower_ssa"))
     }
     fn lower_ssa(&self, src: &str) -> Result<crate::ssa::Program, crate::plugin::LangError> {
         lower_ssa(src).map_err(|e| crate::plugin::LangError::new(crate::plugin::Phase::Lower, e))
