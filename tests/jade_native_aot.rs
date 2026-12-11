@@ -127,3 +127,20 @@ fn list_loop_sum_native() {
     let src = "fun main() -> i64 { var xs = [1,2,3,4]\nvar s = 0\nvar i = 0\nwhile i < xs.len() { s = s + xs[i]\ni = i + 1 }\nreturn s }";
     assert_eq!(run_native(src), 10);
 }
+
+#[test]
+fn list_concat_native() {
+    // Jade lowers list `+` as Bin(Add); the native backend detects two list operands and concatenates
+    // (copy a then b into a fresh fixed-capacity heap block).
+    let src = "fun main() -> i64 { var a = [1,2]\nvar b = [3,4,5]\nvar c = a + b\nreturn c.len() }";
+    assert_eq!(run_native(src), 5);
+    let src2 = "fun main() -> i64 { var a = [10,20]\nvar b = [30,40]\nvar c = a + b\nreturn c[0] + c[2] + c[3] }";
+    assert_eq!(run_native(src2), 80);
+}
+
+#[test]
+fn list_append_build_native() {
+    // Building a list via repeated `xs = xs + [i]` (concat) grows by one each iteration.
+    let src = "fun main() -> i64 { var xs = []\nvar i = 0\nwhile i < 4 { xs = xs + [i]\ni = i + 1 }\nreturn xs.len() }";
+    assert_eq!(run_native(src), 4);
+}

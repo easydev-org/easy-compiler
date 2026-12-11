@@ -18,7 +18,8 @@
 //! - ref cells (`RefNew/RefGet/RefSet`) via cranelift stack slots — used by `for..range` counters
 //! - records (`NewRec/FieldGet/FieldSet`) via a program-wide field layout + stack slots
 //! - lists (`NewList/ListGet/DictGet/Len`) via an mmap heap: a list is a block [len, cap, e0, ...];
-//!   Append mutates in place, index-get/len read from it (Concat/Dict ops still interpreter)
+//!   Append mutates in place, index-get/len read from it, and list `+` (Bin::Add on two lists,
+//!   detected via list_regs) concatenates (Dict/map mutation still interpreter)
 //! - generators (GenNew/GenStep/Yield) via EAGER collection into a fixed writable data segment
 //!   (base + DATA_OFFSET): Yield appends, GenNew runs the generator, GenStep drains by cursor
 //!   (async SpawnTask/Await still interpreter)
@@ -330,6 +331,7 @@ fn compile_one(isa: &dyn TargetIsa, f: &Func, all: &[Func], field_index: &BTreeM
     let mut slots: BTreeMap<u32, ir::StackSlot> = BTreeMap::new();
     // Zero-capture closures: register holding a code pointer -> its static target func index.
     let mut clo_target: BTreeMap<u32, (u16, Vec<u32>)> = BTreeMap::new();
+    let list_set = list_regs(f);
 
     // Emit blocks. Entry gets the function params as its block params.
     for (bi, b) in f.blocks.iter().enumerate() {
@@ -341,7 +343,7 @@ fn compile_one(isa: &dyn TargetIsa, f: &Func, all: &[Func], field_index: &BTreeM
             reg_val.insert(*p, *v);
         }
         for ins in &b.insts {
-            emit_inst(&mut fb, &mut reg_val, &mut slots, &mut clo_target, ins, &funcrefs, field_index, nfields, base)?;
+            emit_inst(&mut fb, &mut reg_val, &mut slots, &mut clo_target, ins, &funcrefs, field_index, nfields, base, &list_set)?;
         }
         match &b.term {
             Term::Jmp(t, args) => {
@@ -407,7 +409,105 @@ fn load_args(reg_val: &BTreeMap<u32, ir::Value>, args: &[u32]) -> Result<Vec<ir:
     args.iter().map(|r| get(reg_val, *r)).collect()
 }
 
-fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, slots: &mut BTreeMap<u32, ir::StackSlot>, clo_target: &mut BTreeMap<u32, (u16, Vec<u32>)>, ins: &Inst, funcrefs: &[ir::FuncRef], field_index: &BTreeMap<String, u32>, nfields: u32, base: u64) -> Result<(), String> {
+
+
+/// Build a new list = a ++ b (fixed CAP capacity) by copying both via runtime loops. Returns base.
+fn emit_concat(fb: &mut FunctionBuilder, funcrefs: &[ir::FuncRef], a: ir::Value, b: ir::Value) -> ir::Value {
+    const CAP: i64 = 4096;
+    let nf = funcrefs.len();
+    let fr = funcrefs[nf - 2];
+    let nr = fb.ins().iconst(types::I64, 9);
+    let addr0 = fb.ins().iconst(types::I64, 0);
+    let len_b = fb.ins().iconst(types::I64, (CAP + 2) * 8);
+    let prot = fb.ins().iconst(types::I64, 3);
+    let flags = fb.ins().iconst(types::I64, 34);
+    let fd = fb.ins().iconst(types::I64, -1);
+    let off = fb.ins().iconst(types::I64, 0);
+    let c = fb.ins().call(fr, &[nr, addr0, len_b, prot, flags, fd, off]);
+    let base = fb.inst_results(c)[0];
+    let capv = fb.ins().iconst(types::I64, CAP);
+    fb.ins().store(ir::MemFlags::new(), capv, base, 8);
+    let la = fb.ins().load(types::I64, ir::MemFlags::new(), a, 0);
+    let lb = fb.ins().load(types::I64, ir::MemFlags::new(), b, 0);
+    let zero = fb.ins().iconst(types::I64, 0);
+    emit_list_copy(fb, base, a, zero, la);
+    emit_list_copy(fb, base, b, la, lb);
+    let total = fb.ins().iadd(la, lb);
+    fb.ins().store(ir::MemFlags::new(), total, base, 0);
+    base
+}
+
+/// Emit a loop copying `len` elements from `src[16+8*i]` to `dst[16+8*(dst_start+i)]`.
+/// All values are cranelift i64 Values (len/dst_start may be runtime).
+fn emit_list_copy(fb: &mut FunctionBuilder, dst: ir::Value, src: ir::Value, dst_start: ir::Value, len: ir::Value) {
+    let hdr = fb.create_block();
+    fb.append_block_param(hdr, types::I64); // i
+    let body = fb.create_block();
+    let exit = fb.create_block();
+    let zero = fb.ins().iconst(types::I64, 0);
+    fb.ins().jump(hdr, &[zero]);
+    fb.switch_to_block(hdr);
+    let i = fb.block_params(hdr)[0];
+    let cond = fb.ins().icmp(ir::condcodes::IntCC::SignedLessThan, i, len);
+    fb.ins().brif(cond, body, &[], exit, &[]);
+    fb.switch_to_block(body);
+    // src addr = src + 16 + 8*i
+    let so = fb.ins().imul_imm(i, 8);
+    let s16 = fb.ins().iadd_imm(so, 16);
+    let saddr = fb.ins().iadd(src, s16);
+    let v = fb.ins().load(types::I64, ir::MemFlags::new(), saddr, 0);
+    // dst addr = dst + 16 + 8*(dst_start + i)
+    let di = fb.ins().iadd(dst_start, i);
+    let doff = fb.ins().imul_imm(di, 8);
+    let d16 = fb.ins().iadd_imm(doff, 16);
+    let daddr = fb.ins().iadd(dst, d16);
+    fb.ins().store(ir::MemFlags::new(), v, daddr, 0);
+    let ni = fb.ins().iadd_imm(i, 1);
+    fb.ins().jump(hdr, &[ni]);
+    fb.switch_to_block(exit);
+}
+
+
+/// Compute the set of registers that hold a LIST value at runtime, by a fixpoint over the function:
+/// NewList/Concat define lists; Copy/Jmp/Br args propagate list-ness to the destination register/param;
+/// Append returns its list; and the operands of Len/ListGet/DictGet/Append/Concat are lists.
+fn list_regs(f: &Func) -> alloc::collections::BTreeSet<u32> {
+    use crate::ssa::{CollOp, Inst, Term};
+    let mut is_list: alloc::collections::BTreeSet<u32> = alloc::collections::BTreeSet::new();
+    loop {
+        let mut changed = false;
+        let mut seeds: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
+        for b in &f.blocks {
+            for ins in &b.insts {
+                match ins {
+                    Inst::CollOp(r, CollOp::NewList, _) | Inst::CollOp(r, CollOp::Concat, _) => seeds.push(*r),
+                    Inst::Copy(r, a) => if is_list.contains(a) { seeds.push(*r); },
+                    Inst::CollOp(_, CollOp::Len, a) | Inst::CollOp(_, CollOp::ListGet, a) | Inst::CollOp(_, CollOp::DictGet, a) => { if let Some(x) = a.first() { seeds.push(*x); } }
+                    Inst::Builtin(r, crate::ir::B::Append, a) => { if let Some(x) = a.first() { seeds.push(*x); } seeds.push(*r); }
+                    _ => {}
+                }
+            }
+            match &b.term {
+                Term::Jmp(t, args) => {
+                    let tp = &f.blocks[*t as usize].params;
+                    for (p, a) in tp.iter().zip(args) { if is_list.contains(a) { seeds.push(*p); } }
+                }
+                Term::Br(_, t, ta, e, ea) => {
+                    let tp = &f.blocks[*t as usize].params;
+                    for (p, a) in tp.iter().zip(ta) { if is_list.contains(a) { seeds.push(*p); } }
+                    let ep = &f.blocks[*e as usize].params;
+                    for (p, a) in ep.iter().zip(ea) { if is_list.contains(a) { seeds.push(*p); } }
+                }
+                _ => {}
+            }
+        }
+        for r in seeds { if is_list.insert(r) { changed = true; } }
+        if !changed { break; }
+    }
+    is_list
+}
+
+fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, slots: &mut BTreeMap<u32, ir::StackSlot>, clo_target: &mut BTreeMap<u32, (u16, Vec<u32>)>, ins: &Inst, funcrefs: &[ir::FuncRef], field_index: &BTreeMap<String, u32>, nfields: u32, base: u64, list_set: &alloc::collections::BTreeSet<u32>) -> Result<(), String> {
     match ins {
         Inst::Null(r) => { let z = fb.ins().iconst(types::I64, 0); reg_val.insert(*r, z); }
         Inst::I64(r, v) => {
@@ -456,8 +556,12 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, s
         Inst::Bin(r, op, a, b) => {
             let av = get(reg_val, *a)?;
             let bv = get(reg_val, *b)?;
-            let x = emit_bin(fb, *op, av, bv)?;
-            reg_val.insert(*r, x);
+            if matches!(op, BinOp::Add) && list_set.contains(a) && list_set.contains(b) {
+                reg_val.insert(*r, emit_concat(fb, funcrefs, av, bv));
+            } else {
+                let x = emit_bin(fb, *op, av, bv)?;
+                reg_val.insert(*r, x);
+            }
         }
         Inst::NewAgg(r, _) | Inst::AggGet(r, _, _) | Inst::AggSet(r, _, _, _)
         | Inst::MakeThunk(r, _, _) | Inst::Force(r, _)
@@ -715,6 +819,12 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, s
             use crate::ssa::CollOp;
             match op {
                 // Bounded list model in native: a list is a heap block [len, e0, e1, ...] (i64 words).
+                CollOp::Concat => {
+                    let a = get(reg_val, args[0])?;
+                    let b = get(reg_val, args[1])?;
+                    let base = emit_concat(fb, funcrefs, a, b);
+                    reg_val.insert(*r, base);
+                }
                 CollOp::NewList => {
                     let n = args.len() as i64;
                     // allocate a FIXED capacity (CAP elements) so Append has room, laid out as
