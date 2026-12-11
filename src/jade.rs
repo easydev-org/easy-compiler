@@ -697,7 +697,7 @@ impl crate::plugin::Language for JadeLang {
     fn lower_ssa(&self, src: &str) -> Result<crate::ssa::Program, crate::plugin::LangError> {
         lower_ssa(src).map_err(|e| crate::plugin::LangError::new(crate::plugin::Phase::Lower, e))
     }
-    fn lower(&self, _src: &str) -> Result<crate::ir::Program, crate::plugin::LangError> {
+    fn lower(&self, _src: &str) -> Result<crate::ssa::Program, crate::plugin::LangError> {
         // Jade's full semantics (T?, Result/?, null narrowing) live in the typed evaluator;
         // the shared-IR lowering covers a subset. For now the plugin reports it via run_typed.
         Err(crate::plugin::LangError::new(crate::plugin::Phase::Lower, "jade runs on its typed evaluator (see run_typed)"))

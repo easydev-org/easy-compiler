@@ -20,7 +20,6 @@
 //! JIT code cache, and service lifecycle. Those hang off this same registry/run core.
 
 use crate::managed::GcPolicy;
-use crate::ir::Program;
 #[allow(unused_imports)]
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -31,7 +30,7 @@ use alloc::vec::Vec;
 pub type Frontend = fn(&str) -> Result<crate::ssa::Program, String>;
 
 /// The **go-like language is Basalt**: registered with EarthVm under `basalt`, this
-/// frontend lowers Basalt source to the shared mini-IR (see `crate::basalt::to_ir_program`).
+/// frontend lowers Basalt source straight to SSA (see `crate::basalt::to_ssa`).
 /// Basalt additionally has an AOT path to a standalone ELF (`--basalt`, `Mode::Aot`);
 /// on EarthVm's JIT tier it runs as one more language over the shared runtime.
 fn compile_basalt_ir(src: &str) -> Result<crate::ssa::Program, String> { crate::basalt::to_ssa(src) }

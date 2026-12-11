@@ -928,16 +928,6 @@ pub fn to_ssa(src: &str) -> Result<crate::ssa::Program, String> {
     crate::mini_ssa::compile_program(&untyped, &crate::mini_ssa::Dialect { print_kw: "print" })
 }
 
-pub fn to_ir_program(src: &str) -> Result<crate::ir::Program, String> {
-    // Bare statement scripts get a `func main { ... }` wrapper, like the go-like
-    // frontend has always done, so `print(6*7)` is a complete program.
-    let wrapped = if has_fn(src) { alloc::string::String::from(src) }
-        else { alloc::format!("func main() {{\n{}\n}}", src) };
-    let ir_src = to_ir_src(&wrapped)?;
-    let untyped = strip_return_types(&ir_src);
-    crate::ir::compile_golike_program(&untyped)
-}
-
 fn has_fn(src: &str) -> bool {
     src.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == "func" || w == "fn")
 }

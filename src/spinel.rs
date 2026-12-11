@@ -514,7 +514,7 @@ impl crate::plugin::Language for SpinelLang {
     fn check(&self, src: &str) -> Result<(), crate::plugin::LangError> {
         check(src).map_err(|e| crate::plugin::LangError::new(crate::plugin::Phase::TypeCheck, alloc::format!("{}", e)))
     }
-    fn lower(&self, _src: &str) -> Result<crate::ir::Program, crate::plugin::LangError> {
+    fn lower(&self, _src: &str) -> Result<crate::ssa::Program, crate::plugin::LangError> {
         Err(crate::plugin::LangError::new(crate::plugin::Phase::Lower, "spinel is on the SSA IR; use lower_ssa"))
     }
     fn lower_ssa(&self, src: &str) -> Result<crate::ssa::Program, crate::plugin::LangError> {

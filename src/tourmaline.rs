@@ -449,7 +449,7 @@ impl crate::plugin::Language for TourmalineLang {
     fn lower_ssa(&self, src: &str) -> Result<crate::ssa::Program, crate::plugin::LangError> {
         lower_ssa(src).map_err(|e| crate::plugin::LangError::new(crate::plugin::Phase::Lower, e))
     }
-    fn lower(&self, _src: &str) -> Result<crate::ir::Program, crate::plugin::LangError> {
+    fn lower(&self, _src: &str) -> Result<crate::ssa::Program, crate::plugin::LangError> {
         Err(crate::plugin::LangError::new(crate::plugin::Phase::Lower, "typed-evaluator language; use run_typed"))
     }
     fn run_typed(&self, src: &str) -> Result<alloc::vec::Vec<alloc::string::String>, crate::plugin::LangError> {

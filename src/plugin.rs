@@ -2,7 +2,7 @@
 //! **self-contained, separately-maintainable unit** that the core (easyc / EarthVm) drives.
 //!
 //! Design: the *core* keeps only the foundation that other languages lower/compile onto:
-//! the shared IR (`ir::Instr`), the backend/ELF writer, the `Nodule` runtime (per-domain
+//! the canonical SSA IR, the backend/ELF writer, the `Nodule` runtime (per-domain
 //! heap + GC policy + `caps` interop) and the type ABI (`types`/`marshal`/`boundary`).
 //! Everything else — each language's parser, checker, lowering strategy, and runtime
 //! profile — is a [`Language`]. This module defines that trait and the value types a
@@ -12,7 +12,7 @@
 //! The trait is deliberately object-safe (`Box<dyn Language>`) so it can be backed by an
 //! in-tree Rust module today and by a `cdylib`/WASM plugin behind a C-ABI vtable later.
 
-use crate::ir::Program;
+use crate::ssa::Program;
 use crate::managed::GcPolicy;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -69,7 +69,7 @@ pub trait Language {
     /// Static checks (types/ownership/effects…). MUST reject invalid programs.
     fn check(&self, src: &str) -> Result<(), LangError>;
 
-    /// Lower to the shared IR (`ir::Program`). Languages on the typed-evaluator path
+    /// Lower to the shared SSA IR (`ssa::Program`). Languages on the typed-evaluator path
     /// may additionally lower a supported subset; return `Err` when they don't.
     fn lower(&self, src: &str) -> Result<Program, LangError>;
 
@@ -160,7 +160,7 @@ macro_rules! plugin_typed_lang {
             fn check(&self, src: &str) -> Result<(), $crate::plugin::LangError> {
                 $check(src).map_err(|e| $crate::plugin::LangError::new($crate::plugin::Phase::TypeCheck, alloc::format!("{}", e)))
             }
-            fn lower(&self, _src: &str) -> Result<$crate::ir::Program, $crate::plugin::LangError> {
+            fn lower(&self, _src: &str) -> Result<$crate::ssa::Program, $crate::plugin::LangError> {
                 Err($crate::plugin::LangError::new($crate::plugin::Phase::Lower, "typed-evaluator language; use run_typed"))
             }
             fn run_typed(&self, src: &str) -> Result<alloc::vec::Vec<alloc::string::String>, $crate::plugin::LangError> {
@@ -187,7 +187,7 @@ macro_rules! plugin_ssa_lang {
             fn check(&self, src: &str) -> Result<(), $crate::plugin::LangError> {
                 $check(src).map_err(|e| $crate::plugin::LangError::new($crate::plugin::Phase::TypeCheck, alloc::format!("{}", e)))
             }
-            fn lower(&self, _src: &str) -> Result<$crate::ir::Program, $crate::plugin::LangError> {
+            fn lower(&self, _src: &str) -> Result<$crate::ssa::Program, $crate::plugin::LangError> {
                 Err($crate::plugin::LangError::new($crate::plugin::Phase::Lower, "SSA language; use lower_ssa"))
             }
             fn lower_ssa(&self, src: &str) -> Result<$crate::ssa::Program, $crate::plugin::LangError> {

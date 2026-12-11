@@ -1,11 +1,11 @@
 //! The 12 second-batch languages (plus glue for the first 3) — each a **real frontend**
-//! with its own surface syntax that lowers to the shared `ir::Program`.
+//! with its own surface syntax that lowers DIRECTLY to the canonical SSA `ssa::Program`.
 //!
 //! Design: every language here is a *distinct surface* (keywords, block style, literals)
 //! over ONE shared IR. They are not re-skins: each has a different declaration keyword,
 //! function keyword, print construct, and (for end-terminated / Lisp / Haskell styles) a
 //! different block or expression syntax. A dedicated normalizer per language turns its
-//! source into the canonical IR mini-syntax, which then compiles to `ir::Program`.
+//! source into the canonical mini-syntax, which then compiles straight to `ssa::Program`.
 //!
 //! Family invariants (enforced by the shared IR/runtime, not per language): strong typing
 //! at the boundary, `Result`-only errors, one shared heap/GC contract, and interop via
