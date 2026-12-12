@@ -83,3 +83,10 @@ fn sorted_by_on_wasm() {
     assert_eq!(run_jade_wasm("fun main() { val s = [3,1,2].sortedBy { x -> x }\nprint(s[0])\nprint(s[1])\nprint(s[2]) }", "sb_asc").unwrap(), vec!["1","2","3"]);
     assert_eq!(run_jade_wasm("fun main() { val s = [3,1,2].sortedByDescending { x -> x }\nprint(s[0])\nprint(s[1])\nprint(s[2]) }", "sb_desc").unwrap(), vec!["3","2","1"]);
 }
+
+#[test]
+fn lazy_generator_for_loop_on_wasm() {
+    if !have_node() { return; }
+    assert_eq!(run_jade_wasm("fun g() -> i64 { yield(1)\nyield(2)\nyield(3) }\nfun main() { for v in g() { print(v) } }", "lazygen").unwrap(), vec!["1","2","3"]);
+    assert_eq!(run_jade_wasm("fun g() -> i64 { yield(1)\nyield(2)\nyield(3)\nyield(4) }\nfun main() { var c=0\nfor v in g() { print(v)\nc=c+1\nif c>=2 { break } } }", "lazybreak").unwrap(), vec!["1","2"]);
+}

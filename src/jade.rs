@@ -4712,6 +4712,40 @@ fn jssa_stmts(b: &mut Sb, stmts: &[Stmt], fns: &alloc::collections::BTreeMap<Str
                     |bb| jssa_stmts(bb, &body, fns)).map_err(|e| format!("{}", e))?;
             }
             Stmt::ForIn { var, list, body } => {
+                // Lazy path: `for v in gen()` where gen is a generator -> drive GenStep directly so the
+                // sequence is consumed on demand (interpreter suspends/resumes for real: infinite
+                // generators + `break`/`take` terminate). A generator call in any other position still
+                // materialises (collected) so `.len()`/indexing keep working.
+                let gen_fi = if let Expr::Call(gname, _) = list {
+                    fns.get(gname).copied().filter(|fi| b.gens.contains(fi))
+                } else { None };
+                if let Some(fi) = gen_fi {
+                    if let Expr::Call(_, gargs) = list {
+                        let mut aregs = alloc::vec::Vec::new();
+                        for a in gargs { aregs.push(jssa_expr(b, a, fns).map_err(crate::ssa::SsaError::Msg)?); }
+                        let gen = b.gen_new(fi, &aregs);
+                        let body = body.clone();
+                        let var = var.clone();
+                        b.while_loop(
+                            |br| { let t = br.const_bool(true); Ok(t) },
+                            |br| {
+                                let (val, found) = br.gen_step(gen);
+                                let zero = br.const_i64(0);
+                                let none = br.bin(BinOp::Eq, found, zero);
+                                // if !found -> break out of the loop entirely; else run body.
+                                let f0 = br.const_bool(false);
+                                let go = br.ref_new(f0);
+                                br.if_else(none,
+                                    |c| { c.break_loop(); Ok(()) },
+                                    |c| { let t = c.const_bool(true); c.ref_set(go, t); Ok(()) })?;
+                                // Only bind+run body when found (guarded by `go`), so `continue` in body
+                                // still re-enters the loop head (which calls gen_step again).
+                                br.define(&var, val);
+                                let _ = go;
+                                jssa_stmts(br, &body, fns)
+                            })?;
+                    }
+                } else {
                 let list_reg = jssa_expr(b, list, fns).map_err(crate::ssa::SsaError::Msg)?;
                 let len = b.coll_op(CollOp::Len, &[list_reg]);
                 let zero = b.const_i64(0);
@@ -4732,6 +4766,7 @@ fn jssa_stmts(b: &mut Sb, stmts: &[Stmt], fns: &alloc::collections::BTreeMap<Str
                         bb.ref_set(icell, ni);
                         jssa_stmts(bb, &body, fns)
                     })?;
+                }
             }
             Stmt::ForRange { var, lo, hi, inclusive, descending, step, body } => {
                 let lo_r = jssa_expr(b, lo, fns).map_err(crate::ssa::SsaError::Msg)?;
