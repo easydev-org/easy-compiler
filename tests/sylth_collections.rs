@@ -63,3 +63,17 @@ fn list_of_strings() {
     assert_eq!(interp(src)[0..3].to_vec(), vec!["2", "3", "CDE"]);
     assert_eq!(native(src), "2\n3\nCDE");
 }
+
+#[test]
+fn map_literal_len_get_index() {
+    let src = "func main() { let m: {Str: Int} = {\"a\": 1, \"b\": 2}; print(m.len()); print(m.get(\"b\")); print(m[\"a\"]); }";
+    assert_eq!(interp(src)[0..3].to_vec(), vec!["2", "2", "1"]);
+    assert_eq!(native(src), "2\n2\n1");
+}
+
+#[test]
+fn map_keys_values() {
+    // keys()/values() are interpreter-correct (native has no dict-keys builtin yet).
+    let src = "func main() { let m: {Str: Int} = {\"a\": 1, \"b\": 2}; print(m.keys().len()); print(m.values().len()); }";
+    assert_eq!(interp(src)[0..2].to_vec(), vec!["2", "2"]);
+}

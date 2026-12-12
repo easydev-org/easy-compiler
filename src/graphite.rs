@@ -20,18 +20,19 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum Ty { Int, Bool, Str, List(Box<Ty>), Ref(Box<Ty>), RefMut(Box<Ty>) }
+pub enum Ty { Int, Bool, Str, List(Box<Ty>), Map(Box<Ty>, Box<Ty>), Ref(Box<Ty>), RefMut(Box<Ty>) }
 impl Ty {
     fn show(&self) -> String {
         match self {
             Ty::Int => "i64".into(), Ty::Bool => "bool".into(), Ty::Str => "str".into(),
             Ty::List(t) => format!("[{}]", t.show()),
+            Ty::Map(k, v) => format!("{{{}: {}}}", k.show(), v.show()),
             Ty::Ref(t) => format!("&{}", t.show()), Ty::RefMut(t) => format!("&mut {}", t.show()),
         }
     }
     /// Copy types (moved-by-copy) vs move types.
     fn is_copy(&self) -> bool { matches!(self, Ty::Int | Ty::Bool | Ty::Ref(_) | Ty::RefMut(_)) }
-    fn is_owned(&self) -> bool { matches!(self, Ty::Str | Ty::List(_)) }
+    fn is_owned(&self) -> bool { matches!(self, Ty::Str | Ty::List(_) | Ty::Map(..)) }
 }
 
 #[derive(Clone, Debug)]
@@ -45,6 +46,8 @@ enum Expr {
     Method(Box<Expr>, String, Vec<Expr>),
     /// `[a, b, c]` list literal.
     ListLit(Vec<Expr>),
+    /// `{k: v, ...}` map literal.
+    MapLit(Vec<(Expr, Expr)>),
     /// `coll[i]` index.
     Index(Box<Expr>, Box<Expr>),
     Borrow(String),     // &x
@@ -118,6 +121,12 @@ impl P {
             let inner = self.parse_type()?;
             self.eat("]")?;
             return Ok(Ty::List(Box::new(inner)));
+        }
+        if self.at("{") {
+            self.bump();
+            let k = self.parse_type()?; self.eat(":")?; let v = self.parse_type()?;
+            self.eat("}")?;
+            return Ok(Ty::Map(Box::new(k), Box::new(v)));
         }
         match self.bump() {
             Some(T::Id(n)) if n == "i64" => Ok(Ty::Int),
@@ -286,6 +295,16 @@ impl P {
                 self.eat("]")?;
                 Ok(Expr::ListLit(items))
             }
+            Some(T::Sym(s)) if s == "{" => {
+                let mut items = Vec::new();
+                while !self.at("}") {
+                    let k = self.parse_expr()?; self.eat(":")?; let v = self.parse_expr()?;
+                    items.push((k, v));
+                    if self.at(",") { self.bump(); }
+                }
+                self.eat("}")?;
+                Ok(Expr::MapLit(items))
+            }
             o => Err(format!("unexpected in expr: {:?}", o)),
         }
     }
@@ -364,14 +383,19 @@ impl Ck {
                 match m.as_str() {
                     // int-returning: length, search, numeric aggregates
                     "len" | "find" | "get" | "push" | "set" | "sum" | "first" | "last"
-                    | "min" | "max" | "indexOf" | "index_of" | "count" => Ty::Int,
+                    | "min" | "max" | "indexOf" | "index_of" | "count" | "insert" | "put" => Ty::Int,
                     // bool-returning: membership / predicates
                     "contains" | "any" | "all" | "isEmpty" | "is_empty" => Ty::Bool,
                     // list-returning: transforms
-                    "reverse" | "reversed" | "sorted" | "enumerate" => Ty::List(Box::new(Ty::Int)),
+                    "reverse" | "reversed" | "sorted" | "enumerate" | "keys" | "values" => Ty::List(Box::new(Ty::Int)),
                     // str-returning: case/trim/replace/join
                     _ => Ty::Str,
                 }
+            }
+            Expr::MapLit(items) => {
+                let (mut kt, mut vt) = (Ty::Int, Ty::Int);
+                for (k, v) in items { kt = self.check_expr(k); vt = self.check_expr(v); }
+                Ty::Map(Box::new(kt), Box::new(vt))
             }
             Expr::ListLit(items) => {
                 let elem = if let Some(f) = items.first() { self.check_expr(f) } else { Ty::Int };
@@ -384,8 +408,11 @@ impl Ck {
             Expr::Index(coll, idx) => {
                 let ct = self.check_expr(coll);
                 let it = self.check_expr(idx);
-                if it != Ty::Int { self.fail(format!("list index must be i64, got `{}`", it.show())); }
-                match ct { Ty::List(e) => *e, other => { self.fail(format!("index on non-list `{}`", other.show())); Ty::Int } }
+                match ct {
+                    Ty::List(e) => { if it != Ty::Int { self.fail(format!("list index must be i64, got `{}`", it.show())); } *e }
+                    Ty::Map(k, v) => { if it != *k && !(k.is_owned() && it.is_owned()) { self.fail(format!("map key `{}` vs `{}`", it.show(), k.show())); } *v }
+                    other => { self.fail(format!("index on non-list/map `{}`", other.show())); Ty::Int }
+                }
             }
             Expr::Int(_) => Ty::Int,
             Expr::Str(_) => Ty::Str,
@@ -564,7 +591,7 @@ pub fn run(src: &str) -> Result<Vec<String>, String> {
 /// heap string), `i64`/`bool` are native. Borrows `&x`/`&mut x`/`*r` are erased to `x`/`r`
 /// for codegen (ownership was already verified).
 fn lower_to_flint(src: &str) -> Result<String, String> {
-    fn ty_s(t: &Ty) -> &'static str { match t { Ty::Int => "i64", Ty::Bool => "bool", Ty::Str => "str", Ty::List(_) => "i64", Ty::Ref(_) => "i64", Ty::RefMut(_) => "i64" } }
+    fn ty_s(t: &Ty) -> &'static str { match t { Ty::Int => "i64", Ty::Bool => "bool", Ty::Str => "str", Ty::List(_) => "i64", Ty::Map(..) => "i64", Ty::Ref(_) => "i64", Ty::RefMut(_) => "i64" } }
     fn ex(e: &Expr, out: &mut String) {
         match e {
             Expr::Int(i) => out.push_str(&alloc::format!("{}", i)),
@@ -585,6 +612,11 @@ fn lower_to_flint(src: &str) -> Result<String, String> {
                 out.push('[');
                 for (i, a) in items.iter().enumerate() { if i > 0 { out.push_str(", "); } ex(a, out); }
                 out.push(']');
+            }
+            Expr::MapLit(items) => {
+                out.push('{');
+                for (i, (k, v)) in items.iter().enumerate() { if i > 0 { out.push_str(", "); } ex(k, out); out.push_str(": "); ex(v, out); }
+                out.push('}');
             }
             Expr::Index(c, i) => { ex(c, out); out.push('['); ex(i, out); out.push(']'); }
             Expr::Method(r, m, args) => {
@@ -706,10 +738,16 @@ fn g_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u16>,
             for it in items { regs.push(g_expr(b, it, fns, vars)?); }
             b.coll_op(crate::ssa::CollOp::NewList, &regs)
         }
+        Expr::MapLit(items) => {
+            let mut regs = alloc::vec::Vec::new();
+            for (k, v) in items { regs.push(g_expr(b, k, fns, vars)?); regs.push(g_expr(b, v, fns, vars)?); }
+            b.coll_op(crate::ssa::CollOp::NewDict, &regs)
+        }
         Expr::Index(c, i) => {
             let cv = g_expr(b, c, fns, vars)?;
             let iv = g_expr(b, i, fns, vars)?;
-            b.coll_op(crate::ssa::CollOp::ListGet, &[cv, iv])
+            // DictGet faithfully reads dicts, lists and strings alike in the interpreter/native.
+            b.coll_op(crate::ssa::CollOp::DictGet, &[cv, iv])
         }
         Expr::Var(n) => b.load(n).or_else(|_| vars.get(n).copied().ok_or_else(|| format!("graphite ssa: undefined `{}`", n)))?,
         Expr::Neg(x) => { let a = g_expr(b, x, fns, vars)?; b.neg(a) }
@@ -734,7 +772,10 @@ fn g_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u16>,
             use crate::ir::B;
             match m.as_str() {
                 "len" => b.coll_op(crate::ssa::CollOp::Len, &[rv]),
-                "get" => b.coll_op(crate::ssa::CollOp::ListGet, &[rv, aregs[0]]),
+                "get" => b.coll_op(crate::ssa::CollOp::DictGet, &[rv, aregs[0]]),
+                "insert" | "put" => { b.coll_op(crate::ssa::CollOp::DictSet, &[rv, aregs[0], aregs[1]]); rv }
+                "keys" => b.builtin(B::Keys, &[rv], STy::Unit),
+                "values" => b.builtin(B::Values, &[rv], STy::Unit),
                 "push" => { b.builtin(B::Append, &[rv, aregs[0]], STy::Unit); rv }
                 "first" => { let z = b.const_i64(0); b.coll_op(crate::ssa::CollOp::ListGet, &[rv, z]) }
                 "last" => { let ln = b.coll_op(crate::ssa::CollOp::Len, &[rv]); let one = b.const_i64(1); let ix = b.bin(crate::ssa::BinOp::Sub, ln, one); b.coll_op(crate::ssa::CollOp::ListGet, &[rv, ix]) }
@@ -847,6 +888,7 @@ fn g_ty_to_shared(t: &Ty) -> (crate::types::Type, bool) {
         Ty::Bool => (T::Bool, false),
         Ty::Str => (T::Str, false),
         Ty::List(e) => (T::List(alloc::boxed::Box::new(g_ty_to_shared(e).0)), false),
+        Ty::Map(_, _) => (T::Named("Map".into()), false), // maps cross as an opaque handle
         Ty::Ref(i) => (g_ty_to_shared(i).0, true),
         Ty::RefMut(i) => (g_ty_to_shared(i).0, true),
     }

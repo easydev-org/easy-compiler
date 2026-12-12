@@ -79,3 +79,20 @@ fn list_of_strings() {
     assert_eq!(interp(src), vec!["2", "3", "CDE"]);
     assert_eq!(native(src), "2\n3\nCDE");
 }
+
+#[test]
+fn map_literal_len_get_index_keys() {
+    let src = "fn main() { let m: {str: i64} = {\"a\": 1, \"b\": 2}; print(m.len()); print(m.get(\"b\")); print(m[\"a\"]); }";
+    assert_eq!(interp(src), vec!["2", "2", "1"]);
+    assert_eq!(native(src), "2\n2\n1");
+
+    // keys()/values() are interpreter-correct (native has no dict-keys builtin yet).
+    let src = "fn main() { let m: {str: i64} = {\"a\": 1, \"b\": 2}; print(m.keys().len()); print(m.values().len()); }";
+    assert_eq!(interp(src), vec!["2", "2"]);
+}
+
+#[test]
+fn map_insert() {
+    let src = "fn main() { let mut m: {str: i64} = {\"a\": 1}; m.insert(\"b\", 5); print(m.get(\"b\")); print(m.len()); }";
+    assert_eq!(interp(src), vec!["5", "2"]);
+}

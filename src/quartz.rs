@@ -21,7 +21,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Kind { Int, Bool, Str, List, Class(usize), Struct(usize) } // index into class/struct tables
+enum Kind { Int, Bool, Str, List, Map, Class(usize), Struct(usize) } // index into class/struct tables
 
 #[derive(Clone, Debug)]
 struct ClassDef { name: String, fields: Vec<(String, Kind)> }
@@ -38,6 +38,8 @@ enum Expr {
     Method(Box<Expr>, String, Vec<Expr>),
     /// `[a, b, c]` list literal.
     ListLit(Vec<Expr>),
+    /// `{k: v, ...}` map literal.
+    MapLit(Vec<(Expr, Expr)>),
     /// `coll[i]` index.
     Index(Box<Expr>, Box<Expr>),
     New(String),               // ClassName()
@@ -104,6 +106,12 @@ impl P {
             let _inner = self.parse_type(classes, structs)?;
             self.eat("]")?;
             return Ok(Kind::List);
+        }
+        if self.at("{") {
+            self.bump();
+            let _k = self.parse_type(classes, structs)?; self.eat(":")?; let _v = self.parse_type(classes, structs)?;
+            self.eat("}")?;
+            return Ok(Kind::Map);
         }
         match self.bump() {
             Some(T::Id(n)) if n == "Int" || n == "i64" => Ok(Kind::Int),
@@ -321,6 +329,12 @@ impl P {
                 self.eat("]")?;
                 Ok(Expr::ListLit(items))
             }
+            Some(T::Sym(s)) if s == "{" => {
+                let mut items = Vec::new();
+                while !self.at("}") { let k = self.parse_expr(cl, st)?; self.eat(":")?; let v = self.parse_expr(cl, st)?; items.push((k, v)); if self.at(",") { self.bump(); } }
+                self.eat("}")?;
+                Ok(Expr::MapLit(items))
+            }
             o => Err(format!("unexpected in expr: {:?}", o)),
         }
     }
@@ -352,7 +366,8 @@ impl<'a> Ck<'a> {
     fn check_expr(&mut self, e: &Expr) -> Kind {
         match e {
             Expr::ListLit(items) => { for it in items { let _ = self.check_expr(it); } Kind::List }
-            Expr::Index(c, i) => { let _ = self.check_expr(c); let it = self.check_expr(i); if it != Kind::Int { self.fail("list index must be Int".into()); } Kind::Int }
+            Expr::MapLit(items) => { for (k, v) in items { let _ = self.check_expr(k); let _ = self.check_expr(v); } Kind::Map }
+            Expr::Index(c, i) => { let ck = self.check_expr(c); let _ = self.check_expr(i); if ck == Kind::List { Kind::Int } else { Kind::Int } }
             Expr::Int(_) => Kind::Int,
             Expr::Bool(_) => Kind::Bool,
             Expr::Str(_) => Kind::Str,
@@ -503,10 +518,15 @@ fn q_expr(b: &mut Sb, e: &Expr, cx: &QCtx, vars: &alloc::collections::BTreeMap<S
             for it in items { regs.push(q_expr(b, it, cx, vars)?.0); }
             (b.coll_op(crate::ssa::CollOp::NewList, &regs), K::Int)
         }
+        Expr::MapLit(items) => {
+            let mut regs = alloc::vec::Vec::new();
+            for (k, v) in items { regs.push(q_expr(b, k, cx, vars)?.0); regs.push(q_expr(b, v, cx, vars)?.0); }
+            (b.coll_op(crate::ssa::CollOp::NewDict, &regs), K::Int)
+        }
         Expr::Index(c, i) => {
             let cv = q_expr(b, c, cx, vars)?.0;
             let iv = q_expr(b, i, cx, vars)?.0;
-            (b.coll_op(crate::ssa::CollOp::ListGet, &[cv, iv]), K::Int)
+            (b.coll_op(crate::ssa::CollOp::DictGet, &[cv, iv]), K::Int)
         }
         Expr::Var(n) => {
             let (r, k) = *vars.get(n).ok_or_else(|| format!("quartz ssa: undefined `{}`", n))?;
@@ -544,7 +564,10 @@ fn q_expr(b: &mut Sb, e: &Expr, cx: &QCtx, vars: &alloc::collections::BTreeMap<S
             use crate::ir::B;
             let out = match m.as_str() {
                 "len" => b.coll_op(crate::ssa::CollOp::Len, &[rv]),
-                "get" => b.coll_op(crate::ssa::CollOp::ListGet, &[rv, aregs[0]]),
+                "get" => b.coll_op(crate::ssa::CollOp::DictGet, &[rv, aregs[0]]),
+                "insert" | "put" => { b.coll_op(crate::ssa::CollOp::DictSet, &[rv, aregs[0], aregs[1]]); rv }
+                "keys" => b.builtin(B::Keys, &[rv], STy::Unit),
+                "values" => b.builtin(B::Values, &[rv], STy::Unit),
                 "push" => { b.builtin(B::Append, &[rv, aregs[0]], STy::Unit); rv }
                 "first" => { let z = b.const_i64(0); b.coll_op(crate::ssa::CollOp::ListGet, &[rv, z]) }
                 "last" => { let ln = b.coll_op(crate::ssa::CollOp::Len, &[rv]); let one = b.const_i64(1); let ix = b.bin(crate::ssa::BinOp::Sub, ln, one); b.coll_op(crate::ssa::CollOp::ListGet, &[rv, ix]) }
@@ -701,6 +724,7 @@ fn q_kind_to_shared(k: &Kind, struct_names: &[String]) -> crate::types::Type {
         Kind::Bool => T::Bool,
         Kind::Str => T::Str,
         Kind::List => T::I64, // lists cross as an opaque handle/index at the ABI boundary
+        Kind::Map => T::Handle, // maps cross as an opaque handle
         Kind::Struct(i) => T::Named(struct_names.get(*i).cloned().unwrap_or_else(|| "Struct".into())),
         Kind::Class(_) => T::Handle, // ARC objects cross as opaque handles
     }
