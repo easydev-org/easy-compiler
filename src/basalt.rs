@@ -379,7 +379,7 @@ fn tokenize(src: &str) -> Result<Vec<Tk>, String> {
     let mut i = 0;
     let mut out = Vec::new();
     const OPS: &[&str] = &["==", "!=", "<=", ">=", ":=", "->", "+", "-", "*", "/", "%",
-                           "<", ">", "=", "(", ")", "{", "}", "[", "]", ";", ",", ":", "&", "."];
+                           "<", ">", "=", "(", ")", "{", "}", "[", "]", ";", ",", ":", "&", ".", "|"];
     while i < b.len() {
         let c = b[i];
         if c == b'\n' { out.push(Tk::Op(";".into())); i += 1; continue; }
