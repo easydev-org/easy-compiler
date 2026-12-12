@@ -431,3 +431,35 @@ fn string_replace_wasm() {
         }
     }
 }
+
+#[test]
+fn string_split_wasm() {
+    // split(hay, sep) -> [str]: verify the number of parts for several inputs.
+    for (i, (hay, sep, want)) in [
+        ("a,b,c", ",", "3"),
+        ("hello", ",", "1"),
+        ("a-b-c-d", "-", "4"),
+        ("", ",", "1"),
+    ].iter().enumerate() {
+        let mut f = FnBuilder::new("main", &[]);
+        let h = f.const_str(hay); let s = f.const_str(sep);
+        let parts = f.builtin(easy_lang_compiler::ir::B::Split, &[h, s], Ty::Unit);
+        let l = f.coll_op(CollOp::Len, &[parts]); f.print(l);
+        let mut pb = ProgramBuilder::new(); pb.add(f.finish());
+        let w = easy_lang_compiler::ssa_wasm::SsaWasmBackend.compile_ssa(&pb.build().unwrap()).expect("wasm");
+        if have_node() {
+            assert_eq!(run_wasm(&w, &format!("split{}", i)).expect("node run"), vec![*want]);
+        }
+    }
+    // content check: split("hello", ",")[0] is a 1-part string equal to "hello" (same ptr+len bytes).
+    let mut f = FnBuilder::new("main", &[]);
+    let h = f.const_str("hello"); let s = f.const_str(",");
+    let parts = f.builtin(easy_lang_compiler::ir::B::Split, &[h, s], Ty::Unit);
+    let i0 = f.const_i64(0); let e = f.coll_op(CollOp::ListGet, &[parts, i0]);
+    let lit = f.const_str("hello"); let eq = f.bin(BinOp::Eq, e, lit); f.print(eq);
+    let mut pb = ProgramBuilder::new(); pb.add(f.finish());
+    let w = easy_lang_compiler::ssa_wasm::SsaWasmBackend.compile_ssa(&pb.build().unwrap()).expect("wasm");
+    if have_node() {
+        assert_eq!(run_wasm(&w, "splitc").expect("node run"), vec!["1"]);
+    }
+}
