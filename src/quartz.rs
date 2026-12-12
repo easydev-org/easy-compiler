@@ -62,10 +62,21 @@ enum Stmt {
     While { cond: Expr, body: Vec<Stmt> },
     Scope(Vec<Stmt>),
     Release(String),           // strong release (scope end for a var) — internal
+    Yield(Expr),               // yield e; (inside a generator)
+}
+
+fn q_stmt_has_yield(s: &Stmt) -> bool {
+    match s {
+        Stmt::Yield(_) => true,
+        Stmt::If { then, els, .. } => then.iter().any(q_stmt_has_yield) || els.iter().any(q_stmt_has_yield),
+        Stmt::While { body, .. } => body.iter().any(q_stmt_has_yield),
+        Stmt::Scope(b) => b.iter().any(q_stmt_has_yield),
+        _ => false,
+    }
 }
 
 #[derive(Clone, Debug)]
-struct Func { name: String, params: Vec<(String, Kind)>, ret: Kind, body: Vec<Stmt> }
+struct Func { name: String, params: Vec<(String, Kind)>, ret: Kind, body: Vec<Stmt>, is_gen: bool }
 
 // ---------------- Lexer ----------------
 
@@ -84,7 +95,7 @@ fn lex(src: &str) -> Result<Vec<T>, String> {
         if c.is_ascii_alphabetic() || c == b'_' {
             let s = i; while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
             let w = core::str::from_utf8(&b[s..i]).unwrap_or("").to_string();
-            let kw = matches!(w.as_str(), "class"|"struct"|"var"|"let"|"weak"|"func"|"return"|"if"|"else"|"while"|"true"|"false"|"init"|"deinit"|"print"|"in");
+            let kw = matches!(w.as_str(), "class"|"struct"|"var"|"let"|"weak"|"func"|"return"|"if"|"else"|"while"|"true"|"false"|"init"|"deinit"|"print"|"in"|"yield");
             o.push(if kw { T::Kw(w) } else { T::Id(w) }); continue;
         }
         let two = if i + 1 < b.len() { &src[i..i + 2] } else { "" };
@@ -200,7 +211,8 @@ fn parse(src: &str) -> Result<(Vec<ClassDef>, Vec<StructDef>, Vec<Func>), String
                 let ret = if p.at("->") { p.bump(); p.parse_type(&class_names, &struct_names)? } else { Kind::Int };
                 p.eat("{")?;
                 let body = p.parse_block(&class_names, &struct_names)?;
-                funcs.push(Func { name, params, ret, body });
+                let is_gen = body.iter().any(q_stmt_has_yield);
+                funcs.push(Func { name, params, ret, body, is_gen });
             }
             o => return Err(format!("unexpected at top level: {:?}", o)),
         }
@@ -242,6 +254,7 @@ impl P {
             }
             Some(T::Kw(k)) if k == "print" => { self.bump(); self.eat("(")?; let e = self.parse_expr(cl, st)?; self.eat(")")?; self.eat(";")?; Ok(Some(Stmt::Print(e))) }
             Some(T::Kw(k)) if k == "return" => { self.bump(); let e = self.parse_expr(cl, st)?; self.eat(";")?; Ok(Some(Stmt::Return(e))) }
+            Some(T::Kw(k)) if k == "yield" => { self.bump(); let e = self.parse_expr(cl, st)?; self.eat(";")?; Ok(Some(Stmt::Yield(e))) }
             Some(T::Kw(k)) if k == "if" => {
                 self.bump(); let cond = self.parse_expr(cl, st)?; self.eat("{")?; let then = self.parse_block(cl, st)?;
                 let els = if self.atkw("else") { self.bump(); self.eat("{")?; self.parse_block(cl, st)? } else { Vec::new() };
@@ -509,6 +522,7 @@ impl<'a> Ck<'a> {
             Stmt::While { cond, body } => { let c = self.check_expr(cond); if c != Kind::Bool { self.fail("while cond must be Bool".into()); } self.check_stmts(body); }
             Stmt::Scope(b) => { self.check_stmts(b); }
             Stmt::Release(_) => {}
+            Stmt::Yield(e) => { let _ = self.check_expr(e); }
         }
     }
 }
@@ -516,7 +530,7 @@ impl<'a> Ck<'a> {
 pub fn check(src: &str) -> Result<(), ArcErr> {
     let (classes, structs, funcs) = parse(src).map_err(ArcErr)?;
     let mut sigs = BTreeMap::new();
-    for f in &funcs { sigs.insert(f.name.clone(), (f.params.iter().map(|(_, k)| *k).collect(), f.ret)); }
+    for f in &funcs { let ret = if f.is_gen { Kind::List } else { f.ret }; sigs.insert(f.name.clone(), (f.params.iter().map(|(_, k)| *k).collect(), ret)); }
     for f in &funcs {
         let mut ck = Ck { classes: &classes, structs: &structs, sigs: sigs.clone(), vars: BTreeMap::new(), cur_ret: f.ret, err: None };
         for (n, k) in &f.params { ck.vars.insert(n.clone(), (*k, false)); }
@@ -780,6 +794,22 @@ fn q_expr(b: &mut Sb, e: &Expr, cx: &QCtx, vars: &alloc::collections::BTreeMap<S
                 if regs.len() >= 2 { return Ok((b.call_ind2(fv, regs[0], regs[1]), K::Int)); }
                 return Ok((fv, K::Int));
             }
+            if let Some(fi) = cx.fns.get(name).copied() {
+                if b.gens.contains(&fi) {
+                    let gen = b.gen_new(fi, &regs);
+                    let acc = b.coll_op(crate::ssa::CollOp::NewList, &[]);
+                    b.while_loop(
+                        |br| { let t = br.const_bool(true); Ok(t) },
+                        |br| {
+                            let (val, found) = br.gen_step(gen);
+                            let zero = br.const_i64(0);
+                            let none = br.bin(crate::ssa::BinOp::Eq, found, zero);
+                            br.if_else(none, |c| { c.break_loop(); Ok(()) }, |c| { c.builtin(crate::ir::B::Append, &[acc, val], STy::Unit); Ok(()) })?;
+                            Ok(())
+                        }).map_err(|e| format!("{}", e))?;
+                    return Ok((acc, K::Int));
+                }
+            }
             let r = match cx.fns.get(name) {
                 Some(fi) => b.call(*fi, &regs, STy::I64),
                 None => b.call_extern(name, &regs, STy::I64),
@@ -852,6 +882,7 @@ fn q_stmts(b: &mut Sb, stmts: &[Stmt], cx: &QCtx, vars: &mut alloc::collections:
             }
             Stmt::Scope(body) => { q_stmts(b, body, cx, vars)?; }
             Stmt::Release(_) => {}
+            Stmt::Yield(e) => { let (r, _) = qf!(e); b.yield_val(r); }
         }
     }
     Ok(())
@@ -914,7 +945,7 @@ fn lift_closures(funcs: &mut alloc::vec::Vec<Func>) -> alloc::collections::BTree
                 Stmt::Var { name, kind, init: Expr::Lambda(params, body_expr), weak } => {
                     let fidx = (base + lifted.len()) as u16;
                     let fparams: alloc::vec::Vec<(String, Kind)> = params.iter().map(|p| (p.clone(), Kind::Int)).collect();
-                    lifted.push(Func { name: alloc::format!("__closure_{}_{}", f.name, name), params: fparams, ret: Kind::Int, body: alloc::vec![Stmt::Return(*body_expr)] });
+                    lifted.push(Func { name: alloc::format!("__closure_{}_{}", f.name, name), params: fparams, ret: Kind::Int, body: alloc::vec![Stmt::Return(*body_expr)], is_gen: false });
                     clos.insert(name.clone(), (fidx, params.len()));
                     nb.push(Stmt::Var { name, kind, init: Expr::Closure(fidx), weak });
                 }
@@ -935,11 +966,13 @@ pub fn lower_ssa(src: &str) -> Result<SP, String> {
     if let Some(pos) = order.iter().position(|f| f.name == "main") { order.swap(0, pos); }
     let mut idx: alloc::collections::BTreeMap<String, u16> = alloc::collections::BTreeMap::new();
     for (i, f) in order.iter().enumerate() { idx.insert(f.name.clone(), i as u16); }
+    let gens: alloc::collections::BTreeSet<u16> = order.iter().enumerate().filter(|(_, f)| f.is_gen).map(|(i, _)| i as u16).collect();
     let cx = QCtx { fns: &idx, classes: &classes, structs: &structs };
     let mut pb = SPB::new();
     for f in &order {
         let params: alloc::vec::Vec<(&str, STy)> = f.params.iter().map(|(n, _)| (n.as_str(), STy::I64)).collect();
         let mut b = Sb::new(&f.name, &params);
+        b.gens = gens.clone();
         let mut vars: alloc::collections::BTreeMap<String, (Reg, K)> = alloc::collections::BTreeMap::new();
         for (i, (n, k)) in f.params.iter().enumerate() {
             let kind = match k { Kind::Class(_) => K::Class, Kind::Struct(_) => K::Struct(0), Kind::Str => K::Str, _ => K::Int };
