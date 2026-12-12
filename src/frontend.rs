@@ -123,6 +123,8 @@ pub enum Expr {
     ArrayLit(Vec<Expr>),
     /// `recv.method(args)` — collection/string methods (shared SSA builtins).
     Method { recv: alloc::boxed::Box<Expr>, name: String, args: Vec<Expr> },
+    /// `|x| expr` / `|a, x| expr` — an inline lambda for map/filter/fold.
+    Lambda(Vec<String>, alloc::boxed::Box<Expr>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,7 +137,7 @@ enum Tok {
     Switch, Case, Default, For, Break, Continue, As, Import,
     Ident(String), Int(i64),
     LParen, RParen, LBrace, RBrace, LBracket, RBracket, Semi, Comma, Colon, Arrow,
-    Plus, Minus, Star, Slash, Percent, Assign, Dot, Amp,
+    Plus, Minus, Star, Slash, Percent, Assign, Dot, Amp, Pipe,
     EqEq, Ne, Lt, Gt, Le, Ge,
     DotDot, DotDotEq,
 }
@@ -165,6 +167,7 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
             b'.' if i + 1 < b.len() && b[i + 1] == b'.' => { out.push(Tok::DotDot); i += 2; }
             b'.' => { out.push(Tok::Dot); i += 1; }
             b'&' => { out.push(Tok::Amp); i += 1; }
+            b'|' => { out.push(Tok::Pipe); i += 1; }
             b'-' if i + 1 < b.len() && b[i + 1] == b'>' => { out.push(Tok::Arrow); i += 2; }
             b'-' => { out.push(Tok::Minus); i += 1; }
             b'/' => { out.push(Tok::Slash); i += 1; }
@@ -577,6 +580,17 @@ fn parse_primary_atom(p: &mut P) -> Result<Expr, String> {
         Some(Tok::True) => Ok(Expr::Bool(true)),
         Some(Tok::False) => Ok(Expr::Bool(false)),
         Some(Tok::LParen) => { let e = parse_expr(p)?; p.eat(&Tok::RParen)?; Ok(e) }
+        Some(Tok::Pipe) => {
+            // `|params| expr` lambda
+            let mut params = Vec::new();
+            while let Some(Tok::Ident(n)) = p.peek().cloned() {
+                p.i += 1; params.push(n);
+                if let Some(Tok::Comma) = p.peek() { p.i += 1; }
+            }
+            p.eat(&Tok::Pipe)?;
+            let body = parse_expr(p)?;
+            Ok(Expr::Lambda(params, alloc::boxed::Box::new(body)))
+        }
         Some(Tok::LBracket) => {
             // `[a, b, c]` list literal (a fixed `[T; N]` only appears in type position).
             let mut items = Vec::new();

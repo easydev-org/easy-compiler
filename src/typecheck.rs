@@ -62,8 +62,23 @@ impl<'a> Checker<'a> {
     /// aggregate type itself (the backend passes them as pointers, transparently).
     fn expr(&self, e: &Expr, allow_void_call: bool) -> Result<Ty, String> {
         match e {
+            Expr::Lambda(_, body) => { let _ = self.expr(body, false)?; Ok(Ty::I64) }
             Expr::Method { recv, name, args } => {
                 let rt = self.expr(recv, false)?;
+                if matches!(name.as_str(), "map" | "filter" | "fold" | "any" | "all") {
+                    if let Some(li) = args.iter().position(|a| matches!(a, Expr::Lambda(..))) {
+                        let elem = match &rt { Ty::Array(e, _) | Ty::List(e) => (**e).clone(), _ => Ty::I64 };
+                        // The lambda body is checked by the SSA lowering with the params bound to the
+                        // element type; here we accept it (params are implicit numeric locals).
+                        if let Expr::Lambda(_, body) = &args[li] { let _ = self.expr(body, false); }
+                        for (i, a) in args.iter().enumerate() { if i != li && !matches!(a, Expr::Lambda(..)) { let _ = self.expr(a, false)?; } }
+                        return Ok(match name.as_str() {
+                            "map" | "filter" => Ty::List(alloc::boxed::Box::new(elem)),
+                            "any" | "all" => Ty::Bool,
+                            _ => elem,
+                        });
+                    }
+                }
                 for a in args { let _ = self.expr(a, false)?; }
                 match name.as_str() {
                     "len" | "count" | "indexOf" | "index_of" | "find" | "sum" | "min" | "max" => Ok(Ty::I64),
@@ -156,11 +171,19 @@ impl<'a> Checker<'a> {
                 if self.vars.contains_key(module) && self.mods.and_then(|m| m.resolve(module, func)).is_none() {
                     let recv = Expr::Var(module.clone());
                     let rt = self.expr(&recv, false)?;
+                    let elem = match &rt { Ty::Array(e, _) | Ty::List(e) => (**e).clone(), _ => Ty::I64 };
+                    if matches!(func.as_str(), "map" | "filter" | "fold") {
+                        if let Some(li) = args.iter().position(|a| matches!(a, Expr::Lambda(..))) {
+                            if let Expr::Lambda(_, body) = &args[li] { let _ = self.expr(body, false); }
+                            for (i, a) in args.iter().enumerate() { if i != li && !matches!(a, Expr::Lambda(..)) { let _ = self.expr(a, false)?; } }
+                            return Ok(match func.as_str() { "map" | "filter" => Ty::List(alloc::boxed::Box::new(elem)), _ => elem });
+                        }
+                    }
                     for a in args { let _ = self.expr(a, false)?; }
                     return Ok(match func.as_str() {
                         "len" | "count" | "indexOf" | "index_of" | "find" | "sum" | "min" | "max" => Ty::I64,
                         "contains" | "any" | "all" | "isEmpty" | "is_empty" => Ty::Bool,
-                        "first" | "last" | "get" => match rt { Ty::Array(e, _) | Ty::List(e) => *e, _ => Ty::I64 },
+                        "first" | "last" | "get" => elem,
                         _ => Ty::I64,
                     });
                 }

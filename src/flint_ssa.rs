@@ -52,8 +52,62 @@ fn lower_expr(b: &mut Sb, e: &Expr, cx: &mut Cx) -> Result<Reg, String> {
     Ok(match e {
         Expr::Int(i) => b.const_i64(*i),
         Expr::Bool(v) => b.const_bool(*v),
+        Expr::Lambda(_, _) => return Err("flint ssa: a lambda is only valid as a map/filter/fold argument".into()),
         Expr::Method { recv, name, args } => {
             let rv = lower_expr(b, recv, cx)?;
+            // map/filter/fold take an inline lambda — expand as a loop (no closure runtime).
+            let lam_ix = if matches!(name.as_str(), "map" | "filter" | "fold") {
+                args.iter().position(|a| matches!(a, Expr::Lambda(..)))
+            } else { None };
+            if let Some(li) = lam_ix {
+                let (params, body) = match &args[li] { Expr::Lambda(p, b2) => (p.clone(), (**b2).clone()), _ => unreachable!() };
+                let len = b.coll_op(crate::ssa::CollOp::Len, &[rv]);
+                let zero = b.const_i64(0);
+                let icell = b.ref_new(zero);
+                let acc = b.coll_op(crate::ssa::CollOp::NewList, &[]);
+                let r2 = rv; let r3 = rv;
+                if name == "fold" {
+                    let init_ix = if li == 0 { 1 } else { 0 };
+                    let init = lower_expr(b, args.get(init_ix).ok_or("fold needs an initial value")?, cx)?;
+                    let accv = b.ref_new(init);
+                    let an = params.first().cloned().unwrap_or_else(|| String::from("__a"));
+                    let xn = params.get(1).cloned().unwrap_or_else(|| String::from("__x"));
+                    let cx2 = Cx { fns: cx.fns, structs: cx.structs, aggs: Agg { kinds: cx.aggs.kinds.clone() }, defer_stack: cx.defer_stack.clone(), int_kind: cx.int_kind.clone() };
+                    b.while_loop(
+                        |bb| { let i = bb.ref_get(icell); Ok(bb.bin(SBin::Lt, i, len)) },
+                        |bb| {
+                            let i = bb.ref_get(icell);
+                            let elem = bb.coll_op(crate::ssa::CollOp::DictGet, &[r2, i]);
+                            let cur = bb.ref_get(accv);
+                            bb.define(&an, cur); bb.define(&xn, elem);
+                            let mut cxi = Cx { fns: cx2.fns, structs: cx2.structs, aggs: Agg { kinds: cx2.aggs.kinds.clone() }, defer_stack: cx2.defer_stack.clone(), int_kind: cx2.int_kind.clone() };
+                            let r3v = lower_expr(bb, &body, &mut cxi).map_err(crate::ssa::SsaError::Msg)?;
+                            bb.ref_set(accv, r3v);
+                            let one = bb.const_i64(1); let ni = bb.bin(SBin::Add, i, one); bb.ref_set(icell, ni); Ok(())
+                        },
+                    ).map_err(|e| format!("{}", e))?;
+                    return Ok(b.ref_get(accv));
+                }
+                let pn = params.first().cloned().unwrap_or_else(|| String::from("__x"));
+                let cx2 = Cx { fns: cx.fns, structs: cx.structs, aggs: Agg { kinds: cx.aggs.kinds.clone() }, defer_stack: cx.defer_stack.clone(), int_kind: cx.int_kind.clone() };
+                let nm = name.clone();
+                b.while_loop(
+                    |bb| { let i = bb.ref_get(icell); Ok(bb.bin(SBin::Lt, i, len)) },
+                    |bb| {
+                        let i = bb.ref_get(icell);
+                        let elem = bb.coll_op(crate::ssa::CollOp::DictGet, &[r3, i]);
+                        bb.define(&pn, elem);
+                        let mut cxi = Cx { fns: cx2.fns, structs: cx2.structs, aggs: Agg { kinds: cx2.aggs.kinds.clone() }, defer_stack: cx2.defer_stack.clone(), int_kind: cx2.int_kind.clone() };
+                        let res = lower_expr(bb, &body, &mut cxi).map_err(crate::ssa::SsaError::Msg)?;
+                        match nm.as_str() {
+                            "map" => { bb.builtin(B::Append, &[acc, res], STy::Unit); }
+                            _ => { bb.if_else(res, |c| { c.builtin(B::Append, &[acc, elem], STy::Unit); Ok(()) }, |_| Ok(()))?; }
+                        }
+                        let one = bb.const_i64(1); let ni = bb.bin(SBin::Add, i, one); bb.ref_set(icell, ni); Ok(())
+                    },
+                ).map_err(|e| format!("{}", e))?;
+                return Ok(acc);
+            }
             let mut aregs = Vec::new();
             for a in args { aregs.push(lower_expr(b, a, cx)?); }
             use crate::ir::B;
