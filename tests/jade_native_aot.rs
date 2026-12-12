@@ -177,3 +177,18 @@ fn map_insert_and_update_native() {
     let src2 = "fun main() -> i64 { var m = mapOf(1, 10)\nm[1] = 99\nreturn m[1] }";
     assert_eq!(run_native(src2), 99);
 }
+
+#[test]
+fn boxed_capture_after_creation_native() {
+    // A scalar `var` read inside a closure is boxed (reference capture), so a mutation after the
+    // closure is created is observed: k=10; f={x->x+k}; k=20; f(5) == 25 (not 15).
+    let src = "fun main() -> i64 { var k = 10\nval f = { x -> x + k }\nk = 20\nreturn f(5) }";
+    assert_eq!(run_native(src), 25);
+}
+
+#[test]
+fn boxed_capture_accumulator_native() {
+    // Accumulating into a captured scalar in a forEach body (boxed cell shared across calls).
+    let src = "fun main() -> i64 { var s = 0\nvar xs = [1,2,3,4]\nxs.forEach { x -> s = s + x }\nreturn s }";
+    assert_eq!(run_native(src), 10);
+}

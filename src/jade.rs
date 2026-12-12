@@ -3243,6 +3243,90 @@ fn collect_assigned_names(body: &Expr, _b: AttrBody, out: &mut alloc::vec::Vec<S
     let _ = _b;
 }
 
+
+/// Collect names referenced (read via `Var`) anywhere inside a lambda body. Used to box captured
+/// `var` scalars so a mutation after the closure is created is observed (reference capture).
+fn collect_read_in_lambdas(stmts: &[Stmt], out: &mut alloc::vec::Vec<String>) {
+    fn walk_stmts(stmts: &[Stmt], out: &mut alloc::vec::Vec<String>) {
+        for s in stmts { walk_stmt(s, out); }
+    }
+    fn walk_stmt(s: &Stmt, out: &mut alloc::vec::Vec<String>) {
+        match s {
+            Stmt::Val { init, .. } => walk_expr(init, out),
+            Stmt::Assign(_, e) | Stmt::Return(e) | Stmt::Print(e) | Stmt::ExprStmt(e) | Stmt::Yield(e) | Stmt::FieldSet(_, _, e) => walk_expr(e, out),
+            Stmt::IndexSet(_, a, b) => { walk_expr(a, out); walk_expr(b, out); }
+            Stmt::Block(b) => walk_stmts(b, out),
+            Stmt::If { cond, then, els } => { walk_expr(cond, out); walk_stmts(then, out); walk_stmts(els, out); }
+            Stmt::While { cond, body } => { walk_expr(cond, out); walk_stmts(body, out); }
+            Stmt::Repeat { count, body } => { walk_expr(count, out); walk_stmts(body, out); }
+            Stmt::ForIn { list, body, .. } => { walk_expr(list, out); walk_stmts(body, out); }
+            Stmt::ForRange { lo, hi, step, body, .. } => { walk_expr(lo, out); walk_expr(hi, out); if let Some(x)=step { walk_expr(x, out);} walk_stmts(body, out); }
+            _ => {}
+        }
+    }
+    fn walk_expr(e: &Expr, out: &mut alloc::vec::Vec<String>) {
+        match e {
+            Expr::Var(n) => out.push(n.clone()),
+            Expr::Lambda(_, body) => walk_expr(body, out),
+            Expr::StmtBlock(st, t) => { walk_stmts(st, out); walk_expr(t, out); }
+            Expr::Bin(_, a, b) => { walk_expr(a, out); walk_expr(b, out); }
+            Expr::Neg(a) | Expr::Not(a) | Expr::Ok(a) | Expr::Err(a) | Expr::Try(a) | Expr::IsType(a, _) | Expr::Field(a, _) | Expr::Await(a) => walk_expr(a, out),
+            Expr::Elvis(a, b) => { walk_expr(a, out); walk_expr(b, out); }
+            Expr::ResultOp(_, r, l) => { walk_expr(r, out); walk_expr(l, out); }
+            Expr::TryCatch(t, _, h) => { walk_expr(t, out); walk_expr(h, out); }
+            Expr::Call(_, args) => { for a in args { walk_expr(a, out); } }
+            Expr::ListLit(items) => { for a in items { walk_expr(a, out); } }
+            Expr::Index(a, b) => { walk_expr(a, out); walk_expr(b, out); }
+            Expr::If(c, a, b) => { walk_expr(c, out); walk_expr(a, out); walk_expr(b, out); }
+            Expr::When(subj, arms) => { walk_expr(subj, out); for (c, b) in arms { if let Some(c)=c { walk_expr(c, out);} walk_expr(b, out); } }
+            Expr::WhenCond(arms, els) => { for (c, b) in arms { walk_expr(c, out); walk_expr(b, out); } walk_expr(els, out); }
+            Expr::StructLit(_, f) => { for (_, v) in f { walk_expr(v, out); } }
+            Expr::Method(a, _, args) | Expr::SafeMethod(a, _, args) => { walk_expr(a, out); for x in args { walk_expr(x, out); } }
+            Expr::Interp(parts) => { for p in parts { if let StrPart::Expr(x) = p { walk_expr(x, out); } } }
+            Expr::NamedArg(_, inner) => walk_expr(inner, out),
+            _ => {}
+        }
+    }
+    // Only descend into lambdas.
+    for s in stmts { walk_only_lambdas_stmt(s, out); }
+    fn walk_only_lambdas_stmt(s: &Stmt, out: &mut alloc::vec::Vec<String>) {
+        match s {
+            Stmt::Val { init, .. } => walk_only_lambdas_expr(init, out),
+            Stmt::Assign(_, e) | Stmt::Return(e) | Stmt::Print(e) | Stmt::ExprStmt(e) | Stmt::Yield(e) | Stmt::FieldSet(_, _, e) => walk_only_lambdas_expr(e, out),
+            Stmt::IndexSet(_, a, b) => { walk_only_lambdas_expr(a, out); walk_only_lambdas_expr(b, out); }
+            Stmt::Block(b) => for x in b { walk_only_lambdas_stmt(x, out); },
+            Stmt::If { cond, then, els } => { walk_only_lambdas_expr(cond, out); for x in then { walk_only_lambdas_stmt(x, out); } for x in els { walk_only_lambdas_stmt(x, out); } }
+            Stmt::While { cond, body } => { walk_only_lambdas_expr(cond, out); for x in body { walk_only_lambdas_stmt(x, out); } }
+            Stmt::Repeat { count, body } => { walk_only_lambdas_expr(count, out); for x in body { walk_only_lambdas_stmt(x, out); } }
+            Stmt::ForIn { list, body, .. } => { walk_only_lambdas_expr(list, out); for x in body { walk_only_lambdas_stmt(x, out); } }
+            Stmt::ForRange { lo, hi, step, body, .. } => { walk_only_lambdas_expr(lo, out); walk_only_lambdas_expr(hi, out); if let Some(x)=step { walk_only_lambdas_expr(x, out);} for x in body { walk_only_lambdas_stmt(x, out); } }
+            _ => {}
+        }
+    }
+    fn walk_only_lambdas_expr(e: &Expr, out: &mut alloc::vec::Vec<String>) {
+        match e {
+            Expr::Lambda(_, body) => walk_expr(body, out),
+            Expr::StmtBlock(st, t) => { for s in st { walk_only_lambdas_stmt(s, out); } walk_only_lambdas_expr(t, out); }
+            Expr::Bin(_, a, b) => { walk_only_lambdas_expr(a, out); walk_only_lambdas_expr(b, out); }
+            Expr::Neg(a) | Expr::Not(a) | Expr::Ok(a) | Expr::Err(a) | Expr::Try(a) | Expr::IsType(a, _) | Expr::Field(a, _) | Expr::Await(a) => walk_only_lambdas_expr(a, out),
+            Expr::Elvis(a, b) => { walk_only_lambdas_expr(a, out); walk_only_lambdas_expr(b, out); }
+            Expr::ResultOp(_, r, l) => { walk_only_lambdas_expr(r, out); walk_only_lambdas_expr(l, out); }
+            Expr::TryCatch(t, _, h) => { walk_only_lambdas_expr(t, out); walk_only_lambdas_expr(h, out); }
+            Expr::Call(_, args) => { for a in args { walk_only_lambdas_expr(a, out); } }
+            Expr::ListLit(items) => { for a in items { walk_only_lambdas_expr(a, out); } }
+            Expr::Index(a, b) => { walk_only_lambdas_expr(a, out); walk_only_lambdas_expr(b, out); }
+            Expr::If(c, a, b) => { walk_only_lambdas_expr(c, out); walk_only_lambdas_expr(a, out); walk_only_lambdas_expr(b, out); }
+            Expr::When(subj, arms) => { walk_only_lambdas_expr(subj, out); for (c, b) in arms { if let Some(c)=c { walk_only_lambdas_expr(c, out);} walk_only_lambdas_expr(b, out); } }
+            Expr::WhenCond(arms, els) => { for (c, b) in arms { walk_only_lambdas_expr(c, out); walk_only_lambdas_expr(b, out); } walk_only_lambdas_expr(els, out); }
+            Expr::StructLit(_, f) => { for (_, v) in f { walk_only_lambdas_expr(v, out); } }
+            Expr::Method(a, _, args) | Expr::SafeMethod(a, _, args) => { walk_only_lambdas_expr(a, out); for x in args { walk_only_lambdas_expr(x, out); } }
+            Expr::Interp(parts) => { for p in parts { if let StrPart::Expr(x) = p { walk_only_lambdas_expr(x, out); } } }
+            Expr::NamedArg(_, inner) => walk_only_lambdas_expr(inner, out),
+            _ => {}
+        }
+    }
+}
+
 /// Rewrite reads/writes of `boxed` names to `name[0]`; and box their `var` declarations into lists.
 fn box_scalars_stmts(stmts: &mut alloc::vec::Vec<Stmt>, boxed: &alloc::vec::Vec<String>) {
     if boxed.is_empty() { return; }
@@ -4274,6 +4358,7 @@ pub fn lower_ssa(src: &str) -> Result<SP, String> {
             collect_var_scalar_decls(&f.body, &mut decls);
             let mut assigned = alloc::vec::Vec::new();
             collect_assigned_in_lambdas(&f.body, &mut assigned);
+            collect_read_in_lambdas(&f.body, &mut assigned); // box captured (read) vars too
             let mut boxed: alloc::vec::Vec<String> = decls.into_iter().filter(|n| assigned.iter().any(|a| a == n)).collect();
             boxed.sort(); boxed.dedup();
             if !boxed.is_empty() { box_scalars_stmts(&mut f.body, &boxed); }
