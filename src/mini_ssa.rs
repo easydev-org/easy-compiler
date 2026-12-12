@@ -93,11 +93,32 @@ fn binop_of(op: &str) -> Option<BinOp> {
 pub fn compile_program(src: &str, d: &Dialect) -> Result<SsaProgram, String> {
     let toks = lex(src);
     // Pass 1: signatures
-    struct Def { name: String, params: Vec<String>, bs: usize, be: usize, is_gen: bool }
+    struct Def { name: String, params: Vec<String>, bs: usize, be: usize, is_gen: bool, is_async: bool }
     let mut defs: Vec<Def> = Vec::new();
     let mut p = 0usize;
     while p < toks.len() {
         if let Some(Tk::Id(w)) = toks.get(p) {
+            if w == "async" && matches!(toks.get(p + 1), Some(Tk::Id(x)) if x == "func" || x == "fn") {
+                // async func: parse as a normal func starting at p+1, then mark is_async.
+                let mut q = p + 2;
+                let name = match toks.get(q) { Some(Tk::Id(n)) => n.clone(), _ => return Err("func name expected".into()) };
+                q += 1;
+                let mut params = Vec::new();
+                if matches!(toks.get(q), Some(Tk::Op(o)) if o == "(") {
+                    q += 1;
+                    while !matches!(toks.get(q), Some(Tk::Op(o)) if o == ")") { if let Some(Tk::Id(pn)) = toks.get(q) { params.push(pn.clone()); } q += 1; }
+                    q += 1;
+                }
+                while !matches!(toks.get(q), Some(Tk::Op(o)) if o == "{") { if q >= toks.len() { return Err("func body expected".into()); } q += 1; }
+                q += 1;
+                let bs = q;
+                let mut depth = 1;
+                while q < toks.len() { match toks.get(q) { Some(Tk::Op(o)) if o == "{" => depth += 1, Some(Tk::Op(o)) if o == "}" => { depth -= 1; if depth == 0 { break; } }, _ => {} } q += 1; }
+                let is_gen = (bs..q).any(|t| matches!(toks.get(t), Some(Tk::Id(w)) if w == "yield"));
+                defs.push(Def { name, params, bs, be: q, is_gen, is_async: true });
+                p = q + 1;
+                continue;
+            }
             if w == "func" || w == "fn" {
                 let name = match toks.get(p + 1) { Some(Tk::Id(n)) => n.clone(), _ => return Err("func name expected".into()) };
                 let mut q = p + 2;
@@ -119,7 +140,7 @@ pub fn compile_program(src: &str, d: &Dialect) -> Result<SsaProgram, String> {
                     q += 1;
                 }
                 let is_gen = (bs..q).any(|t| matches!(toks.get(t), Some(Tk::Id(w)) if w == "yield"));
-                defs.push(Def { name, params, bs, be: q, is_gen });
+                defs.push(Def { name, params, bs, be: q, is_gen, is_async: false });
                 p = q + 1;
                 continue;
             }
@@ -573,6 +594,28 @@ fn factor(b: &mut FnBuilder, ci: &mut Ci, p: usize) -> Result<(Reg, usize), Stri
             }
             q += 1;
             Ok((b.coll_op(crate::ssa::CollOp::NewList, &elems), q))
+        }
+        Some(Tk::Id(n)) if n == "await" => {
+            // `await f(args)` -> spawn f(args) as a task, then await it.
+            let np = p + 1;
+            if let Some(Tk::Id(fname)) = ci.peek(np).cloned() {
+                if matches!(ci.peek(np + 1), Some(Tk::Op(o)) if o == "(") {
+                    if let Some(&fi) = ci.fns.get(&fname) {
+                        let mut q = np + 2;
+                        let mut args = Vec::new();
+                        while !matches!(ci.peek(q), Some(Tk::Op(o)) if o == ")") {
+                            let (r, nq) = bool_expr(b, ci, q)?; args.push(r); q = nq;
+                            if matches!(ci.peek(q), Some(Tk::Op(o)) if o == ",") { q += 1; }
+                        }
+                        q += 1;
+                        let h = b.spawn_task(fi, &args);
+                        return Ok((b.await_task(h), q));
+                    }
+                }
+            }
+            // fall through: treat as a plain identifier (unlikely to be reached)
+            let (r, q) = bool_expr(b, ci, np)?;
+            Ok((r, q))
         }
         Some(Tk::Id(n)) => {
             // closure-value call: `f(args)` where f holds a function value.
