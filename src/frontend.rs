@@ -119,6 +119,10 @@ pub enum Expr {
     /// `module.func(args)` — a call into an imported module (module is a language-
     /// neutral IR module; this is the surface form shared by the whole family).
     PathCall { module: String, func: String, args: Vec<Expr> },
+    /// `[a, b, c]` — a list literal (dynamic length, heap list like every other language).
+    ArrayLit(Vec<Expr>),
+    /// `recv.method(args)` — collection/string methods (shared SSA builtins).
+    Method { recv: alloc::boxed::Box<Expr>, name: String, args: Vec<Expr> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -224,10 +228,15 @@ fn parse_type_text(p: &mut P) -> Result<String, String> {
     if let Some(Tok::LBracket) = p.peek() {
         p.i += 1;
         let elem = parse_type_text(p)?;
-        p.eat(&Tok::Semi)?;
-        let n = match p.bump() { Some(Tok::Int(v)) => v, o => return Err(alloc::format!("flint: array size, got {:?}", o)) };
+        // `[T]` is a dynamic list; `[T; N]` is a fixed array.
+        if let Some(Tok::Semi) = p.peek() {
+            p.i += 1;
+            let n = match p.bump() { Some(Tok::Int(v)) => v, o => return Err(alloc::format!("flint: array size, got {:?}", o)) };
+            p.eat(&Tok::RBracket)?;
+            return Ok(alloc::format!("[{}; {}]", elem, n));
+        }
         p.eat(&Tok::RBracket)?;
-        return Ok(alloc::format!("[{}; {}]", elem, n));
+        return Ok(alloc::format!("[{}]", elem));
     }
     let n = p.ident()?;
     // generic type application `Name<A, B>` -> text "Name<A,B>" (monomorphized later)
@@ -527,7 +536,22 @@ fn parse_field_chain(p: &mut P, mut base: Expr) -> Expr {
             Some(Tok::Dot) => {
                 p.i += 1;
                 match p.peek().cloned() {
-                    Some(Tok::Ident(f)) => { p.i += 1; base = Expr::Field { base: base.into(), field: f }; }
+                    Some(Tok::Ident(f)) => {
+                        p.i += 1;
+                        // `.name(args)` is a method call; a bare `.name` is field access.
+                        if let Some(Tok::LParen) = p.peek() {
+                            p.i += 1;
+                            let mut args = Vec::new();
+                            while p.peek() != Some(&Tok::RParen) {
+                                match parse_expr(p) { Ok(a) => args.push(a), Err(_) => break }
+                                if let Some(Tok::Comma) = p.peek() { p.i += 1; }
+                            }
+                            let _ = p.eat(&Tok::RParen);
+                            base = Expr::Method { recv: base.into(), name: f, args };
+                        } else {
+                            base = Expr::Field { base: base.into(), field: f };
+                        }
+                    }
                     _ => break,
                 }
             }
@@ -553,6 +577,16 @@ fn parse_primary_atom(p: &mut P) -> Result<Expr, String> {
         Some(Tok::True) => Ok(Expr::Bool(true)),
         Some(Tok::False) => Ok(Expr::Bool(false)),
         Some(Tok::LParen) => { let e = parse_expr(p)?; p.eat(&Tok::RParen)?; Ok(e) }
+        Some(Tok::LBracket) => {
+            // `[a, b, c]` list literal (a fixed `[T; N]` only appears in type position).
+            let mut items = Vec::new();
+            while p.peek() != Some(&Tok::RBracket) {
+                items.push(parse_expr(p)?);
+                if let Some(Tok::Comma) = p.peek() { p.i += 1; }
+            }
+            p.eat(&Tok::RBracket)?;
+            Ok(Expr::ArrayLit(items))
+        }
         Some(Tok::Ident(name)) => {
             // `module.func(args)` — a cross-module call (family IR). Distinguish
             // from field access `base.field` by the `(` after the second ident.

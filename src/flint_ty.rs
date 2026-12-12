@@ -29,6 +29,8 @@ pub enum Ty {
     Ref(alloc::boxed::Box<Ty>),
     /// Fixed-size array `[T; N]`.
     Array(alloc::boxed::Box<Ty>, usize),
+    /// Dynamic list `[T]` (heap-backed, like every other core language).
+    List(alloc::boxed::Box<Ty>),
 }
 
 impl Ty {
@@ -81,6 +83,7 @@ impl TyCtx {
             Ty::Bool => 1,
             Ty::Ref(_) => 8,
             Ty::Array(elem, n) => self.size_of(elem) * n,
+            Ty::List(_) => 8, // a list is a heap handle,
             Ty::Struct(n) => {
                 let mut off = 0usize;
                 let mut maxa = 1usize;
@@ -103,6 +106,7 @@ impl TyCtx {
             Ty::Ref(_) => 8,
             Ty::Bool => 1,
             Ty::Array(elem, _) => self.align_of(elem),
+            Ty::List(_) => 8,
             Ty::Struct(_) => {
                 let mut maxa = 1usize;
                 if let Ty::Struct(n) = ty {
@@ -154,7 +158,7 @@ pub fn to_shared(ty: &Ty) -> crate::types::Type {
         Ty::Bool => crate::types::Type::Bool,
         Ty::Struct(n) => crate::types::Type::Named(n.clone()),
         Ty::Ref(_) => crate::types::Type::U64, // pointer/handle across the ABI
-        Ty::Array(elem, _) => crate::types::Type::List(alloc::boxed::Box::new(to_shared(elem))),
+        Ty::Array(elem, _) | Ty::List(elem) => crate::types::Type::List(alloc::boxed::Box::new(to_shared(elem))),
     }
 }
 
@@ -168,6 +172,7 @@ pub fn ty_text(t: &Ty) -> String {
         Ty::Struct(n) => n.clone(),
         Ty::Ref(i) => alloc::format!("ref {}", ty_text(i)),
         Ty::Array(e, n) => alloc::format!("[{}; {}]", ty_text(e), n),
+        Ty::List(e) => alloc::format!("[{}]", ty_text(e)),
     }
 }
 
@@ -199,6 +204,8 @@ pub fn parse_ty_text(t: &str) -> Result<Ty, String> {
             let n: usize = inner[pos + 1..].trim().parse().map_err(|_| "flint: bad array size".to_string())?;
             return Ok(Ty::Array(alloc::boxed::Box::new(elem), n));
         }
+        // `[T]` — a dynamic list.
+        return Ok(Ty::List(alloc::boxed::Box::new(parse_ty_text(inner.trim())?)));
     }
     if t == "bool" { return Ok(Ty::Bool); }
     if t == "i128" || t == "u128" {

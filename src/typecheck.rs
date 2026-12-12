@@ -62,6 +62,24 @@ impl<'a> Checker<'a> {
     /// aggregate type itself (the backend passes them as pointers, transparently).
     fn expr(&self, e: &Expr, allow_void_call: bool) -> Result<Ty, String> {
         match e {
+            Expr::Method { recv, name, args } => {
+                let rt = self.expr(recv, false)?;
+                for a in args { let _ = self.expr(a, false)?; }
+                match name.as_str() {
+                    "len" | "count" | "indexOf" | "index_of" | "find" | "sum" | "min" | "max" => Ok(Ty::I64),
+                    "contains" | "any" | "all" | "isEmpty" | "is_empty" => Ok(Ty::Bool),
+                    "first" | "last" | "get" => match rt {
+                        Ty::Array(e, _) | Ty::List(e) => Ok(*e),
+                        _ => Ok(Ty::I64),
+                    },
+                    _ => Ok(Ty::I64),
+                }
+            }
+            Expr::ArrayLit(items) => {
+                let mut elem = Ty::I64;
+                for it in items { elem = self.expr(it, false)?; }
+                Ok(Ty::List(alloc::boxed::Box::new(elem)))
+            }
             Expr::Int(_) => Ok(Ty::I64),
             Expr::Bool(_) => Ok(Ty::Bool),
             Expr::Var(n) => self
@@ -117,7 +135,7 @@ impl<'a> Checker<'a> {
                 let bt = self.expr(base, false)?;
                 let arr = deref_ty(&bt);
                 match arr {
-                    Ty::Array(elem, _) => {
+                    Ty::Array(elem, _) | Ty::List(elem) => {
                         let it = self.expr(idx, false)?;
                         if !is_int(&it) {
                             return Err(self.err(format!("array index must be i64, got `{}`", ty_name(&it))));
@@ -132,6 +150,20 @@ impl<'a> Checker<'a> {
                 Ok(Ty::Ref(alloc::boxed::Box::new(t)))
             }
             Expr::PathCall { module, func, args } => {
+                // `x.method(args)` on a local variable parses as a PathCall (same shape as a
+                // cross-module call). If `module` is a local variable and not a known module, treat
+                // it as a method call on that value.
+                if self.vars.contains_key(module) && self.mods.and_then(|m| m.resolve(module, func)).is_none() {
+                    let recv = Expr::Var(module.clone());
+                    let rt = self.expr(&recv, false)?;
+                    for a in args { let _ = self.expr(a, false)?; }
+                    return Ok(match func.as_str() {
+                        "len" | "count" | "indexOf" | "index_of" | "find" | "sum" | "min" | "max" => Ty::I64,
+                        "contains" | "any" | "all" | "isEmpty" | "is_empty" => Ty::Bool,
+                        "first" | "last" | "get" => match rt { Ty::Array(e, _) | Ty::List(e) => *e, _ => Ty::I64 },
+                        _ => Ty::I64,
+                    });
+                }
                 // cross-module call: resolve against imported module signatures.
                 let (params, ret) = self
                     .mods

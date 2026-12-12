@@ -28,7 +28,7 @@ fn sbin(op: &BinOp) -> SBin {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Kind { Struct, Array, RawArr }
+enum Kind { Struct, Array, RawArr, List }
 
 /// Aggregates (struct/array) are identity values with a stable register; tracked here.
 struct Agg { kinds: BTreeMap<String, (Reg, Kind, Vec<(String, i64, String)>)> }
@@ -52,6 +52,37 @@ fn lower_expr(b: &mut Sb, e: &Expr, cx: &mut Cx) -> Result<Reg, String> {
     Ok(match e {
         Expr::Int(i) => b.const_i64(*i),
         Expr::Bool(v) => b.const_bool(*v),
+        Expr::Method { recv, name, args } => {
+            let rv = lower_expr(b, recv, cx)?;
+            let mut aregs = Vec::new();
+            for a in args { aregs.push(lower_expr(b, a, cx)?); }
+            use crate::ir::B;
+            match name.as_str() {
+                "len" | "size" => b.coll_op(crate::ssa::CollOp::Len, &[rv]),
+                "get" => b.coll_op(crate::ssa::CollOp::DictGet, &[rv, aregs[0]]),
+                "first" => { let z = b.const_i64(0); b.coll_op(crate::ssa::CollOp::DictGet, &[rv, z]) }
+                "last" => { let ln = b.coll_op(crate::ssa::CollOp::Len, &[rv]); let one = b.const_i64(1); let ix = b.bin(SBin::Sub, ln, one); b.coll_op(crate::ssa::CollOp::DictGet, &[rv, ix]) }
+                "sum" => b.builtin(B::Sum, &[rv], STy::I64),
+                "min" => b.builtin(B::MinList, &[rv], STy::I64),
+                "max" => b.builtin(B::MaxList, &[rv], STy::I64),
+                "count" => { if aregs.is_empty() { b.coll_op(crate::ssa::CollOp::Len, &[rv]) } else { b.builtin(B::Count, &[rv, aregs[0]], STy::I64) } }
+                "contains" => b.builtin(B::Contains, &[rv, aregs[0]], STy::Bool),
+                "indexOf" | "index_of" => b.builtin(B::IndexOf, &[rv, aregs[0]], STy::I64),
+                "reversed" | "reverse" => b.builtin(B::Reversed, &[rv], STy::Unit),
+                "isEmpty" | "is_empty" => { let ln = b.coll_op(crate::ssa::CollOp::Len, &[rv]); let z = b.const_i64(0); b.bin(SBin::Eq, ln, z) }
+                "upper" | "uppercase" => b.builtin(B::Upper, &[rv], STy::Str),
+                "lower" | "lowercase" => b.builtin(B::Lower, &[rv], STy::Str),
+                "trim" => b.builtin(B::Strip, &[rv], STy::Str),
+                "find" => b.builtin(B::Find, &[rv, aregs[0]], STy::I64),
+                other => return Err(format!("flint ssa: unknown method `{}`", other)),
+            }
+        }
+        // `[a, b, c]` -> a heap list (shared CollOp::NewList, like every core language).
+        Expr::ArrayLit(items) => {
+            let mut regs = Vec::new();
+            for it in items { regs.push(lower_expr(b, it, cx)?); }
+            b.coll_op(crate::ssa::CollOp::NewList, &regs)
+        }
         Expr::Var(n) => {
             if let Some((r, _, _)) = cx.aggs.kinds.get(n) {
                 *r
@@ -118,6 +149,10 @@ fn lower_expr(b: &mut Sb, e: &Expr, cx: &mut Cx) -> Result<Reg, String> {
                         let off = b.bin(SBin::Mul, ir, eight);
                         let addr = b.bin(SBin::Add, r, off);
                         b.mem_load(addr)
+                    }
+                    Kind::List => {
+                        // dynamic list element (DictGet reads lists/strings faithfully)
+                        b.coll_op(crate::ssa::CollOp::DictGet, &[r, ir])
                     }
                     Kind::Array => {
                         let one = b.const_i64(1);
@@ -196,6 +231,10 @@ fn lower_expr(b: &mut Sb, e: &Expr, cx: &mut Cx) -> Result<Reg, String> {
                 let mut regs = Vec::new();
                 for a in args { regs.push(lower_expr(b, a, cx)?); }
                 b.call(*fi, &regs, STy::I64)
+            } else if cx.aggs.kinds.contains_key(module) || b.load(module).is_ok() {
+                // `x.method(args)` on a local value — lower as a method call.
+                let recv = Expr::Method { recv: alloc::boxed::Box::new(Expr::Var(module.clone())), name: func.clone(), args: args.clone() };
+                lower_expr(b, &recv, cx)?
             } else {
                 return Err(format!("flint ssa: unknown module function `{}`", key));
             }
@@ -262,8 +301,11 @@ fn lower_stmt(b: &mut Sb, s: &Stmt, cx: &mut Cx) -> Result<(), String> {
             if let Some(t) = ty { let t=t.trim(); let k = if t=="u8"||t=="byte" {2} else if t.starts_with('u') && t!="usize" && t!="uint" || t=="usize"||t=="uint"||t=="size" { if t=="usize"||t=="uint"||t=="size" {1} else {1} } else {0}; if k!=0 { cx.int_kind.insert(name.clone(), k); } }
             let is_ref_arr = ty.as_deref().map(|t| t.trim_start().starts_with("ref [")).unwrap_or(false);
             let is_agg = matches!(init, Expr::AddrOf(_)) || matches!(init, Expr::Var(n) if cx.aggs.kinds.contains_key(n));
+            let is_list_ty = ty.as_deref().map(|t| { let t = t.trim(); t.starts_with('[') && !t.contains(';') }).unwrap_or(false);
             if is_ref_arr {
                 cx.aggs.kinds.insert(name.clone(), (r, Kind::RawArr, Vec::new()));
+            } else if is_list_ty || matches!(init, Expr::ArrayLit(_)) {
+                cx.aggs.kinds.insert(name.clone(), (r, Kind::List, Vec::new()));
             } else if is_agg {
                 let k = match init { Expr::Var(n) => cx.aggs.kinds.get(n).map(|(_, k, _)| *k).unwrap_or(Kind::Struct), _ => Kind::Struct };
                 cx.aggs.kinds.insert(name.clone(), (r, k, Vec::new()));
@@ -284,10 +326,15 @@ fn lower_stmt(b: &mut Sb, s: &Stmt, cx: &mut Cx) -> Result<(), String> {
                 cx.aggs.kinds.insert(name.clone(), (base, Kind::Struct, fields.clone()));
             } else if ty.trim().starts_with('[') {
                 let inner = ty.trim().trim_start_matches('[').trim_end_matches(']');
-                let n: i64 = inner.split(';').nth(1).and_then(|s| s.trim().parse().ok()).unwrap_or(0);
-                let nr = b.const_i64(n);
-                let arr = b.zeros(&[nr]);
-                cx.aggs.kinds.insert(name.clone(), (arr, Kind::Array, Vec::new()));
+                if let Some(n) = inner.split(';').nth(1).and_then(|s| s.trim().parse::<i64>().ok()) {
+                    let nr = b.const_i64(n);
+                    let arr = b.zeros(&[nr]);
+                    cx.aggs.kinds.insert(name.clone(), (arr, Kind::Array, Vec::new()));
+                } else {
+                    // `[T]` dynamic list — an empty heap list.
+                    let lst = b.coll_op(crate::ssa::CollOp::NewList, &[]);
+                    cx.aggs.kinds.insert(name.clone(), (lst, Kind::List, Vec::new()));
+                }
             } else {
                 let z = b.const_i64(0);
                 b.define(name, z);
