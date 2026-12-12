@@ -24,7 +24,7 @@ use alloc::vec::Vec;
 enum Tok {
     Struct, Enum, Ident(String), Colon, Comma, LBrace, RBrace, LBracket, RBracket, Question,
     I64, U64, Int(String), Bool, Str, Interface, Library, Arrow, Semi, LParen, RParen,
-    Result, Async, Lt, Gt, Ref,
+    Result, Async, Lt, Gt, Ref, Float(String),
 }
 
 fn lex(src: &str) -> Result<Vec<Tok>, String> {
@@ -59,6 +59,7 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                     "library" => out.push(Tok::Library),
                     "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "usize" | "isize" | "size" | "uint" | "int" | "byte"
                         => out.push(Tok::Int(w.to_string())),
+                    "f32" | "f64" => out.push(Tok::Float(w.to_string())),
                     "bool" => out.push(Tok::Bool),
                     "async" => out.push(Tok::Async),
                     "Result" => out.push(Tok::Result),
@@ -104,6 +105,7 @@ fn parse_type(p: &mut P) -> Result<Type, String> {
         Some(Tok::I64) => { p.i += 1; Type::I64 }
         Some(Tok::U64) => { p.i += 1; Type::U64 }
         Some(Tok::Bool) => { p.i += 1; Type::Bool }
+        Some(Tok::Float(name)) => { p.i += 1; Type::Float { bits: if name == "f32" { 32 } else { 64 } } }
         Some(Tok::Str) => { p.i += 1; Type::Str }
         Some(Tok::Result) => {
             p.i += 1;

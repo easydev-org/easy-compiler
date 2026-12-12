@@ -98,8 +98,10 @@ on bytes; a consumer must know which path it is on.
 
 These are **deliberately out of v1**; adding them later must not change any byte layout above:
 
-- **Floating point** (`f32`/`f64`): reserved. Not in the `Type` IR yet. When added: IEEE-754 LE,
-  4/8 bytes, align 4/8.
+- **Floating point** (`f32`/`f64`) — **IMPLEMENTED (additive)**: `Type::Float { bits }` in the IR;
+  layout `f32 = 4 bytes/align 4`, `f64 = 8 bytes/align 8` (pinned in `tests/abi_v1.rs`); IPC codec
+  is IEEE-754 little-endian (`tests/abi_float.rs`). Schemas may declare `f32`/`f64`; Flint's value
+  model still rejects float fields at the boundary (honest limit, like str).
 - **Opaque handle** (`Handle`): the intended way to pass complex objects is a `u64` id + boundary
   functions. It is not yet a first-class `Type`; languages currently pass structs by pointer.
 - **`abi_version()` handshake** — **IMPLEMENTED (text descriptor)**: the library descriptor

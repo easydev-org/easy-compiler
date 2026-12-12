@@ -106,3 +106,24 @@ fn size_is_multiple_of_align_everywhere() {
         assert_eq!(l.size % l.align, 0, "size%align for {:?} ({} % {})", t, l.size, l.align);
     }
 }
+
+#[test]
+fn float_layouts_f32_f64() {
+    let env = TypeEnv::new();
+    // f32 = 4 bytes/align 4; f64 = 8 bytes/align 8 (additive v1: new type, no existing bytes change)
+    let f32l = abi::layout_of(&env, &Type::Float { bits: 32 }).unwrap();
+    assert_eq!((f32l.size, f32l.align), (4, 4), "f32");
+    let f64l = abi::layout_of(&env, &Type::Float { bits: 64 }).unwrap();
+    assert_eq!((f64l.size, f64l.align), (8, 8), "f64");
+}
+
+#[test]
+fn struct_with_floats_fields_offsets() {
+    // struct F { a: f32, b: f64, c: i32 } -> a@0(4), b aligned 8 @8(8), c @16(4) -> size 24 align 8
+    let env = easy_lang_compiler::schema::parse("struct F { a: f32, b: f64, c: i32 }").unwrap();
+    let f = abi::struct_layout(&env, "F", &mut Vec::new()).unwrap();
+    assert_eq!(f.fields[0].1, 0);
+    assert_eq!(f.fields[1].1, 8);
+    assert_eq!(f.fields[2].1, 16);
+    assert_eq!((f.layout.size, f.layout.align), (24, 8));
+}

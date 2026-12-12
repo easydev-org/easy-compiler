@@ -28,6 +28,7 @@ use crate::types::{Type, TypeDef, TypeEnv};
 fn to_flint_text(t: &Type) -> Result<String, String> {
     match t {
         Type::Int { bits, signed } => Ok(format!("{}{}", if *signed { "i" } else { "u" }, bits)),
+        Type::Float { .. } => Err("float (f32/f64) is not representable in Flint's value model yet".into()),
         Type::Bool => Ok("bool".into()),
         Type::Named(n) => Ok(n.clone()),
         Type::Param(n) => Ok(n.clone()),

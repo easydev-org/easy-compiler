@@ -22,6 +22,9 @@ pub enum Type {
     /// rejected upstream (they need a two-register ABI; the "closed unsigned
     /// range" trick that a Python-like runtime uses doesn't apply to 128-bit).
     Int { bits: u8, signed: bool },
+    /// IEEE-754 floating point: `bits` is 32 or 64 (f32/f64). Additive to ABI v1
+    /// (new type; existing byte layouts unchanged). Little-endian on the wire.
+    Float { bits: u8 },
     Bool,
     Str,
     /// Reference to a nominal type defined in a schema (struct/enum).
@@ -41,6 +44,7 @@ pub enum Type {
 pub fn type_name(t: &Type) -> alloc::string::String {
     match t {
         Type::Int { bits, signed } => alloc::format!("{}{}", if *signed { "i" } else { "u" }, bits),
+        Type::Float { bits } => alloc::format!("f{}", bits),
         Type::Bool => "bool".into(),
         Type::Str => "str".into(),
         Type::Named(n) => n.clone(),
@@ -54,13 +58,15 @@ pub fn type_name(t: &Type) -> alloc::string::String {
 impl Type {
     pub const I64: Type = Type::Int { bits: 64, signed: true };
     pub const U64: Type = Type::Int { bits: 64, signed: false };
+    pub const F32: Type = Type::Float { bits: 32 };
+    pub const F64: Type = Type::Float { bits: 64 };
     pub fn int(bits: u8, signed: bool) -> Type { Type::Int { bits, signed } }
     pub fn is_int(&self) -> bool { matches!(self, Type::Int { .. }) }
     pub fn bits(&self) -> Option<u8> { match self { Type::Int { bits, .. } => Some(*bits), _ => None } }
     pub fn signed(&self) -> bool { matches!(self, Type::Int { signed: true, .. }) }
     /// Storage width in bytes of a scalar primitive.
     pub fn scalar_bytes(&self) -> Option<usize> {
-        match self { Type::Int { bits, .. } => Some((*bits as usize) / 8), Type::Bool => Some(1), _ => None }
+        match self { Type::Int { bits, .. } => Some((*bits as usize) / 8), Type::Float { bits } => Some((*bits as usize) / 8), Type::Bool => Some(1), _ => None }
     }
 }
 
@@ -197,7 +203,7 @@ impl TypeEnv {
     /// optional/list.
     pub fn check_type(&self, t: &Type) -> Result<(), TypeError> {
         match t {
-            Type::Int { .. } | Type::Bool | Type::Str | Type::Param(_) => Ok(()),
+            Type::Int { .. } | Type::Float { .. } | Type::Bool | Type::Str | Type::Param(_) => Ok(()),
             Type::Named(n) => {
                 if self.defs.contains_key(n) || self.generics.contains(n) {
                     Ok(())

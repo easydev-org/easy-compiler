@@ -24,6 +24,8 @@ use alloc::vec::Vec;
 pub enum Value {
     I64(i64),
     U64(u64),
+    /// IEEE-754 float. Carries f64; f32 is narrowed on encode/decode per the type's bits.
+    Float(f64),
     Bool(bool),
     Str(String),
     None,
@@ -52,6 +54,12 @@ pub fn encode(env: &TypeEnv, ty: &Type, v: &Value, out: &mut Vec<u8>) -> Result<
             let n = (*bits as usize) / 8;
             let bytes = raw.to_le_bytes();
             out.extend_from_slice(&bytes[..n]);
+            Ok(())
+        }
+        (Type::Float { bits }, Value::Float(x)) => {
+            // LE, per width: f32 = 4 bytes, f64 = 8 bytes.
+            if *bits == 32 { out.extend_from_slice(&(*x as f32).to_bits().to_le_bytes()); }
+            else { out.extend_from_slice(&x.to_bits().to_le_bytes()); }
             Ok(())
         }
         (Type::Bool, Value::Bool(b)) => { out.push(if *b { 1 } else { 0 }); Ok(()) }
@@ -120,6 +128,19 @@ pub fn decode(env: &TypeEnv, ty: &Type, buf: &[u8], pos: &mut usize) -> Result<V
                 let shift = 64 - (*bits as u32);
                 Ok(Value::I64(((raw << shift) as i64) >> shift))
             } else { Ok(Value::U64(raw)) }
+        }
+        Type::Float { bits } => {
+            let n = (*bits as usize) / 8;
+            need(buf, *pos, n)?;
+            let v = if *bits == 32 {
+                let raw = u32::from_le_bytes([buf[*pos],buf[*pos+1],buf[*pos+2],buf[*pos+3]]);
+                f32::from_bits(raw) as f64
+            } else {
+                let mut a = [0u8; 8]; a.copy_from_slice(&buf[*pos..*pos+8]);
+                f64::from_bits(u64::from_le_bytes(a))
+            };
+            *pos += n;
+            Ok(Value::Float(v))
         }
         Type::Bool => { need(buf, *pos, 1)?; let b = buf[*pos] != 0; *pos+=1; Ok(Value::Bool(b)) }
         Type::Str => {

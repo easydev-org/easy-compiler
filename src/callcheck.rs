@@ -122,7 +122,8 @@ pub enum CallError {
 
 fn tname(t: &Type) -> String {
     match t {
-        Type::Int { bits, signed } => alloc::format!("{}{}", if *signed {"i"} else {"u"}, bits), Type::Bool => "bool".into(),
+        Type::Int { bits, signed } => alloc::format!("{}{}", if *signed {"i"} else {"u"}, bits),
+        Type::Float { bits } => alloc::format!("f{}", bits), Type::Bool => "bool".into(),
         Type::Str => "str".into(), Type::Named(n) => n.clone(),
         Type::Optional(_) => "optional".into(), Type::List(_) => "list".into(),
         Type::Result(ok, err) => alloc::format!("Result<{},{}>", tname(ok), tname(err)),

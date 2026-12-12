@@ -61,6 +61,7 @@ pub fn layout_of(env: &TypeEnv, ty: &Type) -> Result<Layout, LayoutError> {
 fn layout_rec(env: &TypeEnv, ty: &Type, stack: &mut Vec<String>) -> Result<Layout, LayoutError> {
     match ty {
         Type::Int { bits, .. } => { let n = (*bits as usize)/8; Ok(Layout::new(n, n.max(1))) }
+        Type::Float { bits } => { let n = (*bits as usize)/8; Ok(Layout::new(n, n.max(1))) } // f32=4/4, f64=8/8
         Type::Param(n) => Err(LayoutError::Unknown(n.clone())), // unresolved generic param
         Type::Bool => Ok(Layout::new(1, 1)),
         Type::Str => Ok(Layout::new(16, 8)),    // ptr + len
