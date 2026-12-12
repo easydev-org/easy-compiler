@@ -86,9 +86,9 @@ fn map_literal_len_get_index_keys() {
     assert_eq!(interp(src), vec!["2", "2", "1"]);
     assert_eq!(native(src), "2\n2\n1");
 
-    // keys()/values() are interpreter-correct (native has no dict-keys builtin yet).
     let src = "fn main() { let m: {str: i64} = {\"a\": 1, \"b\": 2}; print(m.keys().len()); print(m.values().len()); }";
     assert_eq!(interp(src), vec!["2", "2"]);
+    assert_eq!(native(src), "2\n2");
 }
 
 #[test]

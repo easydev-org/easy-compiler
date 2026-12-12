@@ -1247,6 +1247,43 @@ fn emit_list_reverse_native(fb: &mut FunctionBuilder, base: ir::Value, data_va: 
     out
 }
 
+/// dict keys() -> list of keys, values() -> list of values. Dict layout: [count@0][cap@8][k,v from 16]
+/// with pairs at 16 + 16*i (k) and 24 + 16*i (v).
+fn emit_dict_project_native(fb: &mut FunctionBuilder, base: ir::Value, data_va: u64, keys: bool) -> ir::Value {
+    let count = fb.ins().load(types::I64, ir::MemFlags::new(), base, 0);
+    let words = fb.ins().iadd_imm(count, 2);
+    let nbytes = fb.ins().imul_imm(words, 8);
+    let out = emit_str_alloc(fb, data_va, nbytes);
+    fb.ins().store(ir::MemFlags::new(), count, out, 0);
+    fb.ins().store(ir::MemFlags::new(), count, out, 8);
+    let zero = fb.ins().iconst(types::I64, 0);
+    let st = fb.create_sized_stack_slot(ir::StackSlotData::new(ir::StackSlotKind::ExplicitSlot, 16, 3));
+    let i_a = fb.ins().stack_addr(types::I64, st, 0);
+    fb.ins().store(ir::MemFlags::new(), zero, i_a, 0);
+    let hdr = fb.create_block(); let body = fb.create_block(); let exit = fb.create_block();
+    fb.ins().jump(hdr, &[]);
+    fb.switch_to_block(hdr);
+    let i = fb.ins().load(types::I64, ir::MemFlags::new(), i_a, 0);
+    let lt = fb.ins().icmp(ir::condcodes::IntCC::SignedLessThan, i, count);
+    fb.ins().brif(lt, body, &[], exit, &[]);
+    fb.switch_to_block(body);
+    // src offset: i*16 + (keys ? 16 : 24)
+    let soff = fb.ins().imul_imm(i, 16);
+    let soff2 = fb.ins().iadd_imm(soff, if keys { 16 } else { 24 });
+    let saddr = fb.ins().iadd(base, soff2);
+    let v = fb.ins().load(types::I64, ir::MemFlags::new(), saddr, 0);
+    // dst offset: i*8 + 16
+    let doff = fb.ins().imul_imm(i, 8);
+    let doff2 = fb.ins().iadd_imm(doff, 16);
+    let daddr = fb.ins().iadd(out, doff2);
+    fb.ins().store(ir::MemFlags::new(), v, daddr, 0);
+    let ni = fb.ins().iadd_imm(i, 1);
+    fb.ins().store(ir::MemFlags::new(), ni, i_a, 0);
+    fb.ins().jump(hdr, &[]);
+    fb.switch_to_block(exit);
+    out
+}
+
 fn emit_str_split_native(fb: &mut FunctionBuilder, data_va: u64, hay: ir::Value, sep: ir::Value) -> ir::Value {
     let hp = fb.ins().ushr_imm(hay, 32); let hl = fb.ins().band_imm(hay, 0xffff_ffff);
     let sp = fb.ins().ushr_imm(sep, 32); let sl = fb.ins().band_imm(sep, 0xffff_ffff);
@@ -1922,6 +1959,12 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, s
             } else if matches!(b, crate::ir::B::Reversed) && args.len()==1 {
                 let base = get(reg_val, args[0])?;
                 reg_val.insert(*r, emit_list_reverse_native(fb, base, data_va));
+            } else if matches!(b, crate::ir::B::Keys) && args.len()==1 {
+                let base = get(reg_val, args[0])?;
+                reg_val.insert(*r, emit_dict_project_native(fb, base, data_va, true));
+            } else if matches!(b, crate::ir::B::Values) && args.len()==1 {
+                let base = get(reg_val, args[0])?;
+                reg_val.insert(*r, emit_dict_project_native(fb, base, data_va, false));
             } else {
                 // other builtins not in the native subset — emit 0 (interpreter handles them).
                 let z = fb.ins().iconst(types::I64, 0);
