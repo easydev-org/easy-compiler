@@ -53,6 +53,7 @@ fn lower_expr(b: &mut Sb, e: &Expr, cx: &mut Cx) -> Result<Reg, String> {
         Expr::Int(i) => b.const_i64(*i),
         Expr::Bool(v) => b.const_bool(*v),
         Expr::Lambda(_, _) => return Err("flint ssa: a lambda is only valid as a map/filter/fold argument".into()),
+        Expr::Closure(fi) => b.make_closure(*fi, &[]),
         Expr::MapLit(items) => {
             let mut regs = Vec::new();
             for (k, v) in items { regs.push(lower_expr(b, k, cx)?); regs.push(lower_expr(b, v, cx)?); }
@@ -306,6 +307,16 @@ fn lower_expr(b: &mut Sb, e: &Expr, cx: &mut Cx) -> Result<Reg, String> {
                 v
             } else if name == "recv" {
                 b.recv_msg()
+            } else if b.load(name).is_ok() && !cx.fns.contains_key(name) {
+                // A local variable holding a function handle (a lifted closure) -> indirect call.
+                let fv = b.load(name).map_err(|e| format!("{}", e))?;
+                let mut regs = Vec::new();
+                for a in args { regs.push(lower_expr(b, a, cx)?); }
+                match regs.len() {
+                    1 => b.call_ind(fv, regs[0]),
+                    2 => b.call_ind2(fv, regs[0], regs[1]),
+                    _ => return Err("flint ssa: closure call supports 1 or 2 args".into()),
+                }
             } else if let Some(fi) = cx.fns.get(name) {
                 let mut regs = Vec::new();
                 for a in args { regs.push(lower_expr(b, a, cx)?); }
@@ -597,12 +608,63 @@ fn lower_switch_arms(b: &mut Sb, subject: &Expr, arms: &[SwitchArm], i: usize, c
 }
 
 /// Lower a Flint program to the canonical SSA IR.
+
+/// Lift `let f = |x| expr;` closures to top-level functions and rewrite the initializer to
+/// `Expr::Closure(idx)`; `f(args)` on a local function-handle variable becomes an indirect call.
+/// Capture-free only (consistent with the other core languages).
+fn lift_closures(prog: &mut Program) {
+    use crate::frontend::{Expr, Func, Stmt};
+    let mut lifted: alloc::vec::Vec<Func> = alloc::vec::Vec::new();
+    for f in prog.funcs.iter_mut() {
+        let body = core::mem::replace(&mut f.body, crate::frontend::Block { stmts: alloc::vec::Vec::new() });
+        let mut nb = alloc::vec::Vec::new();
+        for st in body.stmts {
+            match st {
+                Stmt::Let { name, ty, init: Expr::Lambda(params, bexpr) } => {
+                    let fidx = lifted.len() as u16; // fixed up after extend below
+                    let fparams: alloc::vec::Vec<(String, String)> = params.iter().map(|p| (p.clone(), String::from("i64"))).collect();
+                    lifted.push(Func { name: alloc::format!("__closure_{}_{}", f.name, name), params: fparams, ret_ty: String::from("i64"), body: crate::frontend::Block { stmts: alloc::vec![Stmt::Return(Some(*bexpr))] }, type_params: alloc::vec::Vec::new(), is_export: false });
+                    nb.push(Stmt::Let { name, ty, init: Expr::Closure(fidx) });
+                }
+                other => nb.push(other),
+            }
+        }
+        f.body.stmts = nb;
+    }
+    let base = prog.funcs.len() as u16;
+    // renumber lifted closure indices to sit after existing funcs
+    for (i, f) in prog.funcs.iter_mut().enumerate() {
+        let _ = f; let _ = i;
+    }
+    // Adjust Expr::Closure indices that were assigned 0..lifted.len() -> base+idx
+    for f in prog.funcs.iter_mut() {
+        for st in f.body.stmts.iter_mut() { fix_closure_idx_stmt(st, base); }
+    }
+    prog.funcs.extend(lifted);
+}
+fn fix_closure_idx_stmt(st: &mut crate::frontend::Stmt, base: u16) {
+    use crate::frontend::Stmt;
+    match st {
+        Stmt::Let { init, .. } => fix_closure_idx_expr(init, base),
+        Stmt::Assign { value, .. } => fix_closure_idx_expr(value, base),
+        _ => {}
+    }
+}
+fn fix_closure_idx_expr(e: &mut crate::frontend::Expr, base: u16) {
+    use crate::frontend::Expr;
+    match e {
+        Expr::Closure(i) => *i = base + *i,
+        _ => {}
+    }
+}
+
 pub fn lower_ssa(src: &str) -> Result<SP, String> {
     // Run the same front-end preprocessing the native path uses: string-literal expansion
     // and generic monomorphisation, so the SSA path accepts the same source.
     let expanded = crate::flint_str::expand(src)?;
     let mut prog: Program = crate::frontend::parse(&expanded)?;
     crate::mono::monomorphize(&mut prog).map_err(|e| format!("flint ssa: mono: {}", e))?;
+    lift_closures(&mut prog);
     lower_program(&prog)
 }
 

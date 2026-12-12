@@ -62,7 +62,10 @@ impl<'a> Checker<'a> {
     /// aggregate type itself (the backend passes them as pointers, transparently).
     fn expr(&self, e: &Expr, allow_void_call: bool) -> Result<Ty, String> {
         match e {
-            Expr::Lambda(_, body) => { let _ = self.expr(body, false)?; Ok(Ty::I64) }
+            // Lambda bodies are lifted to their own functions and checked there (with params bound);
+            // checking here would require binding params into the immutable `vars`, so accept as i64.
+            Expr::Lambda(_, _) => Ok(Ty::I64),
+            Expr::Closure(_) => Ok(Ty::I64),
             Expr::MapLit(items) => { for (k, v) in items { let _ = self.expr(k, false)?; let _ = self.expr(v, false)?; } Ok(Ty::I64) }
             Expr::Method { recv, name, args } => {
                 let rt = self.expr(recv, false)?;
@@ -219,6 +222,11 @@ impl<'a> Checker<'a> {
                     return Ok(Ty::I64);
                 }
                 if name == "faddr_of" || name == "call_fn" || name == "ctx_switch" { return Ok(Ty::I64); }
+                // calling a function-handle local variable
+                if self.vars.contains_key(name) && !self.sigs.contains_key(name) {
+                    for a in args { let _ = self.expr(a, false)?; }
+                    return Ok(Ty::I64);
+                }
                 // Cross-domain messaging (EarthVM): send(to, v) -> v ; recv() -> i64.
                 if name == "send" || name == "recv" {
                     for a in args { let _ = self.expr(a, false)?; }

@@ -125,6 +125,8 @@ pub enum Expr {
     Method { recv: alloc::boxed::Box<Expr>, name: String, args: Vec<Expr> },
     /// `|x| expr` / `|a, x| expr` — an inline lambda for map/filter/fold.
     Lambda(Vec<String>, alloc::boxed::Box<Expr>),
+    /// A lambda lifted to a top-level function (first-class closure value); holds its index.
+    Closure(u16),
     /// `{k: v, ...}` — a map literal (in expression position).
     MapLit(Vec<(Expr, Expr)>),
 }
