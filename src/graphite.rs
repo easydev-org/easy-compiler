@@ -71,10 +71,23 @@ enum Stmt {
     Block(Vec<Stmt>),
     /// A bare expression statement, e.g. `xs.push(3);`.
     Expr(Expr),
+    /// `yield e;` — suspend the enclosing generator, producing `e`.
+    Yield(Expr),
+}
+
+
+fn stmt_has_yield(s: &Stmt) -> bool {
+    match s {
+        Stmt::Yield(_) => true,
+        Stmt::If { then, els, .. } => then.iter().any(stmt_has_yield) || els.iter().any(stmt_has_yield),
+        Stmt::While { body, .. } => body.iter().any(stmt_has_yield),
+        Stmt::Block(b) => b.iter().any(stmt_has_yield),
+        _ => false,
+    }
 }
 
 #[derive(Clone, Debug)]
-struct Func { name: String, params: Vec<(String, Ty)>, ret: Ty, body: Vec<Stmt> }
+struct Func { name: String, params: Vec<(String, Ty)>, ret: Ty, body: Vec<Stmt>, is_gen: bool }
 
 // ---------------- Lexer ----------------
 
@@ -93,7 +106,7 @@ fn lex(src: &str) -> Result<Vec<T>, String> {
         if c.is_ascii_alphabetic() || c == b'_' {
             let s = i; while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
             let w = core::str::from_utf8(&b[s..i]).unwrap_or("").to_string();
-            let kw = matches!(w.as_str(), "fn"|"let"|"mut"|"return"|"if"|"else"|"while"|"true"|"false"|"drop"|"print");
+            let kw = matches!(w.as_str(), "fn"|"let"|"mut"|"return"|"if"|"else"|"while"|"true"|"false"|"drop"|"print"|"yield");
             o.push(if kw { T::Kw(w) } else { T::Id(w) }); continue;
         }
         let two = if i + 1 < b.len() { &src[i..i + 2] } else { "" };
@@ -159,7 +172,8 @@ impl P {
                     let ret = if self.at("->") { self.bump(); self.parse_type()? } else { Ty::Int };
                     self.eat("{")?;
                     let body = self.parse_block()?;
-                    funcs.push(Func { name, params, ret, body });
+                    let is_gen = body.iter().any(stmt_has_yield);
+                    funcs.push(Func { name, params, ret, body, is_gen });
                 }
                 o => return Err(format!("unexpected at top level: {:?}", o)),
             }
@@ -195,6 +209,9 @@ impl P {
             }
             Some(T::Kw(k)) if k == "return" => {
                 self.bump(); let e = self.parse_expr()?; self.eat(";")?; Ok(Some(Stmt::Return(e)))
+            }
+            Some(T::Kw(k)) if k == "yield" => {
+                self.bump(); let e = self.parse_expr()?; self.eat(";")?; Ok(Some(Stmt::Yield(e)))
             }
             Some(T::Kw(k)) if k == "print" => {
                 self.bump(); self.eat("(")?; let e = self.parse_expr()?; self.eat(")")?; self.eat(";")?;
@@ -594,6 +611,7 @@ impl Ck {
                 for (n, _) in self.vars.clone() { if matches!(after.get(&n).map(|x| x.st), Some(St::Moved)) { if let Some(x) = self.vars.get_mut(&n) { x.st = St::Moved; } } }
             }
             Stmt::Expr(e) => { let _ = self.check_expr(e); }
+            Stmt::Yield(e) => { let _ = self.check_expr(e); }
             Stmt::Block(body) => {
                 let save = self.vars.clone();
                 self.check_stmts(body);
@@ -615,7 +633,10 @@ pub fn check(src: &str) -> Result<(), OwErr> {
     let mut p = P { t: lex(src).map_err(OwErr)?, i: 0 };
     let funcs = p.parse_program().map_err(OwErr)?;
     let mut sigs = BTreeMap::new();
-    for f in &funcs { sigs.insert(f.name.clone(), (f.params.iter().map(|(_, t)| t.clone()).collect(), f.ret.clone())); }
+    for f in &funcs {
+        let ret = if f.is_gen { Ty::List(Box::new(Ty::Int)) } else { f.ret.clone() };
+        sigs.insert(f.name.clone(), (f.params.iter().map(|(_, t)| t.clone()).collect(), ret));
+    }
     for f in &funcs {
         let mut ck = Ck { vars: BTreeMap::new(), sigs: sigs.clone(), cur_ret: f.ret.clone(), err: None };
         for (n, t) in &f.params { ck.vars.insert(n.clone(), VarInfo { ty: t.clone(), mutable: false, st: St::Owned, borrow: Borrow::None }); }
@@ -705,6 +726,7 @@ fn lower_to_flint(src: &str) -> Result<String, String> {
             Stmt::While { cond, body } => { out.push_str(&pad); out.push_str("while "); ex(cond, out); out.push_str(" {\n"); for s in body { st(s, out, ind + 2); } out.push_str(&pad); out.push_str("}\n"); }
             Stmt::Block(b) => { for s in b { st(s, out, ind); } }
             Stmt::Expr(e) => { out.push_str(&pad); ex(e, out); out.push_str(";\n"); }
+            Stmt::Yield(e) => { out.push_str(&pad); out.push_str("__last = "); ex(e, out); out.push_str(";\n"); }
         }
     }
     let mut p = P { t: lex(src)?, i: 0 };
@@ -987,6 +1009,24 @@ fn g_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u16>,
                 return Ok(fv);
             }
             match fns.get(name) {
+                Some(fi) if b.gens.contains(fi) => {
+                    // Generator call: collect all yields into a list.
+                    let fi = *fi;
+                    let gen = b.gen_new(fi, &regs);
+                    let acc = b.coll_op(crate::ssa::CollOp::NewList, &[]);
+                    b.while_loop(
+                        |br| { let t = br.const_bool(true); Ok(t) },
+                        |br| {
+                            let (val, found) = br.gen_step(gen);
+                            let zero = br.const_i64(0);
+                            let none = br.bin(BinOp::Eq, found, zero);
+                            br.if_else(none,
+                                |c| { c.break_loop(); Ok(()) },
+                                |c| { c.builtin(crate::ir::B::Append, &[acc, val], STy::Unit); Ok(()) })?;
+                            Ok(())
+                        }).map_err(|e| format!("{}", e))?;
+                    acc
+                }
                 Some(fi) => b.call(*fi, &regs, STy::I64),
                 None => b.call_extern(name, &regs, STy::I64),
             }
@@ -1022,6 +1062,7 @@ fn g_stmts(b: &mut Sb, stmts: &[Stmt], fns: &alloc::collections::BTreeMap<String
             }
             Stmt::Block(inner) => { g_stmts(b, inner, fns, vars)?; }
             Stmt::Expr(e) => { let _ = gf!(e); }
+            Stmt::Yield(e) => { let r = gf!(e); b.yield_val(r); }
         }
     }
     Ok(())
@@ -1085,7 +1126,7 @@ fn lift_closures(funcs: &mut alloc::vec::Vec<Func>) -> alloc::collections::BTree
                 Stmt::Let { name, mutable, ty, init: Expr::Lambda(params, body_expr) } => {
                     let fidx = (base + lifted.len()) as u16;
                     let fparams: alloc::vec::Vec<(String, Ty)> = params.iter().map(|p| (p.clone(), Ty::Int)).collect();
-                    let lf = Func { name: alloc::format!("__closure_{}_{}", f.name, name), params: fparams, ret: Ty::Int, body: alloc::vec![Stmt::Return(*body_expr)] };
+                    let lf = Func { name: alloc::format!("__closure_{}_{}", f.name, name), params: fparams, ret: Ty::Int, body: alloc::vec![Stmt::Return(*body_expr)], is_gen: false };
                     lifted.push(lf);
                     clos.insert(name.clone(), (fidx, params.len()));
                     newbody.push(Stmt::Let { name, mutable, ty, init: Expr::Closure(fidx) });
@@ -1109,10 +1150,13 @@ pub fn lower_ssa(src: &str) -> Result<SP, String> {
     if let Some(pos) = order.iter().position(|f| f.name == "main") { order.swap(0, pos); }
     let mut idx: alloc::collections::BTreeMap<String, u16> = alloc::collections::BTreeMap::new();
     for (i, f) in order.iter().enumerate() { idx.insert(f.name.clone(), i as u16); }
+    // Generator function indices: a call to one collects its yields into a list.
+    let gens: alloc::collections::BTreeSet<u16> = order.iter().enumerate().filter(|(_, f)| f.is_gen).map(|(i, _)| i as u16).collect();
     let mut pb = SPB::new();
     for f in &order {
         let params: alloc::vec::Vec<(&str, STy)> = f.params.iter().map(|(n, _)| (n.as_str(), STy::I64)).collect();
         let mut b = Sb::new(&f.name, &params);
+        b.gens = gens.clone();
         let mut vars: alloc::collections::BTreeMap<String, Reg> = alloc::collections::BTreeMap::new();
         for (i, (n, _)) in f.params.iter().enumerate() { vars.insert(n.clone(), i as Reg); }
         g_stmts(&mut b, &f.body, &idx, &mut vars).map_err(|e| format!("{}", e))?;
