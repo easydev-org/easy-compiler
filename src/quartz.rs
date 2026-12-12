@@ -44,6 +44,8 @@ enum Expr {
     Lambda(Vec<String>, Box<Expr>),
     /// A lambda lifted to a top-level function (first-class closure value).
     Closure(u16),
+    /// `await expr` — spawn an async call as a task and await its result.
+    Await(Box<Expr>),
     /// `coll[i]` index.
     Index(Box<Expr>, Box<Expr>),
     New(String),               // ClassName()
@@ -76,7 +78,7 @@ fn q_stmt_has_yield(s: &Stmt) -> bool {
 }
 
 #[derive(Clone, Debug)]
-struct Func { name: String, params: Vec<(String, Kind)>, ret: Kind, body: Vec<Stmt>, is_gen: bool }
+struct Func { name: String, params: Vec<(String, Kind)>, ret: Kind, body: Vec<Stmt>, is_gen: bool, is_async: bool }
 
 // ---------------- Lexer ----------------
 
@@ -95,7 +97,7 @@ fn lex(src: &str) -> Result<Vec<T>, String> {
         if c.is_ascii_alphabetic() || c == b'_' {
             let s = i; while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
             let w = core::str::from_utf8(&b[s..i]).unwrap_or("").to_string();
-            let kw = matches!(w.as_str(), "class"|"struct"|"var"|"let"|"weak"|"func"|"return"|"if"|"else"|"while"|"true"|"false"|"init"|"deinit"|"print"|"in"|"yield");
+            let kw = matches!(w.as_str(), "class"|"struct"|"var"|"let"|"weak"|"func"|"return"|"if"|"else"|"while"|"true"|"false"|"init"|"deinit"|"print"|"in"|"yield"|"async"|"await");
             o.push(if kw { T::Kw(w) } else { T::Id(w) }); continue;
         }
         let two = if i + 1 < b.len() { &src[i..i + 2] } else { "" };
@@ -196,6 +198,24 @@ fn parse(src: &str) -> Result<(Vec<ClassDef>, Vec<StructDef>, Vec<Func>), String
                 }
                 if is_class { classes.push(ClassDef { name, fields }); } else { structs.push(StructDef { name, fields }); }
             }
+            Some(T::Kw(k)) if k == "async" => {
+                // `async func name(...) { .. }` (the `async` token is already consumed)
+                if !matches!(p.bump(), Some(T::Kw(x)) if x == "func") { return Err("expected `func` after `async`".into()); }
+                let name = match p.bump() { Some(T::Id(n)) => n, o => return Err(format!("func name, got {:?}", o)) };
+                p.eat("(")?;
+                let mut params = Vec::new();
+                while !p.at(")") {
+                    let pn = match p.bump() { Some(T::Id(n)) => n, o => return Err(format!("param name, got {:?}", o)) };
+                    p.eat(":")?; let pt = p.parse_type(&class_names, &struct_names)?; params.push((pn, pt));
+                    if p.at(",") { p.bump(); }
+                }
+                p.eat(")")?;
+                let ret = if p.at("->") { p.bump(); p.parse_type(&class_names, &struct_names)? } else { Kind::Int };
+                p.eat("{")?;
+                let body = p.parse_block(&class_names, &struct_names)?;
+                let is_gen = body.iter().any(q_stmt_has_yield);
+                funcs.push(Func { name, params, ret, body, is_gen, is_async: true });
+            }
             Some(T::Kw(k)) if k == "func" => {
                 let name = match p.bump() { Some(T::Id(n)) => n, o => return Err(format!("func name, got {:?}", o)) };
                 p.eat("(")?;
@@ -212,7 +232,7 @@ fn parse(src: &str) -> Result<(Vec<ClassDef>, Vec<StructDef>, Vec<Func>), String
                 p.eat("{")?;
                 let body = p.parse_block(&class_names, &struct_names)?;
                 let is_gen = body.iter().any(q_stmt_has_yield);
-                funcs.push(Func { name, params, ret, body, is_gen });
+                funcs.push(Func { name, params, ret, body, is_gen, is_async: false });
             }
             o => return Err(format!("unexpected at top level: {:?}", o)),
         }
@@ -294,9 +314,13 @@ impl P {
         loop { let op = match self.peek() { Some(T::Sym(s)) if s == "+" || s == "-" => s.clone(), _ => break }; self.bump(); let r = self.parse_mul(cl, st)?; l = Expr::Bin(op, Box::new(l), Box::new(r)); }
         Ok(l)
     }
+    fn parse_await(&mut self, cl: &[String], st: &[String]) -> Result<Expr, String> {
+        if matches!(self.peek(), Some(T::Kw(k)) if k == "await") { self.bump(); return Ok(Expr::Await(Box::new(self.parse_postfix(cl, st)?))); }
+        self.parse_postfix(cl, st)
+    }
     fn parse_mul(&mut self, cl: &[String], st: &[String]) -> Result<Expr, String> {
-        let mut l = self.parse_postfix(cl, st)?;
-        loop { let op = match self.peek() { Some(T::Sym(s)) if matches!(s.as_str(), "*"|"/"|"%") => s.clone(), _ => break }; self.bump(); let r = self.parse_postfix(cl, st)?; l = Expr::Bin(op, Box::new(l), Box::new(r)); }
+        let mut l = self.parse_await(cl, st)?;
+        loop { let op = match self.peek() { Some(T::Sym(s)) if matches!(s.as_str(), "*"|"/"|"%") => s.clone(), _ => break }; self.bump(); let r = self.parse_await(cl, st)?; l = Expr::Bin(op, Box::new(l), Box::new(r)); }
         Ok(l)
     }
     fn parse_postfix(&mut self, cl: &[String], st: &[String]) -> Result<Expr, String> {
@@ -420,6 +444,11 @@ impl<'a> Ck<'a> {
                 Kind::Int
             }
             Expr::Closure(_) => Kind::Int,
+            Expr::Await(inner) => {
+                let _ = self.check_expr(inner);
+                if let Expr::Call(name, _) = &**inner { if let Some((_, ret)) = self.sigs.get(name).cloned() { return ret; } }
+                Kind::Int
+            }
             Expr::Index(c, i) => { let ck = self.check_expr(c); let _ = self.check_expr(i); if ck == Kind::List { Kind::Int } else { Kind::Int } }
             Expr::Int(_) => Kind::Int,
             Expr::Bool(_) => Kind::Bool,
@@ -599,6 +628,17 @@ fn q_expr(b: &mut Sb, e: &Expr, cx: &QCtx, vars: &alloc::collections::BTreeMap<S
         }
         Expr::Lambda(_, _) => return Err("quartz: a lambda is only valid as a map/filter/fold argument".into()),
         Expr::Closure(fi) => (b.make_closure(*fi, &[]), K::Int),
+        Expr::Await(inner) => {
+            if let Expr::Call(name, args) = &**inner {
+                if let Some(fi) = cx.fns.get(name).copied() {
+                    let mut regs = alloc::vec::Vec::new();
+                    for a in args { regs.push(q_expr(b, a, cx, vars)?.0); }
+                    let h = b.spawn_task(fi, &regs);
+                    return Ok((b.await_task(h), K::Int));
+                }
+            }
+            q_expr(b, inner, cx, vars)?
+        }
         Expr::Index(c, i) => {
             let cv = q_expr(b, c, cx, vars)?.0;
             let iv = q_expr(b, i, cx, vars)?.0;
@@ -945,7 +985,7 @@ fn lift_closures(funcs: &mut alloc::vec::Vec<Func>) -> alloc::collections::BTree
                 Stmt::Var { name, kind, init: Expr::Lambda(params, body_expr), weak } => {
                     let fidx = (base + lifted.len()) as u16;
                     let fparams: alloc::vec::Vec<(String, Kind)> = params.iter().map(|p| (p.clone(), Kind::Int)).collect();
-                    lifted.push(Func { name: alloc::format!("__closure_{}_{}", f.name, name), params: fparams, ret: Kind::Int, body: alloc::vec![Stmt::Return(*body_expr)], is_gen: false });
+                    lifted.push(Func { name: alloc::format!("__closure_{}_{}", f.name, name), params: fparams, ret: Kind::Int, body: alloc::vec![Stmt::Return(*body_expr)], is_gen: false, is_async: false });
                     clos.insert(name.clone(), (fidx, params.len()));
                     nb.push(Stmt::Var { name, kind, init: Expr::Closure(fidx), weak });
                 }
