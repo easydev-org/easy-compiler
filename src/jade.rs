@@ -2734,6 +2734,31 @@ fun [i64].partition(pred: (i64) -> bool) -> Partition { var yes: [i64] = []
 fun [i64].countBy(pred: (i64) -> bool) -> i64 { var c = 0
   for x in self { if pred(x) { c = c + 1 } }
   return c }
+fun [i64].sumOf(g: (i64) -> i64) -> i64 { return self.fold(0) { a, x -> a + g(x) } }
+fun [i64].sortedBy(key: (i64) -> i64) -> [i64] { var r = [] + self
+  var i = 1
+  while i < r.len() { var j = i
+    while j > 0 && key(r[j-1]) > key(r[j]) { val t = r[j-1]
+      r[j-1] = r[j]
+      r[j] = t
+      j = j - 1 }
+    i = i + 1 }
+  return r }
+fun [i64].minBy(key: (i64) -> i64) -> i64 { if self.len() == 0 { return 0 }
+  var best = self[0]
+  var bestk = key(self[0])
+  for x in self { val k = key(x)
+    if k < bestk { bestk = k
+      best = x } }
+  return best }
+fun [i64].maxBy(key: (i64) -> i64) -> i64 { if self.len() == 0 { return 0 }
+  var best = self[0]
+  var bestk = key(self[0])
+  for x in self { val k = key(x)
+    if k > bestk { bestk = k
+      best = x } }
+  return best }
+fun [i64].countIf(pred: (i64) -> bool) -> i64 { return self.countBy(pred) }
 "#;
 
 
