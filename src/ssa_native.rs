@@ -32,6 +32,9 @@
 //! - identity objects (NewObj/ObjGet/ObjSet/ObjRelease) with a real refcount: the object heap lives at
 //!   DATA_OFFSET+8MiB; releasing the last strong ref decrements to 0 and writes "deinit" to stdout, so
 //!   ARC deinit is observable on the native backend
+//! - actor mailboxes (SendMsg/RecvTag/RecvAny): an in-segment mailbox at DATA_OFFSET+12MiB; messages
+//!   are (tag,value) pairs; selective receive compares tags and shifts order (FIFO), rendering
+//!   "tag=val"/"none" -- so Onyx actor messaging is observable on the native backend
 //! - async tasks (SpawnTask/Await): SpawnTask runs the task eagerly, stores its result in an mmap
 //!   heap cell, returns the cell as the handle; Await loads it (SpawnDyn still interpreter)
 //!
@@ -288,10 +291,11 @@ pub fn compile_program_elf_for(p: &Program, target: easy_elf::Target) -> Result<
             // reserve a writable data segment for the yield buffer.
             let has_gen = p.funcs.iter().any(|f| f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::GenNew(..) | Inst::Yield(..)))));
             let has_obj = p.funcs.iter().any(|f| f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::NewObj(..)))));
+            let has_mbox = p.funcs.iter().any(|f| f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::SendMsg(..) | Inst::RecvTag(..) | Inst::RecvAny(..)))));
             let has_str = !str_blob.is_empty();
             // The object heap lives at DATA_OFFSET+8MiB and the string heap at DATA_OFFSET+4MiB, so any
             // program using strings or classes needs a writable data segment large enough for those.
-            if has_str || has_obj {
+            if has_str || has_obj || has_mbox {
                 // Reserve 16 MiB so both the string heap (+4MiB) and object heap (+8MiB) fit.
                 let data_len = (str_blob.len() as u64 + 16 * 1024 * 1024).max(1024);
                 Ok(easy_elf::build_for_data_bytes_at(target, &code, 0, &str_blob, data_len, data_va_aligned))
@@ -747,6 +751,202 @@ fn emit_obj_release(fb: &mut FunctionBuilder, funcrefs: &[ir::FuncRef], ptr: ir:
     fb.switch_to_block(done_b);
 }
 
+/// Render an i64 as a decimal packed string (ptr<<32|len) into a fresh string-heap buffer.
+fn emit_int_to_str(fb: &mut FunctionBuilder, data_va: u64, v: ir::Value) -> ir::Value {
+    let slot = fb.create_sized_stack_slot(ir::StackSlotData::new(ir::StackSlotKind::ExplicitSlot, 32, 3));
+    let buf = fb.ins().stack_addr(types::I64, slot, 0);
+    let end = fb.ins().iadd_imm(buf, 32);
+    let zero = fb.ins().iconst(types::I64, 0);
+    let neg = fb.ins().icmp(ir::condcodes::IntCC::SignedLessThan, v, zero);
+    let negv = fb.ins().ineg(v);
+    let absv = fb.ins().select(neg, negv, v);
+    let ten = fb.ins().iconst(types::I64, 10);
+    let mut cur = end;
+    let mut rem = absv;
+    for _ in 0..20 {
+        let d = fb.ins().srem(rem, ten);
+        let q = fb.ins().sdiv(rem, ten);
+        let remnz = fb.ins().icmp_imm(ir::condcodes::IntCC::NotEqual, rem, 0);
+        let cur1 = fb.ins().iadd_imm(cur, -1);
+        let ch64 = fb.ins().iadd_imm(d, 48);
+        let ch = fb.ins().ireduce(types::I8, ch64);
+        fb.ins().store(ir::MemFlags::new(), ch, cur1, 0);
+        cur = fb.ins().select(remnz, cur1, cur);
+        rem = q;
+    }
+    let was_zero = fb.ins().icmp_imm(ir::condcodes::IntCC::Equal, absv, 0);
+    let cur0 = fb.ins().iadd_imm(cur, -1);
+    let zc = fb.ins().iconst(types::I8, 48);
+    fb.ins().store(ir::MemFlags::new(), zc, cur0, 0);
+    cur = fb.ins().select(was_zero, cur0, cur);
+    let cm = fb.ins().iadd_imm(cur, -1);
+    let minus = fb.ins().iconst(types::I8, 45);
+    fb.ins().store(ir::MemFlags::new(), minus, cm, 0);
+    let start = fb.ins().select(neg, cm, cur);
+    let len = fb.ins().isub(end, start);
+    // copy [start, start+len) into a heap buffer and return packed.
+    let dst = emit_str_alloc(fb, data_va, len);
+    let zoff = fb.ins().iconst(types::I64, 0);
+    emit_memcpy(fb, dst, start, len, zoff);
+    let packed = fb.ins().ishl_imm(dst, 32);
+    fb.ins().bor(packed, len)
+}
+
+/// A packed constant `<NUL>`-free string built at runtime into the string heap (for "none", "=").
+fn emit_const_bytes(fb: &mut FunctionBuilder, data_va: u64, bytes: &[u8]) -> ir::Value {
+    let n = fb.ins().iconst(types::I64, bytes.len() as i64);
+    let base = emit_str_alloc(fb, data_va, n);
+    for (i, b) in bytes.iter().enumerate() {
+        let c = fb.ins().iconst(types::I8, *b as i64);
+        fb.ins().store(ir::MemFlags::new(), c, base, i as i32);
+    }
+    let packed = fb.ins().ishl_imm(base, 32);
+    fb.ins().bor(packed, n)
+}
+
+/// One actor-mailbox entry: `[tag_packed: i64][val: i64]` (16 bytes). The mailbox is a static area in
+/// the data segment at DATA_OFFSET+12MiB: word 0 = count, then CAP entries.
+const MBOX_BASE: u64 = 12 * 1024 * 1024;
+const MBOX_CAP: i64 = 1024;
+
+fn mbox_count_addr(data_va: u64) -> u64 { data_va + MBOX_BASE }
+fn mbox_entry_addr(data_va: u64, idx: ir::Value, fb: &mut FunctionBuilder) -> ir::Value {
+    // return a runtime address = base + 8 + idx*16
+    let base = fb.ins().iconst(types::I64, (data_va + MBOX_BASE + 8) as i64);
+    let off = fb.ins().imul_imm(idx, 16);
+    fb.ins().iadd(base, off)
+}
+
+/// `send(tag, val)`: append `(tag_packed, val)` to the mailbox (count increments).
+fn emit_send_msg(fb: &mut FunctionBuilder, data_va: u64, tag: ir::Value, val: ir::Value) {
+    let caddr = fb.ins().iconst(types::I64, mbox_count_addr(data_va) as i64);
+    let cnt = fb.ins().load(types::I64, ir::MemFlags::new(), caddr, 0);
+    let slot = mbox_entry_addr(data_va, cnt, fb);
+    fb.ins().store(ir::MemFlags::new(), tag, slot, 0);
+    fb.ins().store(ir::MemFlags::new(), val, slot, 8);
+    let nc = fb.ins().iadd_imm(cnt, 1);
+    fb.ins().store(ir::MemFlags::new(), nc, caddr, 0);
+}
+
+/// Build a packed "tag=val" message string from a tag and an int value.
+fn emit_msg_str(fb: &mut FunctionBuilder, data_va: u64, tag: ir::Value, val: ir::Value) -> ir::Value {
+    let eq = emit_const_bytes(fb, data_va, b"=");
+    let a = emit_str_concat_native(fb, data_va, tag, eq);
+    let iv = emit_int_to_str(fb, data_va, val);
+    emit_str_concat_native(fb, data_va, a, iv)
+}
+
+/// `dst = recv {tag}`: find first entry whose tag equals `tag` (byte compare), remove it (shift the
+/// remainder down to preserve order), and return the packed "tag=val" string; if not found return
+/// the packed "none". Result is a string value.
+fn emit_recv_tag(fb: &mut FunctionBuilder, data_va: u64, tag: ir::Value) -> ir::Value {
+    let caddr = fb.ins().iconst(types::I64, mbox_count_addr(data_va) as i64);
+    let cnt = fb.ins().load(types::I64, ir::MemFlags::new(), caddr, 0);
+    // scan i in 0..cnt
+    let i_slot = fb.create_sized_stack_slot(ir::StackSlotData::new(ir::StackSlotKind::ExplicitSlot, 8, 3));
+    let i_addr = fb.ins().stack_addr(types::I64, i_slot, 0);
+    let zero = fb.ins().iconst(types::I64, 0);
+    fb.ins().store(ir::MemFlags::new(), zero, i_addr, 0);
+    let found_slot = fb.create_sized_stack_slot(ir::StackSlotData::new(ir::StackSlotKind::ExplicitSlot, 8, 3));
+    let found_addr = fb.ins().stack_addr(types::I64, found_slot, 0);
+    let m1 = fb.ins().iconst(types::I64, -1);
+    fb.ins().store(ir::MemFlags::new(), m1, found_addr, 0);
+    let res_slot = fb.create_sized_stack_slot(ir::StackSlotData::new(ir::StackSlotKind::ExplicitSlot, 8, 3));
+    let res_addr = fb.ins().stack_addr(types::I64, res_slot, 0);
+
+    let hdr = fb.create_block();
+    let body = fb.create_block();
+    let after = fb.create_block();
+    fb.ins().jump(hdr, &[]);
+    fb.switch_to_block(hdr);
+    let i = fb.ins().load(types::I64, ir::MemFlags::new(), i_addr, 0);
+    let done = fb.ins().icmp(ir::condcodes::IntCC::SignedGreaterThanOrEqual, i, cnt);
+    fb.ins().brif(done, after, &[], body, &[]);
+    fb.switch_to_block(body);
+    let eaddr = mbox_entry_addr(data_va, i, fb);
+    let etag = fb.ins().load(types::I64, ir::MemFlags::new(), eaddr, 0);
+    let cmp = emit_str_cmp_native(fb, etag, tag);
+    let hit = fb.ins().icmp_imm(ir::condcodes::IntCC::Equal, cmp, 0);
+    let nxt = fb.create_block();
+    let hitb = fb.create_block();
+    fb.ins().brif(hit, hitb, &[], nxt, &[]);
+    fb.switch_to_block(hitb);
+    fb.ins().store(ir::MemFlags::new(), i, found_addr, 0);
+    fb.ins().jump(after, &[]);
+    fb.switch_to_block(nxt);
+    let ni = fb.ins().iadd_imm(i, 1);
+    fb.ins().store(ir::MemFlags::new(), ni, i_addr, 0);
+    fb.ins().jump(hdr, &[]);
+
+    fb.switch_to_block(after);
+    let found = fb.ins().load(types::I64, ir::MemFlags::new(), found_addr, 0);
+    let none = emit_const_bytes(fb, data_va, b"none");
+    fb.ins().store(ir::MemFlags::new(), none, res_addr, 0);
+    let isfound = fb.ins().icmp_imm(ir::condcodes::IntCC::SignedGreaterThanOrEqual, found, 0);
+    let fa = fb.create_block();
+    let fin = fb.create_block();
+    fb.ins().brif(isfound, fa, &[], fin, &[]);
+    fb.switch_to_block(fa);
+    // build msg from entry[found]; then shift entries (found+1..cnt) down by one; cnt-1
+    let faddr = mbox_entry_addr(data_va, found, fb);
+    let ftag = fb.ins().load(types::I64, ir::MemFlags::new(), faddr, 0);
+    let fval = fb.ins().load(types::I64, ir::MemFlags::new(), faddr, 8);
+    let msg = emit_msg_str(fb, data_va, ftag, fval);
+    fb.ins().store(ir::MemFlags::new(), msg, res_addr, 0);
+    // shift: j in found..cnt-1 : entry[j] = entry[j+1]
+    let j_slot = fb.create_sized_stack_slot(ir::StackSlotData::new(ir::StackSlotKind::ExplicitSlot, 8, 3));
+    let j_addr = fb.ins().stack_addr(types::I64, j_slot, 0);
+    fb.ins().store(ir::MemFlags::new(), found, j_addr, 0);
+    let sh = fb.create_block(); let shb = fb.create_block(); let shd = fb.create_block();
+    fb.ins().jump(sh, &[]);
+    fb.switch_to_block(sh);
+    let j = fb.ins().load(types::I64, ir::MemFlags::new(), j_addr, 0);
+    let lim = fb.ins().iadd_imm(cnt, -1);
+    let jdone = fb.ins().icmp(ir::condcodes::IntCC::SignedGreaterThanOrEqual, j, lim);
+    fb.ins().brif(jdone, shd, &[], shb, &[]);
+    fb.switch_to_block(shb);
+    let dj = mbox_entry_addr(data_va, j, fb);
+    let nj = fb.ins().iadd_imm(j, 1);
+    let sj = mbox_entry_addr(data_va, nj, fb);
+    let t2 = fb.ins().load(types::I64, ir::MemFlags::new(), sj, 0);
+    let v2 = fb.ins().load(types::I64, ir::MemFlags::new(), sj, 8);
+    fb.ins().store(ir::MemFlags::new(), t2, dj, 0);
+    fb.ins().store(ir::MemFlags::new(), v2, dj, 8);
+    fb.ins().store(ir::MemFlags::new(), nj, j_addr, 0);
+    fb.ins().jump(sh, &[]);
+    fb.switch_to_block(shd);
+    let nc = fb.ins().iadd_imm(cnt, -1);
+    fb.ins().store(ir::MemFlags::new(), nc, caddr, 0);
+    fb.ins().jump(fin, &[]);
+    fb.switch_to_block(fin);
+    fb.ins().load(types::I64, ir::MemFlags::new(), res_addr, 0)
+}
+
+/// `dst = recv` (any): take the last mailbox entry, return packed "tag=val", else "none".
+fn emit_recv_any(fb: &mut FunctionBuilder, data_va: u64) -> ir::Value {
+    let caddr = fb.ins().iconst(types::I64, mbox_count_addr(data_va) as i64);
+    let cnt = fb.ins().load(types::I64, ir::MemFlags::new(), caddr, 0);
+    let res_slot = fb.create_sized_stack_slot(ir::StackSlotData::new(ir::StackSlotKind::ExplicitSlot, 8, 3));
+    let res_addr = fb.ins().stack_addr(types::I64, res_slot, 0);
+    let none = emit_const_bytes(fb, data_va, b"none");
+    fb.ins().store(ir::MemFlags::new(), none, res_addr, 0);
+    let nonzero = fb.ins().icmp_imm(ir::condcodes::IntCC::SignedGreaterThan, cnt, 0);
+    let body = fb.create_block();
+    let fin = fb.create_block();
+    fb.ins().brif(nonzero, body, &[], fin, &[]);
+    fb.switch_to_block(body);
+    let idx = fb.ins().iadd_imm(cnt, -1);
+    let eaddr = mbox_entry_addr(data_va, idx, fb);
+    let etag = fb.ins().load(types::I64, ir::MemFlags::new(), eaddr, 0);
+    let eval = fb.ins().load(types::I64, ir::MemFlags::new(), eaddr, 8);
+    let msg = emit_msg_str(fb, data_va, etag, eval);
+    fb.ins().store(ir::MemFlags::new(), msg, res_addr, 0);
+    fb.ins().store(ir::MemFlags::new(), idx, caddr, 0);
+    fb.ins().jump(fin, &[]);
+    fb.switch_to_block(fin);
+    fb.ins().load(types::I64, ir::MemFlags::new(), res_addr, 0)
+}
+
 /// `dst = uppercase/lowercase(s)`: copy bytes into a fresh heap buffer, mapping ASCII case.
 fn emit_str_case_native(fb: &mut FunctionBuilder, data_va: u64, s: ir::Value, upper: bool) -> ir::Value {
     let ptr = fb.ins().ushr_imm(s, 32);
@@ -1184,6 +1384,8 @@ fn str_regs(f: &Func) -> alloc::collections::BTreeSet<u32> {
                 match ins {
                     Inst::Str(r, _) => seeds.push(*r),
                     Inst::CollOp(r, crate::ssa::CollOp::ListGet, a) | Inst::CollOp(r, crate::ssa::CollOp::DictGet, a) => { if let Some(x)=a.first() { if str_lists.contains(x) { seeds.push(*r); } } },
+                    // recv messages render as a packed "tag=val" / "none" string.
+                    Inst::RecvTag(r, _) | Inst::RecvAny(r) => seeds.push(*r),
                     Inst::Copy(r, a) => if is_str.contains(a) { seeds.push(*r); },
                     Inst::Bin(r, BinOp::Add, a, b2) => if is_str.contains(a) && is_str.contains(b2) { seeds.push(*r); },
                     Inst::Builtin(r, crate::ir::B::Upper | crate::ir::B::Lower | crate::ir::B::Strip | crate::ir::B::Replace, a) => if let Some(x)=a.first() { if is_str.contains(x) { seeds.push(*r); } },
@@ -1446,7 +1648,12 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, s
             let ptr = get(reg_val, *obj)?;
             emit_obj_release(fb, funcrefs, ptr);
         }
-        Inst::ObjRoot(_) | Inst::Schedule(_) | Inst::SendMsg(_, _) | Inst::LocalSet(_, _, _) => { /* gated out of native subset */ }
+        Inst::SendMsg(tag, val) => {
+            let t = get(reg_val, *tag)?;
+            let v = get(reg_val, *val)?;
+            emit_send_msg(fb, data_va, t, v);
+        }
+        Inst::ObjRoot(_) | Inst::Schedule(_) | Inst::LocalSet(_, _, _) => { /* gated out of native subset */ }
         Inst::MakeClosure(r, fidx, caps) => {
             // Record the static target + its captured registers; materialise a code pointer (sentinel
             // patched to base+starts[fidx]). Captures are passed as leading args on Apply (the lifted
@@ -1496,7 +1703,16 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, s
             let x = fb.ins().iconst(types::I64, sentinel as i64);
             reg_val.insert(*r, x);
         }
-        Inst::RecvTag(r, _) | Inst::RecvAny(r) | Inst::MapOp(r, _, _)
+        Inst::RecvTag(r, tag) => {
+            let t = get(reg_val, *tag)?;
+            let v = emit_recv_tag(fb, data_va, t);
+            reg_val.insert(*r, v);
+        }
+        Inst::RecvAny(r) => {
+            let v = emit_recv_any(fb, data_va);
+            reg_val.insert(*r, v);
+        }
+        Inst::MapOp(r, _, _)
         | Inst::MakeClosure(r, _, _) | Inst::CallInd(r, _, _) | Inst::CallInd2(r, _, _, _) | Inst::Apply(r, _, _)
         | Inst::MakeThunk(r, _, _) | Inst::Force(r, _)
         | Inst::ArrOp(r, _, _) | Inst::NewAgg(r, _)
