@@ -258,3 +258,11 @@ fn native_string_split_len() {
     assert_eq!(run_native_out("fun main() -> i64 { print(len(\"a,b,c\".split(\",\")))\nreturn 0 }").1, "3\n");
     assert_eq!(run_native_out("fun main() -> i64 { print(len(\"hello\".split(\",\")))\nreturn 0 }").1, "1\n");
 }
+
+#[test]
+fn native_split_elements_are_strings() {
+    // split()[i] elements are tracked as strings: len/print/uppercase work on them.
+    assert_eq!(run_native_out("fun main() -> i64 { var p = \"a,bb,ccc\".split(\",\")\nprint(len(p[1]))\nreturn 0 }").1, "2\n");
+    assert_eq!(run_native_out("fun main() -> i64 { var p = \"x,y,z\".split(\",\")\nprint(p[0] + p[1] + p[2])\nreturn 0 }").1, "xyz\n");
+    assert_eq!(run_native_out("fun main() -> i64 { var p = \"ab,cd\".split(\",\")\nprint(p[1].uppercase())\nreturn 0 }").1, "CD\n");
+}

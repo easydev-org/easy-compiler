@@ -463,3 +463,18 @@ fn string_split_wasm() {
         assert_eq!(run_wasm(&w, "splitc").expect("node run"), vec!["1"]);
     }
 }
+
+#[test]
+fn split_elements_are_strings_wasm() {
+    // split()[i] elements are treated as strings (list-of-str tracking).
+    let mut f = FnBuilder::new("main", &[]);
+    let h = f.const_str("x,y,z"); let sep = f.const_str(",");
+    let p = f.builtin(easy_lang_compiler::ir::B::Split, &[h, sep], Ty::Unit);
+    let i0 = f.const_i64(0); let e0 = f.coll_op(CollOp::ListGet, &[p, i0]); f.print(e0);
+    let i1 = f.const_i64(1); let e1 = f.coll_op(CollOp::ListGet, &[p, i1]); f.print(e1);
+    let mut pb = ProgramBuilder::new(); pb.add(f.finish());
+    let w = easy_lang_compiler::ssa_wasm::SsaWasmBackend.compile_ssa(&pb.build().unwrap()).expect("wasm");
+    if have_node() {
+        assert_eq!(run_wasm(&w, "splitstr").expect("node run"), vec!["x", "y"]);
+    }
+}

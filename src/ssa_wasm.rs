@@ -153,6 +153,7 @@ fn wasm_list_regs(f: &Func) -> alloc::collections::BTreeSet<u32> {
                     Inst::Copy(r, a) => if is_list.contains(a) { seeds.push(*r); },
                     Inst::CollOp(_, CollOp::ListGet, a) => { if let Some(x) = a.first() { seeds.push(*x); } }
                     Inst::Builtin(r, crate::ir::B::Append, a) => { if let Some(x) = a.first() { seeds.push(*x); } seeds.push(*r); }
+                    Inst::Builtin(r, crate::ir::B::Split, _) => seeds.push(*r),
                     _ => {}
                 }
             }
@@ -291,8 +292,36 @@ fn emit_dict_lookup_wasm(out: &mut Vec<u8>, l: &Layout, dict: Reg, key: Reg, dfl
 
 /// Registers statically holding a STRING (packed ptr<<32|len): Str defines; Copy/Jmp/Br propagate;
 /// Bin(Add) of two strings yields a string.
+
+fn wasm_str_list_regs(f: &Func) -> alloc::collections::BTreeSet<u32> {
+    use crate::ssa::{Inst, Term};
+    let mut is_ls: alloc::collections::BTreeSet<u32> = alloc::collections::BTreeSet::new();
+    loop {
+        let mut changed = false;
+        let mut seeds: Vec<u32> = Vec::new();
+        for b in &f.blocks {
+            for ins in &b.insts {
+                match ins {
+                    Inst::Builtin(r, crate::ir::B::Split, _) => seeds.push(*r),
+                    Inst::Copy(r, a) => if is_ls.contains(a) { seeds.push(*r); },
+                    _ => {}
+                }
+            }
+            match &b.term {
+                Term::Jmp(t, args) => { let tp=&f.blocks[*t as usize].params; for (p,a) in tp.iter().zip(args){ if is_ls.contains(a){ seeds.push(*p);} } }
+                Term::Br(_,t,ta,e,ea) => { let tp=&f.blocks[*t as usize].params; for (p,a) in tp.iter().zip(ta){ if is_ls.contains(a){ seeds.push(*p);} } let ep=&f.blocks[*e as usize].params; for (p,a) in ep.iter().zip(ea){ if is_ls.contains(a){ seeds.push(*p);} } }
+                _ => {}
+            }
+        }
+        for r in seeds { if is_ls.insert(r) { changed = true; } }
+        if !changed { break; }
+    }
+    is_ls
+}
+
 fn wasm_str_regs(f: &Func) -> alloc::collections::BTreeSet<u32> {
     use crate::ssa::{CollOp, Inst, Term};
+    let str_lists = wasm_str_list_regs(f);
     let mut is_str: alloc::collections::BTreeSet<u32> = alloc::collections::BTreeSet::new();
     loop {
         let mut changed = false;
@@ -302,6 +331,7 @@ fn wasm_str_regs(f: &Func) -> alloc::collections::BTreeSet<u32> {
                 match ins {
                     Inst::Str(r, _) => seeds.push(*r),
                     Inst::Copy(r, a) => if is_str.contains(a) { seeds.push(*r); },
+                    Inst::CollOp(r, CollOp::ListGet, a) | Inst::CollOp(r, CollOp::DictGet, a) => { if let Some(x)=a.first() { if str_lists.contains(x) { seeds.push(*r); } } }
                     Inst::Bin(r, BinOp::Add, a, b2) => if is_str.contains(a) && is_str.contains(b2) { seeds.push(*r); },
                     Inst::CollOp(r, CollOp::Slice, a) => if let Some(x) = a.first() { if is_str.contains(x) { seeds.push(*r); } },
                     Inst::Builtin(r, crate::ir::B::Upper | crate::ir::B::Lower | crate::ir::B::Strip | crate::ir::B::Replace, a) => if let Some(x) = a.first() { if is_str.contains(x) { seeds.push(*r); } },

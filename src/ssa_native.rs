@@ -26,7 +26,8 @@
 //!   lookup is a linear scan, insert appends, update overwrites (index-assign m[k]=v supported)
 //! - strings (literals packed ptr<<32|len in a writable data segment at DATA_OFFSET; `len`,
 //!   `+` concat, `uppercase`/`lowercase`, `trim`, `find`, `replace`, `split` (-> [str] list), and
-//!   `==`/`!=`/`<`/`>`/`<=`/`>=` (lexicographic) via a data-segment bump heap), and `Print` wired to the write(1,..) syscall so output
+//!   `==`/`!=`/`<`/`>`/`<=`/`>=` (lexicographic) via a data-segment bump heap); list-of-str tracking
+//!   makes `split()[i]` elements behave as strings), and `Print` wired to the write(1,..) syscall so output
 //!   is observable (strings written raw, integers rendered to decimal)
 //! - async tasks (SpawnTask/Await): SpawnTask runs the task eagerly, stores its result in an mmap
 //!   heap cell, returns the cell as the handle; Await loads it (SpawnDyn still interpreter)
@@ -1071,8 +1072,38 @@ fn emit_dict_lookup(fb: &mut FunctionBuilder, dict: ir::Value, key: ir::Value, d
 /// NewList/Concat define lists; Copy/Jmp/Br args propagate list-ness to the destination register/param;
 /// Append returns its list; and the operands of Len/ListGet/DictGet/Append/Concat are lists.
 
+
+/// Registers holding a list whose ELEMENTS are strings (e.g. the result of `split`). Propagated
+/// through Copy/Jmp/Br so `p = s.split(..)` then `p[i]` (ListGet/DictGet) yields a string.
+fn str_list_regs(f: &Func) -> alloc::collections::BTreeSet<u32> {
+    use crate::ssa::{Inst, Term};
+    let mut is_ls: alloc::collections::BTreeSet<u32> = alloc::collections::BTreeSet::new();
+    loop {
+        let mut changed = false;
+        let mut seeds: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
+        for b in &f.blocks {
+            for ins in &b.insts {
+                match ins {
+                    Inst::Builtin(r, crate::ir::B::Split, _) => seeds.push(*r),
+                    Inst::Copy(r, a) => if is_ls.contains(a) { seeds.push(*r); },
+                    _ => {}
+                }
+            }
+            match &b.term {
+                Term::Jmp(t, args) => { let tp=&f.blocks[*t as usize].params; for (p,a) in tp.iter().zip(args){ if is_ls.contains(a){ seeds.push(*p);} } }
+                Term::Br(_,t,ta,e,ea) => { let tp=&f.blocks[*t as usize].params; for (p,a) in tp.iter().zip(ta){ if is_ls.contains(a){ seeds.push(*p);} } let ep=&f.blocks[*e as usize].params; for (p,a) in ep.iter().zip(ea){ if is_ls.contains(a){ seeds.push(*p);} } }
+                _ => {}
+            }
+        }
+        for r in seeds { if is_ls.insert(r) { changed = true; } }
+        if !changed { break; }
+    }
+    is_ls
+}
+
 fn str_regs(f: &Func) -> alloc::collections::BTreeSet<u32> {
     use crate::ssa::{Inst, Term};
+    let str_lists = str_list_regs(f);
     let mut is_str: alloc::collections::BTreeSet<u32> = alloc::collections::BTreeSet::new();
     loop {
         let mut changed = false;
@@ -1081,6 +1112,7 @@ fn str_regs(f: &Func) -> alloc::collections::BTreeSet<u32> {
             for ins in &b.insts {
                 match ins {
                     Inst::Str(r, _) => seeds.push(*r),
+                    Inst::CollOp(r, crate::ssa::CollOp::ListGet, a) | Inst::CollOp(r, crate::ssa::CollOp::DictGet, a) => { if let Some(x)=a.first() { if str_lists.contains(x) { seeds.push(*r); } } },
                     Inst::Copy(r, a) => if is_str.contains(a) { seeds.push(*r); },
                     Inst::Bin(r, BinOp::Add, a, b2) => if is_str.contains(a) && is_str.contains(b2) { seeds.push(*r); },
                     Inst::Builtin(r, crate::ir::B::Upper | crate::ir::B::Lower | crate::ir::B::Strip | crate::ir::B::Replace, a) => if let Some(x)=a.first() { if is_str.contains(x) { seeds.push(*r); } },
