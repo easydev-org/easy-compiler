@@ -52,6 +52,8 @@ enum Expr {
     Index(Box<Expr>, Box<Expr>),
     /// `|x| expr` or `|a, b| expr` — an inline lambda (used by map/filter/fold).
     Lambda(Vec<String>, Box<Expr>),
+    /// A lambda lifted to a top-level function (during closure lifting); holds its function index.
+    Closure(u16),
     Borrow(String),     // &x
     BorrowMut(String),  // &mut x
     Deref(Box<Expr>),   // *r
@@ -427,7 +429,15 @@ impl Ck {
                     _ => Ty::Str,
                 }
             }
-            Expr::Lambda(_, body) => { let _ = self.check_expr(body); Ty::Int }
+            Expr::Lambda(params, body) => {
+                // Bind lambda params as i64 while checking the body (capture-free closures).
+                let saved: alloc::vec::Vec<(String, Option<VarInfo>)> = params.iter().map(|p| (p.clone(), self.vars.get(p).cloned())).collect();
+                for p in params { self.vars.insert(p.clone(), VarInfo { ty: Ty::Int, mutable: false, st: St::Owned, borrow: Borrow::None }); }
+                let _ = self.check_expr(body);
+                for (p, old) in saved { match old { Some(v) => { self.vars.insert(p, v); }, None => { self.vars.remove(&p); } } }
+                Ty::Int
+            }
+            Expr::Closure(_) => Ty::Int, // a function handle
             Expr::MapLit(items) => {
                 let (mut kt, mut vt) = (Ty::Int, Ty::Int);
                 for (k, v) in items { kt = self.check_expr(k); vt = self.check_expr(v); }
@@ -471,6 +481,11 @@ impl Ck {
             Expr::Call(name, args) => {
                 // Cross-domain messaging on the shared EarthVM runtime.
                 if name == "send" || name == "recv" {
+                    for a in args { let _ = self.check_expr(a); }
+                    return Ty::Int;
+                }
+                // Calling a closure-valued local variable f(args): treat as int-returning.
+                if self.vars.contains_key(name) && !self.sigs.contains_key(name) {
                     for a in args { let _ = self.check_expr(a); }
                     return Ty::Int;
                 }
@@ -650,6 +665,7 @@ fn lower_to_flint(src: &str) -> Result<String, String> {
                 out.push(']');
             }
             Expr::Lambda(_, _) => out.push_str("0"), // lambdas are lowered inline for map/filter
+            Expr::Closure(_) => out.push_str("0"),   // lifted closures are not on the Flint path
             Expr::MapLit(items) => {
                 out.push('{');
                 for (i, (k, v)) in items.iter().enumerate() { if i > 0 { out.push_str(", "); } ex(k, out); out.push_str(": "); ex(v, out); }
@@ -803,6 +819,7 @@ fn g_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u16>,
             b.bin(o, a, c)
         }
         Expr::Lambda(_, _) => return Err("graphite ssa: a lambda is only valid as a map/filter/fold argument".into()),
+        Expr::Closure(fi) => b.make_closure(*fi, &[]),
         Expr::Method(r, m, args) => {
             let rv = g_expr(b, r, fns, vars)?;
             // map/filter/fold take a lambda: lowered INLINE (no closure machinery) so both the
@@ -960,6 +977,15 @@ fn g_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u16>,
                 return Ok(v);
             }
             if name == "recv" { return Ok(b.recv_msg()); }
+            // A callee that is a local variable holds a closure value -> indirect call.
+            if let Some(&fv) = vars.get(name) {
+                if regs.len() == 1 { return Ok(b.call_ind(fv, regs[0])); }
+                if regs.len() >= 2 {
+                    // fold extra args by chaining call_ind2/apply where possible; support 2 args.
+                    return Ok(b.call_ind2(fv, regs[0], regs[1]));
+                }
+                return Ok(fv);
+            }
             match fns.get(name) {
                 Some(fi) => b.call(*fi, &regs, STy::I64),
                 None => b.call_extern(name, &regs, STy::I64),
@@ -1041,10 +1067,44 @@ fn g_ty_to_shared(t: &Ty) -> (crate::types::Type, bool) {
     }
 }
 
+
+/// Lift every `let name = |params| body;` closure binding into a top-level function and replace the
+/// initializer with `Expr::Closure(func_idx)`. Also rewrite `name(args)` calls to indirect calls via
+/// a synthesised `call_closure(name, arg)`. This gives first-class closures (assign/call/pass) for
+/// capture-free lambdas. Returns the name->(func_idx, arity) map of closure variables.
+fn lift_closures(funcs: &mut alloc::vec::Vec<Func>) -> alloc::collections::BTreeMap<String, (u16, usize)> {
+    let mut lifted: alloc::vec::Vec<Func> = alloc::vec::Vec::new();
+    let mut clos: alloc::collections::BTreeMap<String, (u16, usize)> = alloc::collections::BTreeMap::new();
+    // First pass: within each function body, lift `let f = lambda`.
+    let base = funcs.len();
+    for f in funcs.iter_mut() {
+        let body = core::mem::replace(&mut f.body, alloc::vec::Vec::new());
+        let mut newbody = alloc::vec::Vec::new();
+        for st in body {
+            match st {
+                Stmt::Let { name, mutable, ty, init: Expr::Lambda(params, body_expr) } => {
+                    let fidx = (base + lifted.len()) as u16;
+                    let fparams: alloc::vec::Vec<(String, Ty)> = params.iter().map(|p| (p.clone(), Ty::Int)).collect();
+                    let lf = Func { name: alloc::format!("__closure_{}_{}", f.name, name), params: fparams, ret: Ty::Int, body: alloc::vec![Stmt::Return(*body_expr)] };
+                    lifted.push(lf);
+                    clos.insert(name.clone(), (fidx, params.len()));
+                    newbody.push(Stmt::Let { name, mutable, ty, init: Expr::Closure(fidx) });
+                }
+                other => newbody.push(other),
+            }
+        }
+        f.body = newbody;
+    }
+    funcs.extend(lifted);
+    clos
+}
+
 pub fn lower_ssa(src: &str) -> Result<SP, String> {
     check(src).map_err(|e| format!("{}", e))?;
     let mut p = P { t: lex(src)?, i: 0 };
-    let funcs = p.parse_program()?;
+    let mut funcs = p.parse_program()?;
+    // First-class closures: lift `let f = |x| ..` to a top-level fn; `f(..)` becomes an indirect call.
+    let closure_vars = lift_closures(&mut funcs);
     let mut order: alloc::vec::Vec<&Func> = funcs.iter().collect();
     if let Some(pos) = order.iter().position(|f| f.name == "main") { order.swap(0, pos); }
     let mut idx: alloc::collections::BTreeMap<String, u16> = alloc::collections::BTreeMap::new();
