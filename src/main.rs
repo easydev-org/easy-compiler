@@ -766,6 +766,7 @@ fn main() {
         let mut app = match lang {
             "graphite" => easy_lang_compiler::graphite::lower_ssa(&src),
             "quartz" => easy_lang_compiler::quartz::lower_ssa(&src),
+            "basalt" => easy_lang_compiler::basalt::to_ssa(&src),
             _ => easy_lang_compiler::jade::lower_ssa(&src),
         }.unwrap_or_else(|e| { eprintln!("{}: {}", easy_lang_compiler::plugin::display_name(lang), e); std::process::exit(1); });
         for ip in &imports {
@@ -1028,13 +1029,14 @@ fn main() {
     // SSA-based core languages (Kael/Ruven/Sylth): compile directly to SSA, link imported modules by
     // extension, and emit one ELF — so the plain `easyc <file> [--import lib]` form works for them.
     let ssa_lang = match easy_lang_compiler::plugin::lang_from_ext(ext) {
-        Some(l @ ("jade" | "graphite" | "quartz")) => Some(l),
+        Some(l @ ("jade" | "graphite" | "quartz" | "basalt")) => Some(l),
         _ => None,
     };
     if let Some(lang) = ssa_lang {
         let mut app = match lang {
             "graphite" => easy_lang_compiler::graphite::lower_ssa(&src),
             "quartz" => easy_lang_compiler::quartz::lower_ssa(&src),
+            "basalt" => easy_lang_compiler::basalt::to_ssa(&src),
             _ => easy_lang_compiler::jade::lower_ssa(&src),
         }.unwrap_or_else(|e| { eprintln!("{}: {}", easy_lang_compiler::plugin::display_name(lang), e); std::process::exit(1); });
         for ip in &imports {

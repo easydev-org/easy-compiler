@@ -556,6 +556,20 @@ fn factor(b: &mut FnBuilder, ci: &mut Ci, p: usize) -> Result<(Reg, usize), Stri
                 let idx1 = b.bin(BinOp::Add, idx, one);
                 return Ok((b.arr_index(&[base, idx1]), q));
             }
+            // Unknown function call (after all builtins/methods/arrays): emit a CallExtern so it
+            // can be linked to another core language's `export fn` by its plain (unprefixed) name —
+            // the unified cross-language import convention.
+            if matches!(ci.peek(p + 1), Some(Tk::Op(o)) if o == "(") {
+                let mut q = p + 2;
+                let mut args = Vec::new();
+                while !matches!(ci.peek(q), Some(Tk::Op(o)) if o == ")") {
+                    let (r, nq) = bool_expr(b, ci, q)?; args.push(r); q = nq;
+                    if matches!(ci.peek(q), Some(Tk::Op(o)) if o == ",") { q += 1; }
+                }
+                q += 1;
+                let r = b.call_extern(&n, &args, crate::ssa::Ty::I64);
+                return Ok((r, q));
+            }
             // variable
             let r = b.load(&n).unwrap_or_else(|_| b.const_i64(0));
             Ok((r, p + 1))
