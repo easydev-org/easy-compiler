@@ -13,6 +13,9 @@ fn jade_abi(src: &str) -> LibraryAbi {
 fn graphite_abi(src: &str) -> LibraryAbi {
     library_abi_from_surface(&easy_lang_compiler::graphite::abi_surface(src).expect("graphite surface"))
 }
+fn gorn_abi(src: &str) -> LibraryAbi {
+    library_abi_from_surface(&easy_lang_compiler::basalt::abi_surface(src).expect("gorn surface"))
+}
 fn quartz_abi(src: &str) -> LibraryAbi {
     library_abi_from_surface(&easy_lang_compiler::quartz::abi_surface(src).expect("quartz surface"))
 }
@@ -31,9 +34,10 @@ fn same_signature_identical_across_four_languages() {
     let jade = jade_abi("fun export_add(a: i64, b: i64) -> i64 { return a + b }\nfun main() { print(1) }");
     let graphite = graphite_abi("fn export_add(a: i64, b: i64) -> i64 { return a + b; }\nfn main() -> i64 { return 0; }");
     let quartz = quartz_abi("func export_add(a: Int, b: Int) -> Int { return a + b; }\nfunc main() { print(1); }");
+    let gorn = gorn_abi("func export_add(a: i64, b: i64) -> i64 { return a + b }\nfunc main() -> i64 { return 0 }");
 
     let f = find(&flint, "add");
-    for (lang, abi) in [("jade", &jade), ("graphite", &graphite), ("quartz", &quartz)] {
+    for (lang, abi) in [("jade", &jade), ("graphite", &graphite), ("quartz", &quartz), ("gorn", &gorn)] {
         let g = find(abi, "add");
         assert_eq!(g, f, "{} `add` ABI must be byte-identical to Flint's:\n  flint={:?}\n  {}={:?}", lang, f, lang, g);
     }

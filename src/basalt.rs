@@ -920,6 +920,32 @@ pub fn to_ir_src(src: &str) -> Result<String, String> {
 /// runs on the SAME EarthVm JIT/interpreter as every other family language. Constructs the
 /// IR can't yet express (structs/refs/arrays/vec/str) are routed to the Flint backend
 /// (`--basalt`) by the caller when this returns `Err`.
+/// Build the language-independent ABI surface for **Gorn** (the Go-like core language). Gorn lowers
+/// to Flint source, so we parse that and reuse the shared surface builder — giving Gorn the same ABI
+/// descriptor (version / @size / by-value / ownership) as the other core languages. A function named
+/// `export_*` is exported (the prefix is stripped in the ABI name, e.g. `export_add` -> `add`).
+pub fn abi_surface(src: &str) -> Result<crate::library::AbiSurface, String> {
+    let flint = to_flint(src)?;
+    let prog = crate::frontend::parse(&flint)?;
+    // Start from any `export fn`s that survived lowering, then add the `export_*` convention.
+    let mut surface = crate::library::surface_from_flint(&prog);
+    for f in &prog.funcs {
+        let Some(name) = f.name.strip_prefix("export_") else { continue };
+        if surface.exports.iter().any(|e| e.name == name) { continue; }
+        let mut params = alloc::vec::Vec::new();
+        let mut refs = alloc::vec::Vec::new();
+        for (pn, pt) in &f.params {
+            let is_ref = pt.trim().starts_with("ref ");
+            params.push((pn.clone(), crate::library::type_text_to_shared(pt, &surface.types).unwrap_or(crate::types::Type::I64)));
+            refs.push(is_ref);
+        }
+        let ret = crate::library::type_text_to_shared(&f.ret_ty, &surface.types).unwrap_or(crate::types::Type::I64);
+        let ret_ref = f.ret_ty.trim().starts_with("ref ");
+        surface.exports.push(crate::library::AbiExport { name: name.to_string(), params, ret, param_refs: refs, ret_ref });
+    }
+    Ok(surface)
+}
+
 pub fn to_ssa(src: &str) -> Result<crate::ssa::Program, String> {
     let wrapped = if has_fn(src) { alloc::string::String::from(src) }
         else { alloc::format!("func main() {{\n{}\n}}", src) };

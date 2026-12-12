@@ -35,7 +35,7 @@ use alloc::vec::Vec;
 /// struct, array) have a POINTER layout in the call (8 bytes) — but for the descriptor
 /// we report the *pointee/data* size when knowable, which is what a host must match.
 /// Returns None if the type is not directly layout-able (e.g. a bare generic param).
-fn type_text_to_shared(t: &str, env: &TypeEnv) -> Option<Type> {
+pub fn type_text_to_shared(t: &str, env: &TypeEnv) -> Option<Type> {
     let t = t.trim();
     if let Some(inner) = t.strip_prefix("ref ") { return type_text_to_shared(inner.trim(), env); }
     if t.starts_with('[') {

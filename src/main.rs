@@ -19,7 +19,8 @@ fn library_abi_for_file(file: &str, src: &str) -> Result<easy_lang_compiler::lib
             &easy_lang_compiler::graphite::abi_surface(src).map_err(|e| format!("{}: {}", display_name("graphite"), e))?),
         Some("quartz") => easy_lang_compiler::library::library_abi_from_surface(
             &easy_lang_compiler::quartz::abi_surface(src).map_err(|e| format!("{}: {}", display_name("quartz"), e))?),
-        Some("basalt") => return Err(format!("{}: ABI descriptor export is not wired for this language yet", display_name("basalt"))),
+        Some("basalt") => easy_lang_compiler::library::library_abi_from_surface(
+            &easy_lang_compiler::basalt::abi_surface(src).map_err(|e| format!("{}: {}", display_name("basalt"), e))?),
         _ => {
             let prog = easy_lang_compiler::frontend::parse(src)?;
             easy_lang_compiler::library::library_abi(&prog)
