@@ -71,6 +71,7 @@ struct Ci {
     /// current function's local kind table
     vars: BTreeMap<String, Var>,
     print_kw: String,
+    gens: alloc::collections::BTreeSet<u16>,
 }
 
 impl Ci {
@@ -92,7 +93,7 @@ fn binop_of(op: &str) -> Option<BinOp> {
 pub fn compile_program(src: &str, d: &Dialect) -> Result<SsaProgram, String> {
     let toks = lex(src);
     // Pass 1: signatures
-    struct Def { name: String, params: Vec<String>, bs: usize, be: usize }
+    struct Def { name: String, params: Vec<String>, bs: usize, be: usize, is_gen: bool }
     let mut defs: Vec<Def> = Vec::new();
     let mut p = 0usize;
     while p < toks.len() {
@@ -117,7 +118,8 @@ pub fn compile_program(src: &str, d: &Dialect) -> Result<SsaProgram, String> {
                     match toks.get(q) { Some(Tk::Op(o)) if o == "{" => depth += 1, Some(Tk::Op(o)) if o == "}" => { depth -= 1; if depth == 0 { break; } }, _ => {} }
                     q += 1;
                 }
-                defs.push(Def { name, params, bs, be: q });
+                let is_gen = (bs..q).any(|t| matches!(toks.get(t), Some(Tk::Id(w)) if w == "yield"));
+                defs.push(Def { name, params, bs, be: q, is_gen });
                 p = q + 1;
                 continue;
             }
@@ -132,10 +134,12 @@ pub fn compile_program(src: &str, d: &Dialect) -> Result<SsaProgram, String> {
 
     let dialect_pk = d.print_kw;
     let mut pb = ProgramBuilder::new();
+    let gens: alloc::collections::BTreeSet<u16> = defs.iter().enumerate().filter(|(_, d)| d.is_gen).map(|(i, _)| i as u16).collect();
     for d in &defs {
         let params: Vec<(&str, Ty)> = d.params.iter().map(|p| (p.as_str(), Ty::I64)).collect();
         let mut b = FnBuilder::new(&d.name, &params);
-        let mut ci = Ci { toks: toks[d.bs..d.be].to_vec(), fns: fns.clone(), vars: BTreeMap::new(), print_kw: dialect_pk.to_string() };
+        b.gens = gens.clone();
+        let mut ci = Ci { toks: toks[d.bs..d.be].to_vec(), fns: fns.clone(), vars: BTreeMap::new(), print_kw: dialect_pk.to_string(), gens: gens.clone() };
         for pn in &d.params { ci.vars.insert(pn.clone(), Var::Scalar); }
         let mut q = 0usize;
         while q < ci.toks.len() { q = stmt(&mut b, &mut ci, q)?; }
@@ -183,12 +187,12 @@ fn stmt(b: &mut FnBuilder, ci: &mut Ci, p: usize) -> Result<usize, String> {
             let mut result: Result<(), String> = Ok(());
             // We need two closures; but FnBuilder::if_else takes FnOnce each. Use a shared
             // collected error via the closure return.
-            let mut then_ci = Ci { toks: then_toks, fns: fns.clone(), vars: vars_snap.clone(), print_kw: pk.clone() };
+            let mut then_ci = Ci { toks: then_toks, fns: fns.clone(), vars: vars_snap.clone(), print_kw: pk.clone(), gens: ci.gens.clone() };
             // For else-if, lower the remainder after `else` as a nested if by capturing it.
             let ei_toks = else_if_pos.map(|s| base_toks[s..].to_vec());
             let mut else_ci = Ci {
                 toks: match &else_toks { Some(t) => t.clone(), None => ei_toks.clone().unwrap_or_default() },
-                fns: fns.clone(), vars: vars_snap.clone(), print_kw: pk.clone(),
+                fns: fns.clone(), vars: vars_snap.clone(), print_kw: pk.clone(), gens: ci.gens.clone(),
             };
             b.if_else(cond,
                 |bb| { let mut q = 0usize; while q < then_ci.toks.len() { q = stmt(bb, &mut then_ci, q).map_err(crate::ssa::SsaError::Msg)?; } Ok(()) },
@@ -210,8 +214,8 @@ fn stmt(b: &mut FnBuilder, ci: &mut Ci, p: usize) -> Result<usize, String> {
             let body_toks = ci.toks[body_start..body_end].to_vec();
             let vars_snap = ci.vars.clone();
             let fns = ci.fns.clone(); let pk = ci.print_kw.clone();
-            let mut cond_ci = Ci { toks: cond_toks, fns: fns.clone(), vars: vars_snap.clone(), print_kw: pk.clone() };
-            let mut body_ci = Ci { toks: body_toks, fns: fns, vars: vars_snap, print_kw: pk };
+            let mut cond_ci = Ci { toks: cond_toks, fns: fns.clone(), vars: vars_snap.clone(), print_kw: pk.clone(), gens: ci.gens.clone() };
+            let mut body_ci = Ci { toks: body_toks, fns: fns, vars: vars_snap, print_kw: pk, gens: ci.gens.clone() };
             b.while_loop(
                 |bb| {
                     let (c, _) = bool_expr(bb, &mut cond_ci, 0).map_err(crate::ssa::SsaError::Msg)?;
@@ -250,9 +254,9 @@ fn stmt(b: &mut FnBuilder, ci: &mut Ci, p: usize) -> Result<usize, String> {
             let body_toks = ci.toks[body_start..body_end].to_vec();
             let vars_snap = ci.vars.clone();
             let fns = ci.fns.clone(); let pk = ci.print_kw.clone();
-            let mut cond_ci = Ci { toks: cond_toks, fns: fns.clone(), vars: vars_snap.clone(), print_kw: pk.clone() };
-            let mut body_ci = Ci { toks: body_toks, fns: fns.clone(), vars: vars_snap.clone(), print_kw: pk.clone() };
-            let mut post_ci = Ci { toks: post_toks, fns, vars: vars_snap, print_kw: pk };
+            let mut cond_ci = Ci { toks: cond_toks, fns: fns.clone(), vars: vars_snap.clone(), print_kw: pk.clone(), gens: ci.gens.clone() };
+            let mut body_ci = Ci { toks: body_toks, fns: fns.clone(), vars: vars_snap.clone(), print_kw: pk.clone(), gens: ci.gens.clone() };
+            let mut post_ci = Ci { toks: post_toks, fns, vars: vars_snap, print_kw: pk, gens: ci.gens.clone() };
             // `for_loop` puts `post` in a dedicated latch block, so `continue` still runs it.
             b.for_loop(
                 |bb| { let (c, _) = bool_expr(bb, &mut cond_ci, 0).map_err(crate::ssa::SsaError::Msg)?; Ok(c) },
@@ -315,11 +319,12 @@ fn stmt(b: &mut FnBuilder, ci: &mut Ci, p: usize) -> Result<usize, String> {
             let is_split = { let mut q = p; let mut found = false; while let Some(t) = ci.peek(q) { match t { Tk::Op(o) if o == ";" || o == "}" => break, Tk::Id(id) if id == "split" => { found = true; break; }, _ => {} } q += 1; } found };
             let is_list_lit = matches!(ci.peek(p), Some(Tk::Op(o)) if o == "[");
             // Producing methods that yield a list (reversed/sorted) also mark the var as a list.
+            let is_gen_call = { if let (Some(Tk::Id(fname)), Some(Tk::Op(o))) = (ci.peek(p).cloned(), ci.peek(p + 1).cloned()) { if o == "(" { ci.fns.get(&fname).map(|fi| ci.gens.contains(fi)).unwrap_or(false) } else { false } } else { false } };
             let is_listoflist = { let mut q = p; let mut found = false; while let Some(t) = ci.peek(q) { match t { Tk::Op(o) if o == ";" || o == "}" => break, Tk::Id(id) if id == "zip" || id == "enumerate" => { found = true; break; }, _ => {} } q += 1; } found };
             let is_list_method = { let mut q = p; let mut found = false; while let Some(t) = ci.peek(q) { match t { Tk::Op(o) if o == ";" || o == "}" => break, Tk::Id(id) if id == "reversed" || id == "reverse" || id == "sorted" || id == "map" || id == "filter" || id == "distinct" || id == "take" || id == "drop" || id == "skip" || id == "zip" || id == "enumerate" => { found = true; break; }, _ => {} } q += 1; } found };
             let (r, np) = bool_expr(b, ci, p)?;
             b.define(&name, r);
-            ci.vars.insert(name, if is_split { Var::StrList } else if is_listoflist { Var::ListOfList } else if is_list_lit || is_list_method { Var::List } else { Var::Scalar });
+            ci.vars.insert(name, if is_split { Var::StrList } else if is_listoflist { Var::ListOfList } else if is_list_lit || is_list_method || is_gen_call { Var::List } else { Var::Scalar });
             Ok(np)
         }
         Some(Tk::Id(w)) if w == "send" => {
@@ -337,6 +342,12 @@ fn stmt(b: &mut FnBuilder, ci: &mut Ci, p: usize) -> Result<usize, String> {
             let r = b.recv_msg();
             if let Some(Tk::Id(name)) = ci.peek(p).cloned() { b.define(&name, r); ci.vars.insert(name, Var::Scalar); p += 1; }
             Ok(p)
+        }
+        Some(Tk::Id(w)) if w == "yield" => {
+            let mut p = p + 1;
+            let (r, np) = bool_expr(b, ci, p)?;
+            b.yield_val(r);
+            Ok(np)
         }
         Some(Tk::Id(w)) if w == "return" => {
             let p = p + 1;
@@ -430,7 +441,7 @@ fn scan_operand(toks: &[Tk], mut p: usize) -> usize {
 }
 
 fn operand_ci(ci: &Ci, toks: Vec<Tk>) -> Ci {
-    Ci { toks, fns: ci.fns.clone(), vars: ci.vars.clone(), print_kw: ci.print_kw.clone() }
+    Ci { toks, fns: ci.fns.clone(), vars: ci.vars.clone(), print_kw: ci.print_kw.clone(), gens: ci.gens.clone() }
 }
 
 /// After a list-producing method (map/filter/…), support a DIRECT postfix chain
@@ -591,6 +602,21 @@ fn factor(b: &mut FnBuilder, ci: &mut Ci, p: usize) -> Result<(Reg, usize), Stri
                     if matches!(ci.peek(q), Some(Tk::Op(o)) if o == ",") { q += 1; }
                 }
                 q += 1;
+                if b.gens.contains(&fi) {
+                    // generator call: collect all yields into a list
+                    let gen = b.gen_new(fi, &args);
+                    let acc = b.coll_op(crate::ssa::CollOp::NewList, &[]);
+                    b.while_loop(
+                        |br| { let t = br.const_bool(true); Ok(t) },
+                        |br| {
+                            let (val, found) = br.gen_step(gen);
+                            let zero = br.const_i64(0);
+                            let none = br.bin(BinOp::Eq, found, zero);
+                            br.if_else(none, |c| { c.break_loop(); Ok(()) }, |c| { c.builtin(crate::ir::B::Append, &[acc, val], crate::ssa::Ty::Unit); Ok(()) })?;
+                            Ok(())
+                        }).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok((acc, q));
+                }
                 return Ok((b.call(fi, &args, Ty::I64), q));
             }
             // vec_new(cap)
