@@ -1419,6 +1419,11 @@ fn str_list_regs(f: &Func) -> alloc::collections::BTreeSet<u32> {
                 match ins {
                     Inst::Builtin(r, crate::ir::B::Split, _) => seeds.push(*r),
                     Inst::Copy(r, a) => if is_ls.contains(a) { seeds.push(*r); },
+                    // A list literal whose elements are all string constants is a str-list.
+                    Inst::CollOp(r, crate::ssa::CollOp::NewList, args)
+                        if !args.is_empty() && args.iter().all(|a| {
+                            b.insts.iter().any(|i| matches!(i, Inst::Str(d, _) if d == a))
+                        }) => seeds.push(*r),
                     _ => {}
                 }
             }

@@ -20,17 +20,18 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum Ty { Int, Bool, Str, Ref(Box<Ty>), RefMut(Box<Ty>) }
+pub enum Ty { Int, Bool, Str, List(Box<Ty>), Ref(Box<Ty>), RefMut(Box<Ty>) }
 impl Ty {
     fn show(&self) -> String {
         match self {
             Ty::Int => "i64".into(), Ty::Bool => "bool".into(), Ty::Str => "str".into(),
+            Ty::List(t) => format!("[{}]", t.show()),
             Ty::Ref(t) => format!("&{}", t.show()), Ty::RefMut(t) => format!("&mut {}", t.show()),
         }
     }
     /// Copy types (moved-by-copy) vs move types.
     fn is_copy(&self) -> bool { matches!(self, Ty::Int | Ty::Bool | Ty::Ref(_) | Ty::RefMut(_)) }
-    fn is_owned(&self) -> bool { matches!(self, Ty::Str) }
+    fn is_owned(&self) -> bool { matches!(self, Ty::Str | Ty::List(_)) }
 }
 
 #[derive(Clone, Debug)]
@@ -42,6 +43,10 @@ enum Expr {
     Call(String, Vec<Expr>),
     /// `recv.method(args)` — string/collection methods (shared SSA builtins).
     Method(Box<Expr>, String, Vec<Expr>),
+    /// `[a, b, c]` list literal.
+    ListLit(Vec<Expr>),
+    /// `coll[i]` index.
+    Index(Box<Expr>, Box<Expr>),
     Borrow(String),     // &x
     BorrowMut(String),  // &mut x
     Deref(Box<Expr>),   // *r
@@ -57,6 +62,8 @@ enum Stmt {
     If { cond: Expr, then: Vec<Stmt>, els: Vec<Stmt> },
     While { cond: Expr, body: Vec<Stmt> },
     Block(Vec<Stmt>),
+    /// A bare expression statement, e.g. `xs.push(3);`.
+    Expr(Expr),
 }
 
 #[derive(Clone, Debug)]
@@ -105,6 +112,12 @@ impl P {
             let m = if matches!(self.peek(), Some(T::Kw(k)) if k == "mut") { self.bump(); true } else { false };
             let inner = self.parse_type()?;
             return Ok(if m { Ty::RefMut(Box::new(inner)) } else { Ty::Ref(Box::new(inner)) });
+        }
+        if self.at("[") {
+            self.bump();
+            let inner = self.parse_type()?;
+            self.eat("]")?;
+            return Ok(Ty::List(Box::new(inner)));
         }
         match self.bump() {
             Some(T::Id(n)) if n == "i64" => Ok(Ty::Int),
@@ -187,11 +200,16 @@ impl P {
                 self.bump(); let b = self.parse_block()?; Ok(Some(Stmt::Block(b)))
             }
             Some(T::Id(n)) => {
-                self.bump();
-                if self.at("=") {
-                    self.bump(); let e = self.parse_expr()?; self.eat(";")?;
+                // `name = expr;` assignment vs a bare expression statement (`xs.push(3);`).
+                let is_assign = matches!(self.t.get(self.i + 1), Some(T::Sym(s)) if s == "=");
+                if is_assign {
+                    self.bump(); self.bump();
+                    let e = self.parse_expr()?; self.eat(";")?;
                     Ok(Some(Stmt::Assign(n, e)))
-                } else { Err(format!("unexpected `{}`", n)) }
+                } else {
+                    let e = self.parse_expr()?; self.eat(";")?;
+                    Ok(Some(Stmt::Expr(e)))
+                }
             }
             Some(_) => { self.bump(); Ok(None) }
             None => Ok(None),
@@ -230,14 +248,21 @@ impl P {
     /// A primary atom followed by postfix `.method(args)` calls.
     fn parse_postfix(&mut self) -> Result<Expr, String> {
         let mut e = self.parse_primary()?;
-        while self.at(".") {
-            self.bump();
-            let m = match self.bump() { Some(T::Id(m)) => m, o => return Err(format!("method name, got {:?}", o)) };
-            self.eat("(")?;
-            let mut args = Vec::new();
-            while !self.at(")") { args.push(self.parse_expr()?); if self.at(",") { self.bump(); } }
-            self.eat(")")?;
-            e = Expr::Method(Box::new(e), m, args);
+        loop {
+            if self.at(".") {
+                self.bump();
+                let m = match self.bump() { Some(T::Id(m)) => m, o => return Err(format!("method name, got {:?}", o)) };
+                self.eat("(")?;
+                let mut args = Vec::new();
+                while !self.at(")") { args.push(self.parse_expr()?); if self.at(",") { self.bump(); } }
+                self.eat(")")?;
+                e = Expr::Method(Box::new(e), m, args);
+            } else if self.at("[") {
+                self.bump();
+                let idx = self.parse_expr()?;
+                self.eat("]")?;
+                e = Expr::Index(Box::new(e), Box::new(idx));
+            } else { break; }
         }
         Ok(e)
     }
@@ -255,6 +280,12 @@ impl P {
                 } else { Ok(Expr::Var(n)) }
             }
             Some(T::Sym(s)) if s == "(" => { let e = self.parse_expr()?; self.eat(")")?; Ok(e) }
+            Some(T::Sym(s)) if s == "[" => {
+                let mut items = Vec::new();
+                while !self.at("]") { items.push(self.parse_expr()?); if self.at(",") { self.bump(); } }
+                self.eat("]")?;
+                Ok(Expr::ListLit(items))
+            }
             o => Err(format!("unexpected in expr: {:?}", o)),
         }
     }
@@ -328,11 +359,26 @@ impl Ck {
             Expr::Method(r, m, args) => {
                 let _ = self.check_expr(r);
                 for a in args { let _ = self.check_expr(a); }
-                // string methods: upper/lower/trim/replace return str; len/find return i64.
+                // string methods: upper/lower/trim/replace return str; len/find/get return i64.
+                // collection: len/get/push/set are int-returning/void.
                 match m.as_str() {
-                    "len" | "find" => Ty::Int,
+                    "len" | "find" | "get" | "push" | "set" | "sum" | "first" | "last" => Ty::Int,
                     _ => Ty::Str,
                 }
+            }
+            Expr::ListLit(items) => {
+                let elem = if let Some(f) = items.first() { self.check_expr(f) } else { Ty::Int };
+                for it in items.iter().skip(1) {
+                    let t = self.check_expr(it);
+                    if t != elem && !(elem.is_owned() && t.is_owned()) { self.fail(format!("list elements must share a type: `{}` vs `{}`", elem.show(), t.show())); }
+                }
+                Ty::List(Box::new(elem))
+            }
+            Expr::Index(coll, idx) => {
+                let ct = self.check_expr(coll);
+                let it = self.check_expr(idx);
+                if it != Ty::Int { self.fail(format!("list index must be i64, got `{}`", it.show())); }
+                match ct { Ty::List(e) => *e, other => { self.fail(format!("index on non-list `{}`", other.show())); Ty::Int } }
             }
             Expr::Int(_) => Ty::Int,
             Expr::Str(_) => Ty::Str,
@@ -462,6 +508,7 @@ impl Ck {
                 self.vars = save;
                 for (n, _) in self.vars.clone() { if matches!(after.get(&n).map(|x| x.st), Some(St::Moved)) { if let Some(x) = self.vars.get_mut(&n) { x.st = St::Moved; } } }
             }
+            Stmt::Expr(e) => { let _ = self.check_expr(e); }
             Stmt::Block(body) => {
                 let save = self.vars.clone();
                 self.check_stmts(body);
@@ -510,7 +557,7 @@ pub fn run(src: &str) -> Result<Vec<String>, String> {
 /// heap string), `i64`/`bool` are native. Borrows `&x`/`&mut x`/`*r` are erased to `x`/`r`
 /// for codegen (ownership was already verified).
 fn lower_to_flint(src: &str) -> Result<String, String> {
-    fn ty_s(t: &Ty) -> &'static str { match t { Ty::Int => "i64", Ty::Bool => "bool", Ty::Str => "str", Ty::Ref(_) => "i64", Ty::RefMut(_) => "i64" } }
+    fn ty_s(t: &Ty) -> &'static str { match t { Ty::Int => "i64", Ty::Bool => "bool", Ty::Str => "str", Ty::List(_) => "i64", Ty::Ref(_) => "i64", Ty::RefMut(_) => "i64" } }
     fn ex(e: &Expr, out: &mut String) {
         match e {
             Expr::Int(i) => out.push_str(&alloc::format!("{}", i)),
@@ -527,6 +574,12 @@ fn lower_to_flint(src: &str) -> Result<String, String> {
                 for (i, a) in args.iter().enumerate() { if i > 0 { out.push_str(", "); } ex(a, out); }
                 out.push(')');
             }
+            Expr::ListLit(items) => {
+                out.push('[');
+                for (i, a) in items.iter().enumerate() { if i > 0 { out.push_str(", "); } ex(a, out); }
+                out.push(']');
+            }
+            Expr::Index(c, i) => { ex(c, out); out.push('['); ex(i, out); out.push(']'); }
             Expr::Method(r, m, args) => {
                 // str methods -> Flint str_* helpers; e.g. s.upper() -> str_upper(s)
                 let fname = match m.as_str() {
@@ -559,6 +612,7 @@ fn lower_to_flint(src: &str) -> Result<String, String> {
             }
             Stmt::While { cond, body } => { out.push_str(&pad); out.push_str("while "); ex(cond, out); out.push_str(" {\n"); for s in body { st(s, out, ind + 2); } out.push_str(&pad); out.push_str("}\n"); }
             Stmt::Block(b) => { for s in b { st(s, out, ind); } }
+            Stmt::Expr(e) => { out.push_str(&pad); ex(e, out); out.push_str(";\n"); }
         }
     }
     let mut p = P { t: lex(src)?, i: 0 };
@@ -640,7 +694,17 @@ fn g_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u16>,
         Expr::Int(i) => b.const_i64(*i),
         Expr::Bool(v) => b.const_bool(*v),
         Expr::Str(s) => b.const_str(s),
-        Expr::Var(n) => *vars.get(n).ok_or_else(|| format!("graphite ssa: undefined `{}`", n))?,
+        Expr::ListLit(items) => {
+            let mut regs = alloc::vec::Vec::new();
+            for it in items { regs.push(g_expr(b, it, fns, vars)?); }
+            b.coll_op(crate::ssa::CollOp::NewList, &regs)
+        }
+        Expr::Index(c, i) => {
+            let cv = g_expr(b, c, fns, vars)?;
+            let iv = g_expr(b, i, fns, vars)?;
+            b.coll_op(crate::ssa::CollOp::ListGet, &[cv, iv])
+        }
+        Expr::Var(n) => b.load(n).or_else(|_| vars.get(n).copied().ok_or_else(|| format!("graphite ssa: undefined `{}`", n)))?,
         Expr::Neg(x) => { let a = g_expr(b, x, fns, vars)?; b.neg(a) }
         Expr::Borrow(n) => *vars.get(n).ok_or_else(|| format!("borrow undefined `{}`", n))?, // &x = copy
         Expr::BorrowMut(n) => *vars.get(n).ok_or_else(|| format!("borrow undefined `{}`", n))?,
@@ -663,6 +727,10 @@ fn g_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u16>,
             use crate::ir::B;
             match m.as_str() {
                 "len" => b.coll_op(crate::ssa::CollOp::Len, &[rv]),
+                "get" => b.coll_op(crate::ssa::CollOp::ListGet, &[rv, aregs[0]]),
+                "push" => { b.builtin(B::Append, &[rv, aregs[0]], STy::Unit); rv }
+                "first" => { let z = b.const_i64(0); b.coll_op(crate::ssa::CollOp::ListGet, &[rv, z]) }
+                "last" => { let ln = b.coll_op(crate::ssa::CollOp::Len, &[rv]); let one = b.const_i64(1); let ix = b.bin(crate::ssa::BinOp::Sub, ln, one); b.coll_op(crate::ssa::CollOp::ListGet, &[rv, ix]) }
                 "upper" | "uppercase" => b.builtin(B::Upper, &[rv], STy::Str),
                 "lower" | "lowercase" => b.builtin(B::Lower, &[rv], STy::Str),
                 "trim" => b.builtin(B::Strip, &[rv], STy::Str),
@@ -694,8 +762,8 @@ fn g_stmts(b: &mut Sb, stmts: &[Stmt], fns: &alloc::collections::BTreeMap<String
     macro_rules! gf { ($e:expr) => { g_expr(b, $e, fns, vars).map_err(crate::ssa::SsaError::Msg)? }; }
     for s in stmts {
         match s {
-            Stmt::Let { name, init, .. } => { let r = gf!(init); vars.insert(name.clone(), r); }
-            Stmt::Assign(n, e) => { let r = gf!(e); vars.insert(n.clone(), r); }
+            Stmt::Let { name, init, .. } => { let r = gf!(init); b.define(name, r); vars.insert(name.clone(), r); }
+            Stmt::Assign(n, e) => { let r = gf!(e); b.define(n, r); vars.insert(n.clone(), r); }
             Stmt::Drop(_n) => { /* ownership is static; no runtime effect */ }
             Stmt::Print(e) => { let r = gf!(e); b.print(r); }
             Stmt::Return(e) => { let r = gf!(e); b.ret(r); }
@@ -717,6 +785,7 @@ fn g_stmts(b: &mut Sb, stmts: &[Stmt], fns: &alloc::collections::BTreeMap<String
                 )?;
             }
             Stmt::Block(inner) => { g_stmts(b, inner, fns, vars)?; }
+            Stmt::Expr(e) => { let _ = gf!(e); }
         }
     }
     Ok(())
@@ -755,6 +824,7 @@ fn g_ty_to_shared(t: &Ty) -> (crate::types::Type, bool) {
         Ty::Int => (T::I64, false),
         Ty::Bool => (T::Bool, false),
         Ty::Str => (T::Str, false),
+        Ty::List(e) => (T::List(alloc::boxed::Box::new(g_ty_to_shared(e).0)), false),
         Ty::Ref(i) => (g_ty_to_shared(i).0, true),
         Ty::RefMut(i) => (g_ty_to_shared(i).0, true),
     }

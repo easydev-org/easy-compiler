@@ -1,0 +1,52 @@
+// Ruven (Rust-like, ownership) gains collections: list literals `[a, b, c]`, indexing `xs[i]`, and
+// methods len/get/push/first/last, all lowered to the shared SSA CollOp/Append builtins (so the
+// interpreter and native AOT agree). Previously Ruven had only scalar/str values and no list type.
+use easy_lang_compiler::{graphite, ssa, ssa_native};
+
+fn interp(src: &str) -> Vec<String> {
+    ssa::Interp::run_program(&graphite::lower_ssa(src).expect("lower")).expect("run")
+}
+
+fn native(src: &str) -> String {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    let p = graphite::lower_ssa(src).expect("lower");
+    let elf = ssa_native::compile_program_elf_for(&p, easy_elf::Target::Linux).expect("elf");
+    let path = format!("/tmp/ruven_coll_{}_{}.elf", n, elf.len());
+    std::fs::write(&path, &elf).unwrap();
+    std::process::Command::new("chmod").arg("+x").arg(&path).status().unwrap();
+    let out = std::process::Command::new("timeout").arg("5").arg(&path).output().unwrap();
+    let _ = std::fs::remove_file(&path);
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[test]
+fn list_literal_len_and_index() {
+    let src = "fn main() { let xs: [i64] = [10, 20, 30]; print(xs.len()); print(xs[1]); }";
+    assert_eq!(interp(src), vec!["3", "20"]);
+    assert_eq!(native(src), "3\n20");
+
+    let src = "fn main() { let xs: [i64] = [10, 20, 30]; print(xs.get(2)); print(xs.first()); print(xs.last()); }";
+    assert_eq!(interp(src), vec!["30", "10", "30"]);
+    assert_eq!(native(src), "30\n10\n30");
+}
+
+#[test]
+fn list_push_and_loop() {
+    let src = "fn main() { let mut xs: [i64] = [1, 2]; xs.push(3); print(xs.len()); print(xs[2]); }";
+    assert_eq!(interp(src), vec!["3", "3"]);
+    assert_eq!(native(src), "3\n3");
+
+    // iterate a list: sum = 1+2+3+4 = 10
+    let src = "fn main() { let xs: [i64] = [1, 2, 3, 4]; let mut i: i64 = 0; let mut s: i64 = 0; while i < xs.len() { s = s + xs[i]; i = i + 1; } print(s); }";
+    assert_eq!(interp(src), vec!["10"]);
+    assert_eq!(native(src), "10");
+}
+
+#[test]
+fn list_of_strings() {
+    let src = "fn main() { let ss: [str] = [\"ab\", \"cde\"]; print(ss.len()); print(ss[1].len()); print(ss[1].upper()); }";
+    assert_eq!(interp(src), vec!["2", "3", "CDE"]);
+    assert_eq!(native(src), "2\n3\nCDE");
+}
