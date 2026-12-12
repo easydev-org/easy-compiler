@@ -241,3 +241,21 @@ injector carries the params into the program and its **monomorphizer** produces 
 concrete `Box__i64` etc. So the template is single-source-of-truth in the IDL while
 the concrete instantiation remains a per-language (monomorphization vs erasure)
 decision — consistent with §7.1 and §3.
+
+--------------------------------------------------------------------------------
+## 9. The ABI is frozen at v1 (canonical data layout)
+
+The cross-language **data layout** — the byte size, alignment, and field offsets of every type — is
+normative in **`docs/abi-v1.md`** and pinned by **`tests/abi_v1.rs`**. It is **frozen**: any change
+that alters a byte there requires a v2 and a migration story; adding a *new* type (e.g. floats,
+handles) is additive and does not change existing bytes.
+
+Two layers, versioned independently (per §4.3):
+- **Data layout** (frozen v1): `iN/bool/str(ptr,len)/[T](ptr,len)/T?/Result/struct/enum`. Every
+  language lowers its high-level features onto these bytes; it never invents new ABI concepts.
+- **Machine contract** (evolving): calling convention (SysV-style, structs by pointer, 16-aligned),
+  symbol/version handshake, error-as-value, caller-owned buffers + paired `free_bytes`. Documented in
+  `docs/abi-v1.md §5`; floats/handles/`abi_version()`/callback ABI are explicit v1 gaps (§6).
+
+Rule of thumb: if a new language feature seems to need a new ABI concept, give it an `u64` **handle**
+and boundary functions — do not grow the layout.
