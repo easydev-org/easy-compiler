@@ -62,7 +62,7 @@ pub struct Dialect { pub print_kw: &'static str }
 
 /// What kind of storage a name refers to.
 #[derive(Clone)]
-enum Var { Scalar, Array(u16), Vec, StrList, List, ListOfList } // ListOfList = list of lists (zip/enumerate)
+enum Var { Scalar, Array(u16), Vec, StrList, List, ListOfList, Closure } // Closure = a function value
 
 struct Ci {
     toks: Vec<Tk>,
@@ -298,6 +298,18 @@ fn stmt(b: &mut FnBuilder, ci: &mut Ci, p: usize) -> Result<usize, String> {
                 return Ok(q);
             }
             if matches!(ci.peek(p), Some(Tk::Op(o)) if o == "=") { p += 1; }
+            // `let f = nameOfFunction` -> a first-class closure value (function pointer).
+            if let Some(Tk::Id(fname)) = ci.peek(p).cloned() {
+                let next_is_term = matches!(ci.peek(p + 1), Some(Tk::Op(o)) if o == ";" || o == "}");
+                if next_is_term {
+                    if let Some(&fi) = ci.fns.get(&fname) {
+                        let cl = b.make_closure(fi, &[]);
+                        b.define(&name, cl);
+                        ci.vars.insert(name, Var::Closure);
+                        return Ok(p + 1);
+                    }
+                }
+            }
             // Detect `... .split(...)` initialiser -> mark the var as a string-list (so later [i]/.len()
             // use list ops, giving string elements) rather than a numeric array.
             let is_split = { let mut q = p; let mut found = false; while let Some(t) = ci.peek(q) { match t { Tk::Op(o) if o == ";" || o == "}" => break, Tk::Id(id) if id == "split" => { found = true; break; }, _ => {} } q += 1; } found };
@@ -552,6 +564,23 @@ fn factor(b: &mut FnBuilder, ci: &mut Ci, p: usize) -> Result<(Reg, usize), Stri
             Ok((b.coll_op(crate::ssa::CollOp::NewList, &elems), q))
         }
         Some(Tk::Id(n)) => {
+            // closure-value call: `f(args)` where f holds a function value.
+            if matches!(ci.vars.get(&n), Some(Var::Closure)) && matches!(ci.peek(p + 1), Some(Tk::Op(o)) if o == "(") {
+                let fv = b.load(&n).map_err(|e| alloc::format!("{}", e))?;
+                let mut q = p + 2;
+                let mut args = Vec::new();
+                while !matches!(ci.peek(q), Some(Tk::Op(o)) if o == ")") {
+                    let (r, nq) = bool_expr(b, ci, q)?; args.push(r); q = nq;
+                    if matches!(ci.peek(q), Some(Tk::Op(o)) if o == ",") { q += 1; }
+                }
+                q += 1;
+                let r = match args.len() {
+                    1 => b.call_ind(fv, args[0]),
+                    2 => b.call_ind2(fv, args[0], args[1]),
+                    _ => return Err("closure call supports 1 or 2 args on the SSA tier".into()),
+                };
+                return Ok((r, q));
+            }
             // function call
             if matches!(ci.peek(p + 1), Some(Tk::Op(o)) if o == "(") && ci.fns.contains_key(&n) {
                 let fi = ci.fns[&n];
