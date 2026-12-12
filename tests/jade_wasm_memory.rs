@@ -11,11 +11,14 @@ fn run_wasm(w: &[u8], tag: &str) -> Option<Vec<String>> {
     let js = r#"
 const fs=require('fs');
 const b=fs.readFileSync(process.argv[2]);
-let out=[];
-WebAssembly.instantiate(b,{env:{print:(x)=>out.push(x.toString())}}).then(({instance})=>{
-  instance.exports.main();
-  console.log(JSON.stringify(out));
-}).catch(e=>{console.log("ERR:"+e.message)});
+let out=[]; let inst;
+const mod=new WebAssembly.Module(b);
+inst=new WebAssembly.Instance(mod,{env:{
+  print:(x)=>out.push(x.toString()),
+  printstr:(p,l)=>{const m=new Uint8Array(inst.exports.memory.buffer);out.push(Buffer.from(m.slice(Number(p),Number(p)+Number(l))).toString());}
+}});
+inst.exports.main();
+console.log(JSON.stringify(out));
 "#;
     std::fs::write("/tmp/wasm_mem_harness.js", js).ok()?;
     let o = std::process::Command::new("node")
@@ -259,5 +262,40 @@ fn map_insert_update_wasm() {
     let w = easy_lang_compiler::ssa_wasm::SsaWasmBackend.compile_ssa(&p).expect("wasm");
     if have_node() {
         assert_eq!(run_wasm(&w, "mapupd").expect("node run"), vec!["99", "1"]);
+    }
+}
+
+#[test]
+fn string_literal_wasm() {
+    // String literals live in a data segment; print goes through the printstr import.
+    let mut f = FnBuilder::new("main", &[]);
+    let s = f.const_str("hello"); f.print(s);
+    let mut pb = ProgramBuilder::new(); pb.add(f.finish());
+    let p = pb.build().unwrap();
+    let w = easy_lang_compiler::ssa_wasm::SsaWasmBackend.compile_ssa(&p).expect("wasm");
+    if have_node() {
+        assert_eq!(run_wasm(&w, "slit").expect("node run"), vec!["hello"]);
+    }
+}
+
+#[test]
+fn string_concat_wasm() {
+    // "ab" ++ "cd" == "abcd"; and a three-way concat.
+    let mut f = FnBuilder::new("main", &[]);
+    let a = f.const_str("ab"); let b = f.const_str("cd"); let c = f.bin(BinOp::Add, a, b); f.print(c);
+    let mut pb = ProgramBuilder::new(); pb.add(f.finish());
+    let p = pb.build().unwrap();
+    let w = easy_lang_compiler::ssa_wasm::SsaWasmBackend.compile_ssa(&p).expect("wasm");
+    if have_node() {
+        assert_eq!(run_wasm(&w, "scat").expect("node run"), vec!["abcd"]);
+    }
+    let mut f = FnBuilder::new("main", &[]);
+    let x = f.const_str("x"); let y = f.const_str("y"); let z = f.const_str("z");
+    let d = f.bin(BinOp::Add, x, y); let e = f.bin(BinOp::Add, d, z); f.print(e);
+    let mut pb = ProgramBuilder::new(); pb.add(f.finish());
+    let p = pb.build().unwrap();
+    let w = easy_lang_compiler::ssa_wasm::SsaWasmBackend.compile_ssa(&p).expect("wasm");
+    if have_node() {
+        assert_eq!(run_wasm(&w, "scat3").expect("node run"), vec!["xyz"]);
     }
 }
