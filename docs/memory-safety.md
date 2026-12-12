@@ -1,11 +1,11 @@
-# Flint memory safety — deterministic, defer-based (no GC)
+# Faleth memory safety — deterministic, defer-based (no GC)
 
-Flint uses **manual memory + `defer` for deterministic cleanup** — the Zig-style
+Faleth uses **manual memory + `defer` for deterministic cleanup** — the Zig-style
 model, which guarantees memory safety WITHOUT a garbage collector:
 
 - **`defer`** runs at block exit AND on early `return`, LIFO. So a resource
   acquired in a scope is released exactly when the scope ends — on every path.
-- **Allocators are ordinary Flint libraries** (e.g. an arena / free-list over a
+- **Allocators are ordinary Faleth libraries** (e.g. an arena / free-list over a
   buffer). No runtime magic; the allocator is compiled by the same backend.
 - **No leak, structurally**: `defer free(x)` binds release to the syntactic scope,
   so it is impossible to "forget" on a return path.
@@ -29,7 +29,7 @@ model, which guarantees memory safety WITHOUT a garbage collector:
 
 ## Static escape checks (compile time) — `src/borrow.rs`
 
-Not a borrow checker (Flint stays Zig-like), but a *sound, cheap* check of the one
+Not a borrow checker (Faleth stays Zig-like), but a *sound, cheap* check of the one
 hazard `ref` introduces: **a reference to a function-local must not outlive the
 frame.** The compiler rejects:
 
@@ -43,7 +43,7 @@ as *unknown* and never flagged (no false positives). Tests: `src/borrow.rs`.
 
 ## Debug-hardened allocator (runtime) — `examples/allocator_hardened.fl`
 
-The Zig-`GeneralPurposeAllocator` equivalent, in plain Flint: per-cell
+The Zig-`GeneralPurposeAllocator` equivalent, in plain Faleth: per-cell
 `status` (free / allocated / freed-poison) + `magic`. It **detects the discipline
 bugs a static pass can't prove**:
 

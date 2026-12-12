@@ -1,27 +1,29 @@
-# The easy language family — mineral names
+# The easy language family — magic names
 
-The family is named after **minerals**, with a built-in narrative: raw stone →
-polished gem maps to low-level → high-level, and manual memory → runtime → GC.
+Each language has ONE **magic name** (a Tolkien-style invented word). The name is the only identifier
+users see; the canonical file extension is the lowercase name (old extensions are silent aliases).
 
-| language | gem | tier | memory / execution | status |
-|---|---|---|---|---|
-| **Flint** `.fl` | flint (燧石) | systems core | manual + `defer`, no GC | implemented (the shared core) |
-| **Basalt** `.bas` | basalt (玄武岩) | Go-like | runtime **compiled into** the binary | v0 (this doc) |
-| **Obsidian** `.obs` | obsidian | Rust-like ownership | reserved | planned |
-| **Marble** `.mrb` | marble | Java-like OO | reserved | planned |
-| **Jade** `.jd` | jade | Kotlin/Scala-like | reserved | planned |
-| **Opal** `.op` | opal (欧泊) | Python-like | **shared IR** (lowers to `ir::Instr`) | v0 (this doc) |
-| **Amber** `.amb` | amber | Swift-like ARC | reserved | planned |
-| **Quartz** `.qz` | quartz | pure/dataflow | reserved | planned |
+**First-priority core (5, actively maintained):**
+
+| language | extension | lineage | memory / execution |
+|---|---|---|---|
+| **Faleth** | `.faleth` | systems (no GC) | manual + `defer`, `ref T`; emits static ELF; ABI systems endpoint |
+| **Kael** | `.kael` | Kotlin | null-safety `T?` + `Result`; typed evaluator, also AOT |
+| **Ruven** | `.ruven` | Rust | compile-time ownership/borrow checking; native AOT |
+| **Sylth** | `.sylth` | Swift | value semantics + ARC; typed evaluator, also AOT |
+| **Gorn** | `.gorn` | Go | goroutine-style concurrency; runtime compiled into the binary |
+
+**Frozen (docs-only, no further implementation):** Pelor (Python), Tir (TypeScript), Elvar (Erlang),
+Corin (Clojure), Halen (Haskell), Dorn (Dart), Kelth (Koka), Saren (Scala), Orin (OCaml), Jorath
+(Julia).
 
 All still share one Type IR / marshal / module IR / family ABI / cranelift backend.
-Each is a **frontend**; the backend and interop machinery are common. "Mineral" is
-the theme; the tiers are the family's one-paradigm-per-language rule
-(`docs/family-charter.md` §1).
+Each is a **frontend**; the backend and interop machinery are common. The tiers follow the
+family's one-paradigm-per-language rule (`docs/family-charter.md` §1).
 
-## Basalt — Go-like, runtime compiled into the binary (`src/basalt.rs`)
+## Gorn — Go-like, runtime compiled into the binary (`src/basalt.rs`)
 
-Basalt is a distinct Go-flavored **frontend** that lowers to Flint + a **runtime
+Gorn is a distinct Go-flavored **frontend** that lowers to Faleth + a **runtime
 prelude**, then compiles with the SAME backend and ELF writer. "The runtime is
 compiled into the binary" is literal: the prelude (arena allocator over `mmap`,
 atomic-backed helpers) and the user program become one static image — no
@@ -40,13 +42,13 @@ C-style `for init; cond; post {}` → `init; while cond { body post }`. Build:
 `easyc --basalt prog.bas -o prog --target linux`; inspect with
 `easyc --basalt-flint prog.bas`. `examples/sum.bas` → 30.
 
-Why transpile-to-Flint: it proves the "one shared backend, many frontends" promise.
-Basalt is a real frontend; its codegen is shared. A future Basalt can grow its own
+Why transpile-to-Faleth: it proves the "one shared backend, many frontends" promise.
+Gorn is a real frontend; its codegen is shared. A future Gorn can grow its own
 lowering (real goroutines/GC) without touching cranelift.
 
-## Opal — Python-like, bytecode VM (`src/opal.rs`)
+## Pelor — Python-like, bytecode VM (`src/opal.rs`)
 
-Opal is the dynamic, interpreted tier: **source → bytecode → stack VM**. No machine
+Pelor is the dynamic, interpreted tier: **source → bytecode → stack VM**. No machine
 code, no cranelift — a real interpreter, which is what a Python-like runtime is.
 
 ```opal
@@ -86,12 +88,12 @@ service UserService {
 }
 ```
 All four `RpcKind`s are recognized; messages/replies travel over the existing
-`stub`/`marshal`/`json` boundary (binary or JSON wire). So a Basalt server and any
+`stub`/`marshal`/`json` boundary (binary or JSON wire). So a Gorn server and any
 other family client speak one schema across the network.
 
-## Opal — functions + async/await (Python-asyncio model)
+## Pelor — functions + async/await (Python-asyncio model)
 
-Opal gained **user functions** and a **cooperative async scheduler** — the
+Pelor gained **user functions** and a **cooperative async scheduler** — the
 Python-like concurrency model (single-threaded event loop, `asyncio`-style):
 
 ```opal
@@ -121,17 +123,17 @@ returns to the loop, which resolves waiters when their target becomes `Done`.
 Verified: `async_spawn_await_basic` (order 0,1,2,3), `async_two_tasks_interleave`,
 and a real net fetch runs as a spawned task while `main` awaits it.
 
-**Why async in Opal, not Flint/Basalt:** async is a *frontend paradigm choice*
-(charter §1). Opal, being the high-level dynamic tier (Python analog), adopts the
-async/await model; the systems tier (Flint) stays synchronous and the Go-like tier
-(Basalt) uses fibers. All three still share the lower primitives and the schema/
+**Why async in Pelor, not Faleth/Gorn:** async is a *frontend paradigm choice*
+(charter §1). Pelor, being the high-level dynamic tier (Python analog), adopts the
+async/await model; the systems tier (Faleth) stays synchronous and the Go-like tier
+(Gorn) uses fibers. All three still share the lower primitives and the schema/
 transport boundary.
 
-## Opal — Result errors + real concurrent I/O
+## Pelor — Result errors + real concurrent I/O
 
-Two things the family requires of every language, applied to Opal:
+Two things the family requires of every language, applied to Pelor:
 
-**1. Result, never exceptions (family rule, §7.2).** Opal has **no `try/raise`**.
+**1. Result, never exceptions (family rule, §7.2).** Pelor has **no `try/raise`**.
 Fallible operations return a `Result` **value**: `Val::Result { ok, val }`. Net
 builtins return Results and the language exposes `is_ok(x)` / `is_err(x)` /
 `unwrap(x)` / `unwrap_err(x)`:
@@ -165,13 +167,13 @@ the task; the scheduler is round-robin (`run_program` picks the next ready task
 after the current one). `examples/interop/async_concurrent.op` +
 `slow_server.py`.
 
-So Opal is the async tier with Result errors: single-threaded cooperative I/O, no
-exceptions. Flint stays sync (defer), Basalt uses fibers — each its own paradigm,
+So Pelor is the async tier with Result errors: single-threaded cooperative I/O, no
+exceptions. Faleth stays sync (defer), Gorn uses fibers — each its own paradigm,
 all sharing Result-not-throw and the schema/transport boundary.
 
 ## GC — reference counting + cycle collector (CPython model)
 
-Opal now matches **CPython's** memory model, not a tracing GC:
+Pelor now matches **CPython's** memory model, not a tracing GC:
 
 - **Reference counting** (`Rc<RefCell<..>>`): containers are freed **immediately**
   when the last reference drops — same "destroy on zero refcount" semantics CPython
@@ -193,7 +195,7 @@ would leak is freed after collect), `no_false_collect_of_reachable` (a rooted
 container is untouched), `vm_collect_reclaims_cycle_not_in_roots` (VM-level).
 
 Honest limits: single-generation (not CPython's 3 generations yet — a perf
-optimization, not correctness), and the root set is the task stacks (Opal has no
+optimization, not correctness), and the root set is the task stacks (Pelor has no
 globals). A generational split is a later optimization.
 
 ### Reuse across languages
@@ -231,7 +233,7 @@ many runtimes we actually need to build.
 
 | runtime | covers | notes |
 |---|---|---|
-| **R1** native AOT backend (no managed heap) | Flint + future rust/cpp/carbon-like | shared cranelift backend, no GC |
+| **R1** native AOT backend (no managed heap) | Faleth + future rust/cpp/carbon-like | shared cranelift backend, no GC |
 | **R2** one general embedded managed runtime | Go-like, Swift-like(ARC), Dart-like | param'd GC + scheduler; **one process = one config** |
 | **R3** one multi-domain heavy VM | JVM-like + CLR-like + Kotlin/Scala-like **and** BEAM-like **and** Dart-like | see docs/vm-multidomain.md |
 | **R4** per-language light interpreters | Python/PHP/Ruby-like | **not merged** |
@@ -247,7 +249,7 @@ many runtimes we actually need to build.
   **Do NOT build jvmlike and clrlike separately — they are siblings.** Build R3
   domain-first, or BEAM cannot fit.
 - **R4**: pure interpreters are cheap and divergent; each language gets its own
-  (no forced unification). Opal today is an *embedded* VM (`easyc --opal`), a
+  (no forced unification). Pelor today is an *embedded* VM (`easyc --opal`), a
   pragmatic variant, not an external-VM deployment.
 - **BEAM does fit R3** — via the multi-domain architecture, NOT a shared-heap JVM.
   See docs/vm-multidomain.md for the full argument.
@@ -258,42 +260,42 @@ The family has **four memory tiers**; do not conflate them:
 
 | Tier | Languages | GC? | Runtime |
 |---|---|---|---|
-| **Systems / no-GC** | **Flint** | **No** — manual + `defer`, bump arena (`std/arena.fl`) | none (bare metal / OS syscalls) |
-| **Embedded-managed** | **Basalt** | **Yes** — GC compiled INTO the binary | Nodule-style heap+GC statically linked |
-| **Embedded script VM** | Opal | Yes | Nodule domain, bytecode VM |
+| **Systems / no-GC** | **Faleth** | **No** — manual + `defer`, bump arena (`std/arena.fl`) | none (bare metal / OS syscalls) |
+| **Embedded-managed** | **Gorn** | **Yes** — GC compiled INTO the binary | Nodule-style heap+GC statically linked |
+| **Embedded script VM** | Pelor | Yes | Nodule domain, bytecode VM |
 | **External heavy VM** | EarthVm-hosted frontends | Yes | EarthVm (JIT/AOT), shared per-domain heap |
 
-**Basalt is NOT no-GC.** "runtime compiled into the binary" *means* it carries a GC —
-just linked in (like `dart compile exe`), not loaded from a library. Only **Flint** is
+**Gorn is NOT no-GC.** "runtime compiled into the binary" *means* it carries a GC —
+just linked in (like `dart compile exe`), not loaded from a library. Only **Faleth** is
 the no-GC/manual tier. So there are two container implementations on purpose:
-- `std/vec.fl` — the **Flint (no-GC)** value Vec: mmap + manual `vec_destroy`.
-- `src/basalt.rs` `MANAGED_RT` — the **Basalt (managed)** Vec: `bs_vec_*` on the GC
+- `std/vec.fl` — the **Faleth (no-GC)** value Vec: mmap + manual `vec_destroy`.
+- `src/basalt.rs` `MANAGED_RT` — the **Gorn (managed)** Vec: `bs_vec_*` on the GC
   heap, with a mark-sweep collector (`bs_collect_roots`) linked into the image.
 Same algorithm, one per tier — "write once per tier", matching each tier's memory model.
 
-## Opal container methods
+## Pelor container methods
 
-Opal now parses postfix method calls on expressions: `xs.append(v)`, `xs.pop()`,
+Pelor now parses postfix method calls on expressions: `xs.append(v)`, `xs.pop()`,
 `xs.contains(v)`, `d.keys()`, `d.values()`, `d.get(k)`. `append`/`contains` are 2-arg
 (via Call2: receiver + value); `keys`/`values` build new heap lists; `get` is index.
 These operate on the same heap-backed lists/dicts as indexing, so mutation/aliasing
 semantics are consistent. `examples/wordfreq.op` and method tests pass.
 
-## Opal `for` loops
+## Pelor `for` loops
 
-Opal gains `for VAR in range(n) { ... }`, `for VAR in range(a, b) { ... }`, and
+Pelor gains `for VAR in range(n) { ... }`, `for VAR in range(a, b) { ... }`, and
 `for VAR in <list> { ... }`, desugared in the compiler to the while/IndexGet/Inc
 pattern (no new VM instructions). `range(x)` is recognised as a loop source, not a
 function. Verified: range(3) -> 0,1,2; range(1,4) -> 1,2,3; list iteration sums.
 
-## Opal break / continue
+## Pelor break / continue
 
 `break` and `continue` work in `while` and `for`. The compiler keeps a loop-context
 stack (break-jump and continue-jump patch lists, plus the continue target): `break`
 patches to the loop end, `continue` to the head (while) or the increment (for). Verified
 in while, range-for, and list-for.
 
-## Opal boolean operators
+## Pelor boolean operators
 
 `and`, `or`, `not` are supported. Precedence: `or` < `and` < comparison < arithmetic;
 `not` is a prefix unary operator. `and`/`or` **short-circuit** and return an operand (Python semantics): `a or b` evaluates
@@ -302,13 +304,13 @@ evaluates `a`; if falsey the result is `a` (b not evaluated), else `b`. Implemen
 `JzKeep`/`JnzKeep` (peek-and-jump, keeping the operand) so `0 or 42 == 42`, `7 and 9 == 9`,
 and the right side is skipped when short-circuited.
 
-## Opal dict.get(key, default)
+## Pelor dict.get(key, default)
 
 `d.get(k)` indexes (raises if missing, like `d[k]`); `d.get(k, default)` returns the
 value if present else `default` (new `Instr::DictGet`, pops key+default+dict). Works on
 dicts; 1-arg `.get` also works on lists.
 
-## Opal loop-else (Python semantics)
+## Pelor loop-else (Python semantics)
 
 `while cond { ... } else { ... }` and `for x in ... { ... } else { ... }` run the `else`
 block only when the loop finishes by its normal termination test — **not** when it exits
@@ -316,51 +318,51 @@ via `break`. `continue` does not suppress `else`. Codegen: the loop's condition-
 targets the else block; `break` jumps past it to the loop end. Test `loop_else` covers
 while/for-range/for-list, break-skips-else, and continue-keeps-else.
 
-## Basalt `for` with break/continue and nesting
+## Gorn `for` with break/continue and nesting
 
-Basalt `for init; cond; post { body }` desugars to `while cond { body; post }`. Two fixes:
+Gorn `for init; cond; post { body }` desugars to `while cond { body; post }`. Two fixes:
 - `continue` inside the loop's own body is rewritten to `post; continue`, so the increment
   still runs (otherwise the while-loop spins forever).
 - The body is recursively lowered, so **nested `for`** loops and `:=` inside the body are
   handled (previously copied verbatim and mis-compiled). `break` already worked.
 Verified: `for ... { if i==2 continue; if i==5 break; s+=i }` -> 8; nested `for` 3x2 -> 6.
 
-## Opal f-strings
+## Pelor f-strings
 
-`f"..."` / `f'...'` interpolate `{expr}` holes: each hole is parsed as a full Opal
+`f"..."` / `f'...'` interpolate `{expr}` holes: each hole is parsed as a full Pelor
 expression and inserted via `str(expr)`; the f-string lowers to string concatenation
 (starting from an empty string, so it is always a `str`). `{{` and `}}` are literal
 braces. The lexer is brace-depth-aware, so quotes/brackets inside a hole (e.g.
 `f"{d["k"]}"`) do not terminate the string. Verified: names, arithmetic, escaped braces,
 dict indexing, and hole-free f-strings (`examples/fstrings.op`, test `fstrings`).
 
-## Basalt `else if`
+## Gorn `else if`
 
 `if c1 { } else if c2 { } else { }` now lowers correctly. The statement-semicolon
 normalizer no longer inserts a `;` between `else` and `if` (which previously produced
 `else;if` and failed to parse), so chained else-if branches work. Test `basalt_else_if`.
 
-## Opal string methods
+## Pelor string methods
 
 `str` gains: `.upper()`, `.lower()`, `.strip()`, `.find(sub)` (char index or -1),
 `.startswith(p)`, `.endswith(p)`, `.split(sep)` (returns a list; empty sep splits into
 chars), `.replace(old, new)`. Added `Instr::Call3` for the 3-value `replace`
 (receiver+2 args). Test `string_methods`.
 
-## Opal dict.items() and `for k, v`
+## Pelor dict.items() and `for k, v`
 
 `d.items()` returns a list of `[key, value]` pair-lists. `for k, v in d.items() { ... }`
 is a multi-target loop: each iteration destructures the pair into `k` and `v`. A
 single-target `for pair in d.items()` yields the pair-lists themselves. Test
 `dict_items_and_kv_for`; example `examples/dict_items.op`.
 
-## Opal multi-argument print
+## Pelor multi-argument print
 
 `print(a, b, c)` joins arguments with single spaces (each converted via `str()`),
 so `print("x", 1 + 2, "y")` -> `x 3 y`. `print()` is a blank line; single-arg unchanged.
 Test `print_multiple_args`.
 
-## Opal list comprehensions
+## Pelor list comprehensions
 
 `[EXPR for VAR in ITER]` and `[EXPR for VAR in ITER if COND]` are supported, lowered to an
 accumulator list + a loop that appends `EXPR` (when `COND` passes). Comprehensions and
@@ -369,7 +371,7 @@ list literals are disambiguated by a depth-aware lookahead for a top-level `for`
 and `for x in range(...)` still works. Nesting is supported. Example
 `examples/comprehensions.op`; test `list_comprehensions`.
 
-## Opal dict comprehensions
+## Pelor dict comprehensions
 
 `{K: V for VAR in ITER (if COND)}` is supported, lowered to an accumulator dict + a loop
 that inserts `acc[K] = V` (when `COND` passes). The `[`/`{`-literal vs comprehension
@@ -378,7 +380,7 @@ its top-level `:`. Works with transform, filter, f-string keys, `range()` source
 sources; plain dict literals are unaffected. Example `examples/dict_comprehensions.op`;
 test `dict_comprehensions`.
 
-## Opal slicing
+## Pelor slicing
 
 `container[start:end]` (step 1) works for **lists** and **strings**, with omitted bounds
 (`xs[:2]`, `xs[3:]`, `xs[:]`), negative indices (`xs[-2:]`), and clamping/inversion to an
@@ -387,7 +389,7 @@ omitted bounds). Postfix `[...]` is handled in the expression parser (after `ato
 applies to literals and chained indexing/slicing too (`f[1][0]`, `[10,20,30][1:2]`).
 Example `examples/slicing.op`; test `slicing`.
 
-## Opal generators
+## Pelor generators
 
 A function whose body contains `yield` is a **generator**: calling it returns a lazy
 iterator (`Val::Gen`, backed by a suspended VM task), not a value. `for x in gen()`
@@ -396,7 +398,7 @@ which drives it statefully and returns 0 once exhausted). `yield expr`, `yield(e
 and bare `yield` are all supported; the generator's frame resumes after each yield, so
 loop/conditional state is preserved. Example `examples/generators.op`; test `generators`.
 
-## Opal power and floor division
+## Pelor power and floor division
 
 `**` (power) and `//` (floor division) are supported. `**` is right-associative and binds
 tighter than `*`/`/` (so `2 * 3 ** 2 == 18`, `2 ** 3 ** 2 == 512`); negative exponents
@@ -404,24 +406,24 @@ return 0 (we stay in i64). `//` rounds toward negative infinity, matching Python
 (`7//2==3`, `-7//2==-4`, `7//-2==-4`, `-7//-2==3`). Both lowered to `Instr::Pow`/
 `Instr::FloorDiv`. Example `examples/arith_ops.op`; test `power_and_floor_div`.
 
-## Basalt user-defined structs
+## Gorn user-defined structs
 
-Basalt programs can declare `struct Name { f: T, ... }`, construct (`let p: Point`),
+Gorn programs can declare `struct Name { f: T, ... }`, construct (`let p: Point`),
 and read/write fields (`p.x = 3`, `p.x`), including struct-pointer function params
-(`fn area(r: ref Rect)`). Structs lower straight through to Flint's structs; the
+(`fn area(r: ref Rect)`). Structs lower straight through to Faleth's structs; the
 semicolon normalizer is struct-aware (no `;` inside field lists, trailing `,` dropped).
 Example `examples/basalt_structs.bas`; test `basalt_structs` (field round-trip,
 struct-ref param, field update).
 
-## Basalt fixed-size arrays
+## Gorn fixed-size arrays
 
-Basalt supports `let a: [i64; N]` fixed-size arrays that lower straight through to Flint's
+Gorn supports `let a: [i64; N]` fixed-size arrays that lower straight through to Faleth's
 arrays: indexed read/write (`a[i]`, `a[i] = v`), in-place update (`a[i] = a[i] + k`), and
-arbitrary/sparse index access, all bounds-checked in the Flint backend. Example
+arbitrary/sparse index access, all bounds-checked in the Faleth backend. Example
 `examples/basalt_arrays.bas`; test `basalt_arrays` (loop fill+sum, direct writes +
 update, sparse writes).
 
-## Opal numeric & sequence builtins
+## Pelor numeric & sequence builtins
 
 `sum(list)`, `min(x, y, ...)` / `max(...)` (variadic; a single list arg reduces the list),
 `abs(x)`, `sorted(list)` (ascending, ints/bools), `enumerate(list)` -> `[[i, value], ...]`,
@@ -429,16 +431,16 @@ and `zip(a, b)` -> `[[a_i, b_i], ...]` (truncated to the shorter). All lower to 
 Instr::Call/Call2; enumerate/zip build heap lists so they compose with `for k, v`.
 Example `examples/builtins.op`; test `numeric_and_seq_builtins`.
 
-## Basalt constants and enums
+## Gorn constants and enums
 
-`const NAME = EXPR` and `enum Name { A, B, C = k, D }` are lowered to Flint constant
+`const NAME = EXPR` and `enum Name { A, B, C = k, D }` are lowered to Faleth constant
 functions (`fn NAME() -> i64 { return EXPR; }`); references — bare `NAME`/`A`, or
 `Name.CASE` — become zero-arg calls, so they work in expressions, `switch`, and
 comparisons. Enum cases auto-increment from 0 unless an explicit `= k` is given (which
 continues the sequence). `switch` works on the resulting integer values. Example
 `examples/basalt_const_enum.bas`; test `basalt_const_enum_switch`.
 
-## Opal type()/copy()/join()/expect()
+## Pelor type()/copy()/join()/expect()
 
 - `type(x)` → type-name string (int/bool/str/list/dict/result/generator).
 - `.copy()` → independent shallow copy of a list/dict (strings/scalars returned as-is).
@@ -449,7 +451,7 @@ continues the sequence). `switch` works on the resulting integer values. Example
   unwrap/unwrap_err this rounds out structured error handling.
 Example `examples/containers_misc.op`; test `type_copy_join_expect`.
 
-## Opal dict mutation + any/all
+## Pelor dict mutation + any/all
 
 - `d.pop(key)` removes and returns (errors if absent); `d.pop(key, default)` returns
   default when absent. (0-arg `list.pop()` still pops the last element.)
@@ -458,17 +460,17 @@ Example `examples/containers_misc.op`; test `type_copy_join_expect`.
 - `any(list)` / `all(list)` test element truthiness (empty list: `any`=False, `all`=True).
 Example `examples/dict_mutation.op`; test `dict_mutation_and_anyall`.
 
-## Opal str.format and %-formatting
+## Pelor str.format and %-formatting
 
 - `s.format(a, b, ...)` — `{}` auto-indexed and `{0}`/`{1}` positional placeholders;
   `{{`/`}}` escape braces; results formatted via each value's display form. Lowered with
   `Instr::StrFormat` (fmt string + args list).
 - `fmt % args` — printf-style `%s` (display), `%d`/`%i` (integer), `%f` (integer, since
-  Opal numbers are i64), `%%` (literal). `args` may be a single value or a list. The `%`
+  Pelor numbers are i64), `%%` (literal). `args` may be a single value or a list. The `%`
   operator still does integer modulo when the left operand is not a string.
 Example `examples/formatting.op`; test `str_format`.
 
-## Opal multiple assignment / unpacking
+## Pelor multiple assignment / unpacking
 
 `a, b = 1, 2`, `a, b = b, a` (swap), `a, b = some_list`, and `let a, b = ...` all work.
 The RHS is fully evaluated into a temp list first, then targets are assigned by index, so
@@ -476,14 +478,14 @@ swaps see the original values. Existing names are reused (not redeclared); new o
 declared. Consistent with `for k, v in ...` destructuring. Example
 `examples/unpacking.op`; test `multiple_assignment`.
 
-## Opal sets
+## Pelor sets
 
 `set()` / `set(iterable)` build a set (a **deduplicated** heap list; membership uses value
 equality). Operations: `.add(x)` (in place, ignores duplicates), `.contains(x)`,
 `.union(other)`, `.intersection(other)`, `.difference(other)`; `len(set)` and iteration
 work like lists. Example `examples/sets.op`; test `sets`.
 
-## Opal tuples
+## Pelor tuples
 
 `(a, b, ...)` builds an immutable **tuple** (distinct from a list: `VTAG_TUPLE`,
 `type()`=tuple, `(1,2)==[1,2]` is `False`), `(e)` is grouping, `(e,)` is a 1-tuple, `()` is
@@ -491,24 +493,24 @@ the empty tuple. Indexing `t[i]`, `len(t)`, structural equality (`(1,2)==(1,2)`)
 `(1, 2, 3)` / `(5,)`, and tuple unpacking (`a, b = (10, 20)`) all work. Example
 `examples/tuples.op`; test `tuples`.
 
-## Opal list.index / list.count / reversed
+## Pelor list.index / list.count / reversed
 
 - `xs.index(x)` → first index of `x` (runtime error if absent); works on lists and tuples.
 - `xs.count(x)` → number of occurrences (0 if none).
 - `reversed(seq)` → new list with elements reversed (accepts lists and tuples).
 Example `examples/seq_methods.op`; test `seq_methods`.
 
-## Basalt native strings
+## Gorn native strings
 
-Basalt has a managed string type (on the in-binary GC heap): `str(cap)` builds one,
+Gorn has a managed string type (on the in-binary GC heap): `str(cap)` builds one,
 `.push(byte)`, `.append(other)`, `.len()` (char count), `.bytes()` (byte length),
 `.eq(other)` (content equality), and `.cmp(other)` (lexicographic −1/0/1). Strings live
 on the same heap as Vec and are traced by the GC. Example `examples/basalt_strings.bas`;
 test `basalt_strings`.
 
-## Basalt string literals
+## Gorn string literals
 
-`"literal"` in Basalt now builds a managed string (no manual byte-push loop): a
+`"literal"` in Gorn now builds a managed string (no manual byte-push loop): a
 pre-pass rewrites each literal into a generated `fn __bslitN() -> i64` that allocates a
 string and pushes its bytes, and the literal site becomes a call to it. So
 `let a = "hello"; a.len()`, `a.append(b)`, `a.eq(c)`, `a.cmp(d)` all work; literals also
@@ -516,17 +518,17 @@ pass as arguments. (`"abc".len()` direct method-on-literal chaining isn't suppor
 to a variable first.) Example `examples/basalt_string_literals.bas`; test
 `basalt_string_literals`.
 
-## Flint-native strings
+## Faleth-native strings
 
-Flint (the no-GC tier) now has real string literals: a pre-pass (`flint_str::expand`)
+Faleth (the no-GC tier) now has real string literals: a pre-pass (`flint_str::expand`)
 rewrites each `"literal"` into a generated builder (`fn __fl_lit__N()`) that mmaps a
-`[len:u64][bytes]` buffer, and appends Flint-written runtime helpers:
-`str_len(s)`, `str_eq(a,b)`, `str_cat(a,b)`, `str_get(s,i)`. So Flint programs write
+`[len:u64][bytes]` buffer, and appends Faleth-written runtime helpers:
+`str_len(s)`, `str_eq(a,b)`, `str_cat(a,b)`, `str_get(s,i)`. So Faleth programs write
 `let s = "hi"; str_len(s)` directly — length/equality/concatenation are first-class, no
 manual byte pushes, and consistent with the family's `[len][bytes]` string layout.
 Example `examples/flint_strings.fl`; test `flint_native_strings`.
 
-## Opal method-on-literal / method-on-call chaining
+## Pelor method-on-literal / method-on-call chaining
 
 Postfix methods work on any expression receiver, including literals and call results:
 `"abc".len()`, `[1,2,3].len()`, `{...}.len()`, `"Hi".lower()`, `"a,b,c".split(",")`,
@@ -534,7 +536,7 @@ Postfix methods work on any expression receiver, including literals and call res
 first-class method (the `len` keyword is accepted as a method name) dispatching by value
 type. Example `examples/method_chain.op`; test `method_on_literal_and_call`.
 
-## Opal user-defined classes
+## Pelor user-defined classes
 
 `class C { fn m(self, ...) { ... } }` defines a class. An instance is a **heap dict**
 (fields are string keys); `C()` builds a fresh instance; methods compile to functions
@@ -544,7 +546,7 @@ read `obj.attr` and assignment `obj.attr = v` (including read-modify-write
 classes, and mutation across calls all work. Example `examples/classes.op`; test
 `classes`.
 
-## Opal format specs + comments
+## Pelor format specs + comments
 
 `str.format` accepts specs after `:` — `{:>5}` (right), `{:<5}` (left), `{:^5}` (center),
 `{:05d}` (zero-pad), arbitrary width, and `{index:spec}` (`"{0:>3}"`). `#` line comments
@@ -552,7 +554,7 @@ are supported (leading and trailing), including inside class bodies — covered 
 `comments` test (previously untested). Examples `examples/format_specs.op`; tests
 `format_specs`, `comments`.
 
-## Opal Result helpers (exception-free error model)
+## Pelor Result helpers (exception-free error model)
 
 Alongside is_ok/is_err/unwrap/unwrap_err/expect:
 - `ok(x)` / `err(x)` — construct a Result (Ok/Err).
@@ -563,11 +565,11 @@ Alongside is_ok/is_err/unwrap/unwrap_err/expect:
 - `and_then(r, x)` — if `r` is Ok, continue with Ok(x); if Err, propagate the Err.
 Example `examples/result_helpers.op`; test `result_helpers`.
 
-## Basalt stdlib facades: string map + Result
+## Gorn stdlib facades: string map + Result
 
-Thin Basalt wrappers over the shared Flint cores ("write once in Flint, thin-wrap"):
+Thin Gorn wrappers over the shared Faleth cores ("write once in Faleth, thin-wrap"):
 - `std/basalt_strmap.fl` — string-keyed HashMap (`bsmap_new/put/get/len/free`) over
-  `std/strmap.fl`; keys are Basalt managed strings (facade reads the object's
+  `std/strmap.fl`; keys are Gorn managed strings (facade reads the object's
   `[len][data_ptr]` payload directly).
 - `std/basalt_result.fl` — `Result<i64>` facade (`bres_ok/err/is_ok/is_err/unwrap/
   unwrap_err/unwrap_or`) over `std/result.fl` (one-word Result encoding).

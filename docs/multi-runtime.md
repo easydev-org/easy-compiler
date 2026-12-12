@@ -88,7 +88,7 @@ question. Separate the layers:
 
 So:
 * **Unifying the calling convention / struct layout (a family ABI) is entirely
-  yours to define** — all Flint-family languages share the cranelift backend, so define
+  yours to define** — all Faleth-family languages share the cranelift backend, so define
   one family ABI. That is *not* the obstacle (and "waiting for C-ABI" was an
   inaccurate way to say it — the right phrase is "waiting for the runtimes to
   coexist").

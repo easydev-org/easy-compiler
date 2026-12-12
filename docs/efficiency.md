@@ -1,4 +1,4 @@
-# Flint efficiency — algorithmically optimal; the rest is the backend's job
+# Faleth efficiency — algorithmically optimal; the rest is the backend's job
 
 Scope note: the goal is that **our language/compiler emits algorithmically optimal
 code**. The strength of the *code generator's optimization passes* (cranelift vs
@@ -30,14 +30,14 @@ domain, by decision not in our scope.
 ## Measured (same host, work-loop sum i*i, 200M iters; `bench/run.sh`)
 | impl | ms |
 |---|---|
-| Flint (cranelift, opt=speed) | ~138 |
+| Faleth (cranelift, opt=speed) | ~138 |
 | gcc -O0 | ~548 |
 | gcc -O2 | ~122 |
 
-Flint ~4x faster than unoptimized C (cranelift does SSA+regalloc even at opt=none)
+Faleth ~4x faster than unoptimized C (cranelift does SSA+regalloc even at opt=none)
 and ~13-15% slower than gcc -O2 — the gap is cranelift-vs-LLVM pass strength.
 
 ## Bottom line
-Flint's compiler produces **algorithmically optimal** code (optimal addressing,
+Faleth's compiler produces **algorithmically optimal** code (optimal addressing,
 no redundant work). Efficiency differences vs a mature `-O2` toolchain are due to
 the backend optimizer, which is out of scope by design.

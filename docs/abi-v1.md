@@ -109,7 +109,7 @@ These are **deliberately out of v1**; adding them later must not change any byte
 
 - **Floating point** (`f32`/`f64`) — **IMPLEMENTED (additive)**: `Type::Float { bits }` in the IR;
   layout `f32 = 4 bytes/align 4`, `f64 = 8 bytes/align 8` (pinned in `tests/abi_v1.rs`); IPC codec
-  is IEEE-754 little-endian (`tests/abi_float.rs`). Schemas may declare `f32`/`f64`; Flint's value
+  is IEEE-754 little-endian (`tests/abi_float.rs`). Schemas may declare `f32`/`f64`; Faleth's value
   model still rejects float fields at the boundary (honest limit, like str).
 - **Opaque handle** (`Handle`) — **IMPLEMENTED**: `Type::Handle` in the IR, layout u64 = 8/8, IPC
   codec copies 8 LE bytes (`tests/abi_handle.rs`). This is the ABI-safe way to pass closures / async

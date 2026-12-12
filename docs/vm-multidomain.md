@@ -148,7 +148,7 @@ breadth.
 The same Nodule `Instr` IR now has a **native code path**, not just interpretation:
 
 - `jit::compile(program)` lowers the **numeric subset** (int/arith/compare/jump) to
-  x86-64 via cranelift — the SAME backend machinery as the Flint/Basalt compiler.
+  x86-64 via cranelift — the SAME backend machinery as the Faleth/Gorn compiler.
   Result is a `fn() -> i64` returning the value at `Halt`.
 - `jit::is_jittable` gates it; heap/IO/`Send`/`Recv` fall back to the interpreter
   (a real runtime *tiers*: cold/IO code interpreted, hot numeric loops jitted).
@@ -324,7 +324,7 @@ step).
 each function becomes `extern "C" fn(ctx, svc, dom, a0, a1, a2) -> i64` (params in
 registers, frame locals in a machine-stack array), functions are laid out contiguously,
 and inter-function `Call` relocations are patched to their code offsets (same linking
-idea as the Flint backend). `is_jittable_program` gates it (service-jittable bodies,
+idea as the Faleth backend). `is_jittable_program` gates it (service-jittable bodies,
 ≤3 params).
 
 So recursion runs native: `fact(6)` → **720** as ~220 bytes of machine code
@@ -332,13 +332,13 @@ So recursion runs native: `fact(6)` → **720** as ~220 bytes of machine code
 **multi-function/recursive programs go AOT** — a loop is 153 B, `fact` 220 B, both
 `[aot]`. The interpreter is the fallback (strings, >3 params, non-jittable ops).
 
-## Opal converges onto the shared runtime
+## Pelor converges onto the shared runtime
 
-`opal::run_on_nodule(src, max_steps)` runs an Opal program **as a domain on Nodule**:
+`opal::run_on_nodule(src, max_steps)` runs an Pelor program **as a domain on Nodule**:
 its `print` output is written into a real Nodule domain's output buffer (via the
-`emit` service), with `GcPolicy::RefcountCycle` (matching Opal's refcount+cycle
+`emit` service), with `GcPolicy::RefcountCycle` (matching Pelor's refcount+cycle
 model). `easyc --opal-on-runtime <file.op>` demonstrates it — e.g. a sum loop → 15.
-This is the first step of interpreter convergence: Opal keeps its own bytecode VM but
+This is the first step of interpreter convergence: Pelor keeps its own bytecode VM but
 its runtime state (output, GC policy, and analogue of heap) is expressed through the
 shared Nodule services instead of a private buffer.
 
@@ -377,27 +377,27 @@ clamp(200,0,99)=99`, and these run through the whole-program **JIT** (native cod
 So the stdlib is genuinely language-written and AOT-compiled — no builtins, no runtime
 magic beyond the primitive layer.
 
-## Standard-library strategy: write once in Flint, thin-wrap per language
+## Standard-library strategy: write once in Faleth, thin-wrap per language
 
 A stdlib has three homes (not one):
 
 | content | where | why |
 |---|---|---|
-| **algorithms over words/bytes** (sort, hash, encode, mem ops, number fmt) | **Flint, once** — the family's libc | no GC/runtime; closest to the machine; exported via family ABI |
-| **containers/strings** (`Vec<T>`, `String`, `HashMap<K,V>`) | per-language (or same-GC-model shared) | a GC language's Vec must allocate on *its* heap; Flint (no GC) can't own GC objects |
+| **algorithms over words/bytes** (sort, hash, encode, mem ops, number fmt) | **Faleth, once** — the family's libc | no GC/runtime; closest to the machine; exported via family ABI |
+| **containers/strings** (`Vec<T>`, `String`, `HashMap<K,V>`) | per-language (or same-GC-model shared) | a GC language's Vec must allocate on *its* heap; Faleth (no GC) can't own GC objects |
 | **primitives** (alloc/GC/mailbox/syscall/atomic) | shared runtime (Nodule services) | language calls, never reimplements |
 | **boundary codecs** (JSON/proto/net/HTTP) | schema-driven, shared | one codec, thin bindings |
 
 So the answer to "must every language reimplement its stdlib?": **No — most of it
-is a thin wrapper over Flint.** Algorithmic stdlib (the bulk) is written ONCE in Flint
+is a thin wrapper over Faleth.** Algorithmic stdlib (the bulk) is written ONCE in Faleth
 (`std/hashmap.fl`, `std/atomic.fl`, `std/net.fl`, `std/arena.fl`) and **reused by any
 runtime-compatible language** via `--import`. Only containers/strings need each
 language's own heap, and only primitives/boundary need the shared runtime/codec.
 
-Concretely, **Flint and Basalt both use the SAME `std/hashmap.fl`**:
-- `examples/hashmap_std.fl` (Flint) — insert/lookup/overwrite/size → 249
-- `examples/basalt_uses_flint_std.bas` (Basalt) — same module, `map_lookup` etc → 167
-No reimplementation; Basalt's stdlib here is a thin wrapper over Flint's.
+Concretely, **Faleth and Gorn both use the SAME `std/hashmap.fl`**:
+- `examples/hashmap_std.fl` (Faleth) — insert/lookup/overwrite/size → 249
+- `examples/basalt_uses_flint_std.bas` (Gorn) — same module, `map_lookup` etc → 167
+No reimplementation; Gorn's stdlib here is a thin wrapper over Faleth's.
 
 ## Arrays and array-based stdlib (in-language)
 
@@ -441,11 +441,11 @@ We added a **heap-backed growable vector of i64** owned by the domain heap, so t
 This is the base for containers/strings: everything above (maps, strings, lists) can
 now be built on a GC-managed growable buffer instead of fixed local slots.
 
-## Opal object model on the shared heap (no private Rc graph)
+## Pelor object model on the shared heap (no private Rc graph)
 
-Opal used to keep its lists/dicts in a private `Rc<RefCell<..>>` graph with its own
+Pelor used to keep its lists/dicts in a private `Rc<RefCell<..>>` graph with its own
 CPython-style cycle collector. That duplicated the collector and broke the "one
-collector per heap" rule. Opal containers are now **handles into the domain's
+collector per heap" rule. Pelor containers are now **handles into the domain's
 `managed::Heap`** — the SAME slab heap + `GcPolicy` collector every managed language
 uses.
 
@@ -458,11 +458,11 @@ uses.
 - **VM**: `Vm` owns a `Nodule` + domain (`GcPolicy::RefcountCycle`); `print` is
   captured into the domain's output buffer; `collect()` now just gathers live roots
   (task stacks) and calls `Nodule::collect` — the private cycle collector is gone.
-- **`run_on_domain`**: Opal genuinely executes as a domain on a caller-supplied
+- **`run_on_domain`**: Pelor genuinely executes as a domain on a caller-supplied
   runtime; `run_on_nodule` returns that Nodule, so `live_count(dom)` shows the real
-  managed objects Opal allocated (list + dict = ≥2 heap objects, verified).
+  managed objects Pelor allocated (list + dict = ≥2 heap objects, verified).
 
-Result: Opal, the vec/array runtime, and the AOT languages all sit on ONE managed-heap
+Result: Pelor, the vec/array runtime, and the AOT languages all sit on ONE managed-heap
 implementation with one collector, exactly as the family charter requires.
 
 ## Heap-backed strings (UTF-8) on the shared runtime
@@ -486,7 +486,7 @@ it. Services (`extern "C" fn(ctx, dom, a, b, c) -> i64`):
 
 Byte/char distinction and code-point-aware length are the pieces higher layers
 (formatting, JSON escaping, net line framing) need, and they now sit on the same
-managed heap as vecs and Opal containers.
+managed heap as vecs and Pelor containers.
 
 Note: string values are currently executed by the interpreter (over the shared heap);
 the current whole-program JIT uses untagged i64 values, so string programs fall back
@@ -519,35 +519,35 @@ their handles as tagged refs. Verified natively: `"hel"+"lo"="hello"`,
 
 ## EarthVm hosting many languages on ONE shared runtime
 
-EarthVm is the external heavy VM; the remaining gap was that Opal (the script VM) ran on
-its own private `Nodule`. Now Opal executes as a **domain on EarthVm's shared runtime**:
+EarthVm is the external heavy VM; the remaining gap was that Pelor (the script VM) ran on
+its own private `Nodule`. Now Pelor executes as a **domain on EarthVm's shared runtime**:
 
 - `opal::run_in_nodule(&mut Nodule, dom, ...)` / `run_source_in_nodule(...)` run an
-  Opal program on a caller-supplied runtime — allocating lists/dicts on that domain's
+  Pelor program on a caller-supplied runtime — allocating lists/dicts on that domain's
   managed heap and emitting into that domain's output buffer.
-- `EarthVm::submit_opal(name, src)` spawns an Opal domain on `vm.rt` (the same `Nodule`
+- `EarthVm::submit_opal(name, src)` spawns an Pelor domain on `vm.rt` (the same `Nodule`
   the compiled languages use) and runs it there.
 - `EarthVm::output(dom)` / `EarthVm::live_objects(dom)` read any domain — compiled or
   script — because they share one runtime.
 
 `easyc --earthvm-all` demonstrates it: ONE EarthVm / one `Nodule` hosting four domains —
-golike (`6*7=42`), kotlinlike (`(1+2)*(3+4)=21`), dartlike (`2+3=5`), and Opal
+golike (`6*7=42`), kotlinlike (`(1+2)*(3+4)=21`), dartlike (`2+3=5`), and Pelor
 (`len([1,2,3])+[0]=13`, with its list living on the shared heap). Each domain keeps its
 own `GcPolicy` (MarkSweep / RefcountCycle / Generational). So the family's claim "one
 runtime, many languages, one collector per heap" is exercised end to end: AOT-compiled
 frontends and the bytecode VM are peers on the same runtime.
 
-## Basalt managed String, auto-GC, and cross-domain object messaging
+## Gorn managed String, auto-GC, and cross-domain object messaging
 
 Three follow-ons on the shared runtime:
 
-1. **Basalt managed String** (`str(cap)` + `.push(byte)`/`.append(other)`/`.len()`/
+1. **Gorn managed String** (`str(cap)` + `.push(byte)`/`.append(other)`/`.len()`/
    `.bytes()`): a `STR_TAG` heap object holding UTF-8 bytes packed 8-per-i64-cell, with
    growth. `.len()` is tag-dispatched (char count for strings, element count for vecs);
    `.push` likewise routes to `bs_str_push_byte` or `bs_vec_push`. Bytes/growth/append
    verified end-to-end in `basalt_managed_str.bas`.
 
-2. **Automatic GC** in the Basalt runtime: `bs_alloc` calls `bs_collect_stack()` when
+2. **Automatic GC** in the Gorn runtime: `bs_alloc` calls `bs_collect_stack()` when
    the allocation budget (`bs_set_threshold`) is exhausted, collecting against an
    explicit root stack the program maintains with `bs_root_push`/`bs_root_pop`. Rooted
    Vec/Strings survive; unrooted temporaries are swept. (The bump cursor is *not* reset
@@ -567,43 +567,43 @@ global compile lock, but both drive cranelift's process-global timing RefCell. U
 them onto one lock (`backend::CompileGuard`), so parallel test compilation is now
 race-free (was intermittently failing 7 tests under `cargo test`).
 
-## Basalt GC free-list, Opal cross-domain messaging, Basalt on the shared JIT
+## Gorn GC free-list, Pelor cross-domain messaging, Gorn on the shared JIT
 
 Three more steps toward tier maturity:
 
-1. **Basalt GC free-list** — sweeping now pushes reclaimed blocks onto a size-class
+1. **Gorn GC free-list** — sweeping now pushes reclaimed blocks onto a size-class
    free list (heads at control-block words 64..98, ≤34-word classes); `bs_alloc` pops
    a matching freed block before bump-allocating. So reclaimed bump space is actually
    **reused**: a stress test does 200,000 string allocations in the 16 MiB heap with a
    tiny GC threshold and never OOMs (`examples/basalt_gc_stress.bas`), while a rooted
    vec stays intact.
 
-2. **Opal cross-domain object messaging** — Opal gains `send(value, domain)` and
+2. **Pelor cross-domain object messaging** — Pelor gains `send(value, domain)` and
    `recv()` builtins. Values marshal to `nodule::V` (containers as Obj handles); the
    receiver gets a **deep copy on its own domain heap** via `send_value`. Verified: an
-   Opal list `[10,20,30]` sent from domain A to domain B; B prints `len=3`, `[1]=20`,
+   Pelor list `[10,20,30]` sent from domain A to domain B; B prints `len=3`, `[1]=20`,
    and the copy lives on B's heap independent of A.
 
-3. **Basalt on the shared int63 JIT** — `basalt::to_ir_src` lowers the **IR-compatible
-   subset** of Basalt (func/let/var/for/while/if/return/arithmetic/calls/print) to the
+3. **Gorn on the shared int63 JIT** — `basalt::to_ir_src` lowers the **IR-compatible
+   subset** of Gorn (func/let/var/for/while/if/return/arithmetic/calls/print) to the
    `mini` IR language; `easyc --basalt-jit prog.bas` then runs it on the SAME int63
-   tagged-value JIT as the compiled frontends (native code), not the Flint AOT backend.
-   Programs that need structs/refs/arrays still use the Flint backend (`--basalt`).
+   tagged-value JIT as the compiled frontends (native code), not the Faleth AOT backend.
+   Programs that need structs/refs/arrays still use the Faleth backend (`--basalt`).
    Verified: a summing loop reports `[aot] ... 45`.
 
-So Basalt has two honest paths — the Flint AOT backend for its full surface (structs,
+So Gorn has two honest paths — the Faleth AOT backend for its full surface (structs,
 managed Vec/String, GC) and the shared int63 JIT for its IR subset — both native.
 
-## Opal heap strings, growable HashMap, Result channel
+## Pelor heap strings, growable HashMap, Result channel
 
 Three more reductions of duplication and gaps:
 
-1. **Opal strings are now heap objects** (`Val::Str(Handle)`, STR_TAG payload
+1. **Pelor strings are now heap objects** (`Val::Str(Handle)`, STR_TAG payload
    `[len:u64][utf8]`), consistent with lists/dicts: created via `Nodule::str_new`,
    read via `heap_str`, stored as handles inside container encodings (so GC traces them),
    and carried across domains by the same deep-copy path. `display`/`repr`/`len`/`+`/
    indexing all go through the heap; `.chars()` counts code points. This removes the last
-   value in Opal that bypassed the shared managed heap.
+   value in Pelor that bypassed the shared managed heap.
 
 2. **Growable open-addressing HashMap** in `std/hashmap.fl` (`GMap`): mmap-backed
    key/val/used arrays that **rehash at 70% load**, doubling capacity — the
@@ -615,46 +615,46 @@ Three more reductions of duplication and gaps:
    is encoded in one word `(payload<<1)|ok_bit`, so it flows through the normal return
    path with **no exceptions** (`result_ok/err/is_ok/is_err/ok_val/err_val/unwrap_or/
    map_ok`, plus `safe_div`/`safe_parse_nonneg` demos). This makes the family's
-   "Result-not-throw" rule usable in Flint/Basalt call signatures, not just Opal.
+   "Result-not-throw" rule usable in Faleth/Gorn call signatures, not just Pelor.
    `examples/result_flint.fl` checks Ok/Err, negative payloads, and unwrap-or-default.
 
-## Basalt Result, Flint Vec<String>, unified GC observability
+## Gorn Result, Faleth Vec<String>, unified GC observability
 
-1. **Result channel in Basalt** — `std/result.fl` now ships short, Basalt-idiomatic
-   aliases (`ok/err/is_ok/is_err/unwrap/unwrap_err`) over the one-word encoding. Basalt
-   lowers to Flint and links it with `--import std/result.fl`, so `let r = result.ok(42);
+1. **Result channel in Gorn** — `std/result.fl` now ships short, Gorn-idiomatic
+   aliases (`ok/err/is_ok/is_err/unwrap/unwrap_err`) over the one-word encoding. Gorn
+   lowers to Faleth and links it with `--import std/result.fl`, so `let r = result.ok(42);
    if result.is_ok(r) { ... }` works with the same no-throw discipline
    (`examples/basalt_result.bas`). No exceptions anywhere; a Result word flows through
    the normal return path.
 
-2. **Flint `Vec<String>`** (`std/strvec.fl`) — strings live in an mmap'd **byte arena**;
+2. **Faleth `Vec<String>`** (`std/strvec.fl`) — strings live in an mmap'd **byte arena**;
    a parallel `(offset,len)` table indexes them. `sv_new/sv_push/sv_len/sv_byte/
-   sv_count/sv_destroy`. Byte packing is 8/i64-cell (same technique as the Basalt
+   sv_count/sv_destroy`. Byte packing is 8/i64-cell (same technique as the Gorn
    string), so arbitrary-length UTF-8 is stored compactly. This completes the no-GC
    container set (Vec<i64>, growable HashMap, Vec<String>, Result).
 
 3. **Unified GC observability** — `Heap` tracks lifetime counters (`total_alloc`,
    `total_freed`, `gc_runs`) alongside `live`; `Nodule::stats(domain)` /
    `all_stats()` expose a `GcStats` snapshot (live/alloc/freed/gcs/policy) for ANY
-   domain — AOT frontends, Basalt, and Opal alike, since they share the runtime.
+   domain — AOT frontends, Gorn, and Pelor alike, since they share the runtime.
    `easyc --gc-stats` runs a multi-language workload and prints each domain's counters
-   (e.g. Opal `live=51 alloc=51 ... policy=refcount+cycle`).
+   (e.g. Pelor `live=51 alloc=51 ... policy=refcount+cycle`).
 
-## GC stats on normal paths, Basalt counters, String-keyed map
+## GC stats on normal paths, Gorn counters, String-keyed map
 
 1. **`EASYC_GC_STATS` on normal execution** — setting the env var makes any run print
    per-domain `[gc] name live=.. alloc=.. freed=.. gcs=.. policy=..` at exit: `--run`
    (AOT and interp paths) and `--opal-on-runtime` now go through `maybe_print_gc_stats`.
-2. **Basalt GC counters unified in vocabulary** — the in-binary Basalt runtime exposes
+2. **Gorn GC counters unified in vocabulary** — the in-binary Gorn runtime exposes
    `bs_live/bs_total/bs_freed/bs_gc_runs` (same four fields as `nodule::GcStats`), so a
-   Basalt program can report the same metrics as a Nodule/Opal domain even though its GC
+   Gorn program can report the same metrics as a Nodule/Pelor domain even though its GC
    is a separate in-image collector (`examples/basalt_gc_stats.bas`).
 3. **`std/strmap.fl` — String→i64 map** for the no-GC tier: keys live in a 64 KiB byte
    arena (like `std/strvec.fl`), hashed by bytes (FNV-ish), open addressing + linear
    probing, growable (rehash at 70%). `sm_new/sm_put/sm_get/sm_size/sm_destroy`
    (`examples/string_map_flint.fl`: 50 keys, lookups correct).
 
-## GC stats on all run paths, shared-arena strings, Basalt container façade
+## GC stats on all run paths, shared-arena strings, Gorn container façade
 
 1. **GC stats now cover every run path** — `--opal` gained `opal::run_with_host_nodule`
    (returns the Nodule it used), and both `--opal` and `--basalt-jit` call
@@ -665,10 +665,10 @@ Three more reductions of duplication and gaps:
    bespoke layout, keeping `sv_new/sv_push/sv_len/sv_byte/sv_count/sv_destroy` unchanged;
    `std/strmap.fl` (String→i64) sits on the same byte-arena hashing. Both are the no-GC
    tier's string containers.
-3. **Basalt container façade** (`std/basalt_containers.fl`) — thin go-style wrappers
-   (`bmap_new/put/get/has/len/free`) over the shared Flint map core, so a Basalt program
+3. **Gorn container façade** (`std/basalt_containers.fl`) — thin go-style wrappers
+   (`bmap_new/put/get/has/len/free`) over the shared Faleth map core, so a Gorn program
    does `basalt_containers.bmap_put(m, k, v)` while the algorithm stays written-once in
-   Flint (`examples/basalt_hashmap.bas`). Demonstrates the per-language thin-wrap layer.
+   Faleth (`examples/basalt_hashmap.bas`). Demonstrates the per-language thin-wrap layer.
 
 ## EarthVm frontends carry the shared stdlib (multi-function)
 
@@ -709,19 +709,19 @@ Jz/Jmp/PushBool (results are Bools, matching those languages). The whole-program
 handles `PushBool` (tagged as a bool ref), so these stay native. Verified: side effects on
 the right are skipped, and truth tables are correct.
 
-## Opal on the shared IR / shared JIT (unifying the execution engine)
+## Pelor on the shared IR / shared JIT (unifying the execution engine)
 
-Opal previously ran only on its private bytecode VM. `opal::to_ir_program` now lowers the
-Opal bytecode subset to the **shared `ir::Instr`** (with pc remapping: `Store`→`Stash;Pop`
+Pelor previously ran only on its private bytecode VM. `opal::to_ir_program` now lowers the
+Pelor bytecode subset to the **shared `ir::Instr`** (with pc remapping: `Store`→`Stash;Pop`
 expands by one, and identity `str()/int()` calls are elided). `easyc --opal` is now
 **AOT-first over the shared engine**:
 1. if the lowered program is whole-jittable → run native `[aot]` (same cranelift JIT as the
    compiled frontends; e.g. a while-loop → `[aot] 712 bytes → 10`);
 2. else run on the shared `ir::Interp` `[ir]` (e.g. recursive `fact(5)=120`);
-3. else fall back to the Opal bytecode VM (full language surface: classes, generators,
+3. else fall back to the Pelor bytecode VM (full language surface: classes, generators,
    slicing, etc.).
-So Opal and the compiled frontends now share one IR, one Interp and one JIT; the private VM
-remains only for the Opal features not yet lowered. Test `opal_runs_on_shared_ir`.
+So Pelor and the compiled frontends now share one IR, one Interp and one JIT; the private VM
+remains only for the Pelor features not yet lowered. Test `opal_runs_on_shared_ir`.
 
 ## Interop capability protocol (GraalVM-style, over one shared ABI)
 
@@ -742,52 +742,52 @@ ABI (`managed::Obj`) and one runtime (`nodule::Nodule`).
   collection on the owner cannot reclaim it while referenced. `send_value_copy` is the
   explicit deep-copy path, used only when heaps are genuinely isolated (cross-Nodule/process).
 * **Family value wire format**: `caps::{WireVal, encode_seq, decode_seq, encode_map}` is the
-  single canonical encoding of container payloads (Opal lists/dicts/tuples use it), so a
+  single canonical encoding of container payloads (Pelor lists/dicts/tuples use it), so a
   receiver decodes a producer's object with no shared code beyond the tag table.
 * **Identity preserved, cheap by default**: same-runtime interop costs nothing (a handle
   pair); the expensive full-graph clone the GraalVM docs warn about happens only on an
-  explicit copy. Frontends that need domain-local materialization (the current Opal/IR
+  explicit copy. Frontends that need domain-local materialization (the current Pelor/IR
   interpreters, whose ops are domain-local) copy a `Ref` on `recv`; hosts and future
   capability-aware frontends read it in place via `caps`.
 
 Tests: `caps::tests::{capabilities_follow_tags, seq_and_map_views_in_place,
 reference_send_is_zero_copy_and_readable_via_caps, exported_reference_is_pinned_across_gc,
-callable_view}` and `opal::tests::opal_list_crosses_domain_zero_copy_via_caps` (an Opal
+callable_view}` and `opal::tests::opal_list_crosses_domain_zero_copy_via_caps` (an Pelor
 list crosses a domain boundary as a `Ref` and is read via `as_seq` with zero allocations on
 the reader heap).
 
-## golike merged into Basalt (one go-like frontend)
+## golike merged into Gorn (one go-like frontend)
 
-There is exactly **one** go-like language: **Basalt** (`.bas`). It is no longer a separate
+There is exactly **one** go-like language: **Gorn** (`.bas`). It is no longer a separate
 duplicate frontend:
 
-* `basalt::to_ir_program` lowers Basalt source → shared `ir::Program` (stripping the `-> T`
+* `basalt::to_ir_program` lowers Gorn source → shared `ir::Program` (stripping the `-> T`
   return annotations the untyped IR lacks, and wrapping bare statement scripts in
-  `func main { ... }`), so Basalt runs on the **same** EarthVm JIT/interpreter as every other
+  `func main { ... }`), so Gorn runs on the **same** EarthVm JIT/interpreter as every other
   family language.
 * EarthVm registers `basalt` as a first-class language (`default_earthvm`) with `GcPolicy::MarkSweep`.
   `--run basalt <file>` runs it AOT-first on the shared runtime; `Mode::Aot` + `--basalt`
   additionally emits a standalone ELF.
 * The legacy `golike` frontend (`ir::compile_golike_with_std`) remains only as a thin
-  IR-level dialect/fixture producer; the go-like *language* a user writes is Basalt.
-* Constructs Basalt's IR tier can't express (structs/refs/arrays/`vec`/`str`) are routed to
-  the Flint backend (`--basalt`), matching the "frontend → shared tiers" story.
+  IR-level dialect/fixture producer; the go-like *language* a user writes is Gorn.
+* Constructs Gorn's IR tier can't express (structs/refs/arrays/`vec`/`str`) are routed to
+  the Faleth backend (`--basalt`), matching the "frontend → shared tiers" story.
 
 Tests: `earthvm::tests::{hosts_multiple_languages, basalt_runs_on_shared_ir_tier}` and
-`main.rs::basalt_merged_into_earthvm_ir_tier` (Basalt runs on the shared IR/JIT tier AND emits
+`main.rs::basalt_merged_into_earthvm_ir_tier` (Gorn runs on the shared IR/JIT tier AND emits
 an ELF in `Mode::Aot`).
 
 ## Unified runtime contract (two GC instances, one object ABI)
 
 The hosted `nodule::Nodule` heap and the freestanding `MANAGED_RT` compiled into an AOT
-Basalt binary remain **two implementations** (Rust mark-sweep vs. Flint in-binary
+Gorn binary remain **two implementations** (Rust mark-sweep vs. Faleth in-binary
 mark-sweep with a size-class free list) — deliberately, because one is `no_std`-linked and
 the other is Rust-hosted. What they now share is the **contract**, defined once:
 
 * **One tag table** in `managed::tags` (`VEC=0x56, STR=0x53, LIST=0x4C, DICT=0x44,
    TUPLE=0x54, INT=0x49, BOOL=0x42, CALLABLE=0x43`). `nodule::{VEC_TAG, STR_TAG}`, the
-  Opal container tags (`VTAG_*`), and the capability protocol all re-export these — no
-  module redefines a tag. The freestanding Basalt runtime's `BS_VEC()/BS_STR()` return the
+  Pelor container tags (`VTAG_*`), and the capability protocol all re-export these — no
+  module redefines a tag. The freestanding Gorn runtime's `BS_VEC()/BS_STR()` return the
   same numeric values (0x56/0x53), so a tag means the same kind in both worlds.
 * **One trace semantics**: child handles / pointer-shaped words are traced; scalars are
   payload. **One alloc/collect meaning**: a domain's collector frees exactly the objects
@@ -795,12 +795,12 @@ the other is Rust-hosted. What they now share is the **contract**, defined once:
 * Both remain "one active collector per heap".
 
 Test: `managed::tests::one_tag_table_for_all_runtime_instances` asserts `nodule`, `caps`,
-Opal and `MANAGED_RT` all resolve to `managed::tags`, and that every kind's tag is distinct.
+Pelor and `MANAGED_RT` all resolve to `managed::tags`, and that every kind's tag is distinct.
 
-### Opal→IR lowering coverage (VM degrades to rare fallback)
+### Pelor→IR lowering coverage (VM degrades to rare fallback)
 
-`opal::to_ir_program` lowers a growing Opal subset to the shared `ir::Instr` so the private
-Opal bytecode VM is used only for what is not yet expressible. Now covered on the shared IR:
+`opal::to_ir_program` lowers a growing Pelor subset to the shared `ir::Instr` so the private
+Pelor bytecode VM is used only for what is not yet expressible. Now covered on the shared IR:
 integers/bools/**strings** (`PushStr`→`StrLit`, `+`→`Add` with the string-concat path),
 `len` (→`VecLen`, which dispatches on `STR_TAG` for char count), comparisons, `not`
 (→`Not`), variables/`Store`, `while`/`if`/jumps, user calls + recursion, `print`, `halt`.
@@ -809,9 +809,9 @@ Everything else (lists/dicts/classes/generators/slicing/Result/async, and short-
 Test: `main.rs::opal_runs_on_shared_ir` (loop JIT-native, `fact(5)=120` on Interp,
 string concat+len=5 on IR, `not` on IR).
 
-### Opal lists, dicts and short-circuit now on the shared IR
+### Pelor lists, dicts and short-circuit now on the shared IR
 
-`to_ir_program` gained the family-container and control-flow instructions so far more Opal
+`to_ir_program` gained the family-container and control-flow instructions so far more Pelor
 runs on the shared `ir::Interp` instead of the private bytecode VM:
 
 * `List(n)` / `Dict(n)` build family-value container objects on the shared heap (payload via
@@ -819,7 +819,7 @@ runs on the shared `ir::Interp` instead of the private bytecode VM:
 * `IndexGet` / `IndexSet` handle lists/tuples (negative indices), dicts (by key, content-aware
   string keys), i64 vectors, and strings (char → new heap string).
 * `Dup` + `Jnz` let `JzKeep`/`JnzKeep` lower faithfully (keep the operand, short-circuit),
-  so `a and b` / `a or b` preserve Opal value semantics.
+  so `a and b` / `a or b` preserve Pelor value semantics.
 * `VecLen` dispatches on tag: string → code-point count, list/tuple → element count,
   dict → key count, else i64-vector length. `Print` renders lists/tuples/dicts structurally.
 
@@ -840,30 +840,30 @@ per-operation instead of materializing on `recv`:
   and only when a mutation target (`IndexSet`/`VecSet`/`VecPush`) is touched.
 * Building a container that embeds a ref materializes it once via `to_local` (a container
   must own its elements).
-* `SendDyn` (+ Opal `send`/`recv` lowered to it) sends a domain-targeted value; the receiver
+* `SendDyn` (+ Pelor `send`/`recv` lowered to it) sends a domain-targeted value; the receiver
   reads it through `own` with **zero allocations on its heap**.
 
-Test: `main.rs::opal_sends_list_to_ir_domain_zero_copy` — an Opal program (lowered to IR)
+Test: `main.rs::opal_sends_list_to_ir_domain_zero_copy` — an Pelor program (lowered to IR)
 sends `[10,20,30]` to another domain, which reads `got[0]+got[2]=40` and `len=3` and asserts
-`stats(reader).total_alloc` is unchanged (no `copy_obj` materialization). The private Opal VM
+`stats(reader).total_alloc` is unchanged (no `copy_obj` materialization). The private Pelor VM
 (now only the fallback for classes/generators/slicing/async) still materializes because its
 `Val` has no domain field — but the primary shared-IR path is zero-copy.
 
-### Opal classes + slicing on the shared IR; GC contract across instances
+### Pelor classes + slicing on the shared IR; GC contract across instances
 
 * Slicing: `ir::Instr::Slice` (stack `[container, start, end]`, sentinels `i64::MIN`/`i64::MAX`,
-  negative wrap) lowers Opal `x[a:b]` for lists/tuples/strings; classes already lowered via
+  negative wrap) lowers Pelor `x[a:b]` for lists/tuples/strings; classes already lowered via
   `Dict(0)` instances + `IndexGet/IndexSet` + `UserCall` methods — both now run on `ir::Interp`.
 * GC contract: `main.rs::gc_contract_agrees_across_instances` builds the SAME graph
   (`root→a→b` + garbage) in **both** the hosted `managed::MarkSweep` heap and the freestanding
-  Basalt `MANAGED_RT` (compiled into a real ELF and executed), asserting they agree:
+  Gorn `MANAGED_RT` (compiled into a real ELF and executed), asserting they agree:
   alloc 4 → live 4; trace from `root` keeps the chain (live 3) and frees garbage; unrooted
   collect frees all (live 0). This proves "two instances, one contract" at the *semantic* level,
   not just the tag table.
 
-### Opal generators + async lowered to the shared IR (private VM now fallback-only)
+### Pelor generators + async lowered to the shared IR (private VM now fallback-only)
 
-The shared `ir::Interp` gained a cooperative task model, so Opal generators and async run
+The shared `ir::Interp` gained a cooperative task model, so Pelor generators and async run
 on it (not the private bytecode VM):
 
 * `Exec` carries `gen` / `yielded` / `done` / `waiting_on`; `spawn_task` creates a child task
@@ -873,21 +873,21 @@ on it (not the private bytecode VM):
   un-exhausted generator never blocks program completion.
 * `ir::Instr::Spawn(argc)` / `Await`: `Await` blocks on a task id (rewinding pc so it re-runs
   on resume) and the scheduler unblocks it when the awaited task finishes, pushing its result.
-* Opal `GenNew/GenNext/Yield/Spawn/Await` lower directly; the function-index remap pass also
+* Pelor `GenNew/GenNext/Yield/Spawn/Await` lower directly; the function-index remap pass also
   fixes generator construction and the `PushInt` target before `Spawn`.
 
 Tests: `main.rs::opal_lists_bypass_private_vm` now also covers a `for`-over-generator
 (0+1+4+9=14), explicit `next()`, `spawn/await` returning 42, and two concurrent tasks awaited
 before main continues. CLI: `easyc --opal` prints `[ir]` for generator+async programs.
 
-### Opal language builtins implemented once in the shared IR (`Instr::CallB`)
+### Pelor language builtins implemented once in the shared IR (`Instr::CallB`)
 
-The many Opal stdlib methods (`str.upper/split/join/replace/find/starts/ends`, `list/set`
+The many Pelor stdlib methods (`str.upper/split/join/replace/find/starts/ends`, `list/set`
 ops, `dict.keys/values/items/get`, `sum/min/max/sorted/enumerate/zip/reversed/abs`,
 `str.format`, `%`-format, comprehensions' `append`) previously forced the private VM. They now
 lower to a single `ir::Instr::CallB(B, argc)` whose operations are implemented **once** in
 `ir::Interp::call_builtin` over `V` — so every frontend shares identical semantics and the
-private Opal VM is no longer reached for them.
+private Pelor VM is no longer reached for them.
 
 Also added `ir::Instr::DictGet` (`d.get(k, default)`) and string `%`-formatting in the shared
 `Mod` path. Remaining true gaps are *parser-level* (`x[::2]` step-slices, `a if c else b`
@@ -895,11 +895,11 @@ ternaries) which fail in both the IR path and the private VM — not fallbacks, 
 syntax. Test: `main.rs::opal_lists_bypass_private_vm` (11 builtins on `ir::Interp`); CLI prints
 `[ir]` for a builtin-heavy program.
 
-## The private Opal bytecode VM is removed (Opal runs only on the shared IR)
+## The private Pelor bytecode VM is removed (Pelor runs only on the shared IR)
 
-Opal no longer has a private interpreter. The whole VM (`Vm`/`Task`/`TaskState`, the
+Pelor no longer has a private interpreter. The whole VM (`Vm`/`Task`/`TaskState`, the
 bytecode dispatch loop, and the `run_in_nodule`/`run_task` scheduler) has been **deleted**.
-Every Opal execution path now lowers to the shared `ir::Program` and runs on `ir::Interp`:
+Every Pelor execution path now lowers to the shared `ir::Program` and runs on `ir::Interp`:
 
 * `opal::run` / `run_with_host` / `run_with_host_nodule` / `run_on_nodule` /
   `run_source_in_nodule` all lower via `to_ir_program` and execute on `ir::Interp`. `run_`
@@ -909,12 +909,12 @@ Every Opal execution path now lowers to the shared `ir::Program` and runs on `ir
   runs a program on an existing (shared) domain.
 * `earthvm::submit_opal` and `--opal` / `--opal-on-runtime` all go through the shared IR; the
   `--opal` JIT path skips network programs and attaches the TCP host to the interpreter.
-* The Opal language surface is preserved: generators/async (cooperative tasks in the IR),
+* The Pelor language surface is preserved: generators/async (cooperative tasks in the IR),
   classes, slicing, comprehensions, Result, and the full string/collection builtins — all
-  implemented once in `ir::Interp` (`Instr::CallB`). The 51 Opal behaviour tests now run
+  implemented once in `ir::Interp` (`Instr::CallB`). The 51 Pelor behaviour tests now run
   through `ir::Interp` and must pass identically.
 * `--opal-bc` still prints the compiled bytecode (a disassembler of the lowering frontend);
   the bytecode is an intermediate the IR lowering consumes, not a runnable VM.
 
-So the family has **one interpreter, one JIT, one object ABI, one runtime contract** — Opal
+So the family has **one interpreter, one JIT, one object ABI, one runtime contract** — Pelor
 included, with no private VM remaining.

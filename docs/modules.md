@@ -1,7 +1,7 @@
 # Family module system — one mechanism for every easy language
 
-The module system is **shared across the whole easy language family** (Flint now;
-Java-like / Kotlin-like / Scala-like later), not Flint-specific. Its purpose is
+The module system is **shared across the whole easy language family** (Faleth now;
+Java-like / Kotlin-like / Scala-like later), not Faleth-specific. Its purpose is
 that code written in one family language can be **used natively by another** when
 their runtimes are compatible — no bespoke bridge per pair.
 
@@ -23,7 +23,7 @@ manual one), the *same* `ModuleIr` drives the marshalled/stub path
 transport (see `docs/multi-runtime.md`).
 
 ```
-   Flint module        Java-like module      Kotlin-like module
+   Faleth module        Java-like module      Kotlin-like module
         │                     │                     │
         └────── export ───────┴────── export ───────┘
                               ▼
@@ -50,7 +50,7 @@ module vec
 `lang` is informational; the rest is identical regardless of the source language
 — that equality is the guarantee. `ModuleIr::parse`/`render` round-trip it.
 
-## What this repo implements (Flint as the first client)
+## What this repo implements (Faleth as the first client)
 
 - **Export:** `easyc --module-abi <file.fl> [name] [lang]` prints the module IR.
   `ModuleIr::from_program` builds it from a parsed program (structs + all
@@ -73,7 +73,7 @@ and returns 7.
 
 - **Same runtime family (no-GC, value/pointer, family ABI):** a module's body is
   compiled into the caller's image; calls are exactly like local calls. This is
-  what Flint↔Flint (and future no-GC family languages) get.
+  what Faleth↔Faleth (and future no-GC family languages) get.
 - **Different runtimes (GC/dynamic vs manual):** do **not** share an address
   space. The same `ModuleIr` instead generates client/server **stubs** and the
   call crosses via **marshalling / IPC** (the capability boundary). The module

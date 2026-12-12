@@ -4,7 +4,7 @@
 
 Atomic operations are **neutral machine primitives**, like pointer loads/stores —
 not a paradigm — so they live in the **shared backend** (`src/backend.rs`) and are
-reused by every family language. Flint exposes them as intrinsics:
+reused by every family language. Faleth exposes them as intrinsics:
 
 ```flint
 atomic_load(p)            // p: &i64  -> i64 (current value)
@@ -27,7 +27,7 @@ is backend-shared; the *surface* is per-language. A future Rust-like frontend wr
 crosses module/FFI boundaries cleanly. Note: a Python-like runtime with a GIL may
 not *expose* atomics at all — but its runtime can still use the same instructions.
 
-## std library — plain Flint, layered on primitives
+## std library — plain Faleth, layered on primitives
 
 `std/` contains ordinary `.fl` modules (not compiler built-ins), proving the
 language can express real library code:
@@ -52,7 +52,7 @@ Intra-module calls are auto-qualified when a module is linked into the image.
 ## What this proves
 
 - **Deterministic memory** (Arena via `mmap` + `defer`) and **concurrency
-  primitives** (atomics, spinlock) are expressible in Flint itself — no compiler
+  primitives** (atomics, spinlock) are expressible in Faleth itself — no compiler
   magic beyond the neutral intrinsics.
 - The backend stayed paradigm-neutral: atomics are a machine primitive, the
   `AtomicU64`/`SpinLock`/`Arena` surfaces are library choices. Other family

@@ -42,7 +42,7 @@ and checks the exit code).
 | layer | reused by |
 |---|---|
 | `ctx_switch` + stack allocation | **every** language (neutral machine primitive) |
-| a full goroutine **scheduler** | only stackful-concurrency languages (Basalt, future green-thread langs) |
+| a full goroutine **scheduler** | only stackful-concurrency languages (Gorn, future green-thread langs) |
 
 Stackless `async/await` languages (a future Rust-like / Kotlin-like frontend) do
 **not** reuse the fiber scheduler — they compile `async fn` to state machines and
@@ -54,20 +54,20 @@ neutral primitives; the scheduler is a per-language paradigm choice.
 ## Honest status
 
 The **substrate is real and tested** (context switch, function addresses, indirect
-calls, multi-fiber round-robin). What is *not* yet built is a polished Basalt
+calls, multi-fiber round-robin). What is *not* yet built is a polished Gorn
 `go f()` surface with automatic per-fiber yield identity and preemption — the
 scheduler above is explicit (`ctx_switch` yield points), cooperative, and
 single-core. That is the next increment on top of this foundation.
 
-## Basalt `go` — goroutine surface (v0)
+## Gorn `go` — goroutine surface (v0)
 
-Basalt now has a `go f()` surface that lowers to the fiber runtime:
+Gorn now has a `go f()` surface that lowers to the fiber runtime:
 - `go f()` → `rt_go(faddr_of(f));` (spawn fiber `f`)
 - `rt_yield()` — cooperate (hand control to the scheduler)
 - `rt_finish()` — mark this fiber done and switch back to the scheduler
 - `rt_init()` / `rt_run()` — set up stacks and drive fibers round-robin
 
-The runtime (in the Basalt prelude, compiled into the binary) keeps a control block
+The runtime (in the Gorn prelude, compiled into the binary) keeps a control block
 at `0x10000000`: fiber count, current index, done-mask, scheduler SP, and per-fiber
 SPs; stacks are `mmap`'d 64 KB regions. `examples/goroutines.bas`:
 
@@ -81,7 +81,7 @@ func main() -> i64 {
 }
 ```
 `easyc --basalt examples/goroutines.bas` → 33. Newlines are statement separators in
-Basalt (the lowering inserts `;`), which also lets multi-statement function bodies
+Gorn (the lowering inserts `;`), which also lets multi-statement function bodies
 be written Go-style.
 
 Status: cooperative, single-core, explicit yield points — a real goroutine-style

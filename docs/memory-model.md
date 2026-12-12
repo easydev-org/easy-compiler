@@ -1,4 +1,4 @@
-# Flint — memory-safety model candidates
+# Faleth — memory-safety model candidates
 
 Decision context: a Rust-like systems language that (a) writes easyos servers and
 drivers, (b) is *self-hosting* — its compiler builds `no_std` and runs on easyos.

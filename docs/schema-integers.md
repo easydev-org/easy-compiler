@@ -1,6 +1,6 @@
 # Width-carrying integers across the family (schema ↔ every language)
 
-The schema/DDL/proto surfaces and Flint now share the **same integer model**:
+The schema/DDL/proto surfaces and Faleth now share the **same integer model**:
 `Int { bits, signed }` with `bits ∈ {8,16,32,64}` and `signed ∈ {true,false}`,
 plus `bool` (1 byte). Aliases `usize`/`size`/`uint`=`u64`, `isize`/`int`=`i64`,
 `byte`=`u8`. `i128`/`u128` are rejected everywhere (two-register ABI, not yet).
@@ -34,7 +34,7 @@ There are two *different* questions, and they have different answers:
 2. **In-language representation** (language-specific): what a given runtime puts
    a `u8` *in*. This is where languages legitimately differ:
 
-   | surface type | Flint (system) | Python-like | Java/Kotlin-like | Scala-like |
+   | surface type | Faleth (system) | Python-like | Java/Kotlin-like | Scala-like |
    |---|---|---|---|---|
    | `u8`  | `u8` (0..255)            | `int` 0..255            | `UByte`/`byte`(widen)   | `Byte`(widen) |
    | `u16` | `u16`                    | `int` 0..65535          | `UShort`                | `Short` |
@@ -71,6 +71,6 @@ There are two *different* questions, and they have different answers:
    the width-correct bytes do.
 
 So: **the schema is the single source of truth for width/sign; each language maps
-it to its own type.** Flint uses true `u8`/`i16`/…; a Python-like language uses
+it to its own type.** Faleth uses true `u8`/`i16`/…; a Python-like language uses
 `int` with boundary range checks; a Java-like language uses `Byte`/`UShort`/
 widened `Int`. The bytes always match.

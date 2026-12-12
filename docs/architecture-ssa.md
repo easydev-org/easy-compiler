@@ -58,8 +58,8 @@ Reference implementation: `src/spinel.rs::lower_ssa`.
 ## Migration status
 
 * **Done:** SSA IR + interpreter + cranelift backend + wasm backend (all proven).
-* **Done:** Spinel lowers to SSA (template for the rest).
+* **Done:** Saren lowers to SSA (template for the rest).
 * **In progress:** migrating the remaining languages from the legacy stack IR
   (`ir::Instr`) / bespoke evaluators to `lower_ssa`, and retiring the parallel
-  Flint-AST backend (`backend.rs`) and text-transpilation paths so there is exactly ONE
+  Faleth-AST backend (`backend.rs`) and text-transpilation paths so there is exactly ONE
   pipeline.

@@ -30,9 +30,9 @@ exported libraries **natively interoperate**?
 
 ## What this means concretely
 
-- **Flint (systems, manual+defer) is out** — no GC, value semantics; it only
+- **Faleth (systems, manual+defer) is out** — no GC, value semantics; it only
   participates via ABI直链 or marshalling. It never uses the managed runtime.
-- **Managed tier (Basalt=Go-like, Jade=Kotlin-like, a future Opal/or Dart-like)**
+- **Managed tier (Gorn=Go-like, Kael=Kotlin-like, a future Pelor/or Dart-like)**
   *could* share one runtime: one object model + selectable GC. Then a lib exported
   by one is directly callable by another (JVM-style).
 - **Cost/risk**: this is CLR/JVM-scale work, and it *merges the memory model* of
@@ -40,7 +40,7 @@ exported libraries **natively interoperate**?
   language". It is worth it **only** for frequent, zero-copy cross-language use.
   For occasional calls, the current "same-model → direct link; different-model →
   marshal" boundary is cheaper and simpler.
-- **Opal today** uses refcount+cycle (`GcPolicy::RefcountCycle`). It could join the
+- **Pelor today** uses refcount+cycle (`GcPolicy::RefcountCycle`). It could join the
   shared runtime only by adopting the shared object model + one selected policy;
   otherwise it stays behind the boundary.
 
@@ -56,7 +56,7 @@ Two managed languages may interop natively iff:
 Do **not** build "easyVM" now. Instead:
 1. define the **family object ABI sketch** — `ObjHeader` + `Trace` + root-scan
    convention (`src/managed.rs`, done);
-2. define **GC as a `Gc` trait** (a strategy), ship Opal's refcount+cycle as one
+2. define **GC as a `Gc` trait** (a strategy), ship Pelor's refcount+cycle as one
    implementation, leave `MarkSweep`/`Generational` as future impls;
 3. extract **allocator + I/O/event loop** into a shared layer;
 4. **merge into one process only when a second managed language actually exists** —
@@ -88,7 +88,7 @@ slots reused, threshold safepoints, both policies reclaim the same cycle, reacha
 set, interop gate. So "different GC per managed language" is now concretely
 "different `Gc` impl selected at deployment over one `Heap`" — exactly the JVM model.
 
-What's intentionally NOT done: wiring this into Opal (Opal keeps its own
+What's intentionally NOT done: wiring this into Pelor (Pelor keeps its own
 `Rc`-based cycle collector for now) or building a multi-language runtime. The bar
 to merge runtimes is "a second managed language exists"; this foundation is ready
 for that day.

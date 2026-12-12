@@ -12,12 +12,12 @@ byte pump    TCP sockets + framing (std/net.fl)  ← shared (once)
 system       socket/bind/listen/accept/send/recv syscalls ← kernel
 ```
 
-Only the **topmost language SDK** (how you *drive* it: `go handle(conn)` in Basalt,
-a sync loop in Flint, `async` later) is per-language. Everything below is shared.
+Only the **topmost language SDK** (how you *drive* it: `go handle(conn)` in Gorn,
+a sync loop in Faleth, `async` later) is per-language. Everything below is shared.
 
-## TCP + framing (`std/net.fl`, Flint over syscalls)
+## TCP + framing (`std/net.fl`, Faleth over syscalls)
 
-`std/net.fl` implements real TCP in pure Flint via syscalls (`socket=41, bind=49,
+`std/net.fl` implements real TCP in pure Faleth via syscalls (`socket=41, bind=49,
 listen=50, accept=43, connect=42, send=44, recv=45, close=3`), with **length-
 prefixed framing** (`net_send_frame`/`net_recv_frame`: u32 LE length + payload).
 `examples/tcp_echo.fl`: forks a server, a client connects over 127.0.0.1, sends a
@@ -40,7 +40,7 @@ Verified: `schema_rpc_over_http1` drives a schema interface `call` through
 - **HTTP/1.1** — done (shared adapter). Unary RPC maps cleanly here.
 - **HTTP/2** — a real protocol project: binary framing, **HPACK** header compression,
   **streams/multiplexing**, flow control. Multiplexing *needs* concurrency — it maps
-  onto Basalt's fibers (or a future async executor). Only here do server-stream /
+  onto Gorn's fibers (or a future async executor). Only here do server-stream /
   client-stream / bidi map to HTTP/2 streams (`net_idl` already classifies them).
   A dedicated milestone, not a header tweak.
 - **HTTP/3 / QUIC** — a different class of problem: QUIC embeds reliable transport
@@ -52,8 +52,8 @@ Verified: `schema_rpc_over_http1` drives a schema interface `call` through
 ## What a family language provides
 
 Each language writes only the driver:
-- **Flint**: synchronous `serve()`/`connect()` loop (std/net.fl).
-- **Basalt**: `go handle(conn)` per connection via the fiber scheduler.
+- **Faleth**: synchronous `serve()`/`connect()` loop (std/net.fl).
+- **Gorn**: `go handle(conn)` per connection via the fiber scheduler.
 - **future async language**: `await conn` via its executor.
 The bytes, framing, HTTP framing, schema codec, and RPC shapes are shared.
 
@@ -116,19 +116,19 @@ Three DIFFERENT runtimes speak the same wire protocol:
 
 | role | language | runtime |
 |---|---|---|
-| **server** | Flint `.fl` | compiled ELF, `std/net.fl` |
-| **client** | Opal `.op` | bytecode VM + host TCP (CPython-`socket`-style) |
-| **client** | Basalt `.bas` | Go-like, compiled ELF, `std/net.fl` |
+| **server** | Faleth `.fl` | compiled ELF, `std/net.fl` |
+| **client** | Pelor `.op` | bytecode VM + host TCP (CPython-`socket`-style) |
+| **client** | Gorn `.bas` | Go-like, compiled ELF, `std/net.fl` |
 
-Protocol: a line request; the Flint server replies with the request's byte length
+Protocol: a line request; the Faleth server replies with the request's byte length
 as a decimal line. Verified:
 
 ```
-Flint server  <-- "hello"  Opal client    => "5"
-Flint server  <-- "hello"  Basalt client  => 53 ('5')
+Faleth server  <-- "hello"  Pelor client    => "5"
+Faleth server  <-- "hello"  Gorn client  => 53 ('5')
 ```
 
-Opal reaches the network through its **host**: `opal::Host` trait
+Pelor reaches the network through its **host**: `opal::Host` trait
 (`net_connect/net_send/net_recv_line/net_close`); the CLI supplies a real
 `TcpHost` (std TCP), tests can supply a mock. This is the honest model for an
 interpreted language — the runtime calls into its host stdlib, like Python's C
@@ -140,5 +140,5 @@ schema boundary (for structured RPC) sits on the same transport via `stub`/`mars
 `NetClient`/`serve_http`; this demo uses a plain line protocol to keep the three
 languages' drivers minimal, but the transport is identical.
 
-Basalt gained `--import` and `.` in its token set to reuse `std/net.fl`;
+Gorn gained `--import` and `.` in its token set to reuse `std/net.fl`;
 `easyc --basalt <f>.bas --import std/net.fl` links the network module in-image.

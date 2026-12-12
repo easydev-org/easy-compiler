@@ -1,8 +1,8 @@
-# Flint generics — monomorphization, and where async fits
+# Faleth generics — monomorphization, and where async fits
 
 ## Generics: monomorphization (no erasure, no boxing)
 
-Flint takes the **Zig/Rust** approach: a generic type is a *template*, and every
+Faleth takes the **Zig/Rust** approach: a generic type is a *template*, and every
 concrete use is compiled into its own instantiation.
 
 ```flint
@@ -38,7 +38,7 @@ monomorphic helpers. (Verified: `examples/generics.fl` → 59.)
 ## Why not type erasure / boxing
 
 Erasure (Java-style) needs a runtime tag + casts and boxes value types — exactly
-the cost a systems language avoids. Since Flint has value semantics and a fully
+the cost a systems language avoids. Since Faleth has value semantics and a fully
 static type boundary (family charter §7), monomorphization is the natural fit and
 keeps the family ABI byte-exact per instantiating type.
 
@@ -50,14 +50,14 @@ Zig's historical `async` (removed in 0.11) transformed an `async fn` into a
 did *only* the state-machine + frame transform. Rust's `Future` is the same idea
 with `Pin`+`Waker` and an executor.
 
-Flint can do the same **transform** — it is a frontend CPS/state-machine pass over
+Faleth can do the same **transform** — it is a frontend CPS/state-machine pass over
 our existing control flow, with the frame allocated from an arena/`mmap` — but a
 *usable* async needs an **executor + an I/O wakeup source**. We do not have an I/O
 runtime yet. So, per the family charter §7:
 
 - async is **expressible and typed in the IDL** now (methods can be `async`), so
   stubs and cross-language contracts can describe it;
-- async **execution** in Flint is deferred until there is an executor + capability
+- async **execution** in Faleth is deferred until there is an executor + capability
   I/O layer. We will not pretend `async fn` "works" before then.
 
 This mirrors Zig's own conclusion: the transform is easy; the *memory model and
@@ -80,12 +80,12 @@ Scope/limits: inference needs at least one inferable argument per type parameter
 inference). Generic functions are not `export`ed as templates — an exported fn must
 be monomorphic (boundary closure).
 
-## Schema structs that Flint can't hold as values — the marshalled boundary
+## Schema structs that Faleth can't hold as values — the marshalled boundary
 
 A schema struct with `str` / `[T]` / `T?` / `Result` fields is a legitimate
-**contract** type but is not representable in Flint's value model. `inject_schema`
-therefore treats it as **boundary-only**: it is *not* injected as a Flint value
-struct (you cannot `let u: User` in Flint), but it stays in the schema `TypeEnv` and
+**contract** type but is not representable in Faleth's value model. `inject_schema`
+therefore treats it as **boundary-only**: it is *not* injected as a Faleth value
+struct (you cannot `let u: User` in Faleth), but it stays in the schema `TypeEnv` and
 crosses language boundaries by **marshalling** (`src/marshal.rs` + `src/stub.rs`),
 exactly as `docs/modules.md`/`multi-runtime.md` describe.
 
@@ -93,6 +93,6 @@ Proven end-to-end (`main.rs::schema_str_struct_roundtrips_marshalled_boundary`):
 `struct User { id: u64, name: str, email: str? }` value is client-encoded,
 server-decoded, replied, and decoded again over a `Transport` — including the
 `Option` (`None`/`Some`) path. So:
-- Flint-representable schema structs → injected as values, linked directly;
+- Faleth-representable schema structs → injected as values, linked directly;
 - non-representable (str/list/optional/Result) schema structs → boundary-only,
   marshalled. Same IDL, two transports (charter §3/§7).

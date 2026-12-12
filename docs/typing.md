@@ -1,4 +1,4 @@
-# Flint static type checking — `src/typecheck.rs`
+# Faleth static type checking — `src/typecheck.rs`
 
 The compiler now type-checks every program before codegen. This is the "M4" type
 checker: a value+ref typed pass (the same `Ty` model as the backend, `no_std`)

@@ -1,4 +1,4 @@
-# Flint integer & pointer types
+# Faleth integer & pointer types
 
 ## Pointers are `usize`, not `i64`
 

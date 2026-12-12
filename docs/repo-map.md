@@ -16,8 +16,8 @@ It contains, in one Cargo workspace:
   type ABI (`types` / `marshal` / `boundary`).
 * **`earthvm`**: the external host VM that runs every language as a
   domain, with `Mode::Jit` / `Mode::Aot`.
-* **Language frontends** — all 15: Flint, Basalt, Opal + Jade, Graphite, Quartz, Diamond,
-  Amber, Fluorite, Onyx, Tourmaline, Slate, Mica, Spinel, Obsidian.
+* **Language frontends** — all 15: Faleth, Gorn, Pelor + Kael, Ruven, Sylth, Halen,
+  Dorn, Kelth, Elvar, Jorath, Corin, Tir, Saren, Orin.
 * **Plugin system**: `plugin::Language` trait + `Registry`, `plugin.toml` manifests,
   and the WASM plugin ABI (`wasm.rs`, execution engine = `wasmi`, wired as a seam).
 * **Plugin SDK**: `sdk/easy-lang-sdk` (Rust → wasm32) and the `sdk/example-calc` example.

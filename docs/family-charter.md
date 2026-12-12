@@ -1,6 +1,6 @@
 # The easy language family — charter
 
-This is the governing document for every language in the easy family (Flint now;
+This is the governing document for every language in the easy family (Faleth now;
 Java-like / Kotlin-like / Scala-like and future ownership/ARC languages later).
 It fixes *how many* ways there are to do a thing, *when* a new language is
 justified, *what the backend may assume*, and *how versions evolve*. Every new
@@ -54,7 +54,7 @@ where library-level imitation is impossible.
 imposes **no** paradigm. The backend may provide only neutral primitives:
 
 - values, pointers, calls, loads/stores (width-exact), control flow;
-- a **scope-exit hook** the frontend can fill (Flint lowers `defer` to it; RAII
+- a **scope-exit hook** the frontend can fill (Faleth lowers `defer` to it; RAII
   lowers destructors to it; others may leave it empty).
 
 The backend MUST NOT bake in any one model: no automatic destructor insertion,
@@ -92,9 +92,9 @@ Every deprecation carries structured metadata:
 ### 4.3 Family ABI / Module IR version independently
 The **family ABI** and **Module IR** (`docs/modules.md`) have their **own**
 version, separate from any surface version. They MUST stay stable across a
-surface major and support limited multi-version coexistence. Otherwise a Flint
-v10 cannot import a v9 library, and Java-like↔Flint interop is collateral damage
-of a Flint syntax change. Surface versions may break source; the ABI/IR may not
+surface major and support limited multi-version coexistence. Otherwise a Faleth
+v10 cannot import a v9 library, and Java-like↔Faleth interop is collateral damage
+of a Faleth syntax change. Surface versions may break source; the ABI/IR may not
 break cross-language compatibility.
 
 ### 4.4 Edition lock (bounded migration state)
@@ -105,11 +105,11 @@ permanent second paradigm. The recommended form is always exactly one (the
 default edition).
 
 --------------------------------------------------------------------------------
-## 5. Flint — declared profile (edition 1, pre-release)
+## 5. Faleth — declared profile (edition 1, pre-release)
 
-Flint is the first family language. Its fixed paradigm answers (per §1):
+Faleth is the first family language. Its fixed paradigm answers (per §1):
 
-| dimension | Flint's single answer |
+| dimension | Faleth's single answer |
 |---|---|
 | memory / lifetime | **manual memory + `defer`** (LIFO, runs on block exit and early return); explicit allocators; **no GC** |
 | error handling    | **error-as-value** — no exceptions; `syscall` returns signed `i64` (`-errno`); failures are checked by the caller |
@@ -121,17 +121,17 @@ compile-time **escape checks** (refs to locals cannot escape) + `defer` +
 debug-hardened allocator (see `docs/memory-safety.md`); static **type checking**
 (`docs/typing.md`); width-exact integers with `usize` pointers (`docs/integers.md`).
 
-What Flint deliberately does **not** have (and will not add as second paradigms):
+What Faleth deliberately does **not** have (and will not add as second paradigms):
 ownership/borrow checking (that would be a *different* language per §2), ARC,
 exceptions, classes. A future "ownership language" or "ARC language" is a new
-frontend over the same core — not a Flint feature.
+frontend over the same core — not a Faleth feature.
 
 Generation policy (per §4):
-- Flint is **edition 1**. Until a 1.0, surface breaking changes are allowed but
+- Faleth is **edition 1**. Until a 1.0, surface breaking changes are allowed but
   still follow the deprecation + codemod discipline for anything already tagged
   `@deprecated`.
 - The **family ABI** and **Module IR** are versioned separately and kept stable;
-  Flint surface changes must not break existing module/ABI consumers.
+  Faleth surface changes must not break existing module/ABI consumers.
 
 --------------------------------------------------------------------------------
 ## 6. Checklist for adding a family language
@@ -183,7 +183,7 @@ still picks one memory/error/concurrency/abstraction model; §7 only fixes the
 --------------------------------------------------------------------------------
 ## 8. Types have one home: the schema IDL (boundary closure)
 
-The generic examples (`struct Box<T>` in Flint) are **private implementation**
+The generic examples (`struct Box<T>` in Faleth) are **private implementation**
 types, not boundary types. The rule that governs *boundary* types:
 
 > A type that crosses a language boundary — appears in an `export fn` signature,
@@ -195,13 +195,13 @@ types, not boundary types. The rule that governs *boundary* types:
 Three enforced rules (`src/boundary.rs`, and `easyc <file> --schema <idl>`):
 
 1. **Injection (no duplication).** `easyc prog.fl --schema types.schema` injects
-   the schema's structs into the program, so Flint uses `Point` without a local
+   the schema's structs into the program, so Faleth uses `Point` without a local
    `struct Point`. Redeclaring a schema type locally is an **error**
-   ("remove the Flint struct; let the schema own it").
+   ("remove the Faleth struct; let the schema own it").
 2. **Boundary closure.** Every `export fn` parameter/return named type must resolve
    to a schema type; a private impl struct in an export signature is **rejected**
    ("boundary types must come from the schema IDL").
-3. **Representability honesty.** A schema struct whose fields Flint cannot lay out
+3. **Representability honesty.** A schema struct whose fields Faleth cannot lay out
    as a plain value (`str`, `[T]`, `T?`, `Result`) is rejected with a clear message
    rather than silently miscompiled — those need the marshalled boundary, not an
    in-image value.
@@ -211,11 +211,11 @@ private implementation types and contradict §2 (each paradigm is a frontend wit
 its own internals). It is "**the boundary type set is owned solely by the IDL**".
 
 ### Scope / next
-- Today schema structs must be Flint-representable (ints/bool/nested structs).
+- Today schema structs must be Faleth-representable (ints/bool/nested structs).
   `str`/list/optional/Result-typed schema structs map through the marshalled
   boundary (stub), not as in-image values; injecting them as values is future work.
 - Generic *templates* in the schema + per-language instantiation is the intended
-  continuation (Flint already monomorphizes; the template just needs to be sourced
+  continuation (Faleth already monomorphizes; the template just needs to be sourced
   from the IDL instead of the `.fl`).
 
 ### 8.1 The IDL describes values, never memory layout (no `ref` in schema)
@@ -236,7 +236,7 @@ and is a language/impl detail; a `ref` in a **data field** is never a schema thi
 
 ### 8.2 Generic templates live in the IDL; instantiation is per-language
 `struct Box<T> { v: T }` can be declared in the schema as a **template**
-(`TypeDef::Struct { params: [T], ... }`, fields referencing `Param("T")`). Flint's
+(`TypeDef::Struct { params: [T], ... }`, fields referencing `Param("T")`). Faleth's
 injector carries the params into the program and its **monomorphizer** produces the
 concrete `Box__i64` etc. So the template is single-source-of-truth in the IDL while
 the concrete instantiation remains a per-language (monomorphization vs erasure)

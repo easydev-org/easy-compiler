@@ -1,4 +1,4 @@
-# Flint control flow — switch, for, break, continue
+# Faleth control flow — switch, for, break, continue
 
 ## `switch`
 ```flint

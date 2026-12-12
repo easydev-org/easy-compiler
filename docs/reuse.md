@@ -31,7 +31,7 @@ twin of this is `src/marshal.rs` — same `Value`, same `Type`, different surfac
 
 ## 3. Value algorithms over the ABI (the hashmap pattern)
 Hashmap/btree/etc. are algorithms over words/bytes/handles. Write ONE canonical
-core (Flint is the natural provider — no GC to fight), export it over the **family
+core (Faleth is the natural provider — no GC to fight), export it over the **family
 ABI**, and each language's `HashMap<K,V>` is a thin generic shell (monomorphized in
 that language) calling the core. Honest limit: this only pays off for
 **runtime-compatible** languages (link in-image); a GC/dynamic runtime either uses
@@ -48,13 +48,13 @@ handles/marshalling (too slow per lookup) or its own native map.
 
 All three mechanisms already exist here: backend intrinsics (atomic), Type
 IR/marshal (json), Module IR + in-image linking + family ABI (hashmap cores), and
-`std/` modules prove plain-Flint libraries compose.
+`std/` modules prove plain-Faleth libraries compose.
 
 ## Case 3 in practice: std/hashmap.fl (one algorithm, thin typed shell)
 
 `std/hashmap.fl` contains the hash-map **algorithm once**, monomorphic over words
 (`HMap: i64 -> i64`, open addressing + linear probing, capacity 64). `MapI64` is a
-**thin typed shell** over it — in Flint values are words so the shell is nearly a
+**thin typed shell** over it — in Faleth values are words so the shell is nearly a
 pass-through; a GC/dynamic language writes its own `HashMap<K,V>` shell (with hash/
 eq callbacks and its own storage) that calls the *same core discipline*. So:
 "algorithm written once, typed surface per language." `examples/hashmap_std.fl`
