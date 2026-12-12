@@ -76,6 +76,8 @@ const OP_I32_STORE8: u8 = 0x3a;
 const OP_I32_EQ: u8 = 0x46;
 const OP_I32_LT_U: u8 = 0x49;
 const OP_I32_NE: u8 = 0x47;
+const OP_I32_LE_S: u8 = 0x4c;
+const OP_I32_GE_S: u8 = 0x4e;
 const BLOCK_EMPTY: u8 = 0x40;
 
 /// Fixed generator scratch area in linear memory: [count@G][cursor@G+8][values from G+16].
@@ -302,6 +304,7 @@ fn wasm_str_regs(f: &Func) -> alloc::collections::BTreeSet<u32> {
                     Inst::Copy(r, a) => if is_str.contains(a) { seeds.push(*r); },
                     Inst::Bin(r, BinOp::Add, a, b2) => if is_str.contains(a) && is_str.contains(b2) { seeds.push(*r); },
                     Inst::CollOp(r, CollOp::Slice, a) => if let Some(x) = a.first() { if is_str.contains(x) { seeds.push(*r); } },
+                    Inst::Builtin(r, crate::ir::B::Upper | crate::ir::B::Lower | crate::ir::B::Strip, a) => if let Some(x) = a.first() { if is_str.contains(x) { seeds.push(*r); } },
                     _ => {}
                 }
             }
@@ -330,6 +333,152 @@ fn unpack_str(out: &mut Vec<u8>, l: &Layout, sr: Reg, poff: i32) {
     lget(out, lreg(l, sr)); i64c(out, 0xffff_ffff); out.push(OP_I64_AND);
     out.push(OP_I64_STORE); uleb(out,3); uleb(out,0);
 }
+
+/// Emit `dst = uppercase/lowercase(s)` on a packed string: copy bytes into a fresh buffer, mapping
+/// ASCII a-z<->A-Z. Scratch: +0 ptr, +8 len, +16 out(sp).
+fn emit_str_case(out: &mut Vec<u8>, l: &Layout, sr: Reg, dst: Reg, upper: bool) {
+    unpack_str(out, l, sr, 0);
+    i32c(out, (DICT_SCRATCH+16) as i32);
+    out.push(OP_GLOBAL_GET); uleb(out,0); out.push(OP_I64_EXTEND_I32_U);
+    out.push(OP_I64_STORE); uleb(out,3); uleb(out,0);
+    i32c(out, 0); lset(out, l.pc);
+    out.push(OP_BLOCK); out.push(BLOCK_EMPTY); out.push(OP_LOOP); out.push(BLOCK_EMPTY);
+    lget(out, l.pc); out.push(OP_I64_EXTEND_I32_U);
+    i32c(out, (DICT_SCRATCH+8) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0);
+    out.push(OP_I64_GE_S); out.push(OP_BR_IF); uleb(out,1);
+    // dst byte addr = out + i
+    i32c(out, (DICT_SCRATCH+16) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); out.push(OP_I32_WRAP_I64);
+    lget(out, l.pc); out.push(OP_I32_ADD);
+    // mapped value via if returning i32
+    if upper {
+        push_char(out, l); i32c(out, 97); out.push(OP_I32_GE_S);
+        push_char(out, l); i32c(out, 122); out.push(OP_I32_LE_S);
+        out.push(OP_I32_AND);
+        out.push(OP_IF); out.push(T_I32);
+          push_char(out, l); i32c(out, 32); out.push(OP_I32_SUB);
+        out.push(OP_ELSE); push_char(out, l); out.push(OP_END);
+    } else {
+        push_char(out, l); i32c(out, 65); out.push(OP_I32_GE_S);
+        push_char(out, l); i32c(out, 90); out.push(OP_I32_LE_S);
+        out.push(OP_I32_AND);
+        out.push(OP_IF); out.push(T_I32);
+          push_char(out, l); i32c(out, 32); out.push(OP_I32_ADD);
+        out.push(OP_ELSE); push_char(out, l); out.push(OP_END);
+    }
+    out.push(OP_I32_STORE8); uleb(out,0); uleb(out,0);
+    lget(out, l.pc); out.push(OP_I32_CONST); sleb(out,1); out.push(OP_I32_ADD); lset(out, l.pc);
+    out.push(OP_BR); uleb(out,0);
+    out.push(OP_END); out.push(OP_END);
+    // result = (out<<32)|len
+    i32c(out, (DICT_SCRATCH+16) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); i64c(out, 32); out.push(OP_I64_SHL);
+    i32c(out, (DICT_SCRATCH+8) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); out.push(OP_I64_OR);
+    lset(out, lreg(l, dst));
+    out.push(OP_GLOBAL_GET); uleb(out,0);
+    i32c(out, (DICT_SCRATCH+8) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); out.push(OP_I32_WRAP_I64);
+    out.push(OP_I32_ADD); out.push(OP_GLOBAL_SET); uleb(out,0);
+}
+
+/// Push load8u(ptr + pc) as i32 on the stack.
+fn push_char(out: &mut Vec<u8>, l: &Layout) {
+    i32c(out, (DICT_SCRATCH+0) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); out.push(OP_I32_WRAP_I64);
+    lget(out, l.pc); out.push(OP_I32_ADD); out.push(OP_I32_LOAD8_U); uleb(out,0); uleb(out,0);
+}
+
+/// Emit `dst = trim(s)`: strip leading/trailing ASCII whitespace (9,10,13,32) and copy the middle.
+/// Scratch: +0 ptr, +8 len, +16 lo, +24 hi, +32 out(sp), +40 i.
+fn emit_str_trim(out: &mut Vec<u8>, l: &Layout, sr: Reg, dst: Reg) {
+    unpack_str(out, l, sr, 0);
+    i32c(out, (DICT_SCRATCH+16) as i32); i64c(out, 0); out.push(OP_I64_STORE); uleb(out,3); uleb(out,0);
+    i32c(out, (DICT_SCRATCH+24) as i32); i32c(out, (DICT_SCRATCH+8) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); out.push(OP_I64_STORE); uleb(out,3); uleb(out,0);
+    // leading: while lo<hi && isws(ptr+lo) { lo++ }
+    i32c(out, (DICT_SCRATCH+40) as i32); i64c(out, 0); out.push(OP_I64_STORE); uleb(out,3); uleb(out,0); // reuse +40 as loop flag? no
+    emit_trim_advance(out, l, true);
+    emit_trim_advance(out, l, false);
+    // out = sp
+    i32c(out, (DICT_SCRATCH+32) as i32); out.push(OP_GLOBAL_GET); uleb(out,0); out.push(OP_I64_EXTEND_I32_U); out.push(OP_I64_STORE); uleb(out,3); uleb(out,0);
+    // i = lo (at +40)
+    i32c(out, (DICT_SCRATCH+40) as i32); i32c(out, (DICT_SCRATCH+16) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); out.push(OP_I64_STORE); uleb(out,3); uleb(out,0);
+    out.push(OP_BLOCK); out.push(BLOCK_EMPTY); out.push(OP_LOOP); out.push(BLOCK_EMPTY);
+    i32c(out, (DICT_SCRATCH+40) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0);
+    i32c(out, (DICT_SCRATCH+24) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0);
+    out.push(OP_I64_GE_S); out.push(OP_BR_IF); uleb(out,1);
+    // dst addr = out + (i-lo)
+    i32c(out, (DICT_SCRATCH+32) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); out.push(OP_I32_WRAP_I64);
+    i32c(out, (DICT_SCRATCH+40) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); out.push(OP_I32_WRAP_I64);
+    i32c(out, (DICT_SCRATCH+16) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); out.push(OP_I32_WRAP_I64);
+    out.push(OP_I32_SUB); out.push(OP_I32_ADD);
+    // value = load8u(ptr + i)
+    i32c(out, (DICT_SCRATCH+0) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); out.push(OP_I32_WRAP_I64);
+    i32c(out, (DICT_SCRATCH+40) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); out.push(OP_I32_WRAP_I64);
+    out.push(OP_I32_ADD); out.push(OP_I32_LOAD8_U); uleb(out,0); uleb(out,0);
+    out.push(OP_I32_STORE8); uleb(out,0); uleb(out,0);
+    i32c(out, (DICT_SCRATCH+40) as i32); i32c(out, (DICT_SCRATCH+40) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); i64c(out,1); out.push(OP_I64_ADD); out.push(OP_I64_STORE); uleb(out,3); uleb(out,0);
+    out.push(OP_BR); uleb(out,0);
+    out.push(OP_END); out.push(OP_END);
+    // result = (out<<32)|(hi-lo)
+    i32c(out, (DICT_SCRATCH+32) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); i64c(out, 32); out.push(OP_I64_SHL);
+    i32c(out, (DICT_SCRATCH+24) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0);
+    i32c(out, (DICT_SCRATCH+16) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0);
+    out.push(OP_I64_SUB); out.push(OP_I64_OR); lset(out, lreg(l, dst));
+    out.push(OP_GLOBAL_GET); uleb(out,0);
+    i32c(out, (DICT_SCRATCH+24) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0);
+    i32c(out, (DICT_SCRATCH+16) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0);
+    out.push(OP_I64_SUB); out.push(OP_I32_WRAP_I64); out.push(OP_I32_ADD); out.push(OP_GLOBAL_SET); uleb(out,0);
+}
+
+/// Advance trimming: leading -> grow lo while ws; trailing -> shrink hi while ws.
+fn emit_trim_advance(out: &mut Vec<u8>, l: &Layout, leading: bool) {
+    out.push(OP_BLOCK); out.push(BLOCK_EMPTY); out.push(OP_LOOP); out.push(BLOCK_EMPTY);
+    if leading {
+        i32c(out, (DICT_SCRATCH+16) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0);
+        i32c(out, (DICT_SCRATCH+24) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0);
+        out.push(OP_I64_GE_S); out.push(OP_BR_IF); uleb(out,1);
+        push_isws_lo(out, l); out.push(OP_I32_EQZ); out.push(OP_BR_IF); uleb(out,1);
+        i32c(out, (DICT_SCRATCH+16) as i32); i32c(out, (DICT_SCRATCH+16) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); i64c(out,1); out.push(OP_I64_ADD); out.push(OP_I64_STORE); uleb(out,3); uleb(out,0);
+    } else {
+        i32c(out, (DICT_SCRATCH+24) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0);
+        i32c(out, (DICT_SCRATCH+16) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0);
+        out.push(OP_I64_LE_S); out.push(OP_BR_IF); uleb(out,1);
+        push_isws_hi(out, l); out.push(OP_I32_EQZ); out.push(OP_BR_IF); uleb(out,1);
+        i32c(out, (DICT_SCRATCH+24) as i32); i32c(out, (DICT_SCRATCH+24) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); i64c(out,1); out.push(OP_I64_SUB); out.push(OP_I64_STORE); uleb(out,3); uleb(out,0);
+    }
+    out.push(OP_BR); uleb(out,0);
+    out.push(OP_END); out.push(OP_END);
+}
+
+fn isws_opcodes(out: &mut Vec<u8>) {
+    i32c(out, 32); out.push(OP_I32_EQ);
+    // caller reloads c; this helper only compares one value; do full in push_isws_*
+    out.push(OP_I32_OR);
+}
+fn push_isws_lo(out: &mut Vec<u8>, l: &Layout) {
+    // c = load8u(ptr+lo)
+    i32c(out, (DICT_SCRATCH+0) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); out.push(OP_I32_WRAP_I64);
+    i32c(out, (DICT_SCRATCH+16) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); out.push(OP_I32_WRAP_I64);
+    out.push(OP_I32_ADD); out.push(OP_I32_LOAD8_U); uleb(out,0); uleb(out,0);
+    // store c to +56 : addr then value -> but value already on stack. Store into a local first via i64.ret.
+    out.push(OP_I64_EXTEND_I32_U); lset(out, l.ret);
+    i32c(out, (DICT_SCRATCH+56) as i32); lget(out, l.ret); out.push(OP_I64_STORE); uleb(out,3); uleb(out,0);
+    push_isws_c(out);
+}
+fn push_isws_hi(out: &mut Vec<u8>, l: &Layout) {
+    i32c(out, (DICT_SCRATCH+0) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); out.push(OP_I32_WRAP_I64);
+    i32c(out, (DICT_SCRATCH+24) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); out.push(OP_I32_WRAP_I64);
+    i32c(out, 1); out.push(OP_I32_SUB); out.push(OP_I32_ADD);
+    out.push(OP_I32_LOAD8_U); uleb(out,0); uleb(out,0);
+    out.push(OP_I64_EXTEND_I32_U); lset(out, l.ret);
+    i32c(out, (DICT_SCRATCH+56) as i32); lget(out, l.ret); out.push(OP_I64_STORE); uleb(out,3); uleb(out,0);
+    push_isws_c(out);
+}
+/// c(i32) on stack -> ws bool(i32). Saves c to +56 and rechecks 4 whitespace cases.
+fn push_isws_c(out: &mut Vec<u8>) {
+    // +56 holds c as i64 (low byte meaningful). Compare with 32/9/10/13 via i64.eq -> i32.
+    i32c(out, (DICT_SCRATCH+56) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); i64c(out, 32); out.push(OP_I64_EQ);
+    i32c(out, (DICT_SCRATCH+56) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); i64c(out, 9); out.push(OP_I64_EQ); out.push(OP_I32_OR);
+    i32c(out, (DICT_SCRATCH+56) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); i64c(out, 10); out.push(OP_I64_EQ); out.push(OP_I32_OR);
+    i32c(out, (DICT_SCRATCH+56) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); i64c(out, 13); out.push(OP_I64_EQ); out.push(OP_I32_OR);
+}
+
 
 /// Lexicographic compare of strings a,b (packed). Stores -1/0/1 at DICT_SCRATCH+RES.
 /// Scratch layout: +0 ptr_a, +8 len_a, +16 ptr_b, +24 len_b, +32 result, +40 i.
@@ -993,6 +1142,10 @@ fn emit_inst(out: &mut Vec<u8>, l: &Layout, f: &Func, ins: &Inst, clo: &mut allo
                 i64c(out, 1); out.push(OP_I64_ADD);
                 out.push(OP_I64_STORE); uleb(out, 3); uleb(out, 0);
                 lget(out, lreg(l, args[0])); lset(out, lreg(l, *r));
+            } else if matches!(b, crate::ir::B::Upper | crate::ir::B::Lower) && l.str_set.contains(&args[0]) {
+                emit_str_case(out, l, args[0], *r, matches!(b, crate::ir::B::Upper));
+            } else if matches!(b, crate::ir::B::Strip) && l.str_set.contains(&args[0]) {
+                emit_str_trim(out, l, args[0], *r);
             } else { i64c(out, 0); lset(out, lreg(l, *r)); }
         }
         Inst::NewRec(r, fields) => {

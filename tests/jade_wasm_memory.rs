@@ -363,3 +363,31 @@ fn string_index_and_substring_wasm() {
     let w = easy_lang_compiler::ssa_wasm::SsaWasmBackend.compile_ssa(&pb.build().unwrap()).expect("wasm");
     if have_node() { assert_eq!(run_wasm(&w, "ssublen").expect("node run"), vec!["3"]); }
 }
+
+#[test]
+fn string_case_and_trim_wasm() {
+    // uppercase
+    let mut f = FnBuilder::new("main", &[]);
+    let s = f.const_str("hello"); let u = f.builtin(easy_lang_compiler::ir::B::Upper, &[s], Ty::Str); f.print(u);
+    let mut pb = ProgramBuilder::new(); pb.add(f.finish());
+    let w = easy_lang_compiler::ssa_wasm::SsaWasmBackend.compile_ssa(&pb.build().unwrap()).expect("wasm");
+    if have_node() { assert_eq!(run_wasm(&w, "up").expect("node run"), vec!["HELLO"]); }
+    // lowercase
+    let mut f = FnBuilder::new("main", &[]);
+    let s = f.const_str("HELLO"); let u = f.builtin(easy_lang_compiler::ir::B::Lower, &[s], Ty::Str); f.print(u);
+    let mut pb = ProgramBuilder::new(); pb.add(f.finish());
+    let w = easy_lang_compiler::ssa_wasm::SsaWasmBackend.compile_ssa(&pb.build().unwrap()).expect("wasm");
+    if have_node() { assert_eq!(run_wasm(&w, "lo").expect("node run"), vec!["hello"]); }
+    // trim
+    let mut f = FnBuilder::new("main", &[]);
+    let s = f.const_str("  hi  "); let t = f.builtin(easy_lang_compiler::ir::B::Strip, &[s], Ty::Str); f.print(t);
+    let mut pb = ProgramBuilder::new(); pb.add(f.finish());
+    let w = easy_lang_compiler::ssa_wasm::SsaWasmBackend.compile_ssa(&pb.build().unwrap()).expect("wasm");
+    if have_node() { assert_eq!(run_wasm(&w, "trim").expect("node run"), vec!["hi"]); }
+    // trim of already-trimmed
+    let mut f = FnBuilder::new("main", &[]);
+    let s = f.const_str("nospace"); let t = f.builtin(easy_lang_compiler::ir::B::Strip, &[s], Ty::Str); f.print(t);
+    let mut pb = ProgramBuilder::new(); pb.add(f.finish());
+    let w = easy_lang_compiler::ssa_wasm::SsaWasmBackend.compile_ssa(&pb.build().unwrap()).expect("wasm");
+    if have_node() { assert_eq!(run_wasm(&w, "trim2").expect("node run"), vec!["nospace"]); }
+}
