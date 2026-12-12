@@ -113,7 +113,7 @@ These are **deliberately out of v1**; adding them later must not change any byte
   release export (`release`/`handle_release`/`release_*`), else `check_ownership` flags it as a leak
   (`easyc --abi-check-ownership`, exit 6). Handles are released via `release_*`, NOT the raw buffer
   `free_bytes`.
-- **`abi_version()` handshake** — **IMPLEMENTED (text descriptor)**: the library descriptor
+- **`abi_version()` handshake** — **IMPLEMENTED (text descriptor + runtime export)**: the library descriptor
   (`src/library.rs`) emits `abi_version: MAJOR.MINOR` (data-layout version, now **1.1**: f32/f64 and
   Handle were added additively at minor 1). Return types are honored (not hard-coded to i64). A host
   verifies compatibility with `LibraryAbi::check_compatible` / `easyc --abi-check <descriptor>
@@ -122,6 +122,10 @@ These are **deliberately out of v1**; adding them later must not change any byte
   - **MINOR is additive (semver-style)**: a host at minor `h` can use a library at minor `l` only when
     `l <= h` (it must already understand every feature the library may use); a newer library is
     `MinorTooNew` and rejected, an older library is always fine (`tests/abi_version.rs`).
+  - **Runtime self-description**: `easyc <file.fl> --emit-abi-version` appends a canonical
+    `fn abi_version() -> i64 { return (major<<16)|minor; }` (currently `65537` = 1.1), so a compiled
+    binary exposes its own ABI version as a **callable export** — a host reads it without parsing any
+    text (`tests/abi_runtime_version.rs`). `library::packed_version()` is the same value.
   **Per-value `size_of` is now in the descriptor**: each param/return carries `@SIZE` (the canonical
   data-layout size of its VALUE), and a host runs `easyc --abi-check-sizes <descriptor> <lib.fl>` (or
   `library::check_size_drift`) to detect a struct-layout change (e.g. a field added) before linking.

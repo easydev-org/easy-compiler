@@ -13,7 +13,7 @@ fn main() {
         eprintln!("easyc — the easy language family compiler/toolchain");
         eprintln!("");
         eprintln!("Compile (AOT native ELF):");
-        eprintln!("  easyc <file.fl> [--import MOD.fl ...] [-o out.elf] [--target linux|easyos]");
+        eprintln!("  easyc <file.fl> [--import MOD.fl ...] [-o out.elf] [--target linux|easyos] [--emit-abi-version]");
         eprintln!("  easyc --basalt <file.bas> [--import MOD.fl ...] [-o out.elf] [--target linux|easyos]");
         eprintln!("  easyc --basalt-flint <file.bas>     # print lowered Flint");
         eprintln!("  easyc --basalt-jit <file.bas>       # run IR subset on the shared int63 JIT");
@@ -907,6 +907,7 @@ fn main() {
     let mut check_schema: Option<String> = None;
     let mut schema_path: Option<String> = None;
     let mut target = easy_elf::Target::Easyos;
+    let mut emit_abi_version = false;
     let mut i = 1;
     while i < argv.len() {
         match argv[i].as_str() {
@@ -925,6 +926,7 @@ fn main() {
                 };
                 i += 2;
             }
+            "--emit-abi-version" => { emit_abi_version = true; i += 1; }
             other => { eprintln!("unknown arg: {}", other); std::process::exit(2); }
         }
     }
@@ -958,6 +960,14 @@ fn main() {
     }
 
     // Normal compile.
+    // `--emit-abi-version`: append a canonical `abi_version() -> i64` carrying the packed data-layout
+    // version, so the compiled binary self-describes its ABI (a host calls it to read the version).
+    let src = if emit_abi_version {
+        let mut s2 = src.clone();
+        s2.push('\n');
+        s2.push_str(&easy_lang_compiler::library::abi_version_fn_src());
+        s2
+    } else { src };
     let output = output.unwrap_or_else(|| {
         let stem = input.strip_suffix(".fl").unwrap_or(input);
         format!("{}.elf", stem)

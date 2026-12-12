@@ -292,6 +292,17 @@ fn abi_name(t: &AbiTy) -> String {
     }
 }
 
+/// The data-layout version packed into a single `u32` as `major << 16 | minor`. A generated
+/// `abi_version() -> i64` returns this, so a binary self-describes its ABI version at runtime
+/// (a host reads it by calling the export; no text parsing needed).
+pub const fn packed_version() -> u32 { (ABI_MAJOR << 16) | ABI_MINOR }
+
+/// The Flint source of a canonical `abi_version() -> i64` export carrying `packed_version()`.
+/// Appended via `easyc --emit-abi-version` so the compiled binary exposes its own ABI version.
+pub fn abi_version_fn_src() -> String {
+    format!("fn abi_version() -> i64 {{ return {}; }}\n", packed_version())
+}
+
 /// Parse the per-function `@SIZE` annotations out of a rendered descriptor into a map
 /// `fn_name -> Vec<usize>` (params first, then return). Used by a host to compare a
 /// library's advertised sizes against the sizes it computes itself (layout-drift check).
@@ -498,6 +509,16 @@ mod tests {
         assert_eq!(mk.ret_size, 8, "handle is a u64 id");
         let text = abi.render("h");
         assert!(text.contains("fn make_obj() -> handle@8"), "{}", text);
+    }
+
+    #[test]
+    fn packed_version_and_runtime_fn() {
+        // 1.1 -> (1<<16)|1 = 65537
+        assert_eq!(packed_version(), (ABI_MAJOR << 16) | ABI_MINOR);
+        assert_eq!(packed_version(), 65537, "1.1 packed");
+        let src = abi_version_fn_src();
+        assert!(src.contains("fn abi_version() -> i64"));
+        assert!(src.contains("65537"));
     }
 
     #[test]
