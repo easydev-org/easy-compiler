@@ -42,12 +42,12 @@ fn take_and_drop() {
 }
 
 #[test]
-fn zip_and_enumerate_length() {
-    let src = "func main() { let a = [1, 2, 3]; let b = [10, 20]; let z = a.zip(b); print(z.len()) }";
-    assert_eq!(interp(src), vec!["2"]);
-    assert_eq!(native(src), "2");
+fn zip_and_enumerate() {
+    let src = "func main() { let a = [1, 2, 3]; let b = [10, 20]; let z = a.zip(b); print(z.len()); print(z[0][1]) }";
+    assert_eq!(interp(src), vec!["2", "10"]);
+    assert_eq!(native(src), "2\n10");
 
-    let src = "func main() { let xs = [7, 8]; let e = xs.enumerate(); print(e.len()) }";
-    assert_eq!(interp(src), vec!["2"]);
-    assert_eq!(native(src), "2");
+    let src = "func main() { let xs = [7, 8]; let e = xs.enumerate(); print(e.len()); print(e[1][0]) }";
+    assert_eq!(interp(src), vec!["2", "1"]);
+    assert_eq!(native(src), "2\n1");
 }

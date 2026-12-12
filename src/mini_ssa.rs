@@ -62,7 +62,7 @@ pub struct Dialect { pub print_kw: &'static str }
 
 /// What kind of storage a name refers to.
 #[derive(Clone)]
-enum Var { Scalar, Array(u16), Vec, StrList, List } // Array(n)=numeric array; StrList/List=SSA lists
+enum Var { Scalar, Array(u16), Vec, StrList, List, ListOfList } // ListOfList = list of lists (zip/enumerate)
 
 struct Ci {
     toks: Vec<Tk>,
@@ -303,10 +303,11 @@ fn stmt(b: &mut FnBuilder, ci: &mut Ci, p: usize) -> Result<usize, String> {
             let is_split = { let mut q = p; let mut found = false; while let Some(t) = ci.peek(q) { match t { Tk::Op(o) if o == ";" || o == "}" => break, Tk::Id(id) if id == "split" => { found = true; break; }, _ => {} } q += 1; } found };
             let is_list_lit = matches!(ci.peek(p), Some(Tk::Op(o)) if o == "[");
             // Producing methods that yield a list (reversed/sorted) also mark the var as a list.
+            let is_listoflist = { let mut q = p; let mut found = false; while let Some(t) = ci.peek(q) { match t { Tk::Op(o) if o == ";" || o == "}" => break, Tk::Id(id) if id == "zip" || id == "enumerate" => { found = true; break; }, _ => {} } q += 1; } found };
             let is_list_method = { let mut q = p; let mut found = false; while let Some(t) = ci.peek(q) { match t { Tk::Op(o) if o == ";" || o == "}" => break, Tk::Id(id) if id == "reversed" || id == "reverse" || id == "sorted" || id == "map" || id == "filter" || id == "distinct" || id == "take" || id == "drop" || id == "skip" || id == "zip" || id == "enumerate" => { found = true; break; }, _ => {} } q += 1; } found };
             let (r, np) = bool_expr(b, ci, p)?;
             b.define(&name, r);
-            ci.vars.insert(name, if is_split { Var::StrList } else if is_list_lit || is_list_method { Var::List } else { Var::Scalar });
+            ci.vars.insert(name, if is_split { Var::StrList } else if is_listoflist { Var::ListOfList } else if is_list_lit || is_list_method { Var::List } else { Var::Scalar });
             Ok(np)
         }
         Some(Tk::Id(w)) if w == "send" => {
@@ -418,6 +419,28 @@ fn scan_operand(toks: &[Tk], mut p: usize) -> usize {
 
 fn operand_ci(ci: &Ci, toks: Vec<Tk>) -> Ci {
     Ci { toks, fns: ci.fns.clone(), vars: ci.vars.clone(), print_kw: ci.print_kw.clone() }
+}
+
+/// After a list-producing method (map/filter/…), support a DIRECT postfix chain
+/// (`xs.map(..).filter(..)`) or index (`zip(..)[0]`) on the result, even though factor normally
+/// returns after one method. We bind the result to a temp var (so its list kind is known) and re-enter
+/// factor on a synthesized `tmp . <rest>` token stream; the consumed synthetic count maps back to the
+/// original token position.
+fn chain_method(b: &mut FnBuilder, ci: &mut Ci, value: Reg, kind: Var, q: usize) -> Result<(Reg, usize), String> {
+    if !(matches!(ci.peek(q), Some(Tk::Op(o)) if o == ".") || matches!(ci.peek(q), Some(Tk::Op(o)) if o == "[")) {
+        return Ok((value, q));
+    }
+    let tmp = alloc::format!("__chain{}", value);
+    b.define(&tmp, value);
+    ci.vars.insert(tmp.clone(), kind.clone());
+    let mut toks = alloc::vec::Vec::with_capacity(ci.toks.len() - q + 1);
+    toks.push(Tk::Id(tmp.clone()));
+    toks.extend_from_slice(&ci.toks[q..]);
+    let mut ci2 = operand_ci(ci, toks);
+    ci2.vars.insert(tmp.clone(), kind);
+    let (r, used) = factor(b, &mut ci2, 0)?;
+    // synthetic token 0 is `tmp`; tokens 1..used correspond to original q..
+    Ok((r, q + (used.saturating_sub(1))))
 }
 
 fn p_or(b: &mut FnBuilder, ci: &mut Ci, p: usize) -> Result<(Reg, usize), String> {
@@ -555,7 +578,7 @@ fn factor(b: &mut FnBuilder, ci: &mut Ci, p: usize) -> Result<(Reg, usize), Stri
                     q = ci.expect(q, "(")?;
                     let recv = b.load(&n).unwrap_or_else(|_| b.const_i64(0));
                     match m.as_str() {
-                        "len" => { q = ci.expect(q, ")")?; if matches!(ci.vars.get(&n), Some(Var::StrList) | Some(Var::List)) { return Ok((b.coll_op(crate::ssa::CollOp::Len, &[recv]), q)); } return Ok((b.vec_op(VecOp::Len, &[recv]), q)); }
+                        "len" => { q = ci.expect(q, ")")?; if matches!(ci.vars.get(&n), Some(Var::StrList) | Some(Var::List) | Some(Var::ListOfList)) { return Ok((b.coll_op(crate::ssa::CollOp::Len, &[recv]), q)); } return Ok((b.vec_op(VecOp::Len, &[recv]), q)); }
                         "chars" => { q = ci.expect(q, ")")?; return Ok((b.str_char_count(recv), q)); }
                         // String methods (shared SSA builtins): upper/lower/trim/find/replace/split/bytes.
                         "upper" | "uppercase" => { q = ci.expect(q, ")")?; return Ok((b.builtin(crate::ir::B::Upper, &[recv], crate::ssa::Ty::Str), q)); }
@@ -564,15 +587,15 @@ fn factor(b: &mut FnBuilder, ci: &mut Ci, p: usize) -> Result<(Reg, usize), Stri
                         "find" => { let (a, nq) = bool_expr(b, ci, q)?; q = nq; q = ci.expect(q, ")")?; return Ok((b.builtin(crate::ir::B::Find, &[recv, a], crate::ssa::Ty::I64), q)); }
                         "replace" => { let (a, nq) = bool_expr(b, ci, q)?; q = nq; q = ci.expect(q, ",")?; let (c, nq2) = bool_expr(b, ci, q)?; q = nq2; q = ci.expect(q, ")")?; return Ok((b.builtin(crate::ir::B::Replace, &[recv, a, c], crate::ssa::Ty::Str), q)); }
                         "split" => { let (a, nq) = bool_expr(b, ci, q)?; q = nq; q = ci.expect(q, ")")?; return Ok((b.builtin(crate::ir::B::Split, &[recv, a], crate::ssa::Ty::Unit), q)); }
-                        "get" => { let (i, nq) = bool_expr(b, ci, q)?; q = nq; q = ci.expect(q, ")")?; if matches!(ci.vars.get(&n), Some(Var::StrList) | Some(Var::List)) { return Ok((b.coll_op(crate::ssa::CollOp::ListGet, &[recv, i]), q)); } return Ok((b.vec_op(VecOp::Get, &[recv, i]), q)); }
+                        "get" => { let (i, nq) = bool_expr(b, ci, q)?; q = nq; q = ci.expect(q, ")")?; if matches!(ci.vars.get(&n), Some(Var::StrList) | Some(Var::List) | Some(Var::ListOfList)) { return Ok((b.coll_op(crate::ssa::CollOp::ListGet, &[recv, i]), q)); } return Ok((b.vec_op(VecOp::Get, &[recv, i]), q)); }
                         "sum" => { q = ci.expect(q, ")")?; return Ok((b.builtin(crate::ir::B::Sum, &[recv], crate::ssa::Ty::I64), q)); }
                         "min" => { q = ci.expect(q, ")")?; return Ok((b.builtin(crate::ir::B::MinList, &[recv], crate::ssa::Ty::I64), q)); }
                         "max" => { q = ci.expect(q, ")")?; return Ok((b.builtin(crate::ir::B::MaxList, &[recv], crate::ssa::Ty::I64), q)); }
                         "contains" => { let (a, nq) = bool_expr(b, ci, q)?; q = nq; q = ci.expect(q, ")")?; return Ok((b.builtin(crate::ir::B::Contains, &[recv, a], crate::ssa::Ty::Bool), q)); }
                         "indexOf" | "index_of" => { let (a, nq) = bool_expr(b, ci, q)?; q = nq; q = ci.expect(q, ")")?; return Ok((b.builtin(crate::ir::B::IndexOf, &[recv, a], crate::ssa::Ty::I64), q)); }
-                        "reversed" | "reverse" => { q = ci.expect(q, ")")?; return Ok((b.builtin(crate::ir::B::Reversed, &[recv], crate::ssa::Ty::Unit), q)); }
-                        "enumerate" => { q = ci.expect(q, ")")?; return Ok((b.builtin(crate::ir::B::Enumerate, &[recv], crate::ssa::Ty::Unit), q)); }
-                        "zip" => { let (a, nq) = bool_expr(b, ci, q)?; q = nq; q = ci.expect(q, ")")?; return Ok((b.builtin(crate::ir::B::Zip, &[recv, a], crate::ssa::Ty::Unit), q)); }
+                        "reversed" | "reverse" => { q = ci.expect(q, ")")?; let v = b.builtin(crate::ir::B::Reversed, &[recv], crate::ssa::Ty::Unit); return chain_method(b, ci, v, Var::List, q); }
+                        "enumerate" => { q = ci.expect(q, ")")?; let v = b.builtin(crate::ir::B::Enumerate, &[recv], crate::ssa::Ty::Unit); return chain_method(b, ci, v, Var::ListOfList, q); }
+                        "zip" => { let (a, nq) = bool_expr(b, ci, q)?; q = nq; q = ci.expect(q, ")")?; let v = b.builtin(crate::ir::B::Zip, &[recv, a], crate::ssa::Ty::Unit); return chain_method(b, ci, v, Var::ListOfList, q); }
                         "distinct" => {
                             q = ci.expect(q, ")")?;
                             let len = b.coll_op(crate::ssa::CollOp::Len, &[recv]);
@@ -592,7 +615,7 @@ fn factor(b: &mut FnBuilder, ci: &mut Ci, p: usize) -> Result<(Reg, usize), Stri
                                     let one = bb.const_i64(1); let ni = bb.bin(BinOp::Add, i, one); bb.ref_set(icell, ni); Ok(())
                                 },
                             ).map_err(|e| alloc::format!("{}", e))?;
-                            return Ok((acc, q));
+                            return chain_method(b, ci, acc, Var::List, q);
                         }
                         "take" | "drop" | "skip" => {
                             let (n, nq) = bool_expr(b, ci, q)?; q = nq; q = ci.expect(q, ")")?;
@@ -615,7 +638,7 @@ fn factor(b: &mut FnBuilder, ci: &mut Ci, p: usize) -> Result<(Reg, usize), Stri
                                     let one = bb.const_i64(1); let ni = bb.bin(BinOp::Add, i, one); bb.ref_set(icell, ni); Ok(())
                                 },
                             ).map_err(|e| alloc::format!("{}", e))?;
-                            return Ok((acc, q));
+                            return chain_method(b, ci, acc, Var::List, q);
                         }
                         "map" | "filter" | "fold" => {
                             // map/filter/fold(|x| expr [, init]) — inline the lambda body in a loop.
@@ -693,46 +716,66 @@ fn factor(b: &mut FnBuilder, ci: &mut Ci, p: usize) -> Result<(Reg, usize), Stri
                                     let one = bb.const_i64(1); let ni = bb.bin(BinOp::Add, i, one); bb.ref_set(icell, ni); Ok(())
                                 },
                             ).map_err(|e| alloc::format!("{}", e))?;
-                            return Ok((acc, close));
+                            return chain_method(b, ci, acc, Var::List, close);
                         }
-                        "first" => { q = ci.expect(q, ")")?; let z = b.const_i64(0); if matches!(ci.vars.get(&n), Some(Var::StrList) | Some(Var::List)) { return Ok((b.coll_op(crate::ssa::CollOp::ListGet, &[recv, z]), q)); } return Ok((b.vec_op(VecOp::Get, &[recv, z]), q)); }
-                        "last" => { q = ci.expect(q, ")")?; let one = b.const_i64(1); if matches!(ci.vars.get(&n), Some(Var::StrList) | Some(Var::List)) { let ln = b.coll_op(crate::ssa::CollOp::Len, &[recv]); let ix = b.bin(BinOp::Sub, ln, one); return Ok((b.coll_op(crate::ssa::CollOp::ListGet, &[recv, ix]), q)); } let ln = b.vec_op(VecOp::Len, &[recv]); let ix = b.bin(BinOp::Sub, ln, one); return Ok((b.vec_op(VecOp::Get, &[recv, ix]), q)); }
+                        "first" => { q = ci.expect(q, ")")?; let z = b.const_i64(0); if matches!(ci.vars.get(&n), Some(Var::StrList) | Some(Var::List) | Some(Var::ListOfList)) { return Ok((b.coll_op(crate::ssa::CollOp::ListGet, &[recv, z]), q)); } return Ok((b.vec_op(VecOp::Get, &[recv, z]), q)); }
+                        "last" => { q = ci.expect(q, ")")?; let one = b.const_i64(1); if matches!(ci.vars.get(&n), Some(Var::StrList) | Some(Var::List) | Some(Var::ListOfList)) { let ln = b.coll_op(crate::ssa::CollOp::Len, &[recv]); let ix = b.bin(BinOp::Sub, ln, one); return Ok((b.coll_op(crate::ssa::CollOp::ListGet, &[recv, ix]), q)); } let ln = b.vec_op(VecOp::Len, &[recv]); let ix = b.bin(BinOp::Sub, ln, one); return Ok((b.vec_op(VecOp::Get, &[recv, ix]), q)); }
                         "push" => { let (v, nq) = bool_expr(b, ci, q)?; q = nq; q = ci.expect(q, ")")?; let h = b.vec_op(VecOp::Push, &[recv, v]); b.define(&n, h); return Ok((h, q)); }
                         "set" => { let (i, nq) = bool_expr(b, ci, q)?; q = nq; q = ci.expect(q, ",")?; let (v, nq2) = bool_expr(b, ci, q)?; q = nq2; q = ci.expect(q, ")")?; let _ = b.vec_op(VecOp::Set, &[recv, i, v]); return Ok((b.const_i64(0), q)); }
                         _ => return Err(alloc::format!("unknown method `{}`", m)),
                     }
                 }
             }
-            // index [i]
+            // index [i] — supports nesting (`z[0][1]`) and postfix methods on the element, for
+            // list-of-list values (zip/enumerate) as well as plain string/number lists.
             if matches!(ci.peek(p + 1), Some(Tk::Op(o)) if o == "[") {
-                let base = b.load(&n).map_err(|e| alloc::format!("{}", e))?;
-                let mut q = p + 2;
-                let (idx, nq) = bool_expr(b, ci, q)?; q = nq;
-                q = ci.expect(q, "]")?;
-                if matches!(ci.vars.get(&n), Some(Var::StrList) | Some(Var::List)) {
-                    // list element (0-based): preserve the element (a str), then allow a
-                    // postfix method chain on the element (e.g. parts[1].len(), parts[0].upper()).
-                    let mut cur = b.coll_op(crate::ssa::CollOp::ListGet, &[base, idx]);
-                    while matches!(ci.peek(q), Some(Tk::Op(o)) if o == ".") {
+                let listlike = matches!(ci.vars.get(&n), Some(Var::StrList) | Some(Var::List) | Some(Var::ListOfList));
+                let listoflist = matches!(ci.vars.get(&n), Some(Var::ListOfList));
+                let mut cur = b.load(&n).map_err(|e| alloc::format!("{}", e))?;
+                let mut q = p + 1;
+                let mut cur_is_list = listlike;      // current value is itself a list (can index further)
+                let mut cur_is_strlist = matches!(ci.vars.get(&n), Some(Var::StrList));
+                loop {
+                    if matches!(ci.peek(q), Some(Tk::Op(o)) if o == "[") {
+                        let mut rq = q + 1;
+                        let (idx, nq) = bool_expr(b, ci, rq)?; rq = nq;
+                        rq = ci.expect(rq, "]")?;
+                        if cur_is_list {
+                            cur = b.coll_op(crate::ssa::CollOp::ListGet, &[cur, idx]);
+                            // after one index into a list-of-list, the element is a list again
+                            cur_is_strlist = false;
+                            cur_is_list = listoflist;
+                        } else {
+                            // numeric fixed array: 1-based ArrOp
+                            let one = b.const_i64(1);
+                            let idx1 = b.bin(BinOp::Add, idx, one);
+                            cur = b.arr_index(&[cur, idx1]);
+                            cur_is_list = false;
+                        }
+                        q = rq;
+                        continue;
+                    }
+                    if matches!(ci.peek(q), Some(Tk::Op(o)) if o == ".") {
                         let m = match ci.peek(q + 1).cloned() { Some(Tk::Id(m)) => m, _ => break };
                         let mut rq = q + 2;
                         rq = ci.expect(rq, "(")?;
                         match m.as_str() {
-                            "len" | "chars" | "bytes" => { rq = ci.expect(rq, ")")?; cur = b.coll_op(crate::ssa::CollOp::Len, &[cur]); }
-                            "upper" | "uppercase" => { rq = ci.expect(rq, ")")?; cur = b.builtin(crate::ir::B::Upper, &[cur], crate::ssa::Ty::Str); }
-                            "lower" | "lowercase" => { rq = ci.expect(rq, ")")?; cur = b.builtin(crate::ir::B::Lower, &[cur], crate::ssa::Ty::Str); }
-                            "trim" => { rq = ci.expect(rq, ")")?; cur = b.builtin(crate::ir::B::Strip, &[cur], crate::ssa::Ty::Str); }
-                            "find" => { let (a, nq) = bool_expr(b, ci, rq)?; rq = nq; rq = ci.expect(rq, ")")?; cur = b.builtin(crate::ir::B::Find, &[cur, a], crate::ssa::Ty::I64); }
-                            "replace" => { let (a, nq) = bool_expr(b, ci, rq)?; rq = nq; rq = ci.expect(rq, ",")?; let (c2, nq2) = bool_expr(b, ci, rq)?; rq = nq2; rq = ci.expect(rq, ")")?; cur = b.builtin(crate::ir::B::Replace, &[cur, a, c2], crate::ssa::Ty::Str); }
+                            "len" | "chars" | "bytes" => { rq = ci.expect(rq, ")")?; cur = b.coll_op(crate::ssa::CollOp::Len, &[cur]); cur_is_list = false; }
+                            "sum" => { rq = ci.expect(rq, ")")?; cur = b.builtin(crate::ir::B::Sum, &[cur], crate::ssa::Ty::I64); cur_is_list = false; }
+                            "upper" | "uppercase" => { rq = ci.expect(rq, ")")?; cur = b.builtin(crate::ir::B::Upper, &[cur], crate::ssa::Ty::Str); cur_is_list = false; }
+                            "lower" | "lowercase" => { rq = ci.expect(rq, ")")?; cur = b.builtin(crate::ir::B::Lower, &[cur], crate::ssa::Ty::Str); cur_is_list = false; }
+                            "trim" => { rq = ci.expect(rq, ")")?; cur = b.builtin(crate::ir::B::Strip, &[cur], crate::ssa::Ty::Str); cur_is_list = false; }
+                            "find" => { let (a, nq) = bool_expr(b, ci, rq)?; rq = nq; rq = ci.expect(rq, ")")?; cur = b.builtin(crate::ir::B::Find, &[cur, a], crate::ssa::Ty::I64); cur_is_list = false; }
+                            "replace" => { let (a, nq) = bool_expr(b, ci, rq)?; rq = nq; rq = ci.expect(rq, ",")?; let (c2, nq2) = bool_expr(b, ci, rq)?; rq = nq2; rq = ci.expect(rq, ")")?; cur = b.builtin(crate::ir::B::Replace, &[cur, a, c2], crate::ssa::Ty::Str); cur_is_list = false; }
                             _ => break,
                         }
                         q = rq;
+                        continue;
                     }
-                    return Ok((cur, q));
+                    break;
                 }
-                let one = b.const_i64(1);
-                let idx1 = b.bin(BinOp::Add, idx, one);
-                return Ok((b.arr_index(&[base, idx1]), q));
+                let _ = cur_is_strlist;
+                return Ok((cur, q));
             }
             // Unknown function call (after all builtins/methods/arrays): emit a CallExtern so it
             // can be linked to another core language's `export fn` by its plain (unprefixed) name —
