@@ -40,6 +40,8 @@ enum Expr {
     ListLit(Vec<Expr>),
     /// `{k: v, ...}` map literal.
     MapLit(Vec<(Expr, Expr)>),
+    /// `{ x in expr }` — an inline lambda (Swift closure-like) used by map/filter/fold.
+    Lambda(Vec<String>, Box<Expr>),
     /// `coll[i]` index.
     Index(Box<Expr>, Box<Expr>),
     New(String),               // ClassName()
@@ -80,7 +82,7 @@ fn lex(src: &str) -> Result<Vec<T>, String> {
         if c.is_ascii_alphabetic() || c == b'_' {
             let s = i; while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
             let w = core::str::from_utf8(&b[s..i]).unwrap_or("").to_string();
-            let kw = matches!(w.as_str(), "class"|"struct"|"var"|"let"|"weak"|"func"|"return"|"if"|"else"|"while"|"true"|"false"|"init"|"deinit"|"print");
+            let kw = matches!(w.as_str(), "class"|"struct"|"var"|"let"|"weak"|"func"|"return"|"if"|"else"|"while"|"true"|"false"|"init"|"deinit"|"print"|"in");
             o.push(if kw { T::Kw(w) } else { T::Id(w) }); continue;
         }
         let two = if i + 1 < b.len() { &src[i..i + 2] } else { "" };
@@ -330,6 +332,34 @@ impl P {
                 Ok(Expr::ListLit(items))
             }
             Some(T::Sym(s)) if s == "{" => {
+                // `{ x in expr }` is a lambda; otherwise a `{k: v}` map literal.
+                let is_lambda = {
+                    let mut j = self.i;
+                    let mut ok = false;
+                    while let Some(t) = self.t.get(j) {
+                        match t {
+                            T::Id(_) => { j += 1; }
+                            T::Sym(s) if s == "," => { j += 1; }
+                            T::Kw(k2) if k2 == "in" => { ok = true; break; }
+                            _ => break,
+                        }
+                    }
+                    ok
+                };
+                if is_lambda {
+                    {
+                        let mut params = Vec::new();
+                        loop {
+                            match self.peek().cloned() { Some(T::Id(n)) => { self.bump(); params.push(n); } _ => break }
+                            if self.at(",") { self.bump(); } else { break; }
+                        }
+                        if !self.atkw("in") { return Err("lambda: expected `in`".into()); }
+                        self.bump(); // in
+                        let body = self.parse_expr(cl, st)?;
+                        self.eat("}")?;
+                        return Ok(Expr::Lambda(params, Box::new(body)));
+                    }
+                }
                 let mut items = Vec::new();
                 while !self.at("}") { let k = self.parse_expr(cl, st)?; self.eat(":")?; let v = self.parse_expr(cl, st)?; items.push((k, v)); if self.at(",") { self.bump(); } }
                 self.eat("}")?;
@@ -367,6 +397,7 @@ impl<'a> Ck<'a> {
         match e {
             Expr::ListLit(items) => { for it in items { let _ = self.check_expr(it); } Kind::List }
             Expr::MapLit(items) => { for (k, v) in items { let _ = self.check_expr(k); let _ = self.check_expr(v); } Kind::Map }
+            Expr::Lambda(_, body) => { let _ = self.check_expr(body); Kind::Int }
             Expr::Index(c, i) => { let ck = self.check_expr(c); let _ = self.check_expr(i); if ck == Kind::List { Kind::Int } else { Kind::Int } }
             Expr::Int(_) => Kind::Int,
             Expr::Bool(_) => Kind::Bool,
@@ -383,7 +414,23 @@ impl<'a> Ck<'a> {
                 match self.field_kind(rk, f) { Some(t) => t, None => { self.fail(format!("no field `{}` on type {:?}", f, rk)); Kind::Int } }
             }
             Expr::Method(r, m, args) => {
-                let _ = self.check_expr(r);
+                let recv_k = self.check_expr(r);
+                if matches!(m.as_str(), "map" | "filter" | "fold" | "forEach" | "any" | "all") {
+                    if let Some(li) = args.iter().position(|a| matches!(a, Expr::Lambda(..))) {
+                        if let Expr::Lambda(params, body) = &args[li] {
+                            let saved: Vec<(String, bool)> = params.iter().map(|p| (p.clone(), self.vars.contains_key(p))).collect();
+                            for p in params { self.vars.insert(p.clone(), (Kind::Int, false)); }
+                            let _ = self.check_expr(body);
+                            for (p, had) in saved { if !had { self.vars.remove(&p); } }
+                        }
+                        for (i, a) in args.iter().enumerate() { if i != li { let _ = self.check_expr(a); } }
+                        return match m.as_str() {
+                            "map" | "filter" => Kind::List,
+                            "any" | "all" => Kind::Bool,
+                            _ => Kind::Int,
+                        };
+                    }
+                }
                 for a in args { let _ = self.check_expr(a); }
                 // String/collection methods: case/trim/replace return Str; len/find/bytes/index-of Int.
                 match m.as_str() {
@@ -523,6 +570,7 @@ fn q_expr(b: &mut Sb, e: &Expr, cx: &QCtx, vars: &alloc::collections::BTreeMap<S
             for (k, v) in items { regs.push(q_expr(b, k, cx, vars)?.0); regs.push(q_expr(b, v, cx, vars)?.0); }
             (b.coll_op(crate::ssa::CollOp::NewDict, &regs), K::Int)
         }
+        Expr::Lambda(_, _) => return Err("quartz: a lambda is only valid as a map/filter/fold argument".into()),
         Expr::Index(c, i) => {
             let cv = q_expr(b, c, cx, vars)?.0;
             let iv = q_expr(b, i, cx, vars)?.0;
@@ -558,6 +606,63 @@ fn q_expr(b: &mut Sb, e: &Expr, cx: &QCtx, vars: &alloc::collections::BTreeMap<S
         }
         Expr::Method(r, m, args) => {
             let (rv, _) = q_expr(b, r, cx, vars)?;
+            // map/filter/fold take an inline lambda `{ x in ... }` — lowered as a loop.
+            let lam_ix = if matches!(m.as_str(), "map" | "filter" | "fold" | "forEach" | "any" | "all") {
+                args.iter().position(|a| matches!(a, Expr::Lambda(..)))
+            } else { None };
+            if let Some(li) = lam_ix {
+                let (params, body) = match &args[li] { Expr::Lambda(p, b2) => (p.clone(), (**b2).clone()), _ => unreachable!() };
+                let len = b.coll_op(crate::ssa::CollOp::Len, &[rv]);
+                let zero = b.const_i64(0);
+                let icell = b.ref_new(zero);
+                let acc = b.coll_op(crate::ssa::CollOp::NewList, &[]);
+                let r2 = rv; let r3 = rv;
+                if m == "fold" {
+                    let init_ix = if li == 0 { 1 } else { 0 };
+                    let (init, _) = q_expr(b, args.get(init_ix).ok_or("fold needs an initial value")?, cx, vars)?;
+                    let accv = b.ref_new(init);
+                    let an = params.first().cloned().unwrap_or_else(|| "__a".to_string());
+                    let xn = params.get(1).cloned().unwrap_or_else(|| "__x".to_string());
+                    let body2 = body.clone();
+                    let mut inner = vars.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.ref_get(icell); Ok(bb.bin(crate::ssa::BinOp::Lt, i, len)) },
+                        |bb| {
+                            let i = bb.ref_get(icell);
+                            let elem = bb.coll_op(crate::ssa::CollOp::ListGet, &[r2, i]);
+                            let cur = bb.ref_get(accv);
+                            bb.define(&an, cur); bb.define(&xn, elem);
+                            inner.insert(an.clone(), (cur, K::Int)); inner.insert(xn.clone(), (elem, K::Int));
+                            let (r3v, _) = q_expr(bb, &body2, cx, &inner).map_err(crate::ssa::SsaError::Msg)?;
+                            bb.ref_set(accv, r3v);
+                            let one = bb.const_i64(1); let ni = bb.bin(crate::ssa::BinOp::Add, i, one); bb.ref_set(icell, ni); Ok(())
+                        },
+                    ).map_err(|e| format!("{}", e))?;
+                    return Ok((b.ref_get(accv), K::Int));
+                }
+                let pn = params.first().cloned().unwrap_or_else(|| "__x".to_string());
+                let body2 = body.clone();
+                let mut inner = vars.clone();
+                b.while_loop(
+                    |bb| { let i = bb.ref_get(icell); Ok(bb.bin(crate::ssa::BinOp::Lt, i, len)) },
+                    |bb| {
+                        let i = bb.ref_get(icell);
+                        let elem = bb.coll_op(crate::ssa::CollOp::ListGet, &[r3, i]);
+                        bb.define(&pn, elem);
+                        inner.insert(pn.clone(), (elem, K::Int));
+                        let (res, _) = q_expr(bb, &body2, cx, &inner).map_err(crate::ssa::SsaError::Msg)?;
+                        match m.as_str() {
+                            "map" => { bb.builtin(crate::ir::B::Append, &[acc, res], STy::Unit); }
+                            "filter" => { bb.if_else(res, |c| { c.builtin(crate::ir::B::Append, &[acc, elem], STy::Unit); Ok(()) }, |_| Ok(()))?; }
+                            "any" | "all" => { bb.ref_set(acc, res); }
+                            _ => {}
+                        }
+                        let one = bb.const_i64(1); let ni = bb.bin(crate::ssa::BinOp::Add, i, one); bb.ref_set(icell, ni); Ok(())
+                    },
+                ).map_err(|e| format!("{}", e))?;
+                if matches!(m.as_str(), "any" | "all") { return Ok((b.ref_get(acc), K::Int)); }
+                return Ok((acc, K::Int));
+            }
             let mut aregs = alloc::vec::Vec::new();
             for a in args { aregs.push(q_expr(b, a, cx, vars)?.0); }
             // String/collection methods -> shared SSA builtins (same as every language).
