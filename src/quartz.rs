@@ -34,6 +34,8 @@ enum Expr {
     Var(String),
     Bin(String, Box<Expr>, Box<Expr>),
     Field(Box<Expr>, String),
+    /// `recv.method(args)` — string/collection methods (shared SSA builtins).
+    Method(Box<Expr>, String, Vec<Expr>),
     New(String),               // ClassName()
     StructNew(String),         // StructName()
     Call(String, Vec<Expr>),
@@ -263,7 +265,19 @@ impl P {
     }
     fn parse_postfix(&mut self, cl: &[String], st: &[String]) -> Result<Expr, String> {
         let mut e = self.parse_primary(cl, st)?;
-        while self.at(".") { self.bump(); let f = match self.bump() { Some(T::Id(f)) => f, o => return Err(format!("field, got {:?}", o)) }; e = Expr::Field(Box::new(e), f); }
+        while self.at(".") {
+            self.bump();
+            let f = match self.bump() { Some(T::Id(f)) => f, o => return Err(format!("field, got {:?}", o)) };
+            if self.at("(") {
+                self.bump();
+                let mut args = alloc::vec::Vec::new();
+                while !self.at(")") { args.push(self.parse_expr(cl, st)?); if self.at(",") { self.bump(); } }
+                self.eat(")")?;
+                e = Expr::Method(Box::new(e), f, args);
+            } else {
+                e = Expr::Field(Box::new(e), f);
+            }
+        }
         Ok(e)
     }
     fn parse_primary(&mut self, cl: &[String], st: &[String]) -> Result<Expr, String> {
@@ -324,6 +338,15 @@ impl<'a> Ck<'a> {
             Expr::Field(r, f) => {
                 let rk = self.check_expr(r);
                 match self.field_kind(rk, f) { Some(t) => t, None => { self.fail(format!("no field `{}` on type {:?}", f, rk)); Kind::Int } }
+            }
+            Expr::Method(r, m, args) => {
+                let _ = self.check_expr(r);
+                for a in args { let _ = self.check_expr(a); }
+                // String/collection methods: case/trim/replace return Str; len/find/bytes/index-of Int.
+                match m.as_str() {
+                    "upper" | "uppercase" | "lower" | "lowercase" | "trim" | "replace" => Kind::Int,
+                    _ => Kind::Int,
+                }
             }
             Expr::Bin(op, a, b) => {
                 let ta = self.check_expr(a); let tb = self.check_expr(b);
@@ -469,6 +492,24 @@ fn q_expr(b: &mut Sb, e: &Expr, cx: &QCtx, vars: &alloc::collections::BTreeMap<S
                 K::Struct(_) => { let rec = b.ref_get(rv); (b.field_get(rec, f), K::Int) }
                 K::Int => (b.obj_get(rv, f), K::Int),
             }
+        }
+        Expr::Method(r, m, args) => {
+            let (rv, _) = q_expr(b, r, cx, vars)?;
+            let mut aregs = alloc::vec::Vec::new();
+            for a in args { aregs.push(q_expr(b, a, cx, vars)?.0); }
+            // String/collection methods -> shared SSA builtins (same as every language).
+            use crate::ir::B;
+            let out = match m.as_str() {
+                "len" => b.coll_op(crate::ssa::CollOp::Len, &[rv]),
+                "upper" | "uppercase" => b.builtin(B::Upper, &[rv], STy::Str),
+                "lower" | "lowercase" => b.builtin(B::Lower, &[rv], STy::Str),
+                "trim" => b.builtin(B::Strip, &[rv], STy::Str),
+                "find" => b.builtin(B::Find, &[rv, aregs[0]], STy::I64),
+                "replace" => b.builtin(B::Replace, &[rv, aregs[0], aregs[1]], STy::Str),
+                "split" => b.builtin(B::Split, &[rv, aregs[0]], STy::Unit),
+                other => return Err(format!("quartz: unknown method `{}`", other)),
+            };
+            (out, K::Int)
         }
         Expr::Bin(op, x, y) => {
             let (a, _) = q_expr(b, x, cx, vars)?;

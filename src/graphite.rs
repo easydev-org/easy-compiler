@@ -40,6 +40,8 @@ enum Expr {
     Bin(String, Box<Expr>, Box<Expr>),
     Neg(Box<Expr>),
     Call(String, Vec<Expr>),
+    /// `recv.method(args)` — string/collection methods (shared SSA builtins).
+    Method(Box<Expr>, String, Vec<Expr>),
     Borrow(String),     // &x
     BorrowMut(String),  // &mut x
     Deref(Box<Expr>),   // *r
@@ -222,8 +224,22 @@ impl P {
             let n = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("borrow target, got {:?}", o)) };
             return Ok(if m { Expr::BorrowMut(n) } else { Expr::Borrow(n) });
         }
-        if self.at("*") { self.bump(); return Ok(Expr::Deref(Box::new(self.parse_primary()?))); }
-        self.parse_primary()
+        if self.at("*") { self.bump(); return Ok(Expr::Deref(Box::new(self.parse_postfix()?))); }
+        self.parse_postfix()
+    }
+    /// A primary atom followed by postfix `.method(args)` calls.
+    fn parse_postfix(&mut self) -> Result<Expr, String> {
+        let mut e = self.parse_primary()?;
+        while self.at(".") {
+            self.bump();
+            let m = match self.bump() { Some(T::Id(m)) => m, o => return Err(format!("method name, got {:?}", o)) };
+            self.eat("(")?;
+            let mut args = Vec::new();
+            while !self.at(")") { args.push(self.parse_expr()?); if self.at(",") { self.bump(); } }
+            self.eat(")")?;
+            e = Expr::Method(Box::new(e), m, args);
+        }
+        Ok(e)
     }
     fn parse_primary(&mut self) -> Result<Expr, String> {
         match self.bump() {
@@ -309,6 +325,15 @@ impl Ck {
 
     fn check_expr(&mut self, e: &Expr) -> Ty {
         match e {
+            Expr::Method(r, m, args) => {
+                let _ = self.check_expr(r);
+                for a in args { let _ = self.check_expr(a); }
+                // string methods: upper/lower/trim/replace return str; len/find return i64.
+                match m.as_str() {
+                    "len" | "find" => Ty::Int,
+                    _ => Ty::Str,
+                }
+            }
             Expr::Int(_) => Ty::Int,
             Expr::Str(_) => Ty::Str,
             Expr::Bool(_) => Ty::Bool,
@@ -502,6 +527,17 @@ fn lower_to_flint(src: &str) -> Result<String, String> {
                 for (i, a) in args.iter().enumerate() { if i > 0 { out.push_str(", "); } ex(a, out); }
                 out.push(')');
             }
+            Expr::Method(r, m, args) => {
+                // str methods -> Flint str_* helpers; e.g. s.upper() -> str_upper(s)
+                let fname = match m.as_str() {
+                    "upper" | "uppercase" => "str_upper", "lower" | "lowercase" => "str_lower",
+                    "trim" => "str_trim", "len" => "str_len", "find" => "str_find",
+                    "replace" => "str_replace", other => other,
+                };
+                out.push_str(fname); out.push('('); ex(r, out);
+                for a in args { out.push_str(", "); ex(a, out); }
+                out.push(')');
+            }
         }
     }
     fn st(s: &Stmt, out: &mut String, ind: usize) {
@@ -619,6 +655,22 @@ fn g_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u16>,
                 o => return Err(format!("graphite ssa: bad op {}", o)),
             };
             b.bin(o, a, c)
+        }
+        Expr::Method(r, m, args) => {
+            let rv = g_expr(b, r, fns, vars)?;
+            let mut aregs = alloc::vec::Vec::new();
+            for a in args { aregs.push(g_expr(b, a, fns, vars)?); }
+            use crate::ir::B;
+            match m.as_str() {
+                "len" => b.coll_op(crate::ssa::CollOp::Len, &[rv]),
+                "upper" | "uppercase" => b.builtin(B::Upper, &[rv], STy::Str),
+                "lower" | "lowercase" => b.builtin(B::Lower, &[rv], STy::Str),
+                "trim" => b.builtin(B::Strip, &[rv], STy::Str),
+                "find" => b.builtin(B::Find, &[rv, aregs[0]], STy::I64),
+                "replace" => b.builtin(B::Replace, &[rv, aregs[0], aregs[1]], STy::Str),
+                "split" => b.builtin(B::Split, &[rv, aregs[0]], STy::Unit),
+                other => return Err(format!("graphite: unknown method `{}`", other)),
+            }
         }
         Expr::Call(name, args) => {
             let mut regs = alloc::vec::Vec::new();
