@@ -42,6 +42,8 @@ enum Expr {
     MapLit(Vec<(Expr, Expr)>),
     /// `{ x in expr }` — an inline lambda (Swift closure-like) used by map/filter/fold.
     Lambda(Vec<String>, Box<Expr>),
+    /// A lambda lifted to a top-level function (first-class closure value).
+    Closure(u16),
     /// `coll[i]` index.
     Index(Box<Expr>, Box<Expr>),
     New(String),               // ClassName()
@@ -397,7 +399,14 @@ impl<'a> Ck<'a> {
         match e {
             Expr::ListLit(items) => { for it in items { let _ = self.check_expr(it); } Kind::List }
             Expr::MapLit(items) => { for (k, v) in items { let _ = self.check_expr(k); let _ = self.check_expr(v); } Kind::Map }
-            Expr::Lambda(_, body) => { let _ = self.check_expr(body); Kind::Int }
+            Expr::Lambda(params, body) => {
+                let saved: alloc::vec::Vec<(String, bool)> = params.iter().map(|p| (p.clone(), self.vars.contains_key(p))).collect();
+                for p in params { self.vars.insert(p.clone(), (Kind::Int, false)); }
+                let _ = self.check_expr(body);
+                for (p, had) in saved { if !had { self.vars.remove(&p); } }
+                Kind::Int
+            }
+            Expr::Closure(_) => Kind::Int,
             Expr::Index(c, i) => { let ck = self.check_expr(c); let _ = self.check_expr(i); if ck == Kind::List { Kind::Int } else { Kind::Int } }
             Expr::Int(_) => Kind::Int,
             Expr::Bool(_) => Kind::Bool,
@@ -449,6 +458,10 @@ impl<'a> Ck<'a> {
             Expr::Call(name, args) => {
                 // Cross-domain messaging on the shared EarthVM runtime.
                 if name == "send" || name == "recv" {
+                    for a in args { let _ = self.check_expr(a); }
+                    return Kind::Int;
+                }
+                if self.vars.contains_key(name) && !self.sigs.contains_key(name) {
                     for a in args { let _ = self.check_expr(a); }
                     return Kind::Int;
                 }
@@ -571,6 +584,7 @@ fn q_expr(b: &mut Sb, e: &Expr, cx: &QCtx, vars: &alloc::collections::BTreeMap<S
             (b.coll_op(crate::ssa::CollOp::NewDict, &regs), K::Int)
         }
         Expr::Lambda(_, _) => return Err("quartz: a lambda is only valid as a map/filter/fold argument".into()),
+        Expr::Closure(fi) => (b.make_closure(*fi, &[]), K::Int),
         Expr::Index(c, i) => {
             let cv = q_expr(b, c, cx, vars)?.0;
             let iv = q_expr(b, i, cx, vars)?.0;
@@ -761,6 +775,11 @@ fn q_expr(b: &mut Sb, e: &Expr, cx: &QCtx, vars: &alloc::collections::BTreeMap<S
                 return Ok((v, K::Int));
             }
             if name == "recv" { return Ok((b.recv_msg(), K::Int)); }
+            if let Some(&(fv, _)) = vars.get(name) {
+                if regs.len() == 1 { return Ok((b.call_ind(fv, regs[0]), K::Int)); }
+                if regs.len() >= 2 { return Ok((b.call_ind2(fv, regs[0], regs[1]), K::Int)); }
+                return Ok((fv, K::Int));
+            }
             let r = match cx.fns.get(name) {
                 Some(fi) => b.call(*fi, &regs, STy::I64),
                 None => b.call_extern(name, &regs, STy::I64),
@@ -880,9 +899,38 @@ fn q_kind_to_shared(k: &Kind, struct_names: &[String]) -> crate::types::Type {
     }
 }
 
+
+/// Lift `let f: Int = { x in .. };` closures to top-level functions; `f(..)` becomes an indirect
+/// call. Returns name -> (func_idx, arity). Capture-free (matches Ruven's scope).
+fn lift_closures(funcs: &mut alloc::vec::Vec<Func>) -> alloc::collections::BTreeMap<String, (u16, usize)> {
+    let mut lifted: alloc::vec::Vec<Func> = alloc::vec::Vec::new();
+    let mut clos: alloc::collections::BTreeMap<String, (u16, usize)> = alloc::collections::BTreeMap::new();
+    let base = funcs.len();
+    for f in funcs.iter_mut() {
+        let body = core::mem::replace(&mut f.body, alloc::vec::Vec::new());
+        let mut nb = alloc::vec::Vec::new();
+        for st in body {
+            match st {
+                Stmt::Var { name, kind, init: Expr::Lambda(params, body_expr), weak } => {
+                    let fidx = (base + lifted.len()) as u16;
+                    let fparams: alloc::vec::Vec<(String, Kind)> = params.iter().map(|p| (p.clone(), Kind::Int)).collect();
+                    lifted.push(Func { name: alloc::format!("__closure_{}_{}", f.name, name), params: fparams, ret: Kind::Int, body: alloc::vec![Stmt::Return(*body_expr)] });
+                    clos.insert(name.clone(), (fidx, params.len()));
+                    nb.push(Stmt::Var { name, kind, init: Expr::Closure(fidx), weak });
+                }
+                other => nb.push(other),
+            }
+        }
+        f.body = nb;
+    }
+    funcs.extend(lifted);
+    clos
+}
+
 pub fn lower_ssa(src: &str) -> Result<SP, String> {
     check(src).map_err(|e| format!("{}", e))?;
-    let (classes, structs, funcs) = parse(src)?;
+    let (classes, structs, mut funcs) = parse(src)?;
+    let _closure_vars = lift_closures(&mut funcs);
     let mut order: alloc::vec::Vec<&Func> = funcs.iter().collect();
     if let Some(pos) = order.iter().position(|f| f.name == "main") { order.swap(0, pos); }
     let mut idx: alloc::collections::BTreeMap<String, u16> = alloc::collections::BTreeMap::new();
