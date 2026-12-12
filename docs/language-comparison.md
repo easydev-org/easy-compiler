@@ -235,8 +235,8 @@ The five languages are **not five islands**. The family is built so they compose
 - **EarthVM:** cross-domain `send`/`recv` works for all five; multi-domain concurrency with per-domain
   GC policy/stats and OTP-style supervision are tested (`tests/earthvm_core_*.rs`).
 - **Strings + collections** are present in all five (see the matrix below), with `map/filter/fold` in
-  all five and maps in four. Remaining unevenness is IR-level (Gorn list-of-list typing, Faleth's
-  native double-read of a combinator result) and the absence of closures/generators/async outside Kael.
+  all five and maps in four. The remaining gap is the absence of first-class closures/generators/
+  async outside Kael (Kael is furthest along); core data-structure/algorithm surface is now aligned.
 
 ---
 
@@ -252,20 +252,18 @@ is backed by a `tests/*` regression.
 | list literal `[a,b,c]` + index + `len` | ✔ | ✔ | ✔ | ✔ | ✔ |
 | `sum/min/max/contains/indexOf/count/first/last` | ✔ | ✔ | ✔ | ✔ | ✔ |
 | `reversed/sorted/isEmpty` | ✔ | ✔ | ✔ | ✔ | ✔ |
-| `distinct/take/drop(zip/enumerate)` | ✔ | ✔ | ✔ (skip for drop-name clash) | ✔ | ✔ (zip/enum len only) |
+| `distinct/take/drop/zip/enumerate` | ✔ | ✔ | ✔ (`skip` aliases `drop`) | ✔ | ✔ |
 | higher-order `map/filter/fold` (inline lambda) | ✔ | ✔ | ✔ | ✔ | ✔ |
 | maps `{k:v}` + `get/insert/keys/values` | ✔ | ✔ | ✔ | ✔ | (dict via vec/dict builtins) |
 | fixed arrays `[T; N]` | ✔ | — | — | — | — |
 | closures / generators / async | — | ✔ | — | — | — |
 
 Known IR-level limitations (documented, not hidden):
-- **Gorn** untyped IR does not yet track *list-of-list* element types, so `zip`/`enumerate` results
-  are exercised via `len()`; reading a nested pair element and direct method chaining on a method
-  result (`xs.map(..).filter(..)`) require an intermediate variable.
-- **Faleth** native codegen currently mis-reads one combinator result if re-read twice in the same
-  compound expression; the interpreter is correct and each value reads correctly on its own.
-- **Sylth/Ruven** do not yet have closures/generators/async (Kael's full set); their map/filter/fold
-  use inline lambdas only.
+- **Gorn** now tracks *list-of-list* element types (zip/enumerate), so `z[0][1]` reads the inner
+  element and list-producing methods support direct chaining; both are covered by
+  `tests/gorn_nested_lists.rs`.
+- **Sylth/Ruven/Gorn/Faleth** do not yet have first-class closures/generators/async (Kael's full
+  set); their map/filter/fold use inline lambdas only. This is the main remaining capability gap.
 
 The **EarthVM** layer (shared `Nodule`, per-domain GC policy, cross-domain `send`/`recv` for all five,
 multi-domain concurrency, and OTP-style supervision) is covered by
