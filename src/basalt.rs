@@ -437,7 +437,11 @@ fn render(toks: &[Tk]) -> String {
 }
 
 /// Lower Basalt tokens to Flint tokens.
-fn lower(toks: &[Tk]) -> Result<Vec<Tk>, String> {
+fn lower(toks: &[Tk]) -> Result<Vec<Tk>, String> { lower_mode(toks, false) }
+/// `ssa_mode`: keep `recv.method(args)` intact so the shared SSA frontend (mini_ssa) can lower
+/// method calls itself (it knows string/list methods). Otherwise rewrite to tag-dispatched runtime
+/// helpers (bs_len/bs_vec_get/...) for the Flint backend.
+fn lower_mode(toks: &[Tk], ssa_mode: bool) -> Result<Vec<Tk>, String> {
     let mut out: Vec<Tk> = Vec::new();
     let mut i = 0;
     while i < toks.len() {
@@ -495,7 +499,9 @@ fn lower(toks: &[Tk]) -> Result<Vec<Tk>, String> {
                 continue;
             }
         }
-        // method-call lowering: `recv . name ( args )` -> `name(recv, args)`
+        // method-call lowering: `recv . name ( args )` -> `name(recv, args)` (Flint backend only;
+        // in SSA mode mini_ssa lowers methods directly so lists/strings keep their element type).
+        if !ssa_mode {
         // handles Vec/String methods on the managed heap: push/len/get/set/sum.
         if let Tk::Word(m) = &toks[i] {
             if matches!(toks.get(i + 1), Some(Tk::Op(o)) if o == ".") {
@@ -536,9 +542,10 @@ fn lower(toks: &[Tk]) -> Result<Vec<Tk>, String> {
                 }
             }
         }
+        } // end if !ssa_mode
         // for init; cond; post { body }  ->  { init ; while cond { body; post } }
         if is_word(&toks[i], "for") {
-            i = lower_for(toks, i, &mut out)?;
+            i = lower_for(toks, i, &mut out, ssa_mode)?;
             continue;
         }
         out.push(toks[i].clone());
@@ -549,7 +556,7 @@ fn lower(toks: &[Tk]) -> Result<Vec<Tk>, String> {
 
 /// Consume a C-style for at `toks[for_idx]` and emit the equivalent while form.
 /// Returns the index just past the for body's closing brace.
-fn lower_for(toks: &[Tk], for_idx: usize, out: &mut Vec<Tk>) -> Result<usize, String> {
+fn lower_for(toks: &[Tk], for_idx: usize, out: &mut Vec<Tk>, ssa_mode: bool) -> Result<usize, String> {
     let mut i = for_idx + 1;
     // collect header segments split on top-level ';' until '{'
     let mut segs: Vec<Vec<Tk>> = alloc::vec![Vec::new()];
@@ -580,7 +587,7 @@ fn lower_for(toks: &[Tk], for_idx: usize, out: &mut Vec<Tk>) -> Result<usize, St
     // emit: <init> ; while cond { <body with continue -> post;continue> post }
     // (Flint has no bare block statement, so we inline the init before the loop;
     //  the loop variable stays in function scope, which is fine for v0.)
-    out.extend(lower(&segs[0])?);
+    out.extend(lower_mode(&segs[0], ssa_mode)?);
     out.push(Tk::Op(";".into()));
     out.push(Tk::Word("while".into()));
     out.extend(segs[1].clone());
@@ -588,9 +595,9 @@ fn lower_for(toks: &[Tk], for_idx: usize, out: &mut Vec<Tk>) -> Result<usize, St
     // Rewrite `continue` that belongs to THIS loop into `post ; continue`, so the
     // increment (post) still runs (otherwise the while-loop spins forever). Continues
     // inside a NESTED for/while are left alone (they target the inner loop).
-    let body = lower(&toks[body_start..body_end])?;   // recursively lower nested for/:= etc.
+    let body = lower_mode(&toks[body_start..body_end], ssa_mode)?;   // recursively lower nested for/:= etc.
     let body: &[Tk] = &body;
-    let post = lower(&segs[2])?;
+    let post = lower_mode(&segs[2], ssa_mode)?;
     let mut loop_depth = 0i32;      // nested for/while count
     let mut brace = 0i32;
     let mut k = 0usize;
@@ -900,7 +907,7 @@ pub fn to_ir_src(src: &str) -> Result<String, String> {
             if w == "vec" || w == "str" { return Err(alloc::format!("basalt->ir: `{}` needs the Flint backend (--basalt)", w)); }
         }
     }
-    let lowered = normalize_semis(clean_semis(lower(&toks)?));
+    let lowered = normalize_semis(clean_semis(lower_mode(&toks, true)?));
     // The IR mini-language uses `print` already; `func` is its keyword too, so the
     // rendered text is directly consumable. Reject constructs the IR can't express.
     for t in &lowered {
