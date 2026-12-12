@@ -12,6 +12,13 @@ fn main() {
     if argv.is_empty() || argv[0] == "--help" || argv[0] == "-h" {
         eprintln!("easyc — the easy language family compiler/toolchain");
         eprintln!("");
+        // The four core languages, with their Tolkic family names + stable ids (display-only).
+        eprintln!("Core languages (active):");
+        for id in easy_lang_compiler::plugin::CORE_LANGUAGES {
+            eprintln!("  {:<11} {}  ({})", easy_lang_compiler::plugin::display_name(id), id, easy_lang_compiler::plugin::prototype(id));
+        }
+        eprintln!("  (other family languages are frozen/docs-only; legacy probes are off by default)");
+        eprintln!("");
         eprintln!("Compile (AOT native ELF):");
         eprintln!("  easyc <file.fl> [--import MOD.fl ...] [-o out.elf] [--target linux|easyos] [--emit-abi-version]");
         eprintln!("  easyc --basalt <file.bas> [--import MOD.fl ...] [-o out.elf] [--target linux|easyos]");
@@ -20,7 +27,7 @@ fn main() {
         eprintln!("");
         eprintln!("Run / execute:");
         eprintln!("  easyc --run <basalt|golike|kotlinlike|dartlike> <file>   # AOT-first, interp fallback");
-        eprintln!("  easyc --ssa <lang> <file>   # run via the canonical SSA pipeline (spinel|mica|jade|obsidian|diamond|tourmaline|quartz|graphite|amber|onyx|fluorite|slate|basalt|opal)");
+        eprintln!("  easyc --ssa <lang> <file>   # run via the canonical SSA pipeline; core: flint|jade|graphite|quartz (legacy probes: spinel|mica|onyx|slate|diamond|amber|fluorite|obsidian|tourmaline|basalt|opal)");
         eprintln!("  easyc --wasm <lang> <file> [-o out.wasm]   # compile to portable WebAssembly (pluggable backend)");
         eprintln!("  easyc --opal <file.op>              # Python-like script (host networking)");
         eprintln!("  easyc --opal-on-runtime <file.op>   # Opal as a Nodule domain");
@@ -429,6 +436,7 @@ fn main() {
         // them for this path (normal compile/ssa of core languages is unaffected).
         easy_lang_compiler::plugin::set_legacy_langs(true);
         let lang = argv.get(1).cloned().unwrap_or_default();
+        eprintln!("[{}] {}", easy_lang_compiler::plugin::display_name(lang.as_str()), lang);
         let file = match argv.get(2) { Some(f) => f.clone(), None => { eprintln!("usage: easyc --run <basalt|golike|kotlinlike|dartlike> <file>"); std::process::exit(2); } };
         let src = std::fs::read_to_string(&file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
         // EVERY language lowers directly to SSA via its canonical frontend (no stack IR,
@@ -452,7 +460,7 @@ fn main() {
         let src = std::fs::read_to_string(&file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
         let prog = match easy_lang_compiler::plugin::builtin_by_name(lang.as_str()) {
             Some(pl) => pl.lower_ssa(&src).map_err(|e| format!("{}", e)),
-            None => { eprintln!("--ssa: unknown language `{}`", lang); std::process::exit(2); }
+            None => { eprintln!("--ssa: unknown language `{}` — core languages: flint|jade|graphite|quartz (legacy probes need EASYC_ENABLE_LEGACY / plugin::set_legacy_langs)", lang); std::process::exit(2); }
         };
         let mut prog = match prog { Ok(p) => p, Err(e) => { eprintln!("{}: {}", lang, e); std::process::exit(1); } };
         // --import <file.fl> ... : link Flint-written modules into this program at the SSA
