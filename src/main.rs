@@ -1025,9 +1025,40 @@ fn main() {
     // Dispatch non-Faleth sources by extension: lower them to Faleth (their canonical on-ramp), then
     // run the shared backend. This lets any core language compile via the plain `easyc <file>` form.
     let ext = std::path::Path::new(input).extension().and_then(|e| e.to_str()).unwrap_or("");
+    // SSA-based core languages (Kael/Ruven/Sylth): compile directly to SSA, link imported modules by
+    // extension, and emit one ELF — so the plain `easyc <file> [--import lib]` form works for them.
+    let ssa_lang = match easy_lang_compiler::plugin::lang_from_ext(ext) {
+        Some(l @ ("jade" | "graphite" | "quartz")) => Some(l),
+        _ => None,
+    };
+    if let Some(lang) = ssa_lang {
+        let mut app = match lang {
+            "graphite" => easy_lang_compiler::graphite::lower_ssa(&src),
+            "quartz" => easy_lang_compiler::quartz::lower_ssa(&src),
+            _ => easy_lang_compiler::jade::lower_ssa(&src),
+        }.unwrap_or_else(|e| { eprintln!("{}: {}", easy_lang_compiler::plugin::display_name(lang), e); std::process::exit(1); });
+        for ip in &imports {
+            let msrc = std::fs::read_to_string(ip).unwrap_or_else(|e| { eprintln!("import read ({}): {}", ip, e); std::process::exit(1); });
+            let mext = std::path::Path::new(ip).extension().and_then(|e| e.to_str()).unwrap_or("");
+            let lib = match easy_lang_compiler::plugin::lang_from_ext(mext) {
+                Some("basalt") => easy_lang_compiler::basalt::to_ssa(&msrc),
+                Some("graphite") => easy_lang_compiler::graphite::lower_ssa(&msrc),
+                Some("quartz") => easy_lang_compiler::quartz::lower_ssa(&msrc),
+                Some("jade") => easy_lang_compiler::jade::lower_ssa(&msrc),
+                _ => easy_lang_compiler::flint_ssa::lower_ssa(&msrc),
+            }.unwrap_or_else(|e| { eprintln!("import lower ({}): {}", ip, e); std::process::exit(1); });
+            app.link("", lib).unwrap_or_else(|e| { eprintln!("link ({}): {}", ip, e); std::process::exit(1); });
+        }
+        let elf = easy_lang_compiler::ssa_native::compile_program_elf_for(&app, target).unwrap_or_else(|e| { eprintln!("compile: {}", e); std::process::exit(1); });
+        let stem = std::path::Path::new(input).file_stem().and_then(|s| s.to_str()).unwrap_or(input);
+        let out = output.clone().unwrap_or_else(|| format!("{}.elf", stem));
+        std::fs::write(&out, &elf).unwrap_or_else(|e| { eprintln!("write: {}", e); std::process::exit(1); });
+        println!("compiled {} -> {} ({} bytes)", input, out, elf.len());
+        std::process::exit(0);
+    }
+
     let src = match easy_lang_compiler::plugin::lang_from_ext(ext) {
         Some("basalt") => match easy_lang_compiler::basalt::to_flint(&src) { Ok(f) => f, Err(e) => { eprintln!("{}: {}", easy_lang_compiler::plugin::display_name("basalt"), e); std::process::exit(1); } },
-        Some("graphite") => match easy_lang_compiler::graphite::to_flint(&src) { Ok(f) => f, Err(e) => { eprintln!("{}: {}", easy_lang_compiler::plugin::display_name("graphite"), e); std::process::exit(1); } },
         _ => src,
     };
 
