@@ -54,6 +54,8 @@ enum Expr {
     Lambda(Vec<String>, Box<Expr>),
     /// A lambda lifted to a top-level function (during closure lifting); holds its function index.
     Closure(u16),
+    /// `await expr` — run an async call's task to completion and yield its result.
+    Await(Box<Expr>),
     Borrow(String),     // &x
     BorrowMut(String),  // &mut x
     Deref(Box<Expr>),   // *r
@@ -87,7 +89,7 @@ fn stmt_has_yield(s: &Stmt) -> bool {
 }
 
 #[derive(Clone, Debug)]
-struct Func { name: String, params: Vec<(String, Ty)>, ret: Ty, body: Vec<Stmt>, is_gen: bool }
+struct Func { name: String, params: Vec<(String, Ty)>, ret: Ty, body: Vec<Stmt>, is_gen: bool, is_async: bool }
 
 // ---------------- Lexer ----------------
 
@@ -106,7 +108,7 @@ fn lex(src: &str) -> Result<Vec<T>, String> {
         if c.is_ascii_alphabetic() || c == b'_' {
             let s = i; while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
             let w = core::str::from_utf8(&b[s..i]).unwrap_or("").to_string();
-            let kw = matches!(w.as_str(), "fn"|"let"|"mut"|"return"|"if"|"else"|"while"|"true"|"false"|"drop"|"print"|"yield");
+            let kw = matches!(w.as_str(), "fn"|"let"|"mut"|"return"|"if"|"else"|"while"|"true"|"false"|"drop"|"print"|"yield"|"async"|"await");
             o.push(if kw { T::Kw(w) } else { T::Id(w) }); continue;
         }
         let two = if i + 1 < b.len() { &src[i..i + 2] } else { "" };
@@ -157,6 +159,24 @@ impl P {
         let mut funcs = Vec::new();
         while self.peek().is_some() {
             match self.bump() {
+                Some(T::Kw(k)) if k == "async" => {
+                    // `async fn name(...) { .. }` (the `async` token is already consumed here)
+                    if !matches!(self.bump(), Some(T::Kw(x)) if x == "fn") { return Err("expected `fn` after `async`".into()); }
+                    let name = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("fn name, got {:?}", o)) };
+                    self.eat("(")?;
+                    let mut params = Vec::new();
+                    while !self.at(")") {
+                        let pn = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("param name, got {:?}", o)) };
+                        self.eat(":")?; let pt = self.parse_type()?; params.push((pn, pt));
+                        if self.at(",") { self.bump(); }
+                    }
+                    self.eat(")")?;
+                    let ret = if self.at("->") { self.bump(); self.parse_type()? } else { Ty::Int };
+                    self.eat("{")?;
+                    let body = self.parse_block()?;
+                    let is_gen = body.iter().any(stmt_has_yield);
+                    funcs.push(Func { name, params, ret, body, is_gen, is_async: true });
+                }
                 Some(T::Kw(k)) if k == "fn" => {
                     let name = match self.bump() { Some(T::Id(n)) => n, o => return Err(format!("fn name, got {:?}", o)) };
                     self.eat("(")?;
@@ -173,7 +193,7 @@ impl P {
                     self.eat("{")?;
                     let body = self.parse_block()?;
                     let is_gen = body.iter().any(stmt_has_yield);
-                    funcs.push(Func { name, params, ret, body, is_gen });
+                    funcs.push(Func { name, params, ret, body, is_gen, is_async: false });
                 }
                 o => return Err(format!("unexpected at top level: {:?}", o)),
             }
@@ -273,6 +293,7 @@ impl P {
             return Ok(if m { Expr::BorrowMut(n) } else { Expr::Borrow(n) });
         }
         if self.at("*") { self.bump(); return Ok(Expr::Deref(Box::new(self.parse_postfix()?))); }
+        if matches!(self.peek(), Some(T::Kw(k)) if k == "await") { self.bump(); return Ok(Expr::Await(Box::new(self.parse_postfix()?))); }
         self.parse_postfix()
     }
     /// A primary atom followed by postfix `.method(args)` calls.
@@ -445,6 +466,12 @@ impl Ck {
                     // str-returning: case/trim/replace/join
                     _ => Ty::Str,
                 }
+            }
+            Expr::Await(inner) => {
+                let _ = self.check_expr(inner);
+                // `await f(args)` yields f's declared return type; default Int.
+                if let Expr::Call(name, _) = &**inner { if let Some((_, ret)) = self.sigs.get(name).cloned() { return ret; } }
+                Ty::Int
             }
             Expr::Lambda(params, body) => {
                 // Bind lambda params as i64 while checking the body (capture-free closures).
@@ -687,6 +714,7 @@ fn lower_to_flint(src: &str) -> Result<String, String> {
             }
             Expr::Lambda(_, _) => out.push_str("0"), // lambdas are lowered inline for map/filter
             Expr::Closure(_) => out.push_str("0"),   // lifted closures are not on the Flint path
+            Expr::Await(inner) => ex(inner, out),
             Expr::MapLit(items) => {
                 out.push('{');
                 for (i, (k, v)) in items.iter().enumerate() { if i > 0 { out.push_str(", "); } ex(k, out); out.push_str(": "); ex(v, out); }
@@ -842,6 +870,18 @@ fn g_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u16>,
         }
         Expr::Lambda(_, _) => return Err("graphite ssa: a lambda is only valid as a map/filter/fold argument".into()),
         Expr::Closure(fi) => b.make_closure(*fi, &[]),
+        Expr::Await(inner) => {
+            // `await f(args)` -> spawn f(args) as a task, then await its result.
+            if let Expr::Call(name, args) = &**inner {
+                if let Some(fi) = fns.get(name).copied() {
+                    let mut regs = alloc::vec::Vec::new();
+                    for a in args { regs.push(g_expr(b, a, fns, vars)?); }
+                    let h = b.spawn_task(fi, &regs);
+                    return Ok(b.await_task(h));
+                }
+            }
+            g_expr(b, inner, fns, vars)?
+        }
         Expr::Method(r, m, args) => {
             let rv = g_expr(b, r, fns, vars)?;
             // map/filter/fold take a lambda: lowered INLINE (no closure machinery) so both the
@@ -1126,7 +1166,7 @@ fn lift_closures(funcs: &mut alloc::vec::Vec<Func>) -> alloc::collections::BTree
                 Stmt::Let { name, mutable, ty, init: Expr::Lambda(params, body_expr) } => {
                     let fidx = (base + lifted.len()) as u16;
                     let fparams: alloc::vec::Vec<(String, Ty)> = params.iter().map(|p| (p.clone(), Ty::Int)).collect();
-                    let lf = Func { name: alloc::format!("__closure_{}_{}", f.name, name), params: fparams, ret: Ty::Int, body: alloc::vec![Stmt::Return(*body_expr)], is_gen: false };
+                    let lf = Func { name: alloc::format!("__closure_{}_{}", f.name, name), params: fparams, ret: Ty::Int, body: alloc::vec![Stmt::Return(*body_expr)], is_gen: false, is_async: false };
                     lifted.push(lf);
                     clos.insert(name.clone(), (fidx, params.len()));
                     newbody.push(Stmt::Let { name, mutable, ty, init: Expr::Closure(fidx) });
