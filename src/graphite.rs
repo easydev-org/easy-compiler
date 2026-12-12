@@ -328,6 +328,11 @@ impl Ck {
                 }
             }
             Expr::Call(name, args) => {
+                // Cross-domain messaging on the shared EarthVM runtime.
+                if name == "send" || name == "recv" {
+                    for a in args { let _ = self.check_expr(a); }
+                    return Ty::Int;
+                }
                 let (ps, ret) = match self.sigs.get(name).cloned() {
                     Some(x) => x,
                     None => { for a in args { let _ = self.check_expr(a); } return Ty::Int; }
@@ -618,6 +623,13 @@ fn g_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u16>,
         Expr::Call(name, args) => {
             let mut regs = alloc::vec::Vec::new();
             for a in args { regs.push(g_expr(b, a, fns, vars)?); }
+            if name == "send" {
+                let v = regs.get(1).copied().unwrap_or_else(|| b.const_i64(0));
+                let to = regs.first().copied().unwrap_or_else(|| b.const_i64(0));
+                b.send_msg_to(to, v);
+                return Ok(v);
+            }
+            if name == "recv" { return Ok(b.recv_msg()); }
             match fns.get(name) {
                 Some(fi) => b.call(*fi, &regs, STy::I64),
                 None => b.call_extern(name, &regs, STy::I64),
