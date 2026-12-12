@@ -29,6 +29,9 @@
 //!   `==`/`!=`/`<`/`>`/`<=`/`>=` (lexicographic) via a data-segment bump heap); list-of-str tracking
 //!   makes `split()[i]` elements behave as strings), and `Print` wired to the write(1,..) syscall so output
 //!   is observable (strings written raw, integers rendered to decimal)
+//! - identity objects (NewObj/ObjGet/ObjSet/ObjRelease) with a real refcount: the object heap lives at
+//!   DATA_OFFSET+8MiB; releasing the last strong ref decrements to 0 and writes "deinit" to stdout, so
+//!   ARC deinit is observable on the native backend
 //! - async tasks (SpawnTask/Await): SpawnTask runs the task eagerly, stores its result in an mmap
 //!   heap cell, returns the cell as the handle; Await loads it (SpawnDyn still interpreter)
 //!
@@ -151,6 +154,7 @@ pub fn compile_program_at_base_data(p: &Program, base: u64, data_va: u64) -> Res
                 match ins {
                     Inst::NewRec(_, fields) => { for (n, _) in fields { field_names.insert(n.as_str()); } }
                     Inst::FieldGet(_, _, n) | Inst::FieldSet(_, _, n, _) => { field_names.insert(n.as_str()); }
+                    Inst::ObjGet(_, _, n) | Inst::ObjSet(_, n, _) => { field_names.insert(n.as_str()); }
                     _ => {}
                 }
             }
@@ -283,12 +287,13 @@ pub fn compile_program_elf_for(p: &Program, target: easy_elf::Target) -> Result<
             // entry_off = 0 (the stub), which calls main then exits. If the program has generators,
             // reserve a writable data segment for the yield buffer.
             let has_gen = p.funcs.iter().any(|f| f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::GenNew(..) | Inst::Yield(..)))));
+            let has_obj = p.funcs.iter().any(|f| f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::NewObj(..)))));
             let has_str = !str_blob.is_empty();
-            if has_str {
-                // Data segment carries string literal bytes at DATA_OFFSET; size to fit + generator
-                // scratch room so a program with both still works.
-                let data_len = (str_blob.len() as u64 + 8 * 1024 * 1024).max(1024);
-                // codegen references data_va = base + DATA_OFFSET; base already includes the header+stub.
+            // The object heap lives at DATA_OFFSET+8MiB and the string heap at DATA_OFFSET+4MiB, so any
+            // program using strings or classes needs a writable data segment large enough for those.
+            if has_str || has_obj {
+                // Reserve 16 MiB so both the string heap (+4MiB) and object heap (+8MiB) fit.
+                let data_len = (str_blob.len() as u64 + 16 * 1024 * 1024).max(1024);
                 Ok(easy_elf::build_for_data_bytes_at(target, &code, 0, &str_blob, data_len, data_va_aligned))
             } else if has_gen {
                 Ok(easy_elf::build_for_data(target, &code, 0, 8 * 1024 * 1024))
@@ -674,6 +679,72 @@ fn emit_str_alloc(fb: &mut FunctionBuilder, data_va: u64, n: ir::Value) -> ir::V
     let ncur = fb.ins().iadd(cur, adv);
     fb.ins().store(ir::MemFlags::new(), ncur, caddr, 0);
     cur
+}
+
+/// Allocate `n` bytes from the object heap (data segment at DATA_OFFSET+8MiB) and return the pointer.
+/// The object heap keeps pointers low (< 2^32) and separate from the string heap at +4MiB.
+fn emit_obj_alloc(fb: &mut FunctionBuilder, data_va: u64, n: ir::Value) -> ir::Value {
+    const OBJ_HEAP_BASE: u64 = 8 * 1024 * 1024;
+    let cursor_addr = data_va + OBJ_HEAP_BASE;
+    let caddr = fb.ins().iconst(types::I64, cursor_addr as i64);
+    let mut cur = fb.ins().load(types::I64, ir::MemFlags::new(), caddr, 0);
+    let is0 = fb.ins().icmp_imm(ir::condcodes::IntCC::Equal, cur, 0);
+    let init = fb.ins().iconst(types::I64, (cursor_addr + 16) as i64);
+    cur = fb.ins().select(is0, init, cur);
+    let ncur = fb.ins().iadd(cur, n);
+    fb.ins().store(ir::MemFlags::new(), ncur, caddr, 0);
+    cur
+}
+
+/// `d = new object{fields}`: layout `[refcount: i64 @0][field_i @8 + 8*i]` using the SAME global field
+/// index as records (so ObjGet/ObjSet line up with FieldGet/FieldSet, just shifted by +8). Refcount
+/// starts at 1; fields are zero-initialised. Returns the object pointer.
+fn emit_new_obj(fb: &mut FunctionBuilder, data_va: u64, nfields: u32) -> ir::Value {
+    let n = fb.ins().iconst(types::I64, ((nfields as i64) + 1) * 8);
+    let base = emit_obj_alloc(fb, data_va, n);
+    let one = fb.ins().iconst(types::I64, 1);
+    fb.ins().store(ir::MemFlags::new(), one, base, 0); // refcount = 1
+    for i in 0..nfields {
+        let z = fb.ins().iconst(types::I64, 0);
+        fb.ins().store(ir::MemFlags::new(), z, base, ((i as i32) + 1) * 8);
+    }
+    base
+}
+
+/// ARC deinit marker: on reaching refcount 0, write "deinit\n" to stdout so deinit is observable on
+/// the native backend. Uses proper block switching (the current block is terminated by the branch;
+/// the caller's subsequent instructions continue in the join block).
+fn emit_obj_release(fb: &mut FunctionBuilder, funcrefs: &[ir::FuncRef], ptr: ir::Value) {
+    let rc = fb.ins().load(types::I64, ir::MemFlags::new(), ptr, 0);
+    // Guard: a zero-refcount (already dead) release is a no-op, so double-releases stay harmless.
+    let live = fb.ins().icmp_imm(ir::condcodes::IntCC::SignedGreaterThan, rc, 0);
+    let body_b = fb.create_block();
+    let done_b = fb.create_block();
+    fb.ins().brif(live, body_b, &[], done_b, &[]);
+    fb.switch_to_block(body_b);
+    let rc1 = fb.ins().iadd_imm(rc, -1);
+    fb.ins().store(ir::MemFlags::new(), rc1, ptr, 0);
+    let dead = fb.ins().icmp_imm(ir::condcodes::IntCC::Equal, rc1, 0);
+    let deinit_b = fb.create_block();
+    let after_b = fb.create_block();
+    fb.ins().brif(dead, deinit_b, &[], after_b, &[]);
+    fb.switch_to_block(deinit_b);
+    // write "deinit\n" (7 bytes) built in a stack buffer.
+    let slot = fb.create_sized_stack_slot(ir::StackSlotData::new(ir::StackSlotKind::ExplicitSlot, 16, 3));
+    let buf = fb.ins().stack_addr(types::I64, slot, 0);
+    for (i, ch) in b"deinit\n".iter().enumerate() {
+        let c = fb.ins().iconst(types::I8, *ch as i64);
+        fb.ins().store(ir::MemFlags::new(), c, buf, i as i32);
+    }
+    let fr = funcrefs[funcrefs.len() - 2]; // syscall stub
+    let nr = fb.ins().iconst(types::I64, 1);
+    let one = fb.ins().iconst(types::I64, 1);
+    let len = fb.ins().iconst(types::I64, 7);
+    let _ = fb.ins().call(fr, &[nr, one, buf, len, one, one, one]);
+    fb.ins().jump(after_b, &[]);
+    fb.switch_to_block(after_b);
+    fb.ins().jump(done_b, &[]);
+    fb.switch_to_block(done_b);
 }
 
 /// `dst = uppercase/lowercase(s)`: copy bytes into a fresh heap buffer, mapping ASCII case.
@@ -1239,9 +1310,18 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, s
                 reg_val.insert(*r, x);
             }
         }
+        Inst::NewObj(r, _) => {
+            let base = emit_new_obj(fb, data_va, nfields);
+            reg_val.insert(*r, base);
+        }
+        Inst::ObjGet(r, obj, name) => {
+            let base = get(reg_val, *obj)?;
+            let idx = (*field_index.get(name).unwrap_or(&0) as i32) + 1;
+            let v = fb.ins().load(types::I64, ir::MemFlags::new(), base, idx * 8);
+            reg_val.insert(*r, v);
+        }
         Inst::NewAgg(r, _) | Inst::AggGet(r, _, _) | Inst::AggSet(r, _, _, _)
-        | Inst::MakeThunk(r, _, _) | Inst::Force(r, _)
-        | Inst::NewObj(r, _) | Inst::ObjGet(r, _, _) => {
+        | Inst::MakeThunk(r, _, _) | Inst::Force(r, _) => {
             let z = fb.ins().iconst(types::I64, 0);
             reg_val.insert(*r, z);
         }
@@ -1356,8 +1436,17 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, s
             let v = fb.inst_results(c)[0];
             reg_val.insert(*r, v);
         }
-        Inst::ObjSet(_, _, _) | Inst::ObjRelease(_)
-        | Inst::ObjRoot(_) | Inst::Schedule(_) | Inst::SendMsg(_, _) | Inst::LocalSet(_, _, _) => { /* gated out of native subset */ }
+        Inst::ObjSet(obj, name, val) => {
+            let base = get(reg_val, *obj)?;
+            let v = get(reg_val, *val)?;
+            let idx = (*field_index.get(name).unwrap_or(&0) as i32) + 1;
+            fb.ins().store(ir::MemFlags::new(), v, base, idx * 8);
+        }
+        Inst::ObjRelease(obj) => {
+            let ptr = get(reg_val, *obj)?;
+            emit_obj_release(fb, funcrefs, ptr);
+        }
+        Inst::ObjRoot(_) | Inst::Schedule(_) | Inst::SendMsg(_, _) | Inst::LocalSet(_, _, _) => { /* gated out of native subset */ }
         Inst::MakeClosure(r, fidx, caps) => {
             // Record the static target + its captured registers; materialise a code pointer (sentinel
             // patched to base+starts[fidx]). Captures are passed as leading args on Apply (the lifted
@@ -1410,7 +1499,7 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, s
         Inst::RecvTag(r, _) | Inst::RecvAny(r) | Inst::MapOp(r, _, _)
         | Inst::MakeClosure(r, _, _) | Inst::CallInd(r, _, _) | Inst::CallInd2(r, _, _, _) | Inst::Apply(r, _, _)
         | Inst::MakeThunk(r, _, _) | Inst::Force(r, _)
-        | Inst::ArrOp(r, _, _) | Inst::NewObj(r, _) | Inst::ObjGet(r, _, _) | Inst::NewAgg(r, _)
+        | Inst::ArrOp(r, _, _) | Inst::NewAgg(r, _)
         | Inst::AggGet(r, _, _) | Inst::AggSet(r, _, _, _) | Inst::Str(r, _) | Inst::Builtin(r, _, _) => {
             let z = fb.ins().iconst(types::I64, 0);
             reg_val.insert(*r, z);

@@ -30,3 +30,17 @@ fn struct_value_copy_is_independent_on_aot() {
 fn scalar_arith_aot() {
     assert_eq!(run_native_out("func main() { print(1 + 2); }"), "3\n");
 }
+
+#[test]
+fn class_arc_deinit_observable_on_aot() {
+    // Native object codegen allocates a refcounted object; when the last strong ref is released at
+    // function exit the object is deinitialised, and this is observable on stdout ("deinit").
+    let one = "class Box { var v: Int\n}\nfunc main() { var a: Box = Box(); a.v = 5; print(a.v); }";
+    assert_eq!(run_native_out(one), "5\ndeinit\n", "one object -> one deinit");
+    // Two independent objects -> two deinits, field values preserved per object.
+    let two = "class Box { var v: Int\n}\nfunc main() { var a: Box = Box(); a.v = 5; var b: Box = Box(); b.v = 7; print(a.v); print(b.v); }";
+    assert_eq!(run_native_out(two), "5\n7\ndeinit\ndeinit\n", "two objects -> two deinits");
+    // Aliasing an object (b = a) does NOT create a second object, so exactly one deinit at exit.
+    let alias = "class Box { var v: Int\n}\nfunc main() { var a: Box = Box(); a.v = 5; var b: Box = a; print(b.v); }";
+    assert_eq!(run_native_out(alias), "5\ndeinit\n", "alias shares one object -> one deinit");
+}
