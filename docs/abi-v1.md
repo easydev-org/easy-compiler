@@ -111,7 +111,13 @@ These are **deliberately out of v1**; adding them later must not change any byte
   data-layout size of its VALUE), and a host runs `easyc --abi-check-sizes <descriptor> <lib.fl>` (or
   `library::check_size_drift`) to detect a struct-layout change (e.g. a field added) before linking.
 - **Callback ABI** (`fnptr + user_data`): reserved; specify thread/reentrancy rules before first use.
-- **Cross-process free pairing**: `free_bytes` convention is documented but not machine-checked.
+- **Cross-process free pairing** — **IMPLEMENTED (static check)**: `src/library.rs` flags any export
+  that returns a heap buffer by pointer (a struct value / fixed array — not `ref`, not a scalar
+  handle) as `returns_buffer`, and `LibraryAbi::check_ownership` requires a paired free export
+  (`free`/`free_bytes`/`free_*` taking a pointer, returning a scalar). `easyc --abi-check-ownership
+  <lib.fl>` (exit 6 on leak) and the descriptor's `ownership:` line enforce it; `ref T` returns and
+  scalar `i64` handles are caller-owned and exempt. (This is a *static* pairing check; per-allocation
+  provenance is a runtime concern left to the allocator.)
 
 ## 7. Conformance
 

@@ -34,7 +34,7 @@ fn main() {
         eprintln!("  easyc --manifest <schema> | --surface-layout <ddl|proto|schema> <file> <type>");
         eprintln!("  easyc --gen-stubs <schema> <interface> | --gen-handlers <proto> <service>");
         eprintln!("  easyc --check-calls <schema> <iface> <file.fl> | --check-conformance <schema>");
-        eprintln!("  easyc --json-roundtrip <schema> <type> | --lib-abi <file.fl> [name] | --abi-check <descriptor> <host-major> | --abi-check-sizes <descriptor> <lib.fl>");
+        eprintln!("  easyc --json-roundtrip <schema> <type> | --lib-abi <file.fl> [name] | --abi-check <descriptor> <host-major> | --abi-check-sizes <descriptor> <lib.fl> | --abi-check-ownership <lib.fl>");
         eprintln!("");
         eprintln!("Env: EASYC_GC_STATS=1 prints per-domain GC counters at exit.");
         std::process::exit(if argv.is_empty() { 2 } else { 0 });
@@ -59,6 +59,21 @@ fn main() {
                 for (f, off, t) in &sl.fields { println!("  +{:<3} {}: {}", off, f, easy_lang_compiler::types::type_name(t)); }
             }
             Err(e) => { eprintln!("layout error: {:?}", e); std::process::exit(1); }
+        }
+        return;
+    }
+
+    // --abi-check-ownership <file.fl>: every export returning a heap buffer must have a paired free.
+    if argv[0] == "--abi-check-ownership" {
+        let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --abi-check-ownership <lib.fl>"); std::process::exit(2); } };
+        let src = std::fs::read_to_string(file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
+        let prog = easy_lang_compiler::frontend::parse(&src).unwrap_or_else(|e| { eprintln!("parse: {}", e); std::process::exit(1); });
+        let leaks = easy_lang_compiler::library::check_ownership(&prog);
+        if leaks.is_empty() {
+            println!("OK: all owned-buffer exports have a paired free");
+        } else {
+            eprintln!("LEAK: exports return heap buffers with no paired free export: {}", leaks.join(", "));
+            std::process::exit(6);
         }
         return;
     }

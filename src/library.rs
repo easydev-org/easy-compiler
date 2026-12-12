@@ -99,6 +99,10 @@ pub struct AbiFn {
     pub param_sizes: Vec<usize>,
     /// Canonical data-layout size (bytes) of the return VALUE (0 if not layout-able).
     pub ret_size: usize,
+    /// True if this export returns a heap-buffer-like value BY POINTER (a struct/array via a
+    /// pointer). Such an export hands ownership across the boundary and MUST have a paired free
+    /// export (see `check_ownership`). A bare integer handle (`i64`) is caller-owned and not flagged.
+    pub returns_buffer: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -125,6 +129,34 @@ fn abi_ty(t: &str) -> AbiTy {
     }
 }
 
+
+/// True if a return type-text denotes a **heap buffer returned by pointer** (a struct value or a
+/// fixed array) — i.e. ownership crosses the boundary and a paired free is required. A scalar, a
+/// `bool`, or a bare integer handle is caller-owned and NOT a heap-buffer return (returns None).
+fn returns_heap_buffer(t: &str) -> bool {
+    let t = t.trim();
+    // A `ref T` return is a borrowed pointer (caller does not own) -> not owned.
+    if t.starts_with("ref ") { return false; }
+    // A fixed array `[T; N]` returned by value is materialised as a pointer to N elements -> owned.
+    if t.starts_with('[') { return true; }
+    // Scalars / handles: caller-owned.
+    matches!(t,
+        "i8"|"u8"|"i16"|"u16"|"i32"|"u32"|"i64"|"u64"|"usize"|"uint"|"size"|"bool"|"str"|"f32"|"f64") == false
+        // otherwise a named struct returned by value -> owned heap buffer
+        && !t.is_empty()
+}
+
+/// Is `f` a "free" export for a buffer? Accepts `free`, `free_bytes`, or `free_<suffix>` that takes
+/// a pointer parameter and returns a scalar (i64/usize/bool). This is the documented `free_bytes`
+/// convention (docs/abi-v1.md §5): every owned-buffer return must have a paired free.
+fn is_free_export(name: &str, params: &[(String, AbiTy)], ret: &AbiTy) -> bool {
+    let named_free = name == "free" || name == "free_bytes" || name.starts_with("free_");
+    if !named_free { return false; }
+    let takes_ptr = params.iter().any(|(_, t)| matches!(t, AbiTy::Ptr(_)));
+    let scalar_ret = matches!(ret, AbiTy::I64 | AbiTy::Bool);
+    takes_ptr && scalar_ret
+}
+
 /// Build the library ABI from a program's `export fn`s.
 pub fn library_abi(program: &Program) -> LibraryAbi {
     let env = env_from_program(program);
@@ -141,7 +173,8 @@ pub fn library_abi(program: &Program) -> LibraryAbi {
         let param_sizes: Vec<usize> = f.params.iter().map(|(_, t)| size_of(t)).collect();
         let ret = abi_ty(&f.ret_ty);
         let ret_size = size_of(&f.ret_ty);
-        functions.push(AbiFn { name: f.name.clone(), params, ret, param_sizes, ret_size });
+        let returns_buffer = returns_heap_buffer(&f.ret_ty);
+        functions.push(AbiFn { name: f.name.clone(), params, ret, param_sizes, ret_size, returns_buffer });
     }
     LibraryAbi { functions, major: ABI_MAJOR, minor: ABI_MINOR }
 }
@@ -163,6 +196,20 @@ impl LibraryAbi {
         Ok(())
     }
 
+    /// Enforce the ownership contract (docs/abi-v1.md §5): every export that returns a heap buffer
+    /// by pointer must have a **paired free export** (`free`/`free_bytes`/`free_*` taking a pointer
+    /// and returning a scalar). Returns the names of leaking exports (empty = OK).
+    pub fn check_ownership(&self) -> Vec<String> {
+        let has_free = self.functions.iter().any(|f| is_free_export(&f.name, &f.params, &f.ret));
+        if !has_free && self.functions.iter().any(|f| f.returns_buffer) {
+            // no free at all: every buffer-returning export leaks.
+            return self.functions.iter().filter(|f| f.returns_buffer).map(|f| f.name.clone()).collect();
+        }
+        // With a free present we accept it as the (single, documented) deallocator for all owned
+        // returns — the family convention is one paired `free_bytes` per library, not per type.
+        Vec::new()
+    }
+
     /// Render a stable, language-neutral text descriptor (consumed by other
     /// easy-language compilers to generate FFI stubs off the SAME ABI). Includes the
     /// ABI version so a host can handshake before linking.
@@ -170,6 +217,13 @@ impl LibraryAbi {
         let mut out = String::new();
         out.push_str(&format!("# Flint library ABI: {}\n", lib_name));
         out.push_str(&format!("abi_version: {}.{}\n", self.major, self.minor));
+        let leaks = self.check_ownership();
+        if leaks.is_empty() {
+            out.push_str("ownership: ok (owned buffers paired with free)\n");
+        } else {
+            out.push_str(&format!("ownership: LEAK {}", leaks.join(",")));
+            out.push('\n');
+        }
         out.push_str("# typed ABI (not C ABI): scalars by value, structs/refs by pointer\n");
         for f in &self.functions {
             // "name: type@SIZE" so a host can detect a struct-layout change before linking.
@@ -237,6 +291,12 @@ fn size_after_at(s: &str) -> Option<usize> {
     let rest = &s[at + 1..];
     let num: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     num.parse().ok()
+}
+
+/// Ownership check over a parsed library: names of exports that return a heap buffer but lack a
+/// paired free export (empty = OK). Mirror of `LibraryAbi::check_ownership` for the CLI.
+pub fn check_ownership(program: &Program) -> Vec<String> {
+    library_abi(program).check_ownership()
 }
 
 /// Compare a library descriptor's advertised sizes with the sizes computed from the
@@ -325,6 +385,49 @@ mod tests {
         assert!(text.contains(&format!("abi_version: {}.{}", ABI_MAJOR, ABI_MINOR)));
         // and the version round-trips from the descriptor text
         assert_eq!(parse_descriptor_version(&text), Some((ABI_MAJOR, ABI_MINOR)));
+    }
+
+    #[test]
+    fn ownership_pairs_required_for_buffer_returns() {
+        // A library that returns a struct (owned pointer) AND exports a free -> passes.
+        let ok = "
+            struct Buf { n: i64 }
+            export fn make_buf() -> Buf { let b: Buf; b.n = 0; return b; }
+            export fn free_buf(b: ref Buf) -> i64 { return 0; }
+        ";
+        let p = frontend::parse(ok).unwrap();
+        assert!(library_abi(&p).check_ownership().is_empty(), "paired free present -> OK");
+        assert!(check_ownership(&p).is_empty());
+    }
+
+    #[test]
+    fn ownership_rejects_leaking_buffer_return() {
+        // Same struct-returning export but NO free -> leaks; the export is named.
+        let leak = "
+            struct Buf { n: i64 }
+            export fn make_buf() -> Buf { let b: Buf; b.n = 0; return b; }
+            export fn use_buf(b: ref Buf) -> i64 { return b.n; }
+        ";
+        let p = frontend::parse(leak).unwrap();
+        let leaks = check_ownership(&p);
+        assert_eq!(leaks, alloc::vec!["make_buf".to_string()], "make_buf leaks; got {:?}", leaks);
+    }
+
+    #[test]
+    fn scalar_returns_need_no_free() {
+        // Only scalars/handles returned -> ownership check passes trivially.
+        let p = frontend::parse("export fn f() -> i64 { return 0; } export fn g() -> bool { return true; }").unwrap();
+        assert!(check_ownership(&p).is_empty());
+        // and no export is flagged as a buffer return
+        assert!(library_abi(&p).functions.iter().all(|f| !f.returns_buffer));
+    }
+
+    #[test]
+    fn ref_return_is_borrowed_not_owned() {
+        // A `ref T` return is borrowed (caller does not own) -> not a heap-buffer return.
+        let p = frontend::parse("struct B { n: i64 } export fn peek(b: ref B) -> ref B { return b; }").unwrap();
+        assert!(check_ownership(&p).is_empty());
+        assert!(library_abi(&p).functions.iter().all(|f| !f.returns_buffer));
     }
 
     #[test]
