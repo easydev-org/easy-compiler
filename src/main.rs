@@ -514,6 +514,7 @@ fn main() {
     // --gc-stats: run a multi-language workload on one shared runtime and print each
     // domain's GC counters (live/alloc/freed/gc-runs/policy) — unified observability.
     if argv[0] == "--gc-stats" {
+        easy_lang_compiler::plugin::set_legacy_langs(true);
         let mut g = easy_lang_compiler::earthvm::default_earthvm(5_000_000);
         let gd = g.submit("golike", "go", "print(6 * 7)").unwrap();
         let od = g.submit_opal("py", "let xs = [1,2,3,4,5]\nlet i = 0\nwhile i < 50 { let t = [i]\ni = i + 1 }\nprint(len(xs))").unwrap();
@@ -631,6 +632,7 @@ fn main() {
     }
 
     if argv[0] == "--earthvm-all" {
+        easy_lang_compiler::plugin::set_legacy_langs(true);
         let mut g = easy_lang_compiler::earthvm::default_earthvm(5_000_000);
         let doms = g.submit_domains(&[
             ("basalt", "go", "print(6 * 7)"),
@@ -648,6 +650,7 @@ fn main() {
     }
 
     if argv[0] == "--earthvm-demo" {
+        easy_lang_compiler::plugin::set_legacy_langs(true);
         let mut g = easy_lang_compiler::earthvm::default_earthvm(1_000_000);
         println!("EarthVm hosts: {:?}", g.languages());
         // submit ALL jobs, then run once (the VM sees them together; messaging works)
@@ -666,6 +669,7 @@ fn main() {
     // shared runtime services (this is EarthVm's dev-mode execution engine; Nodule
     // itself has no interpreter — only heaps/GC/mailbox).
     if argv[0] == "--interp-demo" {
+        easy_lang_compiler::plugin::set_legacy_langs(true);
         // Three frontends on the SSA multi-domain scheduler (one Nodule), messaging + GC.
         let mut g = easy_lang_compiler::earthvm::default_earthvm(1_000_000);
         let doms = g.submit_domains(&[
