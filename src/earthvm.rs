@@ -210,8 +210,12 @@ mod tests {
     use super::*;
     use alloc::vec;
 
+    /// Enable legacy languages once for this test module (production default = core only).
+    fn legacy() { crate::plugin::set_legacy_langs(true); }
+
     #[test]
     fn hosts_multiple_languages() {
+        legacy();
         let mut g = default_earthvm(1_000_000);
         let langs = g.languages();
         for l in ["basalt", "golike", "kotlinlike", "dartlike", "flint", "jade", "quartz", "amber", "graphite", "mica", "spinel", "obsidian", "onyx", "slate", "fluorite", "tourmaline", "diamond"] {
@@ -230,6 +234,7 @@ mod tests {
 
     #[test]
     fn basalt_runs_on_shared_ir_tier() {
+        legacy();
         // Basalt is the go-like language and lowers to the shared IR: a multi-function
         // Basalt program runs on the same EarthVm JIT/interpreter as every other language.
         let mut g = default_earthvm(1_000_000);
@@ -255,6 +260,7 @@ mod tests {
 
     #[test]
     fn jit_tier_reported() {
+        legacy();
         // EarthVm reports whether a submitted program can go native (whole-program JIT).
         // A printed program is native now — Print is a runtime service call — so it IS
         // jittable; the job records native=true and a nonzero native size.
@@ -268,6 +274,7 @@ mod tests {
 
     #[test]
     fn cross_language_service_messaging() {
+        legacy();
         // Two languages hosted by the SAME EarthVm, passing a message domain->domain, via the
         // SSA multi-domain scheduler.
         let mut g = default_earthvm(1_000_000);
@@ -291,6 +298,7 @@ mod tests {
 
     #[test]
     fn three_languages_one_runtime() {
+        legacy();
         // golike + kotlinlike + opal all hosted by ONE EarthVm / one Nodule, each on its
         // own domain with its own GC policy, objects on the shared runtime.
         let mut g = default_earthvm(5_000_000);
@@ -309,6 +317,7 @@ mod tests {
 
     #[test]
     fn per_language_gc_policy() {
+        legacy();
         let mut g = default_earthvm(1000);
         g.submit("golike", "g", "print(1)").unwrap();
         g.submit("kotlinlike", "k", "println(2)").unwrap();
@@ -321,6 +330,7 @@ mod tests {
 
     #[test]
     fn mode_jit_runs_native() {
+        legacy();
         // Mode::Jit: a whole-jittable program runs as native code (Linux), producing the
         // same output as the interpreter would.
         let mut g = default_earthvm(1_000_000);

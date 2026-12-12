@@ -4,6 +4,7 @@ use easy_lang_compiler::earthvm::default_earthvm;
 
 #[test]
 fn ssa_cross_domain_send_recv() {
+    easy_lang_compiler::plugin::set_legacy_langs(true);
     let mut g = default_earthvm(1_000_000);
     // domain 0: golike receiver ; domain 1: kotlinlike sender
     let doms = g.submit_domains(&[

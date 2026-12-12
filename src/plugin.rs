@@ -322,7 +322,73 @@ impl Language for FnLang {
 
 /// The single source of truth: every builtin language, by name, as a `Language`.
 /// Adding a language = adding one line here (no other table to update).
+/// The **core languages** the family actively implements and maintains. Everything else is a
+/// paradigm probe: kept in docs only, frozen (no new features), and registered ONLY when
+/// `EASYC_ENABLE_LEGACY=1` is set. This keeps the surface small and stable.
+///
+///   * Flint    (.fl)  — systems tier, no GC; the only language that emits real static ELF / links
+///                       as a library; the ABI's systems endpoint.
+///   * Jade     (.jad) — Kotlin/Swift lineage: null-safety (`T?`) + `Result` + `?` propagation.
+///   * Graphite (.gra) — Rust/Nim lineage: compile-time ownership/borrow checking.
+///   * Quartz   (.qtz) — Swift lineage: value semantics + ARC (refcount, `deinit`, `weak`).
+/// **Display names** — the family is themed as magic ores; every language gets a two-word fantasy
+/// name (a "magic ore"). These names are for humans/docs/CLI; the internal stable identifier
+/// (lowercase, e.g. `flint`) and the file extension / ABI / module name are unchanged, so the ABI
+/// and existing tooling keep working. The four entries under `CORE_LANGUAGES` are the core set.
+pub fn display_name(id: &str) -> &'static str {
+    match id {
+        // core (systems / null-safe / ownership / value+ARC)
+        "flint"      => "Emberhore Flint",   // systems tier, no GC, emits ELF
+        "jade"       => "Verdantjade Lumen", // null-safety + Result
+        "graphite"   => "Cindervein Graphite",
+        "quartz"     => "Prismshard Quartz",
+        // legacy paradigm probes (frozen; docs-only)
+        "basalt"     => "Basaltmoor Ember",
+        "opal"       => "Moonlit Opal",
+        "mica"       => "Glimmerveil Mica",
+        "onyx"       => "Sentinelshade Onyx",
+        "slate"      => "Whisperstone Slate",
+        "diamond"    => "Lumenwake Diamond",
+        "amber"      => "Halofern Amber",
+        "fluorite"   => "Wisplight Fluorite",
+        "spinel"     => "Starforge Spinel",
+        "obsidian"   => "Runeblade Obsidian",
+        "tourmaline" => "Prismgale Tourmaline",
+        "golike"     => "Cobaltdrift Ember",
+        "kotlinlike" => "Sapphirebloom Shard",
+        "dartlike"   => "Zephyrshard Gleam",
+        _ => "Unknown Ore",
+    }
+}
+
+/// The two-word magic-ore display name for `id`, matching the internal identifier.
+pub fn ore_name(id: &str) -> &'static str { display_name(id) }
+
+pub const CORE_LANGUAGES: &[&str] = &["flint", "jade", "graphite", "quartz"];
+
+/// True if `name` is one of the four core languages.
+pub fn is_core_language(name: &str) -> bool { CORE_LANGUAGES.iter().any(|n| *n == name) }
+
+/// Runtime switch for legacy (non-core) languages. Default OFF: only the four core languages are
+/// registered, so the legacy paradigm probes stay frozen (docs-only). Tests/history can opt in with
+/// `set_legacy_langs(true)`. (An atomic keeps this `no_std`-safe and lets integration tests enable it
+/// without changing the shipped default.)
+static LEGACY_ENABLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Enable/disable legacy languages at runtime (for tests / historical runs). Product default: off.
+pub fn set_legacy_langs(on: bool) { LEGACY_ENABLED.store(on, core::sync::atomic::Ordering::Relaxed); }
+
+fn legacy_enabled() -> bool {
+    #[cfg(feature = "legacy-langs")]
+    { true }
+    #[cfg(not(feature = "legacy-langs"))]
+    { LEGACY_ENABLED.load(core::sync::atomic::Ordering::Relaxed) }
+}
+
 pub fn builtin_by_name(name: &str) -> Option<alloc::boxed::Box<dyn Language>> {
+    // Core languages are always available; every other (legacy paradigm probe) is frozen and only
+    // resolves when the `legacy-langs` feature is enabled (default off).
+    if !is_core_language(name) && !legacy_enabled() { return None; }
     Some(match name {
         // Function-pointer languages wrapped into the same trait.
         "flint" => alloc::boxed::Box::new(FnLang { name: "flint", ext: "fl", gc: GcPolicy::MarkSweep, lower: crate::flint_ssa::lower_ssa }),
@@ -366,6 +432,22 @@ mod manifest_tests {
         let mut reg = Registry::new();
         host.register_builtins(&mut reg);
         assert!(reg.get("jade").is_some() && reg.get("graphite").is_some());
+    }
+
+    #[test]
+    fn every_language_has_a_two_word_ore_name() {
+        // Every known identifier maps to a two-word magic-ore display name; unknown ids are safe.
+        let ids = ["flint","jade","graphite","quartz","basalt","opal","mica","onyx","slate","diamond",
+                   "amber","fluorite","spinel","obsidian","tourmaline","golike","kotlinlike","dartlike"];
+        for id in ids {
+            let name = display_name(id);
+            assert_eq!(name.split_whitespace().count(), 2, "{} -> `{}` must be two words", id, name);
+            assert_ne!(name, "Unknown Ore", "{} has a real ore name", id);
+        }
+        assert_eq!(display_name("nope"), "Unknown Ore");
+        assert!(is_core_language("flint") && is_core_language("jade")
+                && is_core_language("graphite") && is_core_language("quartz"));
+        assert!(!is_core_language("opal"));
     }
 
     #[test]

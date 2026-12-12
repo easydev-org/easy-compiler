@@ -4,6 +4,8 @@ use easy_lang_compiler::earthvm::default_earthvm;
 
 #[test]
 fn earthvm_hosts_languages_on_ssa() {
+    // This test hosts legacy probe languages (golike/spinel) on the shared runtime.
+    easy_lang_compiler::plugin::set_legacy_langs(true);
     let mut g = default_earthvm(1_000_000);
     let doms = g.submit_domains(&[
         ("golike", "go", "print(6 * 7)"),

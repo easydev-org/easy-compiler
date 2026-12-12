@@ -574,3 +574,28 @@ Thin Basalt wrappers over the shared Flint cores ("write once in Flint, thin-wra
 Usage: `easyc --basalt app.bas --import std/strmap.fl --import std/basalt_strmap.fl`
 (resp. result). Examples `examples/basalt_strmap.bas`, `examples/basalt_result.bas`;
 tests `basalt_strmap_and_result_facades`, `basalt_result_facade`.
+
+--------------------------------------------------------------------------------
+## Magic-ore names & the core language set
+
+The family is themed as **magic ores**; each language has a two-word fantasy name. The internal
+stable identifier (lowercase, e.g. `flint`), file extension, ABI, and module name are unchanged — the
+ore name is for humans/docs/CLI only.
+
+**Active core (4, maintained):**
+
+| id | magic-ore name | role | signature mechanism |
+|---|---|---|---|
+| `flint` | **Emberhore Flint** | systems tier, no GC, emits real static ELF; ABI systems endpoint | manual memory + `defer`, `ref T`, `export fn` library |
+| `jade` | **Verdantjade Lumen** | application tier | **null-safety `T?` + `Result` + `?` propagation** |
+| `graphite` | **Cindervein Graphite** | systems/ownership tier | **compile-time ownership/borrow checking** (Rust-like) |
+| `quartz` | **Prismshard Quartz** | object/value tier | **value semantics + ARC** (refcount, `deinit`, `weak`) |
+
+**Frozen (docs-only, no further implementation):** `basalt` Basaltmoor Ember, `opal` Moonlit Opal,
+`mica` Glimmerveil Mica, `onyx` Sentinelshade Onyx, `slate` Whisperstone Slate, `diamond` Lumenwake
+Diamond, `amber` Halofern Amber, `fluorite` Wisplight Fluorite, `spinel` Starforge Spinel, `obsidian`
+Runeblade Obsidian, `tourmaline` Prismgale Tourmaline, and the mini probes `golike` Cobaltdrift Ember,
+`kotlinlike` Sapphirebloom Shard, `dartlike` Zephyrshard Gleam.
+
+By default only the four core languages are registered; the legacy probes are gated behind
+`plugin::set_legacy_langs(true)` (or the `legacy-langs` cargo feature) and stay frozen.

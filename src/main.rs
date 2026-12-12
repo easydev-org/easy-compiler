@@ -471,6 +471,8 @@ fn main() {
         };
         match ran {
             Ok(it) => {
+                // Show the magic-ore display name alongside the stable id (e.g. "Emberhore Flint (flint)").
+                eprintln!("[{}] {}", easy_lang_compiler::plugin::display_name(lang.as_str()), lang);
                 for l in &it.output { println!("{}", l); }
                 if lang == "quartz" { println!("live={}", it.live_objects()); }
                 if lang == "amber" { println!("young={} old={}", it.young_live(), it.old_live()); }
@@ -1824,6 +1826,7 @@ mod integration_tests {
 
     #[test]
     fn earthvm_modes_jit_and_aot() {
+        easy_lang_compiler::plugin::set_legacy_langs(true);
         use easy_lang_compiler::earthvm::{default_earthvm, Mode};
         // Mode::Jit: whole-jittable program runs native, output captured.
         let mut g = default_earthvm(1_000_000);
@@ -1848,6 +1851,7 @@ mod integration_tests {
 
     #[test]
     fn basalt_merged_into_earthvm_ir_tier() {
+        easy_lang_compiler::plugin::set_legacy_langs(true);
         // golike is merged into Basalt: Basalt registers as a EarthVm language and runs on
         // the shared IR/JIT tier, AND keeps its AOT-to-ELF path.
         use easy_lang_compiler::earthvm::{default_earthvm, Mode};
@@ -2209,6 +2213,7 @@ mod integration_tests {
 
     #[test]
     fn all_fifteen_languages_run() {
+        easy_lang_compiler::plugin::set_legacy_langs(true);
         // The full family: first batch (flint/basalt/opal) + the 12 new languages. Each is
         // a real frontend with its own surface that lowers to the shared IR and runs on
         // EarthVm's shared runtime, producing 42 (or the language's own equivalent).
