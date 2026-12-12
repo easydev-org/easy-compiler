@@ -744,8 +744,12 @@ fn main() {
     // --kael <file.kael> [--import lib] [-o out] [--target linux]: compile a Kael (Kotlin-like) program
     // to a native ELF, optionally linking exported functions from other core languages (their SSA is
     // linked in via `Program::link`, so a Kael app can call a Faleth/Ruven/... `export fn`).
-    if argv[0] == "--kael" {
-        let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --kael <file.kael> [--import lib] [-o out] [--target linux]"); std::process::exit(2); } };
+    // --kael / --ruven / --sylth <file> [--import lib] [-o out] [--target linux]: compile a core
+    // application/ownership language to a native ELF, linking exported functions from other core
+    // languages (their SSA is linked via `Program::link`). These share one code path.
+    if matches!(argv[0].as_str(), "--kael" | "--ruven" | "--sylth") {
+        let lang = match argv[0].as_str() { "--ruven" => "graphite", "--sylth" => "quartz", _ => "jade" };
+        let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc {} <file> [--import lib] [-o out] [--target linux]", argv[0]); std::process::exit(2); } };
         let src = std::fs::read_to_string(file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
         let mut out: Option<String> = None;
         let mut target = easy_elf::Target::Linux;
@@ -759,23 +763,25 @@ fn main() {
                 other => { eprintln!("unknown arg: {}", other); std::process::exit(2); }
             }
         }
-        let mut app = easy_lang_compiler::jade::lower_ssa(&src).unwrap_or_else(|e| { eprintln!("{}: {}", easy_lang_compiler::plugin::display_name("jade"), e); std::process::exit(1); });
+        let mut app = match lang {
+            "graphite" => easy_lang_compiler::graphite::lower_ssa(&src),
+            "quartz" => easy_lang_compiler::quartz::lower_ssa(&src),
+            _ => easy_lang_compiler::jade::lower_ssa(&src),
+        }.unwrap_or_else(|e| { eprintln!("{}: {}", easy_lang_compiler::plugin::display_name(lang), e); std::process::exit(1); });
         for ip in &imports {
             let msrc = std::fs::read_to_string(ip).unwrap_or_else(|e| { eprintln!("import read ({}): {}", ip, e); std::process::exit(1); });
-            // Lower the imported module via the language matching its extension (Faleth default).
             let mext = std::path::Path::new(ip).extension().and_then(|e| e.to_str()).unwrap_or("");
             let lib = match easy_lang_compiler::plugin::lang_from_ext(mext) {
                 Some("basalt") => easy_lang_compiler::basalt::to_ssa(&msrc),
                 Some("graphite") => easy_lang_compiler::graphite::lower_ssa(&msrc),
                 Some("quartz") => easy_lang_compiler::quartz::lower_ssa(&msrc),
+                Some("jade") => easy_lang_compiler::jade::lower_ssa(&msrc),
                 _ => easy_lang_compiler::flint_ssa::lower_ssa(&msrc),
             }.unwrap_or_else(|e| { eprintln!("import lower ({}): {}", ip, e); std::process::exit(1); });
-            let prefix = std::path::Path::new(ip).file_stem().and_then(|s| s.to_str()).unwrap_or("m").to_string();
-            let _ = prefix; // link with empty prefix: calls use the plain exported name
             app.link("", lib).unwrap_or_else(|e| { eprintln!("link ({}): {}", ip, e); std::process::exit(1); });
         }
         let elf = easy_lang_compiler::ssa_native::compile_program_elf_for(&app, target).unwrap_or_else(|e| { eprintln!("compile: {}", e); std::process::exit(1); });
-        let out = out.unwrap_or_else(|| { let stem = file.strip_suffix(".kael").unwrap_or(file); format!("{}.elf", stem) });
+        let out = out.unwrap_or_else(|| { let stem = std::path::Path::new(file).file_stem().and_then(|s| s.to_str()).unwrap_or(file); format!("{}.elf", stem) });
         std::fs::write(&out, &elf).unwrap_or_else(|e| { eprintln!("write: {}", e); std::process::exit(1); });
         println!("compiled {} -> {} ({} bytes)", file, out, elf.len());
         std::process::exit(0);
