@@ -40,9 +40,14 @@ fn abi_ty_classifies_return_types() {
 fn host_accepts_same_major_and_rejects_different_major() {
     let prog = easy_lang_compiler::frontend::parse(LIB).unwrap();
     let abi = library::library_abi(&prog);
-    // host on any minor of the same major is compatible
-    assert!(abi.check_compatible(ABI_MAJOR, 0).is_ok());
-    assert!(abi.check_compatible(ABI_MAJOR, 7).is_ok());
+    // host at/above the library's minor is compatible (additive minor)
+    assert!(abi.check_compatible(ABI_MAJOR, ABI_MINOR).is_ok());
+    assert!(abi.check_compatible(ABI_MAJOR, ABI_MINOR + 7).is_ok());
+    // a host older than the library's minor is rejected (unknown feature)
+    assert_eq!(
+        abi.check_compatible(ABI_MAJOR, ABI_MINOR - 1),
+        Err(AbiCompatError::MinorTooNew { host: ABI_MINOR - 1, lib: ABI_MINOR })
+    );
     // a different major is a hard reject (byte layouts may differ)
     assert_eq!(
         abi.check_compatible(ABI_MAJOR + 1, 0),
@@ -82,4 +87,22 @@ fn size_drift_is_detected_before_link() {
     assert!(!drift.is_empty(), "must detect struct-layout change");
     assert!(drift.iter().any(|d| d.contains("counter_inc") && d.contains("@16")),
             "drift should report 16-byte Counter: {:?}", drift);
+}
+
+#[test]
+fn additive_minor_semantics() {
+    // A library at 1.1 (f32/f64/handle added additively) is usable by hosts at minor >= 1,
+    // rejected by a 1.0 host that predates those types, and the major must match.
+    use easy_lang_compiler::library::{AbiCompatError, LibraryAbi};
+    let prog = easy_lang_compiler::frontend::parse(LIB).unwrap();
+    let mut abi = library::library_abi(&prog);
+    abi.major = 1; abi.minor = 1;
+    assert!(abi.check_compatible(1, 1).is_ok(), "host 1.1 == lib 1.1");
+    assert!(abi.check_compatible(1, 3).is_ok(), "host newer minor OK");
+    assert_eq!(abi.check_compatible(1, 0),
+               Err(AbiCompatError::MinorTooNew { host: 0, lib: 1 }),
+               "host 1.0 cannot read a 1.1 library");
+    assert_eq!(abi.check_compatible(2, 5),
+               Err(AbiCompatError::MajorMismatch { host: 2, lib: 1 }));
+    let _ = LibraryAbi::default();
 }

@@ -2,7 +2,7 @@
 
 This is the **normative spec** for the family's canonical, cross-language data layout. It is the
 single source of truth implemented by `src/abi.rs` and pinned by `tests/abi_v1.rs`. Change this
-document and the snapshot test together, or not at all: the layout below is **frozen at v1**.
+document and the snapshot test together, or not at all: the layout below is **frozen at v1 (layout 1.1)**.
 
 The ABI has two layers. Only the **layout** layer is frozen here; the machine/call contract is
 described but versioned separately (see "Not yet frozen").
@@ -109,10 +109,14 @@ These are **deliberately out of v1**; adding them later must not change any byte
   tasks / class instances: a module-scoped `u64` id + boundary functions; the layout never sees the
   object. Schemas may declare `handle`.
 - **`abi_version()` handshake** — **IMPLEMENTED (text descriptor)**: the library descriptor
-  (`src/library.rs`) emits `abi_version: MAJOR.MINOR` (data-layout version, currently `1.0`), return
-  types are honored (not hard-coded to i64), and a host verifies compatibility with
-  `LibraryAbi::check_compatible` / `easyc --abi-check <descriptor> <host-major>`: same MAJOR required
-  (bytes may differ across majors -> hard reject), MINOR is additive (any minor accepted).
+  (`src/library.rs`) emits `abi_version: MAJOR.MINOR` (data-layout version, now **1.1**: f32/f64 and
+  Handle were added additively at minor 1). Return types are honored (not hard-coded to i64). A host
+  verifies compatibility with `LibraryAbi::check_compatible` / `easyc --abi-check <descriptor>
+  <host-major[.minor]>`:
+  - **MAJOR must match exactly** (byte layouts may differ across majors -> `MajorMismatch`, hard reject);
+  - **MINOR is additive (semver-style)**: a host at minor `h` can use a library at minor `l` only when
+    `l <= h` (it must already understand every feature the library may use); a newer library is
+    `MinorTooNew` and rejected, an older library is always fine (`tests/abi_version.rs`).
   **Per-value `size_of` is now in the descriptor**: each param/return carries `@SIZE` (the canonical
   data-layout size of its VALUE), and a host runs `easyc --abi-check-sizes <descriptor> <lib.fl>` (or
   `library::check_size_drift`) to detect a struct-layout change (e.g. a field added) before linking.

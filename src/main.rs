@@ -101,21 +101,31 @@ fn main() {
     // --abi-check <descriptor> <host-major>: verify a library descriptor's ABI version is
     // compatible with the host's (same data-layout MAJOR). Prints OK / rejects.
     if argv[0] == "--abi-check" {
-        let (path, host_major) = match (argv.get(1), argv.get(2).and_then(|m| m.parse::<u32>().ok())) {
-            (Some(a), Some(b)) => (a, b),
-            _ => { eprintln!("usage: easyc --abi-check <descriptor.txt> <host-major>"); std::process::exit(2); }
-        };
-        let desc = std::fs::read_to_string(path).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
-        match easy_lang_compiler::library::parse_descriptor_version(&desc) {
-            Some((maj, min)) => {
-                if maj == host_major {
-                    println!("OK: library abi {}.{} compatible with host major {}", maj, min, host_major);
-                } else {
-                    eprintln!("REJECT: library abi major {} != host major {}", maj, host_major);
-                    std::process::exit(3);
+        // host version argument is "MAJOR" or "MAJOR.MINOR" (default minor = 0).
+        let (path, host_major, host_minor) = match (argv.get(1), argv.get(2)) {
+            (Some(a), Some(v)) => {
+                let (maj, min) = match v.split_once('.') {
+                    Some((a, b)) => (a.parse::<u32>().ok(), b.parse::<u32>().ok()),
+                    None => (v.parse::<u32>().ok(), Some(0)),
+                };
+                match (maj, min) {
+                    (Some(maj), Some(min)) => (a, maj, min),
+                    _ => { eprintln!("usage: easyc --abi-check <descriptor.txt> <host-major[.minor]>"); std::process::exit(2); }
                 }
             }
+            _ => { eprintln!("usage: easyc --abi-check <descriptor.txt> <host-major[.minor]>"); std::process::exit(2); }
+        };
+        let desc = std::fs::read_to_string(path).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
+        let (lib_major, lib_minor) = match easy_lang_compiler::library::parse_descriptor_version(&desc) {
+            Some(v) => v,
             None => { eprintln!("REJECT: descriptor has no abi_version line"); std::process::exit(4); }
+        };
+        // Build a host view of the library's ABI version and run the same rule the runtime uses.
+        let mut abi_view = easy_lang_compiler::library::library_abi(&easy_lang_compiler::frontend::Program { funcs: Vec::new(), structs: Vec::new(), entry_off: 0 });
+        abi_view.major = lib_major; abi_view.minor = lib_minor;
+        match abi_view.check_compatible(host_major, host_minor) {
+            Ok(()) => println!("OK: library abi {}.{} compatible with host {}.{}", lib_major, lib_minor, host_major, host_minor),
+            Err(e) => { eprintln!("REJECT: {:?}", e); std::process::exit(3); }
         }
         return;
     }

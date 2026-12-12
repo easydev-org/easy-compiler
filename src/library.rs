@@ -76,10 +76,12 @@ fn env_from_program(program: &Program) -> TypeEnv {
 /// Data-layout ABI major version. Bumping this means existing byte layouts changed
 /// (forbidden within a major; requires a migration story — see `docs/abi-v1.md`).
 pub const ABI_MAJOR: u32 = 1;
-/// Additive ABI minor version. Bumping this means new capabilities were added that do
-/// NOT change existing layouts (e.g. a new optional type). Hosts must accept any
-/// minor >= the one they know, as long as MAJOR matches.
-pub const ABI_MINOR: u32 = 0;
+/// Additive ABI minor version. Bumping this means new capabilities were added that do NOT
+/// change existing layouts (e.g. new value types such as f32/f64 or an opaque Handle). A host
+/// that speaks minor `h` can USE a library at minor `l` only when `l <= h` (it must already
+/// understand every feature the library may use); a newer library (l > h) is rejected so the
+/// host never mis-reads a type it does not know. MAJOR must match exactly.
+pub const ABI_MINOR: u32 = 1;
 
 /// A parameter/return type in the ABI (mirrors flint_ty, flattened for the ABI).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -183,15 +185,21 @@ pub fn library_abi(program: &Program) -> LibraryAbi {
 pub enum AbiCompatError {
     /// The library's layout MAJOR differs from the host's — bytes may not agree.
     MajorMismatch { host: u32, lib: u32 },
+    /// The library uses a newer additive MINOR the host does not understand yet.
+    MinorTooNew { host: u32, lib: u32 },
 }
 
 impl LibraryAbi {
     /// Check that a host built against `(host_major, host_minor)` can safely use this
-    /// library's ABI. Same MAJOR is required; the library may be an older or newer
-    /// MINOR (additive-only), so minor is not compared.
-    pub fn check_compatible(&self, host_major: u32, _host_minor: u32) -> Result<(), AbiCompatError> {
+    /// library's ABI. MAJOR must match exactly (byte layout may differ across majors). MINOR is
+    /// additive: the library's minor must be **<=** the host's (the host must already understand
+    /// every feature the library might use). An older library (l.minor <= h.minor) is always fine.
+    pub fn check_compatible(&self, host_major: u32, host_minor: u32) -> Result<(), AbiCompatError> {
         if self.major != host_major {
             return Err(AbiCompatError::MajorMismatch { host: host_major, lib: self.major });
+        }
+        if self.minor > host_minor {
+            return Err(AbiCompatError::MinorTooNew { host: host_minor, lib: self.minor });
         }
         Ok(())
     }
@@ -434,9 +442,12 @@ mod tests {
     fn version_compat_rules() {
         let p = frontend::parse(LIB).unwrap();
         let abi = library_abi(&p);
-        // same major (any minor) is compatible
-        assert!(abi.check_compatible(ABI_MAJOR, 0).is_ok());
-        assert!(abi.check_compatible(ABI_MAJOR, 99).is_ok());
+        // host at or above the library's minor is compatible
+        assert!(abi.check_compatible(ABI_MAJOR, ABI_MINOR).is_ok());
+        assert!(abi.check_compatible(ABI_MAJOR, ABI_MINOR + 5).is_ok());
+        // host OLDER than the library's minor is rejected (it may not know a new feature)
+        assert_eq!(abi.check_compatible(ABI_MAJOR, ABI_MINOR - 1),
+                   Err(AbiCompatError::MinorTooNew { host: ABI_MINOR - 1, lib: ABI_MINOR }));
         // different major is a hard reject
         assert_eq!(abi.check_compatible(ABI_MAJOR + 1, 0),
                    Err(AbiCompatError::MajorMismatch { host: ABI_MAJOR + 1, lib: ABI_MAJOR }));
