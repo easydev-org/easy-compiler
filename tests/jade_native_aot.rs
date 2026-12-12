@@ -267,6 +267,17 @@ fn native_split_elements_are_strings() {
     assert_eq!(run_native_out("fun main() -> i64 { var p = \"ab,cd\".split(\",\")\nprint(p[1].uppercase())\nreturn 0 }").1, "CD\n");
 }
 
+
+#[test]
+fn native_chunked_windowed_associate() {
+    // Nested-list operators on the native backend (real ELF stdout).
+    assert_eq!(run_native_out("fun main() { val c = [1,2,3,4,5].chunked(2)\nprint(c.size)\nprint(c[0].len())\nprint(c[2][0]) }").1, "3\n2\n5\n");
+    assert_eq!(run_native_out("fun main() { val w = [1,2,3,4].windowed(3)\nprint(w.size)\nprint(w[1][2]) }").1, "2\n4\n");
+    assert_eq!(run_native_out("fun main() { val m = [1,2,3].associateWith { x -> x * 10 }\nprint(m.getOrDefault(2, 0)) }").1, "20\n");
+    assert_eq!(run_native_out("fun main() { val m = [1,2].associate { x -> (x * 10, x) }\nprint(m.getOrDefault(20, 0)) }").1, "2\n");
+    assert_eq!(run_native_out("fun main() { val p = (5, 7)\nprint(p.first + p.second) }").1, "12\n");
+}
+
 #[test]
 fn native_collection_properties_and_zip_with_next() {
     // Kotlin-style properties lower to the same Len op on the native backend.

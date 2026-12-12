@@ -1300,7 +1300,19 @@ impl P {
                     Ok(Expr::StructLit(n, fields))
                 } else { Ok(Expr::Var(n)) }
             }
-            Some(T::Sym(s)) if s == "(" => { let e = self.parse_expr()?; self.eat_sym(")")?; Ok(e) }
+            Some(T::Sym(s)) if s == "(" => {
+                let first = self.parse_expr()?;
+                if self.at_sym(",") {
+                    // tuple literal `(a, b, ...)` -> a pair (2-tuple) via the `__pair` builtin.
+                    let mut items = alloc::vec![first];
+                    while self.at_sym(",") { self.bump(); items.push(self.parse_expr()?); }
+                    self.eat_sym(")")?;
+                    if items.len() != 2 { return Err("tuple literals support exactly 2 elements (pairs)".into()); }
+                    Ok(Expr::Call("__pair".to_string(), items))
+                } else {
+                    self.eat_sym(")")?; Ok(first)
+                }
+            }
             Some(T::Sym(s)) if s == "[" => {
                 let mut items = Vec::new();
                 while !self.at_sym("]") {
@@ -1534,6 +1546,12 @@ impl Checker {
                     _ => { if it != Ty::Int { self.fail(format!("index must be i64, got `{}`", it.show())); }
                         match ct { Ty::List(elem) => *elem, other => { self.fail(format!("cannot index non-list `{}`", other.show())); Ty::Int } } }
                 }
+            }
+            Expr::Call(name, args) if name == "__pair" => {
+                if args.len() != 2 { self.fail("pair literal needs 2 elements".into()); }
+                let a = self.check_expr(&args[0]);
+                let b = self.check_expr(&args[1]);
+                Ty::Pair(Box::new(a), Box::new(b))
             }
             Expr::Call(name, args) if name == "len" => {
                 if args.len() != 1 { self.fail("`len` takes exactly 1 argument".into()); }
@@ -1872,6 +1890,38 @@ impl Checker {
                                 other => { self.fail(format!("`associateBy` needs a lambda, got `{}`", other.show())); return Ty::Int; }
                             }
                         }
+                        "associateWith" => {
+                            // Map<T, V> keyed by the element, value = lambda(elem).
+                            if args.len() != 1 { self.fail("`associateWith` takes 1 lambda".into()); }
+                            let at = self.check_expr(&args[0]);
+                            match &at {
+                                Ty::Fn(a, r) => { if **a != elem { self.fail(format!("`associateWith` lambda must take `{}`", elem.show())); }
+                                    return Ty::Map(Box::new(elem.clone()), r.clone()); }
+                                other => { self.fail(format!("`associateWith` needs a lambda, got `{}`", other.show())); return Ty::Int; }
+                            }
+                        }
+                        "associate" => {
+                            // Map<K, V> from a lambda(elem) -> (K, V) [a pair].
+                            if args.len() != 1 { self.fail("`associate` takes 1 lambda".into()); }
+                            let at = self.check_expr(&args[0]);
+                            match &at {
+                                Ty::Fn(a, r) => { if **a != elem { self.fail(format!("`associate` lambda must take `{}`", elem.show())); }
+                                    match &**r { Ty::Pair(k, v) => return Ty::Map(k.clone(), v.clone()), other => { self.fail(format!("`associate` lambda must return a pair, got `{}`", other.show())); return Ty::Int; } } }
+                                other => { self.fail(format!("`associate` needs a lambda, got `{}`", other.show())); return Ty::Int; }
+                            }
+                        }
+                        "chunked" => {
+                            if args.len() != 1 { self.fail("`chunked(n)` takes 1 arg".into()); }
+                            let n = self.check_expr(&args[0]);
+                            if n != Ty::Int { self.fail("`chunked` size must be i64".into()); }
+                            return Ty::List(Box::new(Ty::List(Box::new(elem.clone()))));
+                        }
+                        "windowed" => {
+                            if args.len() != 1 { self.fail("`windowed(n)` takes 1 arg".into()); }
+                            let n = self.check_expr(&args[0]);
+                            if n != Ty::Int { self.fail("`windowed` size must be i64".into()); }
+                            return Ty::List(Box::new(Ty::List(Box::new(elem.clone()))));
+                        }
                         "fold" => {
                             if args.len() != 2 { self.fail("`fold(init, f)` takes 2 args".into()); }
                             let init_t = self.check_expr(&args[0]);
@@ -2157,8 +2207,11 @@ impl Checker {
                 let it = self.check_expr(init);
                 let declared = match ty {
                     Some(t) => {
+                        // An empty list literal `[]` is polymorphic: it fits any `[T]` declared type.
+                        let empty_list_ok = matches!(init, Expr::ListLit(items) if items.is_empty())
+                            && matches!(t, Ty::List(_));
                         // `T?` accepts `null`; otherwise types must match exactly.
-                        let ok = self.assignable(&it, t)
+                        let ok = empty_list_ok || self.assignable(&it, t)
                             || (matches!(init, Expr::Null) && matches!(t, Ty::Nullable(_)))
                             || (*t == Ty::Nullable(Box::new(it.clone())) && matches!(init, Expr::Null));
                         if !ok { self.fail(format!("cannot assign `{}` to `{}` of type `{}`", it.show(), name, t.show())); }
@@ -2463,7 +2516,7 @@ fn is_builtin_method(name: &str) -> bool {
         | "upper" | "lower" | "trim" | "uppercase" | "lowercase" | "find" | "replace"
         | "split" | "starts_with" | "ends_with" | "substring" | "to_int" | "toString" | "to_string"
         | "size" | "zip" | "zipWithNext" | "zip_with_next" | "isNotEmpty" | "is_not_empty"
-        | "distinct" | "flatMap" | "groupBy" | "associateBy" | "indexOf" | "take" | "drop")
+        | "distinct" | "flatMap" | "groupBy" | "associateBy" | "associateWith" | "associate" | "chunked" | "windowed" | "indexOf" | "take" | "drop")
 }
 
 /// Extension functions: short-name -> (receiver type, return type, mangled fn name).
@@ -2853,12 +2906,29 @@ fn infer_recv_ty(e: &Expr, env: &BTreeMap<String, Ty>, structs: &BTreeMap<String
             Some(Ty::Map(_, v)) => Some(*v),
             _ => None,
         },
-        Expr::Method(recv2, m, _) if m == "groupBy" || m == "associateBy" => {
-            // groupBy -> Map<K,[T]>, associateBy -> Map<K,T>; key type unknown -> i64.
-            let is_group = m == "groupBy";
-            let vt = if is_group { Ty::List(Box::new(Ty::Int)) } else { Ty::Int };
+        Expr::Method(recv2, m, _) if m == "groupBy" || m == "associateBy" || m == "associateWith" || m == "associate" => {
             let _ = recv2;
-            Some(Ty::Map(Box::new(Ty::Int), Box::new(vt)))
+            match m.as_str() {
+                "groupBy" => Some(Ty::Map(Box::new(Ty::Int), Box::new(Ty::List(Box::new(Ty::Int))))),
+                // associate/associateWith produce Map<K,V> with unknown key/value here -> i64.
+                _ => Some(Ty::Map(Box::new(Ty::Int), Box::new(Ty::Int))),
+            }
+        }
+        // chunked/windowed return a list of lists, so `.size` on the result is recognized.
+        Expr::Method(recv2, m, _) if m == "chunked" || m == "windowed" => {
+            let et = match infer_recv_ty(recv2, env, structs, gens) {
+                Some(Ty::List(t)) => *t,
+                _ => Ty::Int,
+            };
+            Some(Ty::List(Box::new(Ty::List(Box::new(et)))))
+        }
+        // zipWithNext -> [(T,T)] pairs.
+        Expr::Method(recv2, m, _) if m == "zipWithNext" || m == "zip_with_next" => {
+            let et = match infer_recv_ty(recv2, env, structs, gens) {
+                Some(Ty::List(t)) => *t,
+                _ => Ty::Int,
+            };
+            Some(Ty::List(Box::new(Ty::Pair(Box::new(et.clone()), Box::new(et)))))
         }
         Expr::Bin(op, a, b) if op == "+" => match (infer_recv_ty(a, env, structs, gens), infer_recv_ty(b, env, structs, gens)) {
             (Some(Ty::List(x)), Some(Ty::List(_))) => Some(Ty::List(x)),
@@ -3989,6 +4059,125 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
                         Ok(())
                     }).map_err(|e| format!("{}", e))?;
                 map
+            } else if mname == "associateWith" {
+                // Map<T,V>: key = element, value = lambda(element).
+                let fv = jssa_expr(b, &args[0], fns)?;
+                let len = b.coll_op(CollOp::Len, &[r]);
+                let zero = b.const_i64(0);
+                let icell = b.ref_new(zero);
+                let map = b.coll_op(CollOp::NewDict, &[]);
+                let list = r;
+                b.while_loop(
+                    |bb| { let i = bb.ref_get(icell); Ok(bb.bin(BinOp::Lt, i, len)) },
+                    |bb| {
+                        let i = bb.ref_get(icell);
+                        let elem = bb.coll_op(CollOp::ListGet, &[list, i]);
+                        let val = bb.call_ind(fv, elem);
+                        bb.coll_op(CollOp::DictSet, &[map, elem, val]);
+                        let one = bb.const_i64(1);
+                        let ni = bb.bin(BinOp::Add, i, one);
+                        bb.ref_set(icell, ni);
+                        Ok(())
+                    }).map_err(|e| format!("{}", e))?;
+                map
+            } else if mname == "associate" {
+                // Map<K,V> from a lambda(elem) -> pair(first=K, second=V).
+                let fv = jssa_expr(b, &args[0], fns)?;
+                let len = b.coll_op(CollOp::Len, &[r]);
+                let zero = b.const_i64(0);
+                let icell = b.ref_new(zero);
+                let map = b.coll_op(CollOp::NewDict, &[]);
+                let list = r;
+                b.while_loop(
+                    |bb| { let i = bb.ref_get(icell); Ok(bb.bin(BinOp::Lt, i, len)) },
+                    |bb| {
+                        let i = bb.ref_get(icell);
+                        let elem = bb.coll_op(CollOp::ListGet, &[list, i]);
+                        let pair = bb.call_ind(fv, elem); // a pair record
+                        let k = bb.field_get(pair, "first");
+                        let vv = bb.field_get(pair, "second");
+                        bb.coll_op(CollOp::DictSet, &[map, k, vv]);
+                        let one = bb.const_i64(1);
+                        let ni = bb.bin(BinOp::Add, i, one);
+                        bb.ref_set(icell, ni);
+                        Ok(())
+                    }).map_err(|e| format!("{}", e))?;
+                map
+            } else if mname == "chunked" {
+                // [[T]]: consecutive groups of `n` elements; a final short chunk is kept.
+                let n = jssa_expr(b, &args[0], fns)?;
+                let len = b.coll_op(CollOp::Len, &[r]);
+                let zero = b.const_i64(0);
+                let icell = b.ref_new(zero);
+                let out = b.coll_op(CollOp::NewList, &[]);
+                let list = r;
+                b.while_loop(
+                    |bb| { let i = bb.ref_get(icell); Ok(bb.bin(BinOp::Lt, i, len)) },
+                    |bb| {
+                        let i = bb.ref_get(icell);
+                        let grp = bb.coll_op(CollOp::NewList, &[]);
+                        let jcell = bb.ref_new(zero);
+                        // j in 0..n while i+j < len
+                        bb.while_loop(
+                            |c| {
+                                let j = c.ref_get(jcell);
+                                let inrange = c.bin(BinOp::Lt, j, n);
+                                let idx = c.bin(BinOp::Add, i, j);
+                                let inb = c.bin(BinOp::Lt, idx, len);
+                                Ok(c.bin(BinOp::And, inrange, inb))
+                            },
+                            |c| {
+                                let j = c.ref_get(jcell);
+                                let idx = c.bin(BinOp::Add, i, j);
+                                let elem = c.coll_op(CollOp::ListGet, &[list, idx]);
+                                c.builtin(B::Append, &[grp, elem], STy::Unit);
+                                let one = c.const_i64(1);
+                                let nj = c.bin(BinOp::Add, j, one);
+                                c.ref_set(jcell, nj);
+                                Ok(())
+                            })?;
+                        bb.builtin(B::Append, &[out, grp], STy::Unit);
+                        let ni = bb.bin(BinOp::Add, i, n);
+                        bb.ref_set(icell, ni);
+                        Ok(())
+                    }).map_err(|e| format!("{}", e))?;
+                out
+            } else if mname == "windowed" {
+                // [[T]]: sliding windows of size `n` (step 1); window i starts at i, i in 0..len-n+1.
+                let n = jssa_expr(b, &args[0], fns)?;
+                let len = b.coll_op(CollOp::Len, &[r]);
+                let zero = b.const_i64(0);
+                let icell = b.ref_new(zero);
+                let out = b.coll_op(CollOp::NewList, &[]);
+                let list = r;
+                let one0 = b.const_i64(1);
+                let last = b.bin(BinOp::Sub, len, n);
+                let count = b.bin(BinOp::Add, last, one0); // number of windows = len-n+1
+                b.while_loop(
+                    |bb| { let i = bb.ref_get(icell); Ok(bb.bin(BinOp::Lt, i, count)) },
+                    |bb| {
+                        let i = bb.ref_get(icell);
+                        let grp = bb.coll_op(CollOp::NewList, &[]);
+                        let jcell = bb.ref_new(zero);
+                        bb.while_loop(
+                            |c| { let j = c.ref_get(jcell); Ok(c.bin(BinOp::Lt, j, n)) },
+                            |c| {
+                                let j = c.ref_get(jcell);
+                                let idx = c.bin(BinOp::Add, i, j);
+                                let elem = c.coll_op(CollOp::ListGet, &[list, idx]);
+                                c.builtin(B::Append, &[grp, elem], STy::Unit);
+                                let one = c.const_i64(1);
+                                let nj = c.bin(BinOp::Add, j, one);
+                                c.ref_set(jcell, nj);
+                                Ok(())
+                            })?;
+                        bb.builtin(B::Append, &[out, grp], STy::Unit);
+                        let one = bb.const_i64(1);
+                        let ni = bb.bin(BinOp::Add, i, one);
+                        bb.ref_set(icell, ni);
+                        Ok(())
+                    }).map_err(|e| format!("{}", e))?;
+                out
             } else if mname == "groupBy" {
                 let fv = jssa_expr(b, &args[0], fns)?;
                 let len = b.coll_op(CollOp::Len, &[r]);
@@ -4240,6 +4429,11 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
             let c = jssa_expr(b, coll, fns)?;
             let i = jssa_expr(b, idx, fns)?;
             b.coll_op(CollOp::DictGet, &[c, i])
+        }
+        Expr::Call(name, args) if name == "__pair" => {
+            let a = jssa_expr(b, &args[0], fns)?;
+            let c = jssa_expr(b, &args[1], fns)?;
+            b.new_rec(&[("first", a), ("second", c)])
         }
         Expr::Call(name, args) if name == "len" => {
             let a = jssa_expr(b, &args[0], fns)?;
