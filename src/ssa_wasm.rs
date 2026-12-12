@@ -128,6 +128,8 @@ struct Layout<'a> {
     strings: &'a alloc::collections::BTreeMap<String, (u32, u32)>,
     /// Registers statically holding a packed string (ptr<<32 | len).
     str_set: &'a alloc::collections::BTreeSet<u32>,
+    /// Number of imported functions; defined-function call targets are `func_base + fidx`.
+    func_base: u32,
 }
 
 
@@ -340,7 +342,7 @@ fn emit_str_copy(out: &mut Vec<u8>, l: &Layout, src_ptr_off: i32, len_off: i32) 
     out.push(OP_I64_ADD); out.push(OP_I64_STORE); uleb(out,3); uleb(out,0);
 }
 
-fn compile_func(f: &Func, field_index: &alloc::collections::BTreeMap<String, u32>, nfields: u32, strings: &alloc::collections::BTreeMap<String, (u32, u32)>) -> Result<Vec<u8>, String> {
+fn compile_func(f: &Func, field_index: &alloc::collections::BTreeMap<String, u32>, nfields: u32, strings: &alloc::collections::BTreeMap<String, (u32, u32)>, func_base: u32) -> Result<Vec<u8>, String> {
     let nparams = f.blocks.get(0).map(|b| b.params.len()).unwrap_or(0) as u32;
     let extra = f.nregs() as u32 - nparams; // non-param registers
     let nb = f.blocks.len() as u32;
@@ -349,7 +351,7 @@ fn compile_func(f: &Func, field_index: &alloc::collections::BTreeMap<String, u32
     let list_set = wasm_list_regs(f);
     let dict_set = wasm_dict_regs(f);
     let str_set = wasm_str_regs(f);
-    let layout = Layout { pc: pc_local, ret: ret_local, field_index, nfields, list_set: &list_set, dict_set: &dict_set, strings, str_set: &str_set };
+    let layout = Layout { pc: pc_local, ret: ret_local, field_index, nfields, list_set: &list_set, dict_set: &dict_set, strings, str_set: &str_set, func_base };
     // Zero/static-target closures: register -> (target func index, captured regs).
     let mut clo: alloc::collections::BTreeMap<u32, (u16, Vec<Reg>)> = alloc::collections::BTreeMap::new();
 
@@ -538,7 +540,7 @@ fn emit_inst(out: &mut Vec<u8>, l: &Layout, f: &Func, ins: &Inst, clo: &mut allo
         Inst::Call(r, fi, args) => {
             for a in args { lget(out, lreg(l, *a)); }
             out.push(OP_CALL);
-            uleb(out, (2 + *fi as u32) as u64); // imports: print=0, printstr=1; defined funcs from 2
+            uleb(out, (l.func_base as u64) + (*fi as u64));
             lset(out, lreg(l, *r));
         }
         Inst::MakeClosure(r, fidx, caps) => {
@@ -549,7 +551,7 @@ fn emit_inst(out: &mut Vec<u8>, l: &Layout, f: &Func, ins: &Inst, clo: &mut allo
             let (tgt, caps) = clo.get(fp).cloned().ok_or_else(|| String::from("wasm: CallInd on non-static closure; use the interpreter"))?;
             for c in &caps { lget(out, lreg(l, *c)); }
             lget(out, lreg(l, *arg));
-            out.push(OP_CALL); uleb(out, (2 + tgt as u32) as u64);
+            out.push(OP_CALL); uleb(out, (l.func_base + tgt as u32) as u64);
             lset(out, lreg(l, *r));
         }
         Inst::CallInd2(r, fp, a1, a2) => {
@@ -557,14 +559,14 @@ fn emit_inst(out: &mut Vec<u8>, l: &Layout, f: &Func, ins: &Inst, clo: &mut allo
             for c in &caps { lget(out, lreg(l, *c)); }
             lget(out, lreg(l, *a1));
             lget(out, lreg(l, *a2));
-            out.push(OP_CALL); uleb(out, (2 + tgt as u32) as u64);
+            out.push(OP_CALL); uleb(out, (l.func_base + tgt as u32) as u64);
             lset(out, lreg(l, *r));
         }
         Inst::Apply(r, fp, args) => {
             let (tgt, caps) = clo.get(fp).cloned().ok_or_else(|| String::from("wasm: Apply on non-static closure; use the interpreter"))?;
             for c in &caps { lget(out, lreg(l, *c)); }
             for a in args { lget(out, lreg(l, *a)); }
-            out.push(OP_CALL); uleb(out, (2 + tgt as u32) as u64);
+            out.push(OP_CALL); uleb(out, (l.func_base + tgt as u32) as u64);
             lset(out, lreg(l, *r));
         }
         Inst::RecvTag(r, _) | Inst::RecvAny(r) | Inst::MapOp(r, _, _)
@@ -699,7 +701,7 @@ fn emit_inst(out: &mut Vec<u8>, l: &Layout, f: &Func, ins: &Inst, clo: &mut allo
             i32c(out, GEN_SCRATCH as i32); i64c(out, 0); out.push(OP_I64_STORE); uleb(out, 3); uleb(out, 0); // count=0
             i32c(out, (GEN_SCRATCH + 8) as i32); i64c(out, 0); out.push(OP_I64_STORE); uleb(out, 3); uleb(out, 0); // cursor=0
             for a in args { lget(out, lreg(l, *a)); }
-            out.push(OP_CALL); uleb(out, (2 + *fidx as u32) as u64);
+            out.push(OP_CALL); uleb(out, (l.func_base + *fidx as u32) as u64);
             i64c(out, 0); lset(out, lreg(l, *r));
         }
         Inst::GenStep(v, found, _gen) => {
@@ -733,7 +735,7 @@ fn emit_inst(out: &mut Vec<u8>, l: &Layout, f: &Func, ins: &Inst, clo: &mut allo
             lset(out, lreg(l, *r));                         // r = base (i64 handle)
             out.push(OP_GLOBAL_GET); uleb(out, 0);          // [addr:i32]
             for a in args { lget(out, lreg(l, *a)); }       // [addr, arg...]
-            out.push(OP_CALL); uleb(out, (2 + *fidx as u32) as u64); // [addr, result]
+            out.push(OP_CALL); uleb(out, (l.func_base + *fidx as u32) as u64); // [addr, result]
             out.push(OP_I64_STORE); uleb(out, 3); uleb(out, 0);      // []
             // sp += 8
             out.push(OP_GLOBAL_GET); uleb(out, 0);
@@ -979,7 +981,7 @@ fn build_module(program: &Program) -> Result<Vec<u8>, String> {
     // closures pass their captured values as leading arguments.
     const MAXP: u64 = 8;
     let mut types = Vec::new();
-    uleb(&mut types, 2 + (MAXP + 1));
+    uleb(&mut types, (if strings.is_empty() { 1 } else { 2 }) + (MAXP + 1));
     types.push(0x60); uleb(&mut types, 1); types.push(T_I64); uleb(&mut types, 0);
     for np in 0..=MAXP {
         types.push(0x60); uleb(&mut types, np);
@@ -987,18 +989,22 @@ fn build_module(program: &Program) -> Result<Vec<u8>, String> {
         uleb(&mut types, 1); types.push(T_I64);
     }
 
-    // types: index (1+MAXP+1) = printstr signature (i64 ptr, i64 len)->()
+    // printstr signature + import only when the program uses strings.
+    let has_str = !strings.is_empty();
     let printstr_type = 1 + (MAXP + 1) as u64;
-    types.push(0x60); uleb(&mut types, 2); types.push(T_I64); types.push(T_I64); uleb(&mut types, 0);
+    if has_str { types.push(0x60); uleb(&mut types, 2); types.push(T_I64); types.push(T_I64); uleb(&mut types, 0); }
 
     let mut imports = Vec::new();
-    uleb(&mut imports, 2);
+    uleb(&mut imports, if has_str { 2 } else { 1 });
     uleb(&mut imports, 3); imports.extend_from_slice(b"env");
     uleb(&mut imports, 5); imports.extend_from_slice(b"print");
     imports.push(0x00); uleb(&mut imports, 0);
-    uleb(&mut imports, 3); imports.extend_from_slice(b"env");
-    uleb(&mut imports, 8); imports.extend_from_slice(b"printstr");
-    imports.push(0x00); uleb(&mut imports, printstr_type);
+    if has_str {
+        uleb(&mut imports, 3); imports.extend_from_slice(b"env");
+        uleb(&mut imports, 8); imports.extend_from_slice(b"printstr");
+        imports.push(0x00); uleb(&mut imports, printstr_type);
+    }
+    let func_base: u32 = if has_str { 2 } else { 1 };
 
     let mut funct = Vec::new();
     uleb(&mut funct, funcs.len() as u64);
@@ -1019,12 +1025,12 @@ fn build_module(program: &Program) -> Result<Vec<u8>, String> {
 
     let mut exp = Vec::new();
     uleb(&mut exp, 2);
-    uleb(&mut exp, 4); exp.extend_from_slice(b"main"); exp.push(0x00); uleb(&mut exp, 2); // func index = #imports (print, printstr) + 0
+    uleb(&mut exp, 4); exp.extend_from_slice(b"main"); exp.push(0x00); uleb(&mut exp, func_base as u64); // func index = #imports + 0
     uleb(&mut exp, 6); exp.extend_from_slice(b"memory"); exp.push(0x02); uleb(&mut exp, 0);
 
     let mut code = Vec::new();
     uleb(&mut code, funcs.len() as u64);
-    for f in funcs { code.extend_from_slice(&compile_func(f, &field_index, nfields, &strings)?); }
+    for f in funcs { code.extend_from_slice(&compile_func(f, &field_index, nfields, &strings, func_base)?); }
 
     let mut out = Vec::new();
     out.extend_from_slice(b"\0asm");
