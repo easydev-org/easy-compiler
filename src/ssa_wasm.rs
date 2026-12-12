@@ -72,6 +72,8 @@ const OP_I64_STORE8: u8 = 0; // (unused)
 /// Fixed generator scratch area in linear memory: [count@G][cursor@G+8][values from G+16].
 /// Chosen high enough to stay clear of the bump allocator's low addresses and the 1 MiB memory.
 const GEN_SCRATCH: i32 = 0x10000;
+/// Scratch cells for dict lookup/set (results, loop cursor, hit flag). Kept clear of GEN_SCRATCH.
+const DICT_SCRATCH: i32 = 0x20000;
 
 fn uleb(o: &mut Vec<u8>, mut v: u64) {
     loop {
@@ -114,6 +116,8 @@ struct Layout<'a> {
     nfields: u32,
     /// Registers that statically hold a list value (for Bin(Add)->concat detection).
     list_set: &'a alloc::collections::BTreeSet<u32>,
+    /// Registers that statically hold a dict value (for DictGet/DictSet dispatch).
+    dict_set: &'a alloc::collections::BTreeSet<u32>,
 }
 
 
@@ -130,7 +134,7 @@ fn wasm_list_regs(f: &Func) -> alloc::collections::BTreeSet<u32> {
                 match ins {
                     Inst::CollOp(r, CollOp::NewList, _) | Inst::CollOp(r, CollOp::Concat, _) => seeds.push(*r),
                     Inst::Copy(r, a) => if is_list.contains(a) { seeds.push(*r); },
-                    Inst::CollOp(_, CollOp::Len, a) | Inst::CollOp(_, CollOp::ListGet, a) | Inst::CollOp(_, CollOp::DictGet, a) => { if let Some(x) = a.first() { seeds.push(*x); } }
+                    Inst::CollOp(_, CollOp::ListGet, a) => { if let Some(x) = a.first() { seeds.push(*x); } }
                     Inst::Builtin(r, crate::ir::B::Append, a) => { if let Some(x) = a.first() { seeds.push(*x); } seeds.push(*r); }
                     _ => {}
                 }
@@ -203,6 +207,71 @@ fn emit_copy_list_wasm(out: &mut Vec<u8>, l: &Layout, dst: Reg, src: Reg) {
     out.push(OP_END); // end block
 }
 
+/// Registers holding a DICT value: NewDict defines; Copy/Jmp/Br propagate; DictSet returns its dict.
+fn wasm_dict_regs(f: &Func) -> alloc::collections::BTreeSet<u32> {
+    use crate::ssa::{CollOp, Inst, Term};
+    let mut is_dict: alloc::collections::BTreeSet<u32> = alloc::collections::BTreeSet::new();
+    loop {
+        let mut changed = false;
+        let mut seeds: Vec<u32> = Vec::new();
+        for b in &f.blocks {
+            for ins in &b.insts {
+                match ins {
+                    Inst::CollOp(r, CollOp::NewDict, _) => seeds.push(*r),
+                    Inst::Copy(r, a) => if is_dict.contains(a) { seeds.push(*r); },
+                    Inst::CollOp(r, CollOp::DictSet, _) => seeds.push(*r),
+                    _ => {}
+                }
+            }
+            match &b.term {
+                Term::Jmp(t, args) => { let tp=&f.blocks[*t as usize].params; for (p,a) in tp.iter().zip(args){ if is_dict.contains(a){ seeds.push(*p);} } }
+                Term::Br(_,t,ta,e,ea) => { let tp=&f.blocks[*t as usize].params; for (p,a) in tp.iter().zip(ta){ if is_dict.contains(a){ seeds.push(*p);} } let ep=&f.blocks[*e as usize].params; for (p,a) in ep.iter().zip(ea){ if is_dict.contains(a){ seeds.push(*p);} } }
+                _ => {}
+            }
+        }
+        for r in seeds { if is_dict.insert(r) { changed = true; } }
+        if !changed { break; }
+    }
+    is_dict
+}
+
+/// Store reg `valreg` to absolute memory `addr`.
+fn store_cell(out: &mut Vec<u8>, l: &Layout, addr: i32, valreg: Reg) {
+    i32c(out, addr); lget(out, lreg(l, valreg)); out.push(OP_I64_STORE); uleb(out, 3); uleb(out, 0);
+}
+fn load_cell_into(out: &mut Vec<u8>, l: &Layout, addr: i32, dst: Reg) {
+    i32c(out, addr); out.push(OP_I64_LOAD); uleb(out, 3); uleb(out, 0); lset(out, lreg(l, dst));
+}
+/// Push address = dict + 16 + i*16 + field_off (i in pc local). Leaves an i32 address on the stack.
+fn push_entry_addr(out: &mut Vec<u8>, l: &Layout, dict: Reg, field_off: i64) {
+    lget(out, lreg(l, dict)); out.push(OP_I32_WRAP_I64);
+    lget(out, l.pc); out.push(OP_I64_EXTEND_I32_U); i64c(out, 16); out.push(OP_I64_MUL);
+    i64c(out, 16 + field_off); out.push(OP_I64_ADD);
+    out.push(OP_I32_WRAP_I64); out.push(OP_I32_ADD);
+}
+
+/// Linear-scan dict lookup: dst = value for key, else dflt. Result held in DICT_SCRATCH.
+fn emit_dict_lookup_wasm(out: &mut Vec<u8>, l: &Layout, dict: Reg, key: Reg, dflt: Reg, dst: Reg) {
+    store_cell(out, l, DICT_SCRATCH, dflt);
+    i32c(out, 0); lset(out, l.pc);
+    out.push(OP_BLOCK); out.push(BLOCK_EMPTY);
+    out.push(OP_LOOP); out.push(BLOCK_EMPTY);
+    lget(out, l.pc); out.push(OP_I64_EXTEND_I32_U);
+    lget(out, lreg(l, dict)); out.push(OP_I32_WRAP_I64); out.push(OP_I64_LOAD); uleb(out, 3); uleb(out, 0);
+    out.push(OP_I64_GE_S); out.push(OP_BR_IF); uleb(out, 1);
+    push_entry_addr(out, l, dict, 0);
+    out.push(OP_I64_LOAD); uleb(out, 3); uleb(out, 0);
+    lget(out, lreg(l, key)); out.push(OP_I64_EQ);
+    out.push(OP_IF); out.push(BLOCK_EMPTY);
+    i32c(out, DICT_SCRATCH as i32); push_entry_addr(out, l, dict, 8); out.push(OP_I64_LOAD); uleb(out, 3); uleb(out, 0);
+    out.push(OP_I64_STORE); uleb(out, 3); uleb(out, 0);
+    out.push(OP_END);
+    lget(out, l.pc); out.push(OP_I32_CONST); sleb(out, 1); out.push(OP_I32_ADD); lset(out, l.pc);
+    out.push(OP_BR); uleb(out, 0);
+    out.push(OP_END); out.push(OP_END);
+    load_cell_into(out, l, DICT_SCRATCH, dst);
+}
+
 fn compile_func(f: &Func, field_index: &alloc::collections::BTreeMap<String, u32>, nfields: u32) -> Result<Vec<u8>, String> {
     let nparams = f.blocks.get(0).map(|b| b.params.len()).unwrap_or(0) as u32;
     let extra = f.nregs() as u32 - nparams; // non-param registers
@@ -210,7 +279,8 @@ fn compile_func(f: &Func, field_index: &alloc::collections::BTreeMap<String, u32
     let pc_local = f.nregs() as u32;
     let ret_local = pc_local + 1;
     let list_set = wasm_list_regs(f);
-    let layout = Layout { pc: pc_local, ret: ret_local, field_index, nfields, list_set: &list_set };
+    let dict_set = wasm_dict_regs(f);
+    let layout = Layout { pc: pc_local, ret: ret_local, field_index, nfields, list_set: &list_set, dict_set: &dict_set };
     // Zero/static-target closures: register -> (target func index, captured regs).
     let mut clo: alloc::collections::BTreeMap<u32, (u16, Vec<Reg>)> = alloc::collections::BTreeMap::new();
 
@@ -389,6 +459,72 @@ fn emit_inst(out: &mut Vec<u8>, l: &Layout, f: &Func, ins: &Inst, clo: &mut allo
         Inst::CollOp(r, op, args) => {
             use crate::ssa::CollOp;
             match op {
+                CollOp::NewDict => {
+                    const CAP: i32 = 4096;
+                    let size = ((CAP*2 + 2) * 8) as i32;
+                    let npairs = (args.len()/2) as i64;
+                    out.push(OP_GLOBAL_GET); uleb(out, 0); out.push(OP_I64_EXTEND_I32_U); lset(out, lreg(l, *r));
+                    // count
+                    lget(out, lreg(l, *r)); out.push(OP_I32_WRAP_I64); i64c(out, npairs); out.push(OP_I64_STORE); uleb(out, 3); uleb(out, 0);
+                    // cap
+                    lget(out, lreg(l, *r)); out.push(OP_I32_WRAP_I64); i64c(out, CAP as i64); out.push(OP_I64_STORE); uleb(out, 3); uleb(out, 8);
+                    // pairs from 16
+                    for (i,a) in args.iter().enumerate() {
+                        lget(out, lreg(l, *r)); out.push(OP_I32_WRAP_I64);
+                        lget(out, lreg(l, *a)); out.push(OP_I64_STORE); uleb(out, 3); uleb(out, (16 + i*8) as u64);
+                    }
+                    out.push(OP_GLOBAL_GET); uleb(out, 0); out.push(OP_I32_CONST); sleb(out, size as i64); out.push(OP_I32_ADD); out.push(OP_GLOBAL_SET); uleb(out, 0);
+                }
+                CollOp::DictSet if l.dict_set.contains(&args[0]) => {
+                    let dict = args[0]; let key = args[1]; let val = args[2];
+                    // hit flag = 0
+                    i32c(out, (DICT_SCRATCH + 8) as i32); i64c(out, 0); out.push(OP_I64_STORE); uleb(out, 3); uleb(out, 0);
+                    i32c(out, 0); lset(out, l.pc);
+                    out.push(OP_BLOCK); out.push(BLOCK_EMPTY);
+                    out.push(OP_LOOP); out.push(BLOCK_EMPTY);
+                    lget(out, l.pc); out.push(OP_I64_EXTEND_I32_U);
+                    lget(out, lreg(l, dict)); out.push(OP_I32_WRAP_I64); out.push(OP_I64_LOAD); uleb(out, 3); uleb(out, 0);
+                    out.push(OP_I64_GE_S); out.push(OP_BR_IF); uleb(out, 1);
+                    // if k==key { v=val; flag=1 }
+                    push_entry_addr(out, l, dict, 0); out.push(OP_I64_LOAD); uleb(out, 3); uleb(out, 0);
+                    lget(out, lreg(l, key)); out.push(OP_I64_EQ);
+                    out.push(OP_IF); out.push(BLOCK_EMPTY);
+                    push_entry_addr(out, l, dict, 8); lget(out, lreg(l, val)); out.push(OP_I64_STORE); uleb(out, 3); uleb(out, 0);
+                    i32c(out, (DICT_SCRATCH + 8) as i32); i64c(out, 1); out.push(OP_I64_STORE); uleb(out, 3); uleb(out, 0);
+                    out.push(OP_END);
+                    lget(out, l.pc); out.push(OP_I32_CONST); sleb(out, 1); out.push(OP_I32_ADD); lset(out, l.pc);
+                    out.push(OP_BR); uleb(out, 0);
+                    out.push(OP_END); out.push(OP_END);
+                    // if flag==0 append at dict+16+count*16
+                    i32c(out, (DICT_SCRATCH+8) as i32); out.push(OP_I64_LOAD); uleb(out, 3); uleb(out, 0); out.push(OP_I64_EQZ);
+                    out.push(OP_IF); out.push(BLOCK_EMPTY);
+                    // addr_k = dict+16+count*16
+                    lget(out, lreg(l, dict)); out.push(OP_I32_WRAP_I64);
+                    lget(out, lreg(l, dict)); out.push(OP_I32_WRAP_I64); out.push(OP_I64_LOAD); uleb(out, 3); uleb(out, 0); // count
+                    i64c(out, 16); out.push(OP_I64_MUL); i64c(out, 16); out.push(OP_I64_ADD); out.push(OP_I32_WRAP_I64); out.push(OP_I32_ADD);
+                    lget(out, lreg(l, key)); out.push(OP_I64_STORE); uleb(out, 3); uleb(out, 0);
+                    // addr_v = same + 8
+                    lget(out, lreg(l, dict)); out.push(OP_I32_WRAP_I64);
+                    lget(out, lreg(l, dict)); out.push(OP_I32_WRAP_I64); out.push(OP_I64_LOAD); uleb(out, 3); uleb(out, 0);
+                    i64c(out, 16); out.push(OP_I64_MUL); i64c(out, 24); out.push(OP_I64_ADD); out.push(OP_I32_WRAP_I64); out.push(OP_I32_ADD);
+                    lget(out, lreg(l, val)); out.push(OP_I64_STORE); uleb(out, 3); uleb(out, 0);
+                    // count++
+                    lget(out, lreg(l, dict)); out.push(OP_I32_WRAP_I64);
+                    lget(out, lreg(l, dict)); out.push(OP_I32_WRAP_I64); out.push(OP_I64_LOAD); uleb(out, 3); uleb(out, 0);
+                    i64c(out, 1); out.push(OP_I64_ADD); out.push(OP_I64_STORE); uleb(out, 3); uleb(out, 0);
+                    out.push(OP_END);
+                    lget(out, lreg(l, dict)); lset(out, lreg(l, *r));
+                }
+                CollOp::DictSet => {
+                    // list index-set: list[idx]=v
+                    lget(out, lreg(l, args[0])); out.push(OP_I32_WRAP_I64);
+                    lget(out, lreg(l, args[1])); i64c(out, 8); out.push(OP_I64_MUL); i64c(out, 16); out.push(OP_I64_ADD); out.push(OP_I32_WRAP_I64); out.push(OP_I32_ADD);
+                    lget(out, lreg(l, args[2])); out.push(OP_I64_STORE); uleb(out, 3); uleb(out, 0);
+                    lget(out, lreg(l, args[0])); lset(out, lreg(l, *r));
+                }
+                CollOp::DictGetOr => {
+                    emit_dict_lookup_wasm(out, l, args[0], args[1], args[2], *r);
+                }
                 CollOp::NewList => {
                     // list = [len@0][cap@8][elements from 16]; bump-allocate (CAP+2) words.
                     const CAP: i32 = 4096;
@@ -420,6 +556,14 @@ fn emit_inst(out: &mut Vec<u8>, l: &Layout, f: &Func, ins: &Inst, clo: &mut allo
                     lget(out, lreg(l, args[0])); out.push(OP_I32_WRAP_I64);
                     out.push(OP_I64_LOAD); uleb(out, 3); uleb(out, 0);
                     lset(out, lreg(l, *r));
+                }
+                CollOp::DictGet if l.dict_set.contains(&args[0]) => {
+                    // dict lookup with default 0
+                    // need a reg holding 0: use r as scratch? emit lookup writes dst=r; default via a 0 const local is
+                    // required — synthesize by storing 0 to DICT_SCRATCH then scanning. Simplest: use dflt=r after
+                    // setting r=0.
+                    i64c(out, 0); lset(out, lreg(l, *r));
+                    emit_dict_lookup_wasm(out, l, args[0], args[1], *r, *r);
                 }
                 CollOp::ListGet | CollOp::DictGet => {
                     lget(out, lreg(l, args[0])); out.push(OP_I32_WRAP_I64); // base

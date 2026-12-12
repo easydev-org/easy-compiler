@@ -215,3 +215,49 @@ fn list_concat_wasm() {
         assert_eq!(run_wasm(&w, "cc").expect("node run"), vec!["5", "6"]);
     }
 }
+
+#[test]
+fn map_basic_wasm() {
+    // map = [count@0][cap@8][k,v pairs from 16]; linear-scan lookup. get + len.
+    let mut f = FnBuilder::new("main", &[]);
+    let k1 = f.const_i64(1); let v1 = f.const_i64(100); let k2 = f.const_i64(2); let v2 = f.const_i64(200);
+    let m = f.coll_op(CollOp::NewDict, &[k1, v1, k2, v2]);
+    let key = f.const_i64(2); let got = f.coll_op(CollOp::DictGet, &[m, key]); f.print(got);
+    let len = f.coll_op(CollOp::Len, &[m]); f.print(len);
+    let mut pb = ProgramBuilder::new(); pb.add(f.finish());
+    let p = pb.build().unwrap();
+    let w = easy_lang_compiler::ssa_wasm::SsaWasmBackend.compile_ssa(&p).expect("wasm");
+    if have_node() {
+        assert_eq!(run_wasm(&w, "mapget").expect("node run"), vec!["200", "2"]);
+    }
+}
+
+#[test]
+fn map_insert_update_wasm() {
+    // insert new key (50, len grows to 2)
+    let mut f = FnBuilder::new("main", &[]);
+    let k1 = f.const_i64(1); let v1 = f.const_i64(10); let m = f.coll_op(CollOp::NewDict, &[k1, v1]);
+    let k5 = f.const_i64(5); let v5 = f.const_i64(50);
+    let m2 = f.coll_op(CollOp::DictSet, &[m, k5, v5]);
+    let got = f.coll_op(CollOp::DictGet, &[m2, k5]); f.print(got);
+    let len = f.coll_op(CollOp::Len, &[m2]); f.print(len);
+    let mut pb = ProgramBuilder::new(); pb.add(f.finish());
+    let p = pb.build().unwrap();
+    let w = easy_lang_compiler::ssa_wasm::SsaWasmBackend.compile_ssa(&p).expect("wasm");
+    if have_node() {
+        assert_eq!(run_wasm(&w, "mapins").expect("node run"), vec!["50", "2"]);
+    }
+    // update existing key (99, len stays 1)
+    let mut f = FnBuilder::new("main", &[]);
+    let k1 = f.const_i64(1); let v1 = f.const_i64(10); let m = f.coll_op(CollOp::NewDict, &[k1, v1]);
+    let k1b = f.const_i64(1); let v99 = f.const_i64(99);
+    let m2 = f.coll_op(CollOp::DictSet, &[m, k1b, v99]);
+    let got = f.coll_op(CollOp::DictGet, &[m2, k1b]); f.print(got);
+    let len = f.coll_op(CollOp::Len, &[m2]); f.print(len);
+    let mut pb = ProgramBuilder::new(); pb.add(f.finish());
+    let p = pb.build().unwrap();
+    let w = easy_lang_compiler::ssa_wasm::SsaWasmBackend.compile_ssa(&p).expect("wasm");
+    if have_node() {
+        assert_eq!(run_wasm(&w, "mapupd").expect("node run"), vec!["99", "1"]);
+    }
+}
