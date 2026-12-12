@@ -539,6 +539,13 @@ fn factor(b: &mut FnBuilder, ci: &mut Ci, p: usize) -> Result<(Reg, usize), Stri
                     match m.as_str() {
                         "len" => { q = ci.expect(q, ")")?; return Ok((b.vec_op(VecOp::Len, &[recv]), q)); }
                         "chars" => { q = ci.expect(q, ")")?; return Ok((b.str_char_count(recv), q)); }
+                        // String methods (shared SSA builtins): upper/lower/trim/find/replace/split/bytes.
+                        "upper" | "uppercase" => { q = ci.expect(q, ")")?; return Ok((b.builtin(crate::ir::B::Upper, &[recv], crate::ssa::Ty::Str), q)); }
+                        "lower" | "lowercase" => { q = ci.expect(q, ")")?; return Ok((b.builtin(crate::ir::B::Lower, &[recv], crate::ssa::Ty::Str), q)); }
+                        "trim" => { q = ci.expect(q, ")")?; return Ok((b.builtin(crate::ir::B::Strip, &[recv], crate::ssa::Ty::Str), q)); }
+                        "find" => { let (a, nq) = bool_expr(b, ci, q)?; q = nq; q = ci.expect(q, ")")?; return Ok((b.builtin(crate::ir::B::Find, &[recv, a], crate::ssa::Ty::I64), q)); }
+                        "replace" => { let (a, nq) = bool_expr(b, ci, q)?; q = nq; q = ci.expect(q, ",")?; let (c, nq2) = bool_expr(b, ci, q)?; q = nq2; q = ci.expect(q, ")")?; return Ok((b.builtin(crate::ir::B::Replace, &[recv, a, c], crate::ssa::Ty::Str), q)); }
+                        "split" => { let (a, nq) = bool_expr(b, ci, q)?; q = nq; q = ci.expect(q, ")")?; return Ok((b.builtin(crate::ir::B::Split, &[recv, a], crate::ssa::Ty::Unit), q)); }
                         "get" => { let (i, nq) = bool_expr(b, ci, q)?; q = nq; q = ci.expect(q, ")")?; return Ok((b.vec_op(VecOp::Get, &[recv, i]), q)); }
                         "push" => { let (v, nq) = bool_expr(b, ci, q)?; q = nq; q = ci.expect(q, ")")?; let h = b.vec_op(VecOp::Push, &[recv, v]); b.define(&n, h); return Ok((h, q)); }
                         "set" => { let (i, nq) = bool_expr(b, ci, q)?; q = nq; q = ci.expect(q, ",")?; let (v, nq2) = bool_expr(b, ci, q)?; q = nq2; q = ci.expect(q, ")")?; let _ = b.vec_op(VecOp::Set, &[recv, i, v]); return Ok((b.const_i64(0), q)); }
