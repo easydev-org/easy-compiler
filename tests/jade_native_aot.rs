@@ -235,3 +235,13 @@ fn native_string_case_and_find() {
     assert_eq!(run_native_out("fun main() -> i64 { print(\"hello world\".find(\"world\"))\nreturn 0 }").1, "6\n");
     assert_eq!(run_native_out("fun main() -> i64 { print(\"hello\".find(\"xyz\"))\nreturn 0 }").1, "-1\n");
 }
+
+#[test]
+fn native_string_compare_and_trim() {
+    assert_eq!(run_native_out("fun main() -> i64 { print(\"abc\" == \"abc\")\nreturn 0 }").1, "1\n");
+    assert_eq!(run_native_out("fun main() -> i64 { print(\"abc\" == \"abd\")\nreturn 0 }").1, "0\n");
+    assert_eq!(run_native_out("fun main() -> i64 { print(\"abc\" < \"abd\")\nreturn 0 }").1, "1\n");
+    assert_eq!(run_native_out("fun main() -> i64 { print(\"abc\" <= \"abc\")\nreturn 0 }").1, "1\n");
+    assert_eq!(run_native_out("fun main() -> i64 { print(\"  hi  \".trim())\nreturn 0 }").1, "hi\n");
+    assert_eq!(run_native_out("fun main() -> i64 { print(\"nospace\".trim())\nreturn 0 }").1, "nospace\n");
+}
