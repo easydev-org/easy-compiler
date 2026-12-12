@@ -77,3 +77,26 @@ fn map_keys_values() {
     assert_eq!(interp(src)[0..2].to_vec(), vec!["2", "2"]);
     assert_eq!(native(src), "2\n2");
 }
+
+#[test]
+fn combinators_distinct_take_drop_zip_enumerate() {
+    let src = "func main() { let xs: [Int] = [1, 2, 2, 3, 1]; let d: [Int] = xs.distinct(); print(d.len()); print(d[0]); print(d[2]); }";
+    assert_eq!(interp(src)[0..3].to_vec(), vec!["3", "1", "3"]);
+    assert_eq!(native(src), "3\n1\n3");
+
+    let src = "func main() { let xs: [Int] = [10, 20, 30, 40]; let t: [Int] = xs.take(2); print(t.len()); print(t[1]); }";
+    assert_eq!(interp(src)[0..2].to_vec(), vec!["2", "20"]);
+    assert_eq!(native(src), "2\n20");
+
+    let src = "func main() { let xs: [Int] = [10, 20, 30, 40]; let d: [Int] = xs.drop(2); print(d.len()); print(d[0]); }";
+    assert_eq!(interp(src)[0..2].to_vec(), vec!["2", "30"]);
+    assert_eq!(native(src), "2\n30");
+
+    let src = "func main() { let a: [Int] = [1, 2, 3]; let b: [Int] = [10, 20]; let z: [[Int]] = a.zip(b); print(z.len()); print(z[0][1]); }";
+    assert_eq!(interp(src)[0..2].to_vec(), vec!["2", "10"]);
+    assert_eq!(native(src), "2\n10");
+
+    let src = "func main() { let xs: [Int] = [7, 8]; let e: [[Int]] = xs.enumerate(); print(e.len()); print(e[1][0]); }";
+    assert_eq!(interp(src)[0..2].to_vec(), vec!["2", "1"]);
+    assert_eq!(native(src), "2\n1");
+}

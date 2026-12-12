@@ -96,3 +96,26 @@ fn map_insert() {
     let src = "fn main() { let mut m: {str: i64} = {\"a\": 1}; m.insert(\"b\", 5); print(m.get(\"b\")); print(m.len()); }";
     assert_eq!(interp(src), vec!["5", "2"]);
 }
+
+#[test]
+fn combinators_distinct_take_skip_zip_enumerate() {
+    let src = "fn main() { let xs: [i64] = [1, 2, 2, 3, 1]; let d: [i64] = xs.distinct(); print(d.len()); print(d[0]); print(d[2]); }";
+    assert_eq!(interp(src), vec!["3", "1", "3"]);
+    assert_eq!(native(src), "3\n1\n3");
+
+    let src = "fn main() { let xs: [i64] = [10, 20, 30, 40]; let t: [i64] = xs.take(2); print(t.len()); print(t[1]); }";
+    assert_eq!(interp(src), vec!["2", "20"]);
+    assert_eq!(native(src), "2\n20");
+
+    let src = "fn main() { let xs: [i64] = [10, 20, 30, 40]; let d: [i64] = xs.skip(2); print(d.len()); print(d[0]); }";
+    assert_eq!(interp(src), vec!["2", "30"]);
+    assert_eq!(native(src), "2\n30");
+
+    let src = "fn main() { let a: [i64] = [1, 2, 3]; let b: [i64] = [10, 20]; let z: [[i64]] = a.zip(b); print(z.len()); print(z[0][1]); }";
+    assert_eq!(interp(src), vec!["2", "10"]);
+    assert_eq!(native(src), "2\n10");
+
+    let src = "fn main() { let xs: [i64] = [7, 8]; let e: [[i64]] = xs.enumerate(); print(e.len()); print(e[1][0]); }";
+    assert_eq!(interp(src), vec!["2", "1"]);
+    assert_eq!(native(src), "2\n1");
+}

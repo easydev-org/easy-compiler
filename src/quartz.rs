@@ -434,7 +434,7 @@ impl<'a> Ck<'a> {
                 for a in args { let _ = self.check_expr(a); }
                 // String/collection methods: case/trim/replace return Str; len/find/bytes/index-of Int.
                 match m.as_str() {
-                    "reversed" | "reverse" | "sorted" | "enumerate" => Kind::List,
+                    "reversed" | "reverse" | "sorted" | "enumerate" | "distinct" | "take" | "drop" | "skip" | "zip" => Kind::List,
                     _ => Kind::Int,
                 }
             }
@@ -682,6 +682,51 @@ fn q_expr(b: &mut Sb, e: &Expr, cx: &QCtx, vars: &alloc::collections::BTreeMap<S
                 "contains" => b.builtin(B::Contains, &[rv, aregs[0]], STy::Bool),
                 "indexOf" | "index_of" => b.builtin(B::IndexOf, &[rv, aregs[0]], STy::I64),
                 "reversed" | "reverse" => b.builtin(B::Reversed, &[rv], STy::Unit),
+                "enumerate" => b.builtin(B::Enumerate, &[rv], STy::Unit),
+                "zip" => b.builtin(B::Zip, &[rv, aregs[0]], STy::Unit),
+                "distinct" => {
+                    let len = b.coll_op(crate::ssa::CollOp::Len, &[rv]);
+                    let zero = b.const_i64(0);
+                    let icell = b.ref_new(zero);
+                    let acc = b.coll_op(crate::ssa::CollOp::NewList, &[]);
+                    let list = rv;
+                    b.while_loop(
+                        |bb| { let i = bb.ref_get(icell); Ok(bb.bin(crate::ssa::BinOp::Lt, i, len)) },
+                        |bb| {
+                            let i = bb.ref_get(icell);
+                            let elem = bb.coll_op(crate::ssa::CollOp::ListGet, &[list, i]);
+                            let idx = bb.builtin(crate::ir::B::IndexOf, &[acc, elem], STy::I64);
+                            let z = bb.const_i64(0);
+                            let present = bb.bin(crate::ssa::BinOp::Ge, idx, z);
+                            bb.if_else(present, |_| Ok(()), |c| { c.builtin(crate::ir::B::Append, &[acc, elem], STy::Unit); Ok(()) })?;
+                            let one = bb.const_i64(1); let ni = bb.bin(crate::ssa::BinOp::Add, i, one); bb.ref_set(icell, ni); Ok(())
+                        },
+                    ).map_err(|e| format!("{}", e))?;
+                    acc
+                }
+                "take" | "drop" | "skip" => {
+                    let n = aregs[0];
+                    let len = b.coll_op(crate::ssa::CollOp::Len, &[rv]);
+                    let is_take = m == "take";
+                    let zero = b.const_i64(0);
+                    let start = if is_take { zero } else { n };
+                    let list = rv;
+                    let end_cell = b.ref_new(len);
+                    if is_take { let lt = b.bin(crate::ssa::BinOp::Lt, n, len); b.if_else(lt, |c| { c.ref_set(end_cell, n); Ok(()) }, |c| { c.ref_set(end_cell, len); Ok(()) }).map_err(|e| format!("{}", e))?; }
+                    let end = b.ref_get(end_cell);
+                    let icell = b.ref_new(start);
+                    let acc = b.coll_op(crate::ssa::CollOp::NewList, &[]);
+                    b.while_loop(
+                        |bb| { let i = bb.ref_get(icell); Ok(bb.bin(crate::ssa::BinOp::Lt, i, end)) },
+                        |bb| {
+                            let i = bb.ref_get(icell);
+                            let elem = bb.coll_op(crate::ssa::CollOp::ListGet, &[list, i]);
+                            bb.builtin(crate::ir::B::Append, &[acc, elem], STy::Unit);
+                            let one = bb.const_i64(1); let ni = bb.bin(crate::ssa::BinOp::Add, i, one); bb.ref_set(icell, ni); Ok(())
+                        },
+                    ).map_err(|e| format!("{}", e))?;
+                    acc
+                }
                 "sorted" => b.builtin(B::Sorted, &[rv], STy::Unit),
                 "isEmpty" | "is_empty" => { let ln = b.coll_op(crate::ssa::CollOp::Len, &[rv]); let z = b.const_i64(0); b.bin(crate::ssa::BinOp::Eq, ln, z) }
                 "join" => b.builtin(B::Join, &[aregs[0], rv], STy::Str),

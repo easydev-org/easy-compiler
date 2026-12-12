@@ -303,7 +303,7 @@ fn stmt(b: &mut FnBuilder, ci: &mut Ci, p: usize) -> Result<usize, String> {
             let is_split = { let mut q = p; let mut found = false; while let Some(t) = ci.peek(q) { match t { Tk::Op(o) if o == ";" || o == "}" => break, Tk::Id(id) if id == "split" => { found = true; break; }, _ => {} } q += 1; } found };
             let is_list_lit = matches!(ci.peek(p), Some(Tk::Op(o)) if o == "[");
             // Producing methods that yield a list (reversed/sorted) also mark the var as a list.
-            let is_list_method = { let mut q = p; let mut found = false; while let Some(t) = ci.peek(q) { match t { Tk::Op(o) if o == ";" || o == "}" => break, Tk::Id(id) if id == "reversed" || id == "reverse" || id == "sorted" || id == "map" || id == "filter" => { found = true; break; }, _ => {} } q += 1; } found };
+            let is_list_method = { let mut q = p; let mut found = false; while let Some(t) = ci.peek(q) { match t { Tk::Op(o) if o == ";" || o == "}" => break, Tk::Id(id) if id == "reversed" || id == "reverse" || id == "sorted" || id == "map" || id == "filter" || id == "distinct" || id == "take" || id == "drop" || id == "skip" || id == "zip" || id == "enumerate" => { found = true; break; }, _ => {} } q += 1; } found };
             let (r, np) = bool_expr(b, ci, p)?;
             b.define(&name, r);
             ci.vars.insert(name, if is_split { Var::StrList } else if is_list_lit || is_list_method { Var::List } else { Var::Scalar });
@@ -571,6 +571,52 @@ fn factor(b: &mut FnBuilder, ci: &mut Ci, p: usize) -> Result<(Reg, usize), Stri
                         "contains" => { let (a, nq) = bool_expr(b, ci, q)?; q = nq; q = ci.expect(q, ")")?; return Ok((b.builtin(crate::ir::B::Contains, &[recv, a], crate::ssa::Ty::Bool), q)); }
                         "indexOf" | "index_of" => { let (a, nq) = bool_expr(b, ci, q)?; q = nq; q = ci.expect(q, ")")?; return Ok((b.builtin(crate::ir::B::IndexOf, &[recv, a], crate::ssa::Ty::I64), q)); }
                         "reversed" | "reverse" => { q = ci.expect(q, ")")?; return Ok((b.builtin(crate::ir::B::Reversed, &[recv], crate::ssa::Ty::Unit), q)); }
+                        "enumerate" => { q = ci.expect(q, ")")?; return Ok((b.builtin(crate::ir::B::Enumerate, &[recv], crate::ssa::Ty::Unit), q)); }
+                        "zip" => { let (a, nq) = bool_expr(b, ci, q)?; q = nq; q = ci.expect(q, ")")?; return Ok((b.builtin(crate::ir::B::Zip, &[recv, a], crate::ssa::Ty::Unit), q)); }
+                        "distinct" => {
+                            q = ci.expect(q, ")")?;
+                            let len = b.coll_op(crate::ssa::CollOp::Len, &[recv]);
+                            let zero = b.const_i64(0);
+                            let icell = b.ref_new(zero);
+                            let acc = b.coll_op(crate::ssa::CollOp::NewList, &[]);
+                            let list = recv;
+                            b.while_loop(
+                                |bb| { let i = bb.ref_get(icell); Ok(bb.bin(BinOp::Lt, i, len)) },
+                                |bb| {
+                                    let i = bb.ref_get(icell);
+                                    let elem = bb.coll_op(crate::ssa::CollOp::ListGet, &[list, i]);
+                                    let idx = bb.builtin(crate::ir::B::IndexOf, &[acc, elem], crate::ssa::Ty::I64);
+                                    let z = bb.const_i64(0);
+                                    let present = bb.bin(BinOp::Ge, idx, z);
+                                    bb.if_else(present, |_| Ok(()), |c| { c.builtin(crate::ir::B::Append, &[acc, elem], crate::ssa::Ty::Unit); Ok(()) })?;
+                                    let one = bb.const_i64(1); let ni = bb.bin(BinOp::Add, i, one); bb.ref_set(icell, ni); Ok(())
+                                },
+                            ).map_err(|e| alloc::format!("{}", e))?;
+                            return Ok((acc, q));
+                        }
+                        "take" | "drop" | "skip" => {
+                            let (n, nq) = bool_expr(b, ci, q)?; q = nq; q = ci.expect(q, ")")?;
+                            let len = b.coll_op(crate::ssa::CollOp::Len, &[recv]);
+                            let is_take = m == "take";
+                            let zero = b.const_i64(0);
+                            let start = if is_take { zero } else { n };
+                            let list = recv;
+                            let end_cell = b.ref_new(len);
+                            if is_take { let lt = b.bin(BinOp::Lt, n, len); b.if_else(lt, |c| { c.ref_set(end_cell, n); Ok(()) }, |c| { c.ref_set(end_cell, len); Ok(()) }).map_err(|e| alloc::format!("{}", e))?; }
+                            let end = b.ref_get(end_cell);
+                            let icell = b.ref_new(start);
+                            let acc = b.coll_op(crate::ssa::CollOp::NewList, &[]);
+                            b.while_loop(
+                                |bb| { let i = bb.ref_get(icell); Ok(bb.bin(BinOp::Lt, i, end)) },
+                                |bb| {
+                                    let i = bb.ref_get(icell);
+                                    let elem = bb.coll_op(crate::ssa::CollOp::ListGet, &[list, i]);
+                                    bb.builtin(crate::ir::B::Append, &[acc, elem], crate::ssa::Ty::Unit);
+                                    let one = bb.const_i64(1); let ni = bb.bin(BinOp::Add, i, one); bb.ref_set(icell, ni); Ok(())
+                                },
+                            ).map_err(|e| alloc::format!("{}", e))?;
+                            return Ok((acc, q));
+                        }
                         "map" | "filter" | "fold" => {
                             // map/filter/fold(|x| expr [, init]) — inline the lambda body in a loop.
                             // Parse the lambda `|params| body` token range.
