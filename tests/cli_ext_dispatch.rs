@@ -39,8 +39,8 @@ const LIB: &str = "export fn twice(x: i64) -> i64 { return x * 2; }\n";
 fn plain_easyc_dispatches_app_languages_by_extension() {
     // Skip if the easyc binary isn't built next to the test binary.
     if !easyc_bin().exists() { eprintln!("easyc not built; skipping"); return; }
-    // (Faleth->Faleth module calls use the `module.func` convention and have their own tests; here we
-    //  exercise the four non-systems languages calling a Faleth export.)
+    // Faleth (systems) also uses the unified unprefixed convention now, alongside the qualified one.
+    assert_eq!(compile_and_run("fn main() -> i64 { return twice(21); }", "faleth", LIB), 42, ".faleth");
     assert_eq!(compile_and_run("fun main() -> i64 { return twice(21) }", "kael", LIB), 42, ".kael");
     assert_eq!(compile_and_run("fn main() -> i64 { return twice(21); }", "ruven", LIB), 42, ".ruven");
     assert_eq!(compile_and_run("func main() -> Int { return twice(21); }", "sylth", LIB), 42, ".sylth");

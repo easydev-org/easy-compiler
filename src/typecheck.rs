@@ -184,11 +184,16 @@ impl<'a> Checker<'a> {
                     }
                     return Ok(Ty::I64);
                 }
-                let (params, ret) = self
-                    .sigs
-                    .get(name)
-                    .cloned()
-                    .ok_or_else(|| self.err(format!("call to undefined function `{}`", name)))?;
+                // Resolve the callee: a local function, or (unified import convention) a bare
+                // function name exported by any imported module. The module's signature is in the
+                // shared type ctx; an unambiguous bare name resolves directly.
+                let (params, ret) = if let Some(sig) = self.sigs.get(name).cloned() {
+                    sig
+                } else if let Some(sig) = self.bare_module_sig(name) {
+                    sig
+                } else {
+                    return Err(self.err(format!("call to undefined function `{}`", name)));
+                };
                 if args.len() != params.len() {
                     return Err(self.err(format!(
                         "`{}` expects {} args, got {}",
@@ -207,6 +212,21 @@ impl<'a> Checker<'a> {
                 Ok(ret)
             }
         }
+    }
+
+    /// Look up a bare (unprefixed) function name across imported modules. Returns the type text as
+    /// (params as Ty, ret Ty) if exactly one module exports it. This backs the unified import
+    /// convention: any language calls an imported `export fn` by its plain name.
+    fn bare_module_sig(&self, name: &str) -> Option<(alloc::vec::Vec<Ty>, Ty)> {
+        let mods = self.mods?;
+        let mut hits = alloc::vec::Vec::new();
+        for m in mods.modules.values() {
+            if let Some(f) = m.func(name) { hits.push(f); }
+        }
+        if hits.len() != 1 { return None; }
+        let f = hits[0];
+        let params = f.params.iter().map(|(_, t)| t.clone()).collect();
+        Some((params, f.ret.clone()))
     }
 
     /// Type of an lvalue (addressable place).

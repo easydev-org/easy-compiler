@@ -467,19 +467,30 @@ pub fn lower_ssa(src: &str) -> Result<SP, String> {
 pub fn lower_ssa_with_modules(src: &str, modules: &[(String, String)]) -> Result<SP, String> {
     let expanded = crate::flint_str::expand(src)?;
     let mut prog: Program = crate::frontend::parse(&expanded)?;
-    // parse + qualify each imported module's functions
+    // Merge each imported module's functions qualified as `module.func` (so qualified calls keep
+    // working) AND add an unprefixed alias (module + the bare name) when it is free, so the unified
+    // plain-name convention also resolves. Both call forms stay valid.
     let mut merged = prog.clone();
+    let mut taken: alloc::collections::BTreeSet<String> = merged.funcs.iter().map(|f| f.name.clone()).collect();
+    let mut aliases: alloc::vec::Vec<crate::frontend::Func> = alloc::vec::Vec::new();
     for (name, msrc) in modules {
         let mexp = crate::flint_str::expand(msrc)?;
         let mut mp = crate::frontend::parse(&mexp)?;
         for f in &mut mp.funcs {
-            f.name = format!("{}.{}", name, f.name);
-            // qualify internal calls too
+            let bare = f.name.clone();
+            f.name = format!("{}.{}", name, bare);
             qualify_calls(&mut f.body, name);
+            if !taken.contains(&bare) {
+                let mut alias = f.clone();
+                alias.name = bare.clone();
+                aliases.push(alias);
+                taken.insert(bare);
+            }
         }
         merged.funcs.extend(mp.funcs);
         merged.structs.extend(mp.structs);
     }
+    merged.funcs.extend(aliases);
     crate::mono::monomorphize(&mut merged).map_err(|e| format!("flint ssa: mono: {}", e))?;
     prog = merged;
     lower_program(&prog)
