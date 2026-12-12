@@ -58,7 +58,7 @@ const OP_I64_EXTEND_I32_U: u8 = 0xad;
 const OP_I64_SUB: u8 = 0x7d;
 const OP_I64_MUL: u8 = 0x7e;
 const OP_I64_DIV_S: u8 = 0x7f;
-const OP_I64_REM_S: u8 = 0x80;
+const OP_I64_REM_S: u8 = 0x81;
 const OP_I64_EQZ: u8 = 0x50;
 const OP_I64_EQ: u8 = 0x51;
 const OP_I64_NE: u8 = 0x52;
@@ -908,7 +908,16 @@ fn compile_func(f: &Func, field_index: &alloc::collections::BTreeMap<String, u32
     let str_set = wasm_str_regs(f);
     let layout = Layout { pc: pc_local, ret: ret_local, field_index, nfields, list_set: &list_set, dict_set: &dict_set, strings, str_set: &str_set, func_base };
     // Zero/static-target closures: register -> (target func index, captured regs).
+    // Pre-scan every block (blocks are emitted in REVERSE order below, so a MakeClosure in an
+    // earlier block must be visible when a later-emitted block's CallInd/CallInd2/Apply is compiled).
     let mut clo: alloc::collections::BTreeMap<u32, (u16, Vec<Reg>)> = alloc::collections::BTreeMap::new();
+    for b in &f.blocks {
+        for ins in &b.insts {
+            if let Inst::MakeClosure(r, fidx, caps) = ins {
+                clo.insert(*r, (*fidx, caps.clone()));
+            }
+        }
+    }
 
     let mut body = Vec::new();
     // locals: `extra` i64 (registers nparams..nregs-1), 1 i32 (pc), 1 i64 (ret).
@@ -1455,6 +1464,10 @@ fn emit_inst(out: &mut Vec<u8>, l: &Layout, f: &Func, ins: &Inst, clo: &mut allo
                 emit_str_replace(out, l, args[0], args[1], args[2], *r);
             } else if matches!(b, crate::ir::B::Split) && args.len()==2 && l.str_set.contains(&args[0]) && l.str_set.contains(&args[1]) {
                 emit_str_split(out, l, args[0], args[1], *r);
+            } else if matches!(b, crate::ir::B::IndexOf | crate::ir::B::Contains) && args.len() == 2 {
+                // linear scan: for i in 0..len: if list[i] == val -> found.  IndexOf returns i or -1;
+                // Contains returns 1/0.  `args[0]` is the list, `args[1]` the value.
+                emit_list_search(out, l, args[0], args[1], *r, matches!(b, crate::ir::B::Contains));
             } else { i64c(out, 0); lset(out, lreg(l, *r)); }
         }
         Inst::NewRec(r, fields) => {
@@ -1505,6 +1518,58 @@ fn emit_inst(out: &mut Vec<u8>, l: &Layout, f: &Func, ins: &Inst, clo: &mut allo
     }
     let _ = (dst, f);
     Ok(())
+}
+
+/// `r = list.indexOf(val)` (or `list.contains(val)` when `as_bool`): linear scan comparing i64
+/// elements; IndexOf yields the index or -1, Contains yields 1/0. Uses a small loop with locals.
+fn emit_list_search(out: &mut Vec<u8>, l: &Layout, list: Reg, val: Reg, r: Reg, as_bool: bool) {
+    // result local holds -1 initially (or 0 for contains). Reuse the ret scratch? We need two i64
+    // temporaries: index i and len. Use the layout's ret local for i and pc? Cleaner: allocate two
+    // extra locals is not possible here (locals declared up front). Use stack via memory scratch at
+    // LIST_SEARCH_SCRATCH (48 bytes): +0 len, +8 i, +16 result, +24 val, +32 list.
+    const S: i32 = 0x2F000; // scratch just below STR_DATA (0x30000)
+    // store list, val, len, i=0, result=-1
+    i32c(out, S+32); lget(out, lreg(l, list)); out.push(OP_I64_STORE); uleb(out,3); uleb(out,0);
+    i32c(out, S+24); lget(out, lreg(l, val)); out.push(OP_I64_STORE); uleb(out,3); uleb(out,0);
+    i32c(out, S+0); lget(out, lreg(l, list)); out.push(OP_I32_WRAP_I64); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); out.push(OP_I64_STORE); uleb(out,3); uleb(out,0);
+    i32c(out, S+8); i64c(out, 0); out.push(OP_I64_STORE); uleb(out,3); uleb(out,0);
+    i32c(out, S+16); i64c(out, -1); out.push(OP_I64_STORE); uleb(out,3); uleb(out,0);
+    // loop: block/loop. condition i < len && result == -1
+    out.push(OP_BLOCK); out.push(BLOCK_EMPTY); // exit
+    out.push(OP_LOOP); out.push(BLOCK_EMPTY);  // continue
+    // if !(i < len) -> br exit (depth 1)
+    i32c(out, S+8); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0);
+    i32c(out, S+0); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0);
+    out.push(OP_I64_LT_S);
+    out.push(OP_I32_EQZ); out.push(OP_BR_IF); uleb(out, 1);
+    // if result != -1 (already found) -> br exit
+    i32c(out, S+16); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); i64c(out, -1); out.push(OP_I64_NE);
+    out.push(OP_BR_IF); uleb(out, 1);
+    // elem = list[i] : addr = list + 16 + i*8
+    i32c(out, S+32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); out.push(OP_I32_WRAP_I64);
+    i32c(out, S+8); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); i64c(out, 8); out.push(OP_I64_MUL); i64c(out, 16); out.push(OP_I64_ADD); out.push(OP_I32_WRAP_I64); out.push(OP_I32_ADD);
+    out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0);
+    // compare to val
+    i32c(out, S+24); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0);
+    out.push(OP_I64_EQ);
+    // if equal -> result = i ; (for contains set 1)
+    out.push(OP_IF); out.push(BLOCK_EMPTY);
+    i32c(out, S+16);
+    if as_bool { i64c(out, 1); } else { i32c(out, S+8); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); }
+    out.push(OP_I64_STORE); uleb(out,3); uleb(out,0);
+    out.push(OP_END);
+    // i += 1
+    i32c(out, S+8); i32c(out, S+8); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); i64c(out, 1); out.push(OP_I64_ADD); out.push(OP_I64_STORE); uleb(out,3); uleb(out,0);
+    out.push(OP_BR); uleb(out, 0); // continue loop
+    out.push(OP_END); // end loop
+    out.push(OP_END); // end block
+    // result: if contains -> 1 if result==1 else 0 (already stored as 1/0-ish). For IndexOf result stays -1 or i.
+    if as_bool {
+        i32c(out, S+16); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); i64c(out, 0); out.push(OP_I64_GT_S);
+        out.push(OP_I64_EXTEND_I32_U); lset(out, lreg(l, r));
+    } else {
+        i32c(out, S+16); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); lset(out, lreg(l, r));
+    }
 }
 
 fn emit_bin(out: &mut Vec<u8>, l: &Layout, r: Reg, op: BinOp, a: Reg, b: Reg) -> Result<(), String> {
@@ -1580,7 +1645,31 @@ pub fn ssa_wasm_supported(p: &Program) -> bool {
 }
 
 fn build_module(program: &Program) -> Result<Vec<u8>, String> {
-    let funcs = &program.funcs;
+    // Reachability from main (func 0). Unreachable functions may use higher-order constructs
+    // (Apply on a closure *parameter*, etc.) that the wasm backend emits via static dispatch only;
+    // replace them with a trivial stub so they don't block compilation and can never be called.
+    let mut reach: alloc::collections::BTreeSet<usize> = alloc::collections::BTreeSet::new();
+    if !program.funcs.is_empty() {
+        let mut st = alloc::vec![0usize];
+        while let Some(fi) = st.pop() {
+            if !reach.insert(fi) { continue; }
+            if let Some(f) = program.funcs.get(fi) {
+                for b in &f.blocks { for ins in &b.insts { match ins {
+                    Inst::Call(_, t, _) => st.push(*t as usize),
+                    Inst::MakeClosure(_, t, _) => st.push(*t as usize),
+                    Inst::FnAddr(_, t) => st.push(*t as usize),
+                    Inst::GenNew(_, t, _) => st.push(*t as usize),
+                    Inst::SpawnTask(_, t, _) => st.push(*t as usize),
+                    _ => {}
+                } } }
+            }
+        }
+    }
+    let stub = crate::ssa_native::stub_func();
+    let owned: alloc::vec::Vec<Func> = program.funcs.iter().enumerate()
+        .map(|(i, f)| if reach.contains(&i) { f.clone() } else { stub.clone() })
+        .collect();
+    let funcs = &owned;
     // Global record field layout (union of every field used by NewRec/FieldGet/FieldSet, sorted).
     let mut names: alloc::collections::BTreeSet<&str> = alloc::collections::BTreeSet::new();
     for f in funcs {

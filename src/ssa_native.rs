@@ -119,7 +119,7 @@ fn make_isa() -> Result<alloc::sync::Arc<dyn cranelift_codegen::isa::TargetIsa>,
 
 /// A trivial SSA function returning 0, used as a placeholder for unreachable functions that use
 /// instructions outside the native subset (they can never be called, so a stub is safe).
-fn stub_func() -> Func {
+pub(crate) fn stub_func() -> Func {
     use crate::ssa::{Block, Term};
     Func {
         name: String::from("__native_stub"),
