@@ -75,3 +75,11 @@ fn nested_generators_on_wasm() {
     assert_eq!(run_jade_wasm("fun inner(k: i64) -> i64 { yield(k)\nyield(k*10) }\nfun outer() -> i64 { for i in [1,2] { for v in inner(i) { yield(v) } } }\nfun main() { for v in outer() { print(v) } }", "nestgen").unwrap(), vec!["1","10","2","20"]);
     assert_eq!(run_jade_wasm("fun g(a: i64) -> i64 { yield(a)\nyield(a+1) }\nfun main() { val x = g(10)\nval y = g(20)\nfor v in x { print(v) }\nfor v in y { print(v) } }", "twogen").unwrap(), vec!["10","11","20","21"]);
 }
+
+#[test]
+fn sorted_by_on_wasm() {
+    if !have_node() { return; }
+    // sortedBy/sortedByDescending are builtins now (inline lambda -> static CallInd), so they run on wasm.
+    assert_eq!(run_jade_wasm("fun main() { val s = [3,1,2].sortedBy { x -> x }\nprint(s[0])\nprint(s[1])\nprint(s[2]) }", "sb_asc").unwrap(), vec!["1","2","3"]);
+    assert_eq!(run_jade_wasm("fun main() { val s = [3,1,2].sortedByDescending { x -> x }\nprint(s[0])\nprint(s[1])\nprint(s[2]) }", "sb_desc").unwrap(), vec!["3","2","1"]);
+}

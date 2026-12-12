@@ -1868,6 +1868,20 @@ impl Checker {
                             let ot = self.check_expr(&args[0]);
                             match ot { Ty::List(other) => return Ty::List(Box::new(Ty::Pair(Box::new(elem.clone()), other))), other => { self.fail(format!("`zip` needs a list, got `{}`", other.show())); return Ty::List(Box::new(elem)); } }
                         }
+                        "sortedBy" => {
+                            if args.len() != 1 { self.fail("`sortedBy(f)` takes 1 lambda".into()); }
+                            let at = self.check_expr(&args[0]);
+                            if let Ty::Fn(a, _) = &at { if **a != elem { self.fail(format!("`sortedBy` lambda must take `{}`", elem.show())); } }
+                            else { self.fail("`sortedBy` needs a lambda".into()); }
+                            return Ty::List(Box::new(elem.clone()));
+                        }
+                        "sortedByDescending" | "sorted_by_descending" => {
+                            if args.len() != 1 { self.fail("`sortedByDescending(f)` takes 1 lambda".into()); }
+                            let at = self.check_expr(&args[0]);
+                            if let Ty::Fn(a, _) = &at { if **a != elem { self.fail(format!("`sortedByDescending` lambda must take `{}`", elem.show())); } }
+                            else { self.fail("`sortedByDescending` needs a lambda".into()); }
+                            return Ty::List(Box::new(elem.clone()));
+                        }
                         "zipWithNext" | "zip_with_next" => {
                             if !args.is_empty() { self.fail("`zipWithNext()` takes no args".into()); }
                             return Ty::List(Box::new(Ty::Pair(Box::new(elem.clone()), Box::new(elem.clone()))));
@@ -2532,7 +2546,8 @@ fn is_builtin_method(name: &str) -> bool {
         | "upper" | "lower" | "trim" | "uppercase" | "lowercase" | "find" | "replace"
         | "split" | "starts_with" | "ends_with" | "substring" | "to_int" | "toString" | "to_string"
         | "size" | "zip" | "zipWithNext" | "zip_with_next" | "isNotEmpty" | "is_not_empty"
-        | "distinct" | "flatMap" | "groupBy" | "associateBy" | "associateWith" | "associate" | "chunked" | "windowed" | "flatten" | "zipWith" | "indexOf" | "take" | "drop")
+        | "distinct" | "flatMap" | "groupBy" | "associateBy" | "associateWith" | "associate" | "chunked" | "windowed" | "flatten" | "zipWith" | "indexOf" | "take" | "drop"
+        | "sortedBy" | "sortedByDescending" | "sorted_by_descending")
 }
 
 /// Extension functions: short-name -> (receiver type, return type, mangled fn name).
@@ -2831,16 +2846,6 @@ fun [i64].countBy(pred: (i64) -> bool) -> i64 { var c = 0
   for x in self { if pred(x) { c = c + 1 } }
   return c }
 fun [i64].sumOf(g: (i64) -> i64) -> i64 { return self.fold(0) { a, x -> a + g(x) } }
-fun [i64].sortedBy(key: (i64) -> i64) -> [i64] { var r: [i64] = []
-  for x in self { r = r + [x] }
-  var i = 1
-  while i < r.len() { var j = i
-    while j > 0 && key(r[j-1]) > key(r[j]) { val t = r[j-1]
-      r[j-1] = r[j]
-      r[j] = t
-      j = j - 1 }
-    i = i + 1 }
-  return r }
 fun [i64].minBy(key: (i64) -> i64) -> i64 { if self.len() == 0 { return 0 }
   var best = self[0]
   var bestk = key(self[0])
@@ -2861,16 +2866,6 @@ fun [i64].sortedDescending() -> [i64] { var r: [i64] = []
   var i = 1
   while i < r.len() { var j = i
     while j > 0 && r[j-1] < r[j] { val t = r[j-1]
-      r[j-1] = r[j]
-      r[j] = t
-      j = j - 1 }
-    i = i + 1 }
-  return r }
-fun [i64].sortedByDescending(key: (i64) -> i64) -> [i64] { var r: [i64] = []
-  for x in self { r = r + [x] }
-  var i = 1
-  while i < r.len() { var j = i
-    while j > 0 && key(r[j-1]) < key(r[j]) { val t = r[j-1]
       r[j-1] = r[j]
       r[j] = t
       j = j - 1 }
@@ -2953,6 +2948,13 @@ fn infer_recv_ty(e: &Expr, env: &BTreeMap<String, Ty>, structs: &BTreeMap<String
             }
         }
         // chunked/windowed return a list of lists, so `.size` on the result is recognized.
+        // sortedBy/sortedByDescending return a list of the receiver's element type.
+        Expr::Method(recv2, m, _) if m == "sortedBy" || m == "sortedByDescending" || m == "sorted_by_descending" => {
+            match infer_recv_ty(recv2, env, structs, gens) {
+                Some(Ty::List(t)) => Some(Ty::List(t)),
+                _ => Some(Ty::List(Box::new(Ty::Int))),
+            }
+        }
         Expr::Method(recv2, m, _) if m == "chunked" || m == "windowed" => {
             let et = match infer_recv_ty(recv2, env, structs, gens) {
                 Some(Ty::List(t)) => *t,
@@ -4156,6 +4158,77 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
                         Ok(())
                     }).map_err(|e| format!("{}", e))?;
                 acc
+            } else if mname == "sortedBy" || mname == "sortedByDescending" || mname == "sorted_by_descending" {
+                // Copy into a fresh list, then stable-ish insertion sort by key(x). The key lambda is
+                // the inline-lambda reg fv, so CallInd stays statically resolvable on AOT/wasm.
+                let fv = jssa_expr(b, &args[0], fns)?;
+                let desc = mname != "sortedBy";
+                let n = b.coll_op(CollOp::Len, &[r]);
+                let zero = b.const_i64(0);
+                let arr = b.coll_op(CollOp::NewList, &[]);
+                let list = r;
+                let ic = b.ref_new(zero);
+                b.while_loop(
+                    |bb| { let i = bb.ref_get(ic); Ok(bb.bin(BinOp::Lt, i, n)) },
+                    |bb| {
+                        let i = bb.ref_get(ic);
+                        let e = bb.coll_op(CollOp::ListGet, &[list, i]);
+                        bb.builtin(B::Append, &[arr, e], STy::Unit);
+                        let one = bb.const_i64(1);
+                        let ni = bb.bin(BinOp::Add, i, one);
+                        bb.ref_set(ic, ni);
+                        Ok(())
+                    }).map_err(|e| format!("{}", e))?;
+                // insertion sort: for i in 1..n { j=i; while j>0 && cmp(arr[j-1],arr[j]) { swap } }
+                let one = b.const_i64(1);
+                let icell = b.ref_new(one);
+                b.while_loop(
+                    |bb| { let i = bb.ref_get(icell); Ok(bb.bin(BinOp::Lt, i, n)) },
+                    |bb| {
+                        let i = bb.ref_get(icell);
+                        let jc = bb.ref_new(i);
+                        bb.while_loop(
+                            |c| {
+                                let j = c.ref_get(jc);
+                                let z = c.const_i64(0);
+                                let gt0 = c.bin(BinOp::Gt, j, z);
+                                // Guard the comparison behind j>0 so we never index arr[-1] or call the
+                                // key on a Unit (the interpreter's `&&` is NOT short-circuiting).
+                                let false0 = c.const_bool(false);
+                                let cmp_out = c.ref_new(false0);
+                                c.if_else(gt0,
+                                    |d| {
+                                        let j2 = d.ref_get(jc);
+                                        let one = d.const_i64(1);
+                                        let jm1 = d.bin(BinOp::Sub, j2, one);
+                                        let a = d.coll_op(CollOp::ListGet, &[arr, jm1]);
+                                        let bv = d.coll_op(CollOp::ListGet, &[arr, j2]);
+                                        let ka = d.call_ind(fv, a);
+                                        let kb = d.call_ind(fv, bv);
+                                        let cmp = if desc { d.bin(BinOp::Lt, ka, kb) } else { d.bin(BinOp::Gt, ka, kb) };
+                                        d.ref_set(cmp_out, cmp);
+                                        Ok(())
+                                    },
+                                    |d| { let f = d.const_bool(false); d.ref_set(cmp_out, f); Ok(()) })?;
+                                Ok(c.ref_get(cmp_out))
+                            },
+                            |c| {
+                                let j = c.ref_get(jc);
+                                let one = c.const_i64(1);
+                                let jm1 = c.bin(BinOp::Sub, j, one);
+                                let a = c.coll_op(CollOp::ListGet, &[arr, jm1]);
+                                let bbv = c.coll_op(CollOp::ListGet, &[arr, j]);
+                                c.coll_op(CollOp::DictSet, &[arr, jm1, bbv]);
+                                c.coll_op(CollOp::DictSet, &[arr, j, a]);
+                                c.ref_set(jc, jm1);
+                                Ok(())
+                            })?;
+                        let one = bb.const_i64(1);
+                        let ni = bb.bin(BinOp::Add, i, one);
+                        bb.ref_set(icell, ni);
+                        Ok(())
+                    }).map_err(|e| format!("{}", e))?;
+                arr
             } else if mname == "associateWith" {
                 // Map<T,V>: key = element, value = lambda(element).
                 let fv = jssa_expr(b, &args[0], fns)?;
