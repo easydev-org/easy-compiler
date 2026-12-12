@@ -668,6 +668,10 @@ impl Interp {
         match v {
             SVal::Cell(i) => self.cells.get(*i).map(|x| self.deep_resolve(x)).unwrap_or(SVal::Unit),
             SVal::List(vs) => SVal::List(vs.iter().map(|x| self.deep_resolve(x)).collect()),
+            // A numeric vec (Gorn `vec(n)` arrays are cell-backed SVal::Vec) presents to collection
+            // builtins (Sum/Contains/MinList/Join/...) as a list of Ints, so the same builtins work
+            // for both representation styles.
+            SVal::Vec(vs) => SVal::List(vs.iter().map(|x| SVal::Int(*x)).collect()),
             SVal::Tuple(vs) => SVal::Tuple(vs.iter().map(|x| self.deep_resolve(x)).collect()),
             SVal::Dict(kv) => SVal::Dict(kv.iter().map(|(k, val)| (self.deep_resolve(k), self.deep_resolve(val))).collect()),
             other => other.clone(),

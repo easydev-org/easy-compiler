@@ -61,7 +61,7 @@ pub struct Dialect { pub print_kw: &'static str }
 
 /// What kind of storage a name refers to.
 #[derive(Clone)]
-enum Var { Scalar, Array(u16), Vec, StrList } // Array(n)=numeric array; StrList=[str] from split
+enum Var { Scalar, Array(u16), Vec, StrList, List } // Array(n)=numeric array; StrList/List=SSA lists
 
 struct Ci {
     toks: Vec<Tk>,
@@ -300,9 +300,12 @@ fn stmt(b: &mut FnBuilder, ci: &mut Ci, p: usize) -> Result<usize, String> {
             // Detect `... .split(...)` initialiser -> mark the var as a string-list (so later [i]/.len()
             // use list ops, giving string elements) rather than a numeric array.
             let is_split = { let mut q = p; let mut found = false; while let Some(t) = ci.peek(q) { match t { Tk::Op(o) if o == ";" || o == "}" => break, Tk::Id(id) if id == "split" => { found = true; break; }, _ => {} } q += 1; } found };
+            let is_list_lit = matches!(ci.peek(p), Some(Tk::Op(o)) if o == "[");
+            // Producing methods that yield a list (reversed/sorted) also mark the var as a list.
+            let is_list_method = { let mut q = p; let mut found = false; while let Some(t) = ci.peek(q) { match t { Tk::Op(o) if o == ";" || o == "}" => break, Tk::Id(id) if id == "reversed" || id == "reverse" || id == "sorted" => { found = true; break; }, _ => {} } q += 1; } found };
             let (r, np) = bool_expr(b, ci, p)?;
             b.define(&name, r);
-            ci.vars.insert(name, if is_split { Var::StrList } else { Var::Scalar });
+            ci.vars.insert(name, if is_split { Var::StrList } else if is_list_lit || is_list_method { Var::List } else { Var::Scalar });
             Ok(np)
         }
         Some(Tk::Id(w)) if w == "send" => {
@@ -513,6 +516,17 @@ fn factor(b: &mut FnBuilder, ci: &mut Ci, p: usize) -> Result<(Reg, usize), Stri
         Some(Tk::Str(s)) => Ok((b.const_str(&s), p + 1)),
         Some(Tk::Op(o)) if o == "(" => { let (r, q) = bool_expr(b, ci, p + 1)?; let q = ci.expect(q, ")")?; Ok((r, q)) }
         Some(Tk::Op(o)) if o == "-" => { let (r, q) = factor(b, ci, p + 1)?; Ok((b.neg(r), q)) }
+        // List literal `[a, b, c]` -> NewList (a real list, so collection builtins apply).
+        Some(Tk::Op(o)) if o == "[" => {
+            let mut q = p + 1;
+            let mut elems: Vec<Reg> = Vec::new();
+            while !matches!(ci.peek(q), Some(Tk::Op(o)) if o == "]") {
+                let (r, nq) = bool_expr(b, ci, q)?; q = nq; elems.push(r);
+                if matches!(ci.peek(q), Some(Tk::Op(o)) if o == ",") { q += 1; }
+            }
+            q += 1;
+            Ok((b.coll_op(crate::ssa::CollOp::NewList, &elems), q))
+        }
         Some(Tk::Id(n)) => {
             // function call
             if matches!(ci.peek(p + 1), Some(Tk::Op(o)) if o == "(") && ci.fns.contains_key(&n) {
@@ -540,7 +554,7 @@ fn factor(b: &mut FnBuilder, ci: &mut Ci, p: usize) -> Result<(Reg, usize), Stri
                     q = ci.expect(q, "(")?;
                     let recv = b.load(&n).unwrap_or_else(|_| b.const_i64(0));
                     match m.as_str() {
-                        "len" => { q = ci.expect(q, ")")?; if matches!(ci.vars.get(&n), Some(Var::StrList)) { return Ok((b.coll_op(crate::ssa::CollOp::Len, &[recv]), q)); } return Ok((b.vec_op(VecOp::Len, &[recv]), q)); }
+                        "len" => { q = ci.expect(q, ")")?; if matches!(ci.vars.get(&n), Some(Var::StrList) | Some(Var::List)) { return Ok((b.coll_op(crate::ssa::CollOp::Len, &[recv]), q)); } return Ok((b.vec_op(VecOp::Len, &[recv]), q)); }
                         "chars" => { q = ci.expect(q, ")")?; return Ok((b.str_char_count(recv), q)); }
                         // String methods (shared SSA builtins): upper/lower/trim/find/replace/split/bytes.
                         "upper" | "uppercase" => { q = ci.expect(q, ")")?; return Ok((b.builtin(crate::ir::B::Upper, &[recv], crate::ssa::Ty::Str), q)); }
@@ -549,7 +563,15 @@ fn factor(b: &mut FnBuilder, ci: &mut Ci, p: usize) -> Result<(Reg, usize), Stri
                         "find" => { let (a, nq) = bool_expr(b, ci, q)?; q = nq; q = ci.expect(q, ")")?; return Ok((b.builtin(crate::ir::B::Find, &[recv, a], crate::ssa::Ty::I64), q)); }
                         "replace" => { let (a, nq) = bool_expr(b, ci, q)?; q = nq; q = ci.expect(q, ",")?; let (c, nq2) = bool_expr(b, ci, q)?; q = nq2; q = ci.expect(q, ")")?; return Ok((b.builtin(crate::ir::B::Replace, &[recv, a, c], crate::ssa::Ty::Str), q)); }
                         "split" => { let (a, nq) = bool_expr(b, ci, q)?; q = nq; q = ci.expect(q, ")")?; return Ok((b.builtin(crate::ir::B::Split, &[recv, a], crate::ssa::Ty::Unit), q)); }
-                        "get" => { let (i, nq) = bool_expr(b, ci, q)?; q = nq; q = ci.expect(q, ")")?; if matches!(ci.vars.get(&n), Some(Var::StrList)) { return Ok((b.coll_op(crate::ssa::CollOp::ListGet, &[recv, i]), q)); } return Ok((b.vec_op(VecOp::Get, &[recv, i]), q)); }
+                        "get" => { let (i, nq) = bool_expr(b, ci, q)?; q = nq; q = ci.expect(q, ")")?; if matches!(ci.vars.get(&n), Some(Var::StrList) | Some(Var::List)) { return Ok((b.coll_op(crate::ssa::CollOp::ListGet, &[recv, i]), q)); } return Ok((b.vec_op(VecOp::Get, &[recv, i]), q)); }
+                        "sum" => { q = ci.expect(q, ")")?; return Ok((b.builtin(crate::ir::B::Sum, &[recv], crate::ssa::Ty::I64), q)); }
+                        "min" => { q = ci.expect(q, ")")?; return Ok((b.builtin(crate::ir::B::MinList, &[recv], crate::ssa::Ty::I64), q)); }
+                        "max" => { q = ci.expect(q, ")")?; return Ok((b.builtin(crate::ir::B::MaxList, &[recv], crate::ssa::Ty::I64), q)); }
+                        "contains" => { let (a, nq) = bool_expr(b, ci, q)?; q = nq; q = ci.expect(q, ")")?; return Ok((b.builtin(crate::ir::B::Contains, &[recv, a], crate::ssa::Ty::Bool), q)); }
+                        "indexOf" | "index_of" => { let (a, nq) = bool_expr(b, ci, q)?; q = nq; q = ci.expect(q, ")")?; return Ok((b.builtin(crate::ir::B::IndexOf, &[recv, a], crate::ssa::Ty::I64), q)); }
+                        "reversed" | "reverse" => { q = ci.expect(q, ")")?; return Ok((b.builtin(crate::ir::B::Reversed, &[recv], crate::ssa::Ty::Unit), q)); }
+                        "first" => { q = ci.expect(q, ")")?; let z = b.const_i64(0); if matches!(ci.vars.get(&n), Some(Var::StrList) | Some(Var::List)) { return Ok((b.coll_op(crate::ssa::CollOp::ListGet, &[recv, z]), q)); } return Ok((b.vec_op(VecOp::Get, &[recv, z]), q)); }
+                        "last" => { q = ci.expect(q, ")")?; let one = b.const_i64(1); if matches!(ci.vars.get(&n), Some(Var::StrList) | Some(Var::List)) { let ln = b.coll_op(crate::ssa::CollOp::Len, &[recv]); let ix = b.bin(BinOp::Sub, ln, one); return Ok((b.coll_op(crate::ssa::CollOp::ListGet, &[recv, ix]), q)); } let ln = b.vec_op(VecOp::Len, &[recv]); let ix = b.bin(BinOp::Sub, ln, one); return Ok((b.vec_op(VecOp::Get, &[recv, ix]), q)); }
                         "push" => { let (v, nq) = bool_expr(b, ci, q)?; q = nq; q = ci.expect(q, ")")?; let h = b.vec_op(VecOp::Push, &[recv, v]); b.define(&n, h); return Ok((h, q)); }
                         "set" => { let (i, nq) = bool_expr(b, ci, q)?; q = nq; q = ci.expect(q, ",")?; let (v, nq2) = bool_expr(b, ci, q)?; q = nq2; q = ci.expect(q, ")")?; let _ = b.vec_op(VecOp::Set, &[recv, i, v]); return Ok((b.const_i64(0), q)); }
                         _ => return Err(alloc::format!("unknown method `{}`", m)),
@@ -562,8 +584,8 @@ fn factor(b: &mut FnBuilder, ci: &mut Ci, p: usize) -> Result<(Reg, usize), Stri
                 let mut q = p + 2;
                 let (idx, nq) = bool_expr(b, ci, q)?; q = nq;
                 q = ci.expect(q, "]")?;
-                if matches!(ci.vars.get(&n), Some(Var::StrList)) {
-                    // string-list element (0-based): preserve the element (a str), then allow a
+                if matches!(ci.vars.get(&n), Some(Var::StrList) | Some(Var::List)) {
+                    // list element (0-based): preserve the element (a str), then allow a
                     // postfix method chain on the element (e.g. parts[1].len(), parts[0].upper()).
                     let mut cur = b.coll_op(crate::ssa::CollOp::ListGet, &[base, idx]);
                     while matches!(ci.peek(q), Some(Tk::Op(o)) if o == ".") {
