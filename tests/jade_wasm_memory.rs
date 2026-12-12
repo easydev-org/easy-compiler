@@ -337,3 +337,29 @@ fn string_compare_wasm() {
         }
     }
 }
+
+#[test]
+fn string_index_and_substring_wasm() {
+    // s[i] -> byte value; substring(s,start,end) -> new packed string.
+    let mut f = FnBuilder::new("main", &[]);
+    let s = f.const_str("abc"); let i = f.const_i64(1);
+    let c = f.coll_op(CollOp::DictGet, &[s, i]); f.print(c); // 'b' = 98
+    let mut pb = ProgramBuilder::new(); pb.add(f.finish());
+    let w = easy_lang_compiler::ssa_wasm::SsaWasmBackend.compile_ssa(&pb.build().unwrap()).expect("wasm");
+    if have_node() { assert_eq!(run_wasm(&w, "sidx").expect("node run"), vec!["98"]); }
+
+    let mut f = FnBuilder::new("main", &[]);
+    let s = f.const_str("hello"); let a = f.const_i64(1); let b = f.const_i64(4);
+    let sub = f.coll_op(CollOp::Slice, &[s, a, b]); f.print(sub);
+    let mut pb = ProgramBuilder::new(); pb.add(f.finish());
+    let w = easy_lang_compiler::ssa_wasm::SsaWasmBackend.compile_ssa(&pb.build().unwrap()).expect("wasm");
+    if have_node() { assert_eq!(run_wasm(&w, "ssub").expect("node run"), vec!["ell"]); }
+
+    // substring then len
+    let mut f = FnBuilder::new("main", &[]);
+    let s = f.const_str("hello"); let a = f.const_i64(1); let b = f.const_i64(4);
+    let sub = f.coll_op(CollOp::Slice, &[s, a, b]); let l = f.coll_op(CollOp::Len, &[sub]); f.print(l);
+    let mut pb = ProgramBuilder::new(); pb.add(f.finish());
+    let w = easy_lang_compiler::ssa_wasm::SsaWasmBackend.compile_ssa(&pb.build().unwrap()).expect("wasm");
+    if have_node() { assert_eq!(run_wasm(&w, "ssublen").expect("node run"), vec!["3"]); }
+}
