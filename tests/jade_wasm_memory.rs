@@ -411,3 +411,23 @@ fn string_find_wasm() {
         }
     }
 }
+
+#[test]
+fn string_replace_wasm() {
+    // replace(hay, from, to) copies hay replacing each non-overlapping `from` with `to`.
+    for (i, (hay, from, to, want)) in [
+        ("hello world", "world", "there", "hello there"),
+        ("aXbXc", "X", "-", "a-b-c"),
+        ("hello", "zzz", "Q", "hello"),
+        ("abc", "b", "", "ac"),
+    ].iter().enumerate() {
+        let mut f = FnBuilder::new("main", &[]);
+        let h = f.const_str(hay); let fr = f.const_str(from); let t = f.const_str(to);
+        let res = f.builtin(easy_lang_compiler::ir::B::Replace, &[h, fr, t], Ty::Str); f.print(res);
+        let mut pb = ProgramBuilder::new(); pb.add(f.finish());
+        let w = easy_lang_compiler::ssa_wasm::SsaWasmBackend.compile_ssa(&pb.build().unwrap()).expect("wasm");
+        if have_node() {
+            assert_eq!(run_wasm(&w, &format!("repl{}", i)).expect("node run"), vec![*want]);
+        }
+    }
+}
