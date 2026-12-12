@@ -34,7 +34,7 @@ fn main() {
         eprintln!("  easyc --manifest <schema> | --surface-layout <ddl|proto|schema> <file> <type>");
         eprintln!("  easyc --gen-stubs <schema> <interface> | --gen-handlers <proto> <service>");
         eprintln!("  easyc --check-calls <schema> <iface> <file.fl> | --check-conformance <schema>");
-        eprintln!("  easyc --json-roundtrip <schema> <type> | --lib-abi <file.fl> [name]");
+        eprintln!("  easyc --json-roundtrip <schema> <type> | --lib-abi <file.fl> [name] | --abi-check <descriptor> <host-major>");
         eprintln!("");
         eprintln!("Env: EASYC_GC_STATS=1 prints per-domain GC counters at exit.");
         std::process::exit(if argv.is_empty() { 2 } else { 0 });
@@ -59,6 +59,28 @@ fn main() {
                 for (f, off, t) in &sl.fields { println!("  +{:<3} {}: {}", off, f, easy_lang_compiler::types::type_name(t)); }
             }
             Err(e) => { eprintln!("layout error: {:?}", e); std::process::exit(1); }
+        }
+        return;
+    }
+
+    // --abi-check <descriptor> <host-major>: verify a library descriptor's ABI version is
+    // compatible with the host's (same data-layout MAJOR). Prints OK / rejects.
+    if argv[0] == "--abi-check" {
+        let (path, host_major) = match (argv.get(1), argv.get(2).and_then(|m| m.parse::<u32>().ok())) {
+            (Some(a), Some(b)) => (a, b),
+            _ => { eprintln!("usage: easyc --abi-check <descriptor.txt> <host-major>"); std::process::exit(2); }
+        };
+        let desc = std::fs::read_to_string(path).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
+        match easy_lang_compiler::library::parse_descriptor_version(&desc) {
+            Some((maj, min)) => {
+                if maj == host_major {
+                    println!("OK: library abi {}.{} compatible with host major {}", maj, min, host_major);
+                } else {
+                    eprintln!("REJECT: library abi major {} != host major {}", maj, host_major);
+                    std::process::exit(3);
+                }
+            }
+            None => { eprintln!("REJECT: descriptor has no abi_version line"); std::process::exit(4); }
         }
         return;
     }

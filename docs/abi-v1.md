@@ -102,9 +102,12 @@ These are **deliberately out of v1**; adding them later must not change any byte
   4/8 bytes, align 4/8.
 - **Opaque handle** (`Handle`): the intended way to pass complex objects is a `u64` id + boundary
   functions. It is not yet a first-class `Type`; languages currently pass structs by pointer.
-- **`abi_version()` handshake**: a module should export `abi_version() -> u32` (`major<<16 | minor`)
-  and the descriptor should carry `size_of` per export, so a host can reject an incompatible module
-  before reading it. Specified here; not yet implemented.
+- **`abi_version()` handshake** — **IMPLEMENTED (text descriptor)**: the library descriptor
+  (`src/library.rs`) emits `abi_version: MAJOR.MINOR` (data-layout version, currently `1.0`), return
+  types are honored (not hard-coded to i64), and a host verifies compatibility with
+  `LibraryAbi::check_compatible` / `easyc --abi-check <descriptor> <host-major>`: same MAJOR required
+  (bytes may differ across majors -> hard reject), MINOR is additive (any minor accepted). Per-export
+  `size_of` in the descriptor is still pending.
 - **Callback ABI** (`fnptr + user_data`): reserved; specify thread/reentrancy rules before first use.
 - **Cross-process free pairing**: `free_bytes` convention is documented but not machine-checked.
 
