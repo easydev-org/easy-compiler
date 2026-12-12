@@ -172,6 +172,37 @@ impl EarthVm {
 
     /// Submit a pre-compiled multi-function Program to run as a domain (used for
     /// programs with user functions / recursion, beyond the single-func Frontend ABI).
+    /// Run a program under supervision: compile once, then run as a supervised child domain; if it
+    /// crashes (a runtime trap, e.g. division by zero), restart it up to `max_restarts` times, then
+    /// escalate. Returns the child domain id; the supervisor log is queryable via
+    /// `rt.supervisor_log(si)` where `si` is the id stored on the job's domain. A crash is any
+    /// `run_program_into` error (trap / divzero / budget). This gives the core languages OTP-style
+    /// restart-on-crash on the shared runtime.
+    pub fn submit_supervised(&mut self, lang: &str, name: &str, source: &str, max_restarts: usize) -> Result<usize, String> {
+        let policy = *self.policies.get(lang).unwrap_or(&GcPolicy::MarkSweep);
+        let prog = match self.plugins.get(lang) {
+            Some(p) => p.lower_ssa(source).map_err(|e| alloc::format!("{}", e))?,
+            None => return Err(format!("unknown language `{}`", lang)),
+        };
+        let dom = self.rt.spawn(name, policy);
+        let si = self.rt.supervise(name, dom, max_restarts);
+        // First run + restart-on-crash loop.
+        loop {
+            let err = crate::ssa::Interp::run_program_into(&prog, &mut self.rt, dom).err();
+            match err {
+                None => { self.rt.supervisors[si].log.push(alloc::string::String::from("ok")); break; }
+                Some(_e) => {
+                    if !self.rt.child_crash(dom) { break; } // escalated (no more restarts)
+                }
+            }
+        }
+        self.jobs.push(Job { language: lang.to_string(), name: name.to_string(), native: true, native_bytes: 0, dom, elf: alloc::vec::Vec::new() });
+        Ok(dom)
+    }
+
+    /// A supervisor's lifecycle log (restart i/N, escalated, ok).
+    pub fn supervisor_log(&self, si: usize) -> Vec<alloc::string::String> { self.rt.supervisor_log(si) }
+
     pub fn submit_program(&mut self, lang: &str, name: &str, prog: crate::ssa::Program) -> usize {
         let policy = *self.policies.get(lang).unwrap_or(&GcPolicy::MarkSweep);
         let dom = self.rt.spawn(name, policy);

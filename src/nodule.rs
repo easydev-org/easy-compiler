@@ -90,8 +90,23 @@ pub struct Domain {
 }
 
 /// The lightweight runtime: a set of domains + the service API they need.
+/// A minimal supervision node (Erlang/OTP-style): it watches one child domain and, on a child
+/// crash, restarts it up to `max_restarts` times, then escalates (the supervisor itself fails).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Supervisor {
+    pub name: String,
+    pub child: usize,
+    pub max_restarts: usize,
+    pub restarts: usize,
+    pub escalated: bool,
+    /// Human-readable lifecycle log (restart i/N, escalated, ok).
+    pub log: Vec<alloc::string::String>,
+}
+
 pub struct Nodule {
     pub domains: Vec<Domain>,
+    /// Supervision tree: each supervisor watches one child domain.
+    pub supervisors: Vec<Supervisor>,
     /// Interop exports: objects referenced by *other* domains (per `Ref`). These are
     /// pinned as extra GC roots of their owner's heap, so a zero-copy reference stays
     /// valid across a collection on the owner side. Reference counts allow multiple
@@ -100,7 +115,7 @@ pub struct Nodule {
 }
 
 impl Nodule {
-    pub fn new() -> Self { Nodule { domains: Vec::new(), exports: Vec::new() } }
+    pub fn new() -> Self { Nodule { domains: Vec::new(), exports: Vec::new(), supervisors: Vec::new() } }
 
     /// Pin `r`'s object as an export root of its owner domain (idempotent add).
     pub fn pin(&mut self, r: Ref) {
@@ -130,6 +145,45 @@ impl Nodule {
     }
 
     pub fn count(&self) -> usize { self.domains.len() }
+
+    /// Register a supervisor watching child domain `child`, allowing up to `max_restarts` restarts
+    /// before escalation. Returns the supervisor id.
+    pub fn supervise(&mut self, name: &str, child: usize, max_restarts: usize) -> usize {
+        self.supervisors.push(Supervisor {
+            name: name.to_string(), child, max_restarts, restarts: 0, escalated: false, log: Vec::new(),
+        });
+        self.supervisors.len() - 1
+    }
+
+    /// Report a crash of `child`. The watching supervisor restarts it (logging `restart i/N`) up to
+    /// the limit; past the limit it escalates (log `escalated`) and returns `false` (not restarted).
+    /// Returns `true` if the child was restarted.
+    pub fn child_crash(&mut self, child: usize) -> bool {
+        let Some(si) = self.supervisors.iter().position(|s| s.child == child) else { return false; };
+        let sp = &mut self.supervisors[si];
+        if sp.escalated { return false; }
+        if sp.restarts < sp.max_restarts {
+            sp.restarts += 1;
+            let r = sp.restarts; let mx = sp.max_restarts; let nm = sp.name.clone();
+            sp.log.push(alloc::format!("restart {}/{}", r, mx));
+            // fresh state for the restarted child domain (clears heap/out/mailbox)
+            if let Some(d) = self.domains.get_mut(child) {
+                d.heap = Heap::new(); d.out.clear(); d.mailbox.clear();
+            }
+            let _ = nm;
+            true
+        } else {
+            sp.escalated = true;
+            let nm = sp.name.clone(); let mx = sp.max_restarts;
+            sp.log.push(alloc::format!("supervisor {} escalated after {} restarts", nm, mx));
+            false
+        }
+    }
+
+    /// The lifecycle log of a supervisor (restart/escalate lines).
+    pub fn supervisor_log(&self, si: usize) -> Vec<alloc::string::String> {
+        self.supervisors.get(si).map(|s| s.log.clone()).unwrap_or_default()
+    }
 
     // ---- runtime services the driver calls (AOT native code or EarthVm's interpreter) ----
 
