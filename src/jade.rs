@@ -1408,7 +1408,8 @@ impl Checker {
             if t != Ty::Str { ck.fail(format!("`{}` expects a str argument, got `{}`", m, t.show())); }
         };
         match mname {
-            "len" => { if !args.is_empty() { self.fail("`len()` takes no args".into()); } Ty::Int }
+            "len" | "size" => { if !args.is_empty() { self.fail("`len()` takes no args".into()); } Ty::Int }
+            "isEmpty" | "isNotEmpty" => { if !args.is_empty() { self.fail(format!("`{}()` takes no args", mname)); } Ty::Bool }
             "upper" | "lower" | "trim" | "uppercase" | "lowercase" => { if !args.is_empty() { self.fail(format!("`{}()` takes no args", mname)); } Ty::Str }
             "to_int" | "toInt" => { if !args.is_empty() { self.fail(format!("`{}()` takes no args", mname)); } Ty::Int }
             "contains" | "starts_with" | "ends_with" => { if args.len() != 1 { self.fail(format!("`{}` takes 1 arg", mname)); } want_str1(self, &args[0], mname); Ty::Bool }
@@ -1819,9 +1820,10 @@ impl Checker {
                                 other => { self.fail(format!("`{}` needs a lambda, got `{}`", mname, other.show())); return Ty::Int; }
                             }
                         }
-                        "len" => { if !args.is_empty() { self.fail("`len()` takes no args".into()); } return Ty::Int; }
+                        "len" | "size" => { if !args.is_empty() { self.fail("`len()` takes no args".into()); } return Ty::Int; }
                         "first" | "last" => { if !args.is_empty() { self.fail(format!("`{}()` takes no args", mname)); } return Ty::Nullable(Box::new(elem)); }
                         "isEmpty" | "is_empty" => { if !args.is_empty() { self.fail(format!("`{}()` takes no args", mname)); } return Ty::Bool; }
+                        "isNotEmpty" | "is_not_empty" => { if !args.is_empty() { self.fail(format!("`{}()` takes no args", mname)); } return Ty::Bool; }
                         "any" | "all" => {
                             if args.len() != 1 { self.fail(format!("`{}` takes 1 lambda", mname)); }
                             let at = self.check_expr(&args[0]);
@@ -1847,6 +1849,10 @@ impl Checker {
                             if args.len() != 1 { self.fail("`zip(other)` takes 1 list".into()); }
                             let ot = self.check_expr(&args[0]);
                             match ot { Ty::List(other) => return Ty::List(Box::new(Ty::Pair(Box::new(elem.clone()), other))), other => { self.fail(format!("`zip` needs a list, got `{}`", other.show())); return Ty::List(Box::new(elem)); } }
+                        }
+                        "zipWithNext" | "zip_with_next" => {
+                            if !args.is_empty() { self.fail("`zipWithNext()` takes no args".into()); }
+                            return Ty::List(Box::new(Ty::Pair(Box::new(elem.clone()), Box::new(elem.clone()))));
                         }
                         "groupBy" => {
                             if args.len() != 1 { self.fail("`groupBy` takes 1 lambda".into()); }
@@ -1995,6 +2001,10 @@ impl Checker {
                     // Map methods: containsKey(k) / getOrDefault(k, default) / getOrNull(k).
                     if let Ty::Map(k, v) = &rt {
                         match mname.as_str() {
+                            // Kotlin: Map.size == Map.entries.size (also `len()` for family consistency).
+                            "size" | "len" | "count" => { if !args.is_empty() { self.fail(format!("`{}()` takes no args", mname)); } return Ty::Int; }
+                            "isEmpty" | "is_empty" => { if !args.is_empty() { self.fail(format!("`{}()` takes no args", mname)); } return Ty::Bool; }
+                            "isNotEmpty" | "is_not_empty" => { if !args.is_empty() { self.fail(format!("`{}()` takes no args", mname)); } return Ty::Bool; }
                             "containsKey" => { if args.len() != 1 { self.fail("`containsKey(k)` takes 1 arg".into()); } let at = self.check_expr(&args[0]); if !self.assignable(&at, k) { self.fail(format!("`containsKey` key `{}` vs `{}`", at.show(), k.show())); } return Ty::Bool; }
                             "getOrDefault" => { if args.len() != 2 { self.fail("`getOrDefault(k, d)` takes 2 args".into()); } let _kt = self.check_expr(&args[0]); let dt = self.check_expr(&args[1]); if !self.assignable(&dt, v) && !self.assignable(v, &dt) { self.fail("`getOrDefault` default type mismatch".into()); } return (**v).clone(); }
                             "getOrNull" => { if args.len() != 1 { self.fail("`getOrNull(k)` takes 1 arg".into()); } self.check_expr(&args[0]); return Ty::Nullable(v.clone()); }
@@ -2062,7 +2072,10 @@ impl Checker {
                     Ty::Map(k, v) => match fname.as_str() {
                         "keys" => Ty::List(k),
                         "values" => Ty::List(v),
-                        other => { self.fail(format!("map has no field `{}` (use keys/values)", other)); Ty::Int }
+                        // Kotlin-style properties on a map.
+                        "size" | "count" => Ty::Int,
+                        "isEmpty" | "isNotEmpty" => Ty::Bool,
+                        other => { self.fail(format!("map has no field `{}` (use keys/values/size/isEmpty)", other)); Ty::Int }
                     },
                     Ty::Pair(a, b) => match fname.as_str() {
                         "first" => *a,
@@ -2089,6 +2102,17 @@ impl Checker {
                             Some((_, fty)) => fty,
                             None => { self.fail(format!("struct `{}` has no field `{}`", sname, fname)); Ty::Int }
                         } }
+                    },
+                    // Kotlin-style properties on lists.
+                    Ty::List(_) => match fname.as_str() {
+                        "size" | "count" => Ty::Int,
+                        "isEmpty" | "isNotEmpty" => Ty::Bool,
+                        other => { self.fail(format!("list has no field `{}` (use size/isEmpty, or a method)", other)); Ty::Int }
+                    },
+                    Ty::Str => match fname.as_str() {
+                        "length" => Ty::Int,
+                        "isEmpty" | "isNotEmpty" => Ty::Bool,
+                        other => { self.fail(format!("str has no field `{}`", other)); Ty::Int }
                     },
                     other => { self.fail(format!("field access on non-struct `{}`", other.show())); Ty::Int }
                 }
@@ -2437,7 +2461,9 @@ fn is_builtin_method(name: &str) -> bool {
         "len" | "first" | "last"
         | "isEmpty" | "is_empty" | "count" | "map" | "filter" | "forEach"
         | "upper" | "lower" | "trim" | "uppercase" | "lowercase" | "find" | "replace"
-        | "split" | "starts_with" | "ends_with" | "substring" | "to_int" | "toString" | "to_string")
+        | "split" | "starts_with" | "ends_with" | "substring" | "to_int" | "toString" | "to_string"
+        | "size" | "zip" | "zipWithNext" | "zip_with_next" | "isNotEmpty" | "is_not_empty"
+        | "distinct" | "flatMap" | "groupBy" | "associateBy" | "indexOf" | "take" | "drop")
 }
 
 /// Extension functions: short-name -> (receiver type, return type, mangled fn name).
@@ -2929,6 +2955,24 @@ fn rewrite_ext_typed_stmt(st: &mut Stmt, env: &mut BTreeMap<String, Ty>, exts: &
     }
 }
 fn rewrite_ext_typed_expr(e: &mut Expr, env: &mut BTreeMap<String, Ty>, exts: &BTreeMap<String, alloc::vec::Vec<(Ty, Ty, String)>>, structs: &BTreeMap<String, alloc::vec::Vec<(String, Ty)>>, gens: &BTreeMap<String, Ty>) {
+    // Kotlin-style collection properties: rewrite `.size`/`.length`/`.isEmpty`/`.isNotEmpty` on a
+    // list/map/str receiver into the equivalent zero-arg method, BEFORE struct-field handling (so a
+    // struct field that happens to be named `size` is untouched — the receiver type disambiguates).
+    if let Expr::Field(recv, fname) = e {
+        let prop_method = match fname.as_str() {
+            "size" | "length" | "isEmpty" | "isNotEmpty" => Some(fname.clone()),
+            _ => None,
+        };
+        if let Some(m) = prop_method {
+            let rt = infer_recv_ty(recv, env, structs, gens);
+            let is_coll = matches!(rt, Some(Ty::List(_)) | Some(Ty::Map(..)) | Some(Ty::Str));
+            if is_coll {
+                let recv_e = (**recv).clone();
+                let mnorm = if m == "length" { "len".to_string() } else { m };
+                *e = Expr::Method(Box::new(recv_e), mnorm, Vec::new());
+            }
+        }
+    }
     match e {
         Expr::Method(recv, mname, args) => {
             rewrite_ext_typed_expr(recv, env, exts, structs, gens);
@@ -3853,8 +3897,12 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
                         }).map_err(|e| format!("{}", e))?;
                     b.ref_get(cnt)
                 }
-            } else if mname == "len" {
+            } else if mname == "len" || mname == "size" {
                 b.coll_op(CollOp::Len, &[r])
+            } else if mname == "isNotEmpty" || mname == "is_not_empty" {
+                let len = b.coll_op(CollOp::Len, &[r]);
+                let zero = b.const_i64(0);
+                b.bin(BinOp::Gt, len, zero)
             } else if mname == "zip" {
                 let other = jssa_expr(b, &args[0], fns)?;
                 let len_a = b.coll_op(CollOp::Len, &[r]);
@@ -3878,6 +3926,32 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
                         bb.builtin(B::Append, &[acc, pair], STy::Unit);
                         let one = bb.const_i64(1);
                         let ni = bb.bin(BinOp::Add, i, one);
+                        bb.ref_set(icell, ni);
+                        Ok(())
+                    }).map_err(|e| format!("{}", e))?;
+                acc
+            } else if mname == "zipWithNext" || mname == "zip_with_next" {
+                // pairs (self[i], self[i+1]) for i in 0..len-1
+                let len = b.coll_op(CollOp::Len, &[r]);
+                let zero = b.const_i64(0);
+                let icell = b.ref_new(zero);
+                let acc = b.coll_op(CollOp::NewList, &[]);
+                let list = r;
+                b.while_loop(
+                    |bb| {
+                        let i = bb.ref_get(icell);
+                        let one = bb.const_i64(1);
+                        let lim = bb.bin(BinOp::Sub, len, one);
+                        Ok(bb.bin(BinOp::Lt, i, lim))
+                    },
+                    |bb| {
+                        let i = bb.ref_get(icell);
+                        let ea = bb.coll_op(CollOp::ListGet, &[list, i]);
+                        let one = bb.const_i64(1);
+                        let ni = bb.bin(BinOp::Add, i, one);
+                        let eb = bb.coll_op(CollOp::ListGet, &[list, ni]);
+                        let pair = bb.new_rec(&[("first", ea), ("second", eb)]);
+                        bb.builtin(B::Append, &[acc, pair], STy::Unit);
                         bb.ref_set(icell, ni);
                         Ok(())
                     }).map_err(|e| format!("{}", e))?;

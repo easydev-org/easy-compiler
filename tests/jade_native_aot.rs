@@ -266,3 +266,17 @@ fn native_split_elements_are_strings() {
     assert_eq!(run_native_out("fun main() -> i64 { var p = \"x,y,z\".split(\",\")\nprint(p[0] + p[1] + p[2])\nreturn 0 }").1, "xyz\n");
     assert_eq!(run_native_out("fun main() -> i64 { var p = \"ab,cd\".split(\",\")\nprint(p[1].uppercase())\nreturn 0 }").1, "CD\n");
 }
+
+#[test]
+fn native_collection_properties_and_zip_with_next() {
+    // Kotlin-style properties lower to the same Len op on the native backend.
+    assert_eq!(run_native_out("fun main() { print([1,2,3].size) }").1, "3\n");
+    assert_eq!(run_native_out("fun main() { print([].isEmpty) }").1, "1\n");
+    assert_eq!(run_native_out("fun main() { print([1].isNotEmpty) }").1, "1\n");
+    assert_eq!(run_native_out("fun main() { print(\"hello\".length) }").1, "5\n");
+    assert_eq!(run_native_out("fun main() { val m = [1,2,3].associateBy { x -> x }\nprint(m.size) }").1, "3\n");
+    // struct field named `size` is not a property.
+    assert_eq!(run_native_out("struct S { size: i64 }\nfun main() { val s = S { size: 7 }\nprint(s.size) }").1, "7\n");
+    // zipWithNext adjacent pairs.
+    assert_eq!(run_native_out("fun main() { print([1,2,3,4].zipWithNext().len()) }").1, "3\n");
+}
