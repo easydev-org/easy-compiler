@@ -1,0 +1,7 @@
+// A Jade (GC language) library exporting the SAME canonical ABI as Flint/Graphite.
+// Functions named `export_*` are part of the ABI (the prefix is stripped: `add`, `distance`).
+// Complex objects cross as Handle ids; errors as Result. Same descriptor generator as every language.
+struct Point { x: i64, y: i64 }
+fun export_add(a: i64, b: i64) -> i64 { return a + b }
+fun export_distance(p: Point) -> i64 { return p.x + p.y }
+fun main() { print(export_add(1, 2)) }

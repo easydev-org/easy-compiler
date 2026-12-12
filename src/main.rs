@@ -34,7 +34,7 @@ fn main() {
         eprintln!("  easyc --manifest <schema> | --surface-layout <ddl|proto|schema> <file> <type>");
         eprintln!("  easyc --gen-stubs <schema> <interface> | --gen-handlers <proto> <service>");
         eprintln!("  easyc --check-calls <schema> <iface> <file.fl> | --check-conformance <schema>");
-        eprintln!("  easyc --json-roundtrip <schema> <type> | --lib-abi <file.fl> [name] | --abi-check <descriptor> <host-major> | --abi-check-sizes <descriptor> <lib.fl> | --abi-check-ownership <lib.fl>");
+        eprintln!("  easyc --json-roundtrip <schema> <type> | --lib-abi <file.fl|.jad> [name] | --abi-check <descriptor> <host-major> | --abi-check-sizes <descriptor> <lib.fl> | --abi-check-ownership <lib.fl>");
         eprintln!("");
         eprintln!("Env: EASYC_GC_STATS=1 prints per-domain GC counters at exit.");
         std::process::exit(if argv.is_empty() { 2 } else { 0 });
@@ -135,8 +135,16 @@ fn main() {
         let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --lib-abi <file.fl> [name]"); std::process::exit(2); } };
         let name = argv.get(2).cloned().unwrap_or_else(|| "lib".to_string());
         let src = std::fs::read_to_string(file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
-        let prog = easy_lang_compiler::frontend::parse(&src).unwrap_or_else(|e| { eprintln!("parse: {}", e); std::process::exit(1); });
-        let abi = easy_lang_compiler::library::library_abi(&prog);
+        // Language-independent ABI: pick the frontend by extension. Flint (`.fl`) and Jade (`.jad`)
+        // both feed the SAME descriptor generator via an `AbiSurface`; any family language can add a
+        // case here by producing an AbiSurface from its own types.
+        let abi = if file.ends_with(".jad") {
+            let surface = easy_lang_compiler::jade::abi_surface(&src).unwrap_or_else(|e| { eprintln!("jade: {}", e); std::process::exit(1); });
+            easy_lang_compiler::library::library_abi_from_surface(&surface)
+        } else {
+            let prog = easy_lang_compiler::frontend::parse(&src).unwrap_or_else(|e| { eprintln!("parse: {}", e); std::process::exit(1); });
+            easy_lang_compiler::library::library_abi(&prog)
+        };
         print!("{}", abi.render(&name));
         return;
     }

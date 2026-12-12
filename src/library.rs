@@ -193,33 +193,102 @@ fn is_release_export(name: &str, params: &[(String, AbiTy)], ret: &AbiTy) -> boo
 }
 
 /// Build the library ABI from a program's `export fn`s.
-pub fn library_abi(program: &Program) -> LibraryAbi {
-    let env = env_from_program(program);
-    let size_of = |t: &str| -> usize {
-        type_text_to_shared(t, &env)
-            .and_then(|ty| crate::abi::layout_of(&env, &ty).ok())
-            .map(|l| l.size)
-            .unwrap_or(0)
-    };
+/// A **language-independent** export surface: one entry per exported function, with the type of each
+/// parameter/return expressed as the shared `types::Type`. Any frontend (Flint, Jade, Quartz, ...)
+/// produces this from its own type system; `library_abi_from_surface` then generates the SAME
+/// descriptor (version, @size_of, by-value/by-ptr, ownership) regardless of source language.
+#[derive(Clone, Debug, Default)]
+pub struct AbiSurface {
+    /// Exported functions in declaration order.
+    pub exports: Vec<AbiExport>,
+    /// Schema/struct types referenced by signatures (so sizes/passing can be computed).
+    pub types: TypeEnv,
+}
+
+/// One function in an `AbiSurface` (language-independent).
+#[derive(Clone, Debug)]
+pub struct AbiExport {
+    pub name: String,
+    /// (param name, param type) in order.
+    pub params: Vec<(String, Type)>,
+    pub ret: Type,
+    /// True if the param type is a borrowed reference (`ref T`): passed by pointer, and a struct
+    /// return of such a param is caller-owned. (Represented in the Type as the pointee; this flag
+    /// carries the ref-ness the shared `Type` IR does not model at the ABI level.)
+    pub param_refs: Vec<bool>,
+    /// True if the whole export returns a borrowed reference (`ref T`).
+    pub ret_ref: bool,
+}
+
+fn abi_ty_of(t: &Type, is_ref: bool) -> AbiTy {
+    if is_ref { return AbiTy::Ptr(crate::types::type_name(t)); }
+    match t {
+        Type::Int { .. } | Type::Float { .. } => AbiTy::I64,
+        Type::Bool => AbiTy::Bool,
+        Type::Handle => AbiTy::Handle,
+        Type::Str | Type::List(_) => AbiTy::Ptr(crate::types::type_name(t)),
+        Type::Named(n) => AbiTy::Ptr(n.clone()),
+        _ => AbiTy::Ptr(crate::types::type_name(t)),
+    }
+}
+
+/// Build the library ABI from a language-independent `AbiSurface`. This is the shared path every
+/// frontend uses; `library_abi(program)` (Flint) is a thin adapter over it, and other languages
+/// (Jade/Quartz/Graphite) build an `AbiSurface` from their own type info.
+pub fn library_abi_from_surface(surface: &AbiSurface) -> LibraryAbi {
+    let env = &surface.types;
     let mut functions = Vec::new();
-    for f in &program.funcs {
-        if !f.is_export { continue; }
-        let params: Vec<(String, AbiTy)> = f.params.iter().map(|(n, t)| (n.clone(), abi_ty(t))).collect();
-        let param_sizes: Vec<usize> = f.params.iter().map(|(_, t)| size_of(t)).collect();
-        let param_passing: alloc::vec::Vec<crate::abi::Passing> = f.params.iter().map(|(_, t)| {
-            match type_text_to_shared(t, &env) {
-                Some(ty) if !matches!(abi_ty(t), AbiTy::Ptr(_) if t.trim().starts_with("ref ")) =>
-                    crate::abi::passing(&env, &ty),
-                _ => crate::abi::Passing::ByRef, // ref T and pointers are by reference
-            }
-        }).collect();
-        let ret = abi_ty(&f.ret_ty);
-        let ret_size = size_of(&f.ret_ty);
-        let returns_buffer = returns_heap_buffer(&f.ret_ty);
-        let returns_handle = returns_handle_ty(&f.ret_ty);
-        functions.push(AbiFn { name: f.name.clone(), params, ret, param_sizes, ret_size, param_passing, returns_buffer, returns_handle });
+    for e in &surface.exports {
+        let params: Vec<(String, AbiTy)> = e.params.iter().enumerate()
+            .map(|(i, (n, t))| (n.clone(), abi_ty_of(t, e.param_refs.get(i).copied().unwrap_or(false))))
+            .collect();
+        let param_sizes: Vec<usize> = e.params.iter()
+            .map(|(_, t)| crate::abi::layout_of(env, t).map(|l| l.size).unwrap_or(0)).collect();
+        let param_passing: alloc::vec::Vec<crate::abi::Passing> = e.params.iter().enumerate()
+            .map(|(i, (_, t))| if e.param_refs.get(i).copied().unwrap_or(false) {
+                crate::abi::Passing::ByRef
+            } else { crate::abi::passing(env, t) })
+            .collect();
+        let ret = abi_ty_of(&e.ret, e.ret_ref);
+        let ret_size = crate::abi::layout_of(env, &e.ret).map(|l| l.size).unwrap_or(0);
+        let returns_buffer = !e.ret_ref && returns_buffer_type(&e.ret);
+        let returns_handle = !e.ret_ref && matches!(e.ret, Type::Handle);
+        functions.push(AbiFn { name: e.name.clone(), params, ret, param_sizes, ret_size, param_passing, returns_buffer, returns_handle });
     }
     LibraryAbi { functions, major: ABI_MAJOR, minor: ABI_MINOR }
+}
+
+/// Is a (shared `Type`) return an owned heap buffer (a struct value or fixed array)? Scalars, str,
+/// handles, and borrowed refs are not.
+fn returns_buffer_type(t: &Type) -> bool {
+    matches!(t, Type::Named(_) | Type::List(_))
+}
+
+/// Build an `AbiSurface` from a Flint program's `export fn`s (the Flint adapter). Any other frontend
+/// can construct an `AbiSurface` directly from its own `types::Type`s and call
+/// `library_abi_from_surface`.
+pub fn surface_from_flint(program: &Program) -> AbiSurface {
+    let env = env_from_program(program);
+    let mut exports = Vec::new();
+    for f in &program.funcs {
+        if !f.is_export { continue; }
+        let mut params = Vec::new();
+        let mut param_refs = Vec::new();
+        for (pn, pt) in &f.params {
+            let is_ref = pt.trim().starts_with("ref ");
+            let ty = type_text_to_shared(pt, &env).unwrap_or(Type::I64);
+            params.push((pn.clone(), ty));
+            param_refs.push(is_ref);
+        }
+        let ret = type_text_to_shared(&f.ret_ty, &env).unwrap_or(Type::I64);
+        let ret_ref = f.ret_ty.trim().starts_with("ref ");
+        exports.push(AbiExport { name: f.name.clone(), params, ret, param_refs, ret_ref });
+    }
+    AbiSurface { exports, types: env }
+}
+
+pub fn library_abi(program: &Program) -> LibraryAbi {
+    library_abi_from_surface(&surface_from_flint(program))
 }
 
 #[derive(Debug, PartialEq, Eq)]

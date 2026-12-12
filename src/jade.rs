@@ -4799,6 +4799,52 @@ fn jssa_stmts(b: &mut Sb, stmts: &[Stmt], fns: &alloc::collections::BTreeMap<Str
 }
 
 /// Lower a Jade program to the canonical SSA IR.
+/// Build a language-independent ABI surface from a Jade module. A top-level function whose name
+/// starts with `export_` is part of the ABI (the prefix is stripped, so `fun export_add(..)` becomes
+/// ABI `add`). Jade `Ty`s map to the shared `types::Type`, so the SAME descriptor generator
+/// (version / @size / by-value / ownership) applies — proof the ABI is not Flint-specific and a GC
+/// language can export it (complex objects cross as Handle ids / Results).
+pub fn abi_surface(src: &str) -> Result<crate::library::AbiSurface, String> {
+    check(src).map_err(|e| format!("{}", e))?;
+    let mut p = P { t: lex(src)?, i: 0, type_params: Vec::new(), type_bounds: BTreeMap::new(), no_is: false, imports: Vec::new(), async_next: false };
+    let (_enums, _ifaces, structs, _objs, funcs) = p.parse_program()?;
+    let mut env = crate::types::TypeEnv::new();
+    for sd in &structs {
+        let fields: alloc::vec::Vec<(String, crate::types::Type)> =
+            sd.fields.iter().map(|(n, t)| (n.clone(), jade_ty_to_shared(t))).collect();
+        if !fields.is_empty() { let _ = env.define(&sd.name, crate::types::TypeDef::Struct { params: Vec::new(), fields }); }
+    }
+    let mut exports = alloc::vec::Vec::new();
+    for f in &funcs {
+        let Some(abi_name) = f.name.strip_prefix("export_") else { continue };
+        let params: alloc::vec::Vec<(String, crate::types::Type)> =
+            f.params.iter().map(|(n, t)| (n.clone(), jade_ty_to_shared(t))).collect();
+        let param_refs = alloc::vec![false; params.len()];
+        let ret = jade_ty_to_shared(&f.ret);
+        exports.push(crate::library::AbiExport { name: abi_name.to_string(), params, ret, param_refs, ret_ref: false });
+    }
+    Ok(crate::library::AbiSurface { exports, types: env })
+}
+
+/// Map a Jade `Ty` to the shared canonical `types::Type` (the ABI's single type source).
+fn jade_ty_to_shared(t: &Ty) -> crate::types::Type {
+    use crate::types::Type as T;
+    match t {
+        Ty::Int => T::I64,
+        Ty::Bool => T::Bool,
+        Ty::Str => T::Str,
+        Ty::List(e) => T::List(alloc::boxed::Box::new(jade_ty_to_shared(e))),
+        Ty::Map(k, _v) => T::List(alloc::boxed::Box::new(jade_ty_to_shared(k))),
+        Ty::Struct(n) => T::Named(n.clone()),
+        Ty::Nullable(i) => T::Optional(alloc::boxed::Box::new(jade_ty_to_shared(i))),
+        Ty::Result(o, e) => T::Result(alloc::boxed::Box::new(jade_ty_to_shared(o)), alloc::boxed::Box::new(jade_ty_to_shared(e))),
+        Ty::Pair(a, _b) => T::List(alloc::boxed::Box::new(jade_ty_to_shared(a))),
+        Ty::Fn(..) | Ty::Fn2(..) | Ty::FnN(..) => T::Handle,
+        Ty::Param(_) => T::I64,
+        Ty::Void => T::I64,
+    }
+}
+
 pub fn lower_ssa(src: &str) -> Result<SP, String> {
     check(src).map_err(|e| format!("{}", e))?;
     let mut p = P { t: lex(src)?, i: 0, type_params: Vec::new(), type_bounds: BTreeMap::new(), no_is: false, imports: Vec::new(), async_next: false };
