@@ -152,7 +152,7 @@ jobs:
           export PATH="$HOME/.cargo/bin:$PATH"
           cargo build --bin easyc
           ./target/debug/easyc --lib-abi examples/hashmap.fl map | tee /tmp/abi.txt
-          grep -q "fn map_put(m: \*Map@16, k: i64@8, v: i64@8) -> i64@8" /tmp/abi.txt
+          grep -q "fn map_put(m: \*Map@16 by ptr, k: i64@8 by value, v: i64@8 by value) -> i64@8" /tmp/abi.txt
           ! grep -q internal_helper /tmp/abi.txt
           # static link: export fn + caller in one binary, direct call, zero marshalling
           ./target/debug/easyc examples/counter.fl -o /tmp/c.elf --target linux

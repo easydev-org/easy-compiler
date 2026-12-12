@@ -110,6 +110,10 @@ pub struct AbiFn {
     /// pointer). Such an export hands ownership across the boundary and MUST have a paired free
     /// export (see `check_ownership`). A bare integer handle (`i64`) is caller-owned and not flagged.
     pub returns_buffer: bool,
+    /// SysV-style passing class for each parameter (by value vs by pointer). Small scalar-only
+    /// aggregates (<=16B) are ByValue (register parity with the C ABI); larger/aggregate-containing
+    /// structs and `ref T` are ByRef.
+    pub param_passing: alloc::vec::Vec<crate::abi::Passing>,
     /// True if this export returns an opaque `Handle` (u64 id to a module-owned object). Such an
     /// export hands a live object across the boundary and MUST have a paired release export
     /// (`release`/`handle_release`/`release_*`) so the object can be freed (see `check_ownership`).
@@ -202,11 +206,18 @@ pub fn library_abi(program: &Program) -> LibraryAbi {
         if !f.is_export { continue; }
         let params: Vec<(String, AbiTy)> = f.params.iter().map(|(n, t)| (n.clone(), abi_ty(t))).collect();
         let param_sizes: Vec<usize> = f.params.iter().map(|(_, t)| size_of(t)).collect();
+        let param_passing: alloc::vec::Vec<crate::abi::Passing> = f.params.iter().map(|(_, t)| {
+            match type_text_to_shared(t, &env) {
+                Some(ty) if !matches!(abi_ty(t), AbiTy::Ptr(_) if t.trim().starts_with("ref ")) =>
+                    crate::abi::passing(&env, &ty),
+                _ => crate::abi::Passing::ByRef, // ref T and pointers are by reference
+            }
+        }).collect();
         let ret = abi_ty(&f.ret_ty);
         let ret_size = size_of(&f.ret_ty);
         let returns_buffer = returns_heap_buffer(&f.ret_ty);
         let returns_handle = returns_handle_ty(&f.ret_ty);
-        functions.push(AbiFn { name: f.name.clone(), params, ret, param_sizes, ret_size, returns_buffer, returns_handle });
+        functions.push(AbiFn { name: f.name.clone(), params, ret, param_sizes, ret_size, param_passing, returns_buffer, returns_handle });
     }
     LibraryAbi { functions, major: ABI_MAJOR, minor: ABI_MINOR }
 }
@@ -273,7 +284,16 @@ impl LibraryAbi {
             let ps: Vec<String> = f.params.iter().enumerate()
                 .map(|(i, (n, t))| {
                     let sz = f.param_sizes.get(i).copied().unwrap_or(0);
-                    if sz > 0 { format!("{}: {}@{}", n, abi_name(t), sz) } else { format!("{}: {}", n, abi_name(t)) }
+                    let by_value = matches!(f.param_passing.get(i), Some(crate::abi::Passing::ByValue));
+                    // A small scalar-only struct passed by value is not a pointer: drop the `*` sigil.
+                    let mut tname = abi_name(t);
+                    if by_value && tname.starts_with('*') { tname = tname.trim_start_matches('*').to_string(); }
+                    let pass = match f.param_passing.get(i) {
+                        Some(crate::abi::Passing::ByValue) => " by value",
+                        Some(crate::abi::Passing::ByRef) => " by ptr",
+                        None => "",
+                    };
+                    if sz > 0 { format!("{}: {}@{}{}", n, tname, sz, pass) } else { format!("{}: {}{}", n, tname, pass) }
                 })
                 .collect();
             let ret = if f.ret_size > 0 { format!("{}@{}", abi_name(&f.ret), f.ret_size) } else { abi_name(&f.ret) };
@@ -434,7 +454,7 @@ mod tests {
         let p = frontend::parse(LIB).unwrap();
         let abi = library_abi(&p);
         let text = abi.render("map");
-        assert!(text.contains("fn map_put(m: *Map@8, k: i64@8, v: i64@8) -> i64@8"), "descriptor: {}", text);
+        assert!(text.contains("fn map_put(m: *Map@8 by ptr, k: i64@8 by value, v: i64@8 by value) -> i64@8"), "descriptor: {}", text);
         assert!(text.contains("fn get_flag() -> bool@1"), "return type + size rendered");
         assert!(!text.contains("helper"));
         assert!(text.contains(&format!("abi_version: {}.{}", ABI_MAJOR, ABI_MINOR)));

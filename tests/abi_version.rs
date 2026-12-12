@@ -22,7 +22,7 @@ fn descriptor_has_version_and_sizes_types() {
     // internal fn excluded; return types honored
     assert!(!text.contains("hidden"));
     assert!(text.contains("fn counter_ok() -> bool@1"), "bool ret @1: {}", text);
-    assert!(text.contains("fn counter_inc(c: *Counter@8, by: i64@8) -> i64@8"), "inc sig+size: {}", text);
+    assert!(text.contains("fn counter_inc(c: *Counter@8 by ptr, by: i64@8 by value) -> i64@8"), "inc sig+size: {}", text);
 }
 
 #[test]

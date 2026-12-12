@@ -119,6 +119,65 @@ pub fn struct_layout(env: &TypeEnv, name: &str, stack: &mut Vec<String>) -> Resu
     Ok(StructLayout { fields: out, layout: Layout::new(size, max_align) })
 }
 
+/// How a value of a type crosses an in-process ABI boundary (SysV-style calling convention).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Passing {
+    /// Passed in registers/on the stack by value (scalars, and SMALL scalar-only aggregates).
+    ByValue,
+    /// Passed as a pointer to caller-owned/borrowed memory (large aggregates, arrays, borrowed refs).
+    ByRef,
+}
+
+/// Maximum size of an aggregate that may be passed BY VALUE in registers (two 8-byte words = 16B),
+/// matching the SysV/most-ABI "small aggregate" rule. Keeps hot-path small structs register-passed
+/// (parity with the C ABI) while large aggregates/arrays stay by pointer.
+pub const SMALL_AGGREGATE_MAX: usize = 16;
+
+/// Classify how `ty` is passed across an in-process boundary:
+///   * scalars (int/bool/float), str/[T] (two words), enum (u32), optional/result of small payloads,
+///     and a struct whose canonical size is <= 16B AND all fields are scalars -> `ByValue`;
+///   * a larger struct, or one containing any by-ref/aggregate field -> `ByRef`.
+///
+/// This is additivity-safe: it changes only the *calling convention* choice for a subset of structs
+/// (the small ones), not any data layout byte; a value's memory layout (size/align/offsets) is
+/// identical whether passed by value or behind a pointer.
+pub fn passing(env: &TypeEnv, ty: &Type) -> Passing {
+    match ty {
+        Type::Int { .. } | Type::Float { .. } | Type::Bool | Type::Str | Type::List(_)
+        | Type::Handle | Type::Param(_) => Passing::ByValue,
+        // enum is a u32 tag; optional/result classify by their payload size
+        Type::Named(n) => match env.get(n) {
+            Some(TypeDef::Enum { .. }) => Passing::ByValue,
+            _ => {
+                match layout_of(env, ty) {
+                    Ok(l) if l.size <= SMALL_AGGREGATE_MAX && struct_is_all_scalar(env, n) => Passing::ByValue,
+                    _ => Passing::ByRef,
+                }
+            }
+        },
+        Type::Optional(inner) | Type::Result(inner, _) => {
+            // a small tagged value (tag+payload) that fits in the small-aggregate window is by value
+            match layout_of(env, ty) {
+                Ok(l) if l.size <= SMALL_AGGREGATE_MAX => passing(env, inner),
+                _ => Passing::ByRef,
+            }
+        }
+    }
+}
+
+/// True if a named struct's fields are all scalar-like (no nested structs/aggregates that would make
+/// by-value register passing ambiguous). Recurses through flattened field layouts conservatively.
+fn struct_is_all_scalar(env: &TypeEnv, name: &str) -> bool {
+    match env.get(name) {
+        Some(TypeDef::Struct { fields, .. }) => fields.iter().all(|(_, fty)| match fty {
+            Type::Int { .. } | Type::Float { .. } | Type::Bool | Type::Handle => true,
+            // str/[T]/optional/result/named -> not "all scalar" for the small-by-value rule
+            _ => false,
+        }),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

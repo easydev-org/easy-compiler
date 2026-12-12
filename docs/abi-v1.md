@@ -86,7 +86,12 @@ on bytes; a consumer must know which path it is on.
 ## 5. Machine contract (specified; version evolves independently of the layout)
 
 - **Calling convention**: 64-bit SysV-style on x86-64 (reuse cranelift/the platform; do not invent a
-  new one). Structs are passed **by pointer**; `i64`/`bool` by value. Stack 16-byte aligned at call.
+  new one). Scalars (`iN`/`bool`/`f32`/`f64`), `str`/`[T]`, enums and **small scalar-only aggregates
+  (size <= 16B)** are passed **by value**; larger structs, aggregate-containing structs, arrays and
+  `ref T` are passed **by pointer**. Stack 16-byte aligned at call. The small-aggregate class
+  (`abi::passing` / `SMALL_AGGREGATE_MAX = 16`) is **parity with the C ABI** and **additive**: it
+  chooses the calling form only, never changes a data-layout byte (`tests/abi_small_aggregate.rs` —
+  `Small{2×i64}` -> `by value`, `Big{3×i64}` & `ref Small` -> `by ptr`; the struct stays 16 bytes).
   **Verified** by `tests/abi_calling_convention.rs` (real multi-arg scalar call + struct-by-pointer
   call through the native backend; wrong convention would change the result).
 - **Symbols**: no implicit name mangling. Exports are listed in the neutral descriptor
