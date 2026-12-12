@@ -372,7 +372,7 @@ impl<'a> Ck<'a> {
                 for a in args { let _ = self.check_expr(a); }
                 // String/collection methods: case/trim/replace return Str; len/find/bytes/index-of Int.
                 match m.as_str() {
-                    "upper" | "uppercase" | "lower" | "lowercase" | "trim" | "replace" => Kind::Int,
+                    "reversed" | "reverse" | "sorted" | "enumerate" => Kind::List,
                     _ => Kind::Int,
                 }
             }
@@ -548,6 +548,15 @@ fn q_expr(b: &mut Sb, e: &Expr, cx: &QCtx, vars: &alloc::collections::BTreeMap<S
                 "push" => { b.builtin(B::Append, &[rv, aregs[0]], STy::Unit); rv }
                 "first" => { let z = b.const_i64(0); b.coll_op(crate::ssa::CollOp::ListGet, &[rv, z]) }
                 "last" => { let ln = b.coll_op(crate::ssa::CollOp::Len, &[rv]); let one = b.const_i64(1); let ix = b.bin(crate::ssa::BinOp::Sub, ln, one); b.coll_op(crate::ssa::CollOp::ListGet, &[rv, ix]) }
+                "sum" => b.builtin(B::Sum, &[rv], STy::I64),
+                "min" => b.builtin(B::MinList, &[rv], STy::I64),
+                "max" => b.builtin(B::MaxList, &[rv], STy::I64),
+                "contains" => b.builtin(B::Contains, &[rv, aregs[0]], STy::Bool),
+                "indexOf" | "index_of" => b.builtin(B::IndexOf, &[rv, aregs[0]], STy::I64),
+                "reversed" | "reverse" => b.builtin(B::Reversed, &[rv], STy::Unit),
+                "sorted" => b.builtin(B::Sorted, &[rv], STy::Unit),
+                "isEmpty" | "is_empty" => { let ln = b.coll_op(crate::ssa::CollOp::Len, &[rv]); let z = b.const_i64(0); b.bin(crate::ssa::BinOp::Eq, ln, z) }
+                "join" => b.builtin(B::Join, &[aregs[0], rv], STy::Str),
                 "upper" | "uppercase" => b.builtin(B::Upper, &[rv], STy::Str),
                 "lower" | "lowercase" => b.builtin(B::Lower, &[rv], STy::Str),
                 "trim" => b.builtin(B::Strip, &[rv], STy::Str),

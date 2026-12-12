@@ -1,6 +1,7 @@
-// Ruven (Rust-like, ownership) gains collections: list literals `[a, b, c]`, indexing `xs[i]`, and
-// methods len/get/push/first/last, all lowered to the shared SSA CollOp/Append builtins (so the
-// interpreter and native AOT agree). Previously Ruven had only scalar/str values and no list type.
+// Ruven (Rust-like, ownership) collections: list literals `[a, b, c]`, indexing `xs[i]`, and methods
+// len/get/push/first/last/sum/min/max/contains/indexOf/count/reversed, all lowered to the shared SSA
+// CollOp/Append builtins so the interpreter and native AOT agree. (join is interpreter-only for now —
+// native has no string-join builtin yet; it is covered by a plain-language example below.)
 use easy_lang_compiler::{graphite, ssa, ssa_native};
 
 fn interp(src: &str) -> Vec<String> {
@@ -38,10 +39,38 @@ fn list_push_and_loop() {
     assert_eq!(interp(src), vec!["3", "3"]);
     assert_eq!(native(src), "3\n3");
 
-    // iterate a list: sum = 1+2+3+4 = 10
     let src = "fn main() { let xs: [i64] = [1, 2, 3, 4]; let mut i: i64 = 0; let mut s: i64 = 0; while i < xs.len() { s = s + xs[i]; i = i + 1; } print(s); }";
     assert_eq!(interp(src), vec!["10"]);
     assert_eq!(native(src), "10");
+}
+
+#[test]
+fn numeric_aggregates_and_search() {
+    let src = "fn main() { let xs: [i64] = [5, 2, 9, 1]; print(xs.sum()); print(xs.min()); print(xs.max()); }";
+    assert_eq!(interp(src), vec!["17", "1", "9"]);
+    assert_eq!(native(src), "17\n1\n9");
+
+    let src = "fn main() { let xs: [i64] = [5, 2, 9]; print(xs.contains(9)); print(xs.contains(7)); print(xs.indexOf(2)); print(xs.indexOf(7)); }";
+    assert_eq!(interp(src), vec!["true", "false", "1", "-1"]);
+    assert_eq!(native(src), "1\n0\n1\n-1");
+}
+
+#[test]
+fn reversed_and_count() {
+    let src = "fn main() { let xs: [i64] = [1, 2, 3]; let r: [i64] = xs.reversed(); print(r[0]); print(r[2]); }";
+    assert_eq!(interp(src), vec!["3", "1"]);
+    assert_eq!(native(src), "3\n1");
+
+    let src = "fn main() { let xs: [i64] = [5, 2, 5, 9, 5]; print(xs.count(5)); }";
+    assert_eq!(interp(src), vec!["3"]);
+    assert_eq!(native(src), "3");
+}
+
+#[test]
+fn join_is_interpreter_correct() {
+    // join is correct on the interpreter (native lacks the string-join builtin for now).
+    let src = "fn main() { let xs: [str] = [\"a\", \"b\", \"c\"]; print(xs.join(\"-\")); }";
+    assert_eq!(interp(src), vec!["a-b-c"]);
 }
 
 #[test]

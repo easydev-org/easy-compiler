@@ -1,6 +1,6 @@
-// Sylth (Swift-like) gains collections: list literals `[a, b, c]`, indexing `xs[i]`, and methods
-// len/get/first/last/push, lowered to the shared SSA CollOp/Append builtins so the ARC interpreter
-// and native AOT agree. Previously Sylth had only Int/Bool/Str/class/struct values.
+// Sylth (Swift-like) collections: list literals `[a, b, c]`, indexing `xs[i]`, and methods
+// len/get/first/last/sum/min/max/contains/indexOf/reversed, lowered to the shared SSA
+// CollOp/Append builtins so the ARC interpreter and native AOT agree.
 use easy_lang_compiler::{quartz, ssa_native};
 
 fn interp(src: &str) -> Vec<String> {
@@ -37,6 +37,24 @@ fn list_iteration_sum() {
     let src = "func main() { let xs: [Int] = [1, 2, 3, 4]; var i: Int = 0; var s: Int = 0; while i < xs.len() { s = s + xs[i]; i = i + 1; } print(s); }";
     assert_eq!(interp(src)[0], "10");
     assert_eq!(native(src), "10");
+}
+
+#[test]
+fn numeric_aggregates_and_search() {
+    let src = "func main() { let xs: [Int] = [5, 2, 9, 1]; print(xs.sum()); print(xs.min()); print(xs.max()); }";
+    assert_eq!(interp(src)[0..3].to_vec(), vec!["17", "1", "9"]);
+    assert_eq!(native(src), "17\n1\n9");
+
+    let src = "func main() { let xs: [Int] = [5, 2, 9]; print(xs.contains(9)); print(xs.indexOf(2)); }";
+    assert_eq!(interp(src)[0..2].to_vec(), vec!["true", "1"]);
+    assert_eq!(native(src), "1\n1");
+}
+
+#[test]
+fn reversed_list() {
+    let src = "func main() { let xs: [Int] = [1, 2, 3]; let r: [Int] = xs.reversed(); print(r[0]); print(r[2]); }";
+    assert_eq!(interp(src)[0..2].to_vec(), vec!["3", "1"]);
+    assert_eq!(native(src), "3\n1");
 }
 
 #[test]

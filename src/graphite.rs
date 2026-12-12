@@ -362,7 +362,14 @@ impl Ck {
                 // string methods: upper/lower/trim/replace return str; len/find/get return i64.
                 // collection: len/get/push/set are int-returning/void.
                 match m.as_str() {
-                    "len" | "find" | "get" | "push" | "set" | "sum" | "first" | "last" => Ty::Int,
+                    // int-returning: length, search, numeric aggregates
+                    "len" | "find" | "get" | "push" | "set" | "sum" | "first" | "last"
+                    | "min" | "max" | "indexOf" | "index_of" | "count" => Ty::Int,
+                    // bool-returning: membership / predicates
+                    "contains" | "any" | "all" | "isEmpty" | "is_empty" => Ty::Bool,
+                    // list-returning: transforms
+                    "reverse" | "reversed" | "sorted" | "enumerate" => Ty::List(Box::new(Ty::Int)),
+                    // str-returning: case/trim/replace/join
                     _ => Ty::Str,
                 }
             }
@@ -731,6 +738,21 @@ fn g_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u16>,
                 "push" => { b.builtin(B::Append, &[rv, aregs[0]], STy::Unit); rv }
                 "first" => { let z = b.const_i64(0); b.coll_op(crate::ssa::CollOp::ListGet, &[rv, z]) }
                 "last" => { let ln = b.coll_op(crate::ssa::CollOp::Len, &[rv]); let one = b.const_i64(1); let ix = b.bin(crate::ssa::BinOp::Sub, ln, one); b.coll_op(crate::ssa::CollOp::ListGet, &[rv, ix]) }
+                "sum" => b.builtin(B::Sum, &[rv], STy::I64),
+                "min" => b.builtin(B::MinList, &[rv], STy::I64),
+                "max" => b.builtin(B::MaxList, &[rv], STy::I64),
+                "count" => { if aregs.is_empty() { b.coll_op(crate::ssa::CollOp::Len, &[rv]) } else { b.builtin(B::Count, &[rv, aregs[0]], STy::I64) } }
+                "contains" => b.builtin(B::Contains, &[rv, aregs[0]], STy::Bool),
+                "indexOf" | "index_of" => b.builtin(B::IndexOf, &[rv, aregs[0]], STy::I64),
+                "any" => b.builtin(B::Any, &[rv], STy::Bool),
+                "all" => b.builtin(B::All, &[rv], STy::Bool),
+                "reverse" | "reversed" => b.builtin(B::Reversed, &[rv], STy::Unit),
+                "sorted" => b.builtin(B::Sorted, &[rv], STy::Unit),
+                "enumerate" => b.builtin(B::Enumerate, &[rv], STy::Unit),
+                "isEmpty" | "is_empty" => { let ln = b.coll_op(crate::ssa::CollOp::Len, &[rv]); let z = b.const_i64(0); b.bin(crate::ssa::BinOp::Eq, ln, z) }
+                "join" => b.builtin(B::Join, &[aregs[0], rv], STy::Str),
+                "keys" => b.builtin(B::Keys, &[rv], STy::Unit),
+                "values" => b.builtin(B::Values, &[rv], STy::Unit),
                 "upper" | "uppercase" => b.builtin(B::Upper, &[rv], STy::Str),
                 "lower" | "lowercase" => b.builtin(B::Lower, &[rv], STy::Str),
                 "trim" => b.builtin(B::Strip, &[rv], STy::Str),
