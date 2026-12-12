@@ -174,6 +174,14 @@ fn lower_expr(b: &mut Sb, e: &Expr, cx: &mut Cx) -> Result<Reg, String> {
                     other => return Err(format!("flint ssa: unsupported atomic `{}`", other)),
                 };
                 b.atomic(op, &regs)
+            } else if name == "send" {
+                // send(to, v): deliver v to domain `to`'s mailbox (EarthVM shared runtime).
+                let to = lower_expr(b, args.get(0).ok_or("send needs a target domain")?, cx)?;
+                let v = lower_expr(b, args.get(1).ok_or("send needs a value")?, cx)?;
+                b.send_msg_to(to, v);
+                v
+            } else if name == "recv" {
+                b.recv_msg()
             } else if let Some(fi) = cx.fns.get(name) {
                 let mut regs = Vec::new();
                 for a in args { regs.push(lower_expr(b, a, cx)?); }

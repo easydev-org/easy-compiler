@@ -41,3 +41,18 @@ fn gorn_receiver_kael_sender_and_kotlin_tx() {
     let (rx, _tx) = run_pair("basalt", GORN_RX, "quartz", SYLTH_TX);
     assert_eq!(rx, vec!["42".to_string()], "Gorn received a value sent from a Sylth domain");
 }
+
+// Faleth (systems tier) is also a full EarthVM participant: it can recv from / send to other domains.
+const FALETH_RX: &str = "fn main() -> i64 { let got: i64 = recv(); print(got + 1); return 0; }";
+const FALETH_TX: &str = "fn main() -> i64 { send(0, 41); return 99; }";
+
+#[test]
+fn faleth_joins_cross_domain_messaging() {
+    // Faleth receiver fed by a Kael sender.
+    let (rx, tx) = run_pair("flint", FALETH_RX, "jade", KAEL_TX);
+    assert_eq!(rx, vec!["42".to_string()], "Faleth received a Kael-sent value");
+    assert_eq!(tx, vec!["99".to_string()]);
+    // Kael receiver fed by a Faleth sender.
+    let (rx2, _) = run_pair("jade", KAEL_RX, "flint", FALETH_TX);
+    assert_eq!(rx2, vec!["42".to_string()], "Kael received a Faleth-sent value");
+}

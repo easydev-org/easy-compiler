@@ -163,6 +163,11 @@ impl<'a> Checker<'a> {
                     return Ok(Ty::I64);
                 }
                 if name == "faddr_of" || name == "call_fn" || name == "ctx_switch" { return Ok(Ty::I64); }
+                // Cross-domain messaging (EarthVM): send(to, v) -> v ; recv() -> i64.
+                if name == "send" || name == "recv" {
+                    for a in args { let _ = self.expr(a, false)?; }
+                    return Ok(Ty::I64);
+                }
                 // Atomic intrinsics: neutral primitives. Args are i64/addresses; ret i64.
                 let atomic_arity = match name.as_str() {
                     "atomic_load" => Some(1),
