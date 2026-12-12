@@ -48,3 +48,8 @@ maps its own types to the shared `types::Type` and calls `library_abi_from_surfa
 `export fn`; **Jade (a GC language) builds it from `fun export_*`** (`jade::abi_surface`) — so the
 canonical ABI is shared by systems AND managed languages (`tests/abi_multilang.rs`). GC objects cross
 as opaque `Handle` ids (or `Result`); the ABI never sees a GC heap.
+
+Cross-language consistency is verified in `tests/abi_cross_language.rs`: the same
+`add(a: i64, b: i64) -> i64` exported from **Flint, Jade, Graphite and Quartz** produces a
+**byte-identical** `AbiFn` (two i64 by value in, i64 out), and all four agree on `abi_version` and
+ownership. `--lib-abi` dispatches by extension (`.fl`/`.jad`/`.gra`/`.qtz`).

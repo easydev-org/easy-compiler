@@ -34,7 +34,7 @@ fn main() {
         eprintln!("  easyc --manifest <schema> | --surface-layout <ddl|proto|schema> <file> <type>");
         eprintln!("  easyc --gen-stubs <schema> <interface> | --gen-handlers <proto> <service>");
         eprintln!("  easyc --check-calls <schema> <iface> <file.fl> | --check-conformance <schema>");
-        eprintln!("  easyc --json-roundtrip <schema> <type> | --lib-abi <file.fl|.jad> [name] | --abi-check <descriptor> <host-major> | --abi-check-sizes <descriptor> <lib.fl> | --abi-check-ownership <lib.fl>");
+        eprintln!("  easyc --json-roundtrip <schema> <type> | --lib-abi <file.fl|.jad|.gra|.qtz> [name] | --abi-check <descriptor> <host-major> | --abi-check-sizes <descriptor> <lib.fl> | --abi-check-ownership <lib.fl>");
         eprintln!("");
         eprintln!("Env: EASYC_GC_STATS=1 prints per-domain GC counters at exit.");
         std::process::exit(if argv.is_empty() { 2 } else { 0 });
@@ -140,6 +140,12 @@ fn main() {
         // case here by producing an AbiSurface from its own types.
         let abi = if file.ends_with(".jad") {
             let surface = easy_lang_compiler::jade::abi_surface(&src).unwrap_or_else(|e| { eprintln!("jade: {}", e); std::process::exit(1); });
+            easy_lang_compiler::library::library_abi_from_surface(&surface)
+        } else if file.ends_with(".gra") {
+            let surface = easy_lang_compiler::graphite::abi_surface(&src).unwrap_or_else(|e| { eprintln!("graphite: {}", e); std::process::exit(1); });
+            easy_lang_compiler::library::library_abi_from_surface(&surface)
+        } else if file.ends_with(".qtz") {
+            let surface = easy_lang_compiler::quartz::abi_surface(&src).unwrap_or_else(|e| { eprintln!("quartz: {}", e); std::process::exit(1); });
             easy_lang_compiler::library::library_abi_from_surface(&surface)
         } else {
             let prog = easy_lang_compiler::frontend::parse(&src).unwrap_or_else(|e| { eprintln!("parse: {}", e); std::process::exit(1); });

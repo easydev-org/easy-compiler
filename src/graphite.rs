@@ -659,6 +659,43 @@ fn g_stmts(b: &mut Sb, stmts: &[Stmt], fns: &alloc::collections::BTreeMap<String
 }
 
 /// Lower a Graphite program to the canonical SSA IR.
+
+/// Build a language-independent ABI surface from a Graphite module. Functions named `export_*` are
+/// exported (prefix stripped). Graphite's `Ty` maps to the shared `types::Type`; `&T`/`&mut T` are
+/// borrowed refs (by pointer). Graphite has no struct declarations in its core, so the TypeEnv is
+/// empty (scalar/str/ref signatures produce a valid, cross-language-comparable descriptor).
+pub fn abi_surface(src: &str) -> Result<crate::library::AbiSurface, String> {
+    check(src).map_err(|e| format!("{}", e))?;
+    let mut p = P { t: lex(src)?, i: 0 };
+    let funcs = p.parse_program()?;
+    let env = crate::types::TypeEnv::new();
+    let mut exports = alloc::vec::Vec::new();
+    for f in &funcs {
+        let Some(abi_name) = f.name.strip_prefix("export_") else { continue };
+        let mut params = alloc::vec::Vec::new();
+        let mut param_refs = alloc::vec::Vec::new();
+        for (pn, pt) in &f.params {
+            let (ty, is_ref) = g_ty_to_shared(pt);
+            params.push((pn.clone(), ty));
+            param_refs.push(is_ref);
+        }
+        let (ret, ret_ref) = g_ty_to_shared(&f.ret);
+        exports.push(crate::library::AbiExport { name: abi_name.to_string(), params, ret, param_refs, ret_ref });
+    }
+    Ok(crate::library::AbiSurface { exports, types: env })
+}
+
+fn g_ty_to_shared(t: &Ty) -> (crate::types::Type, bool) {
+    use crate::types::Type as T;
+    match t {
+        Ty::Int => (T::I64, false),
+        Ty::Bool => (T::Bool, false),
+        Ty::Str => (T::Str, false),
+        Ty::Ref(i) => (g_ty_to_shared(i).0, true),
+        Ty::RefMut(i) => (g_ty_to_shared(i).0, true),
+    }
+}
+
 pub fn lower_ssa(src: &str) -> Result<SP, String> {
     check(src).map_err(|e| format!("{}", e))?;
     let mut p = P { t: lex(src)?, i: 0 };

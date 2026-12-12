@@ -555,6 +555,44 @@ fn q_stmts(b: &mut Sb, stmts: &[Stmt], cx: &QCtx, vars: &mut alloc::collections:
 }
 
 /// Lower a Quartz program to the canonical SSA IR.
+
+/// Build a language-independent ABI surface from a Quartz module. Functions named `export_*` are
+/// exported (prefix stripped). Quartz `Kind` maps to the shared `types::Type`; `Struct(i)` becomes a
+/// named struct in the TypeEnv (so its canonical size/passing is computed the same as every language).
+/// ARC `class` objects would cross as opaque handles in practice, so they are not exported here.
+pub fn abi_surface(src: &str) -> Result<crate::library::AbiSurface, String> {
+    check(src).map_err(|e| format!("{}", e))?;
+    let (_classes, structs, funcs) = parse(src)?;
+    // struct name list for Kind::Struct(i) -> name
+    let struct_names: alloc::vec::Vec<String> = structs.iter().map(|s| s.name.clone()).collect();
+    let mut env = crate::types::TypeEnv::new();
+    for sd in &structs {
+        let fields: alloc::vec::Vec<(String, crate::types::Type)> =
+            sd.fields.iter().map(|(n, k)| (n.clone(), q_kind_to_shared(k, &struct_names))).collect();
+        if !fields.is_empty() { let _ = env.define(&sd.name, crate::types::TypeDef::Struct { params: Vec::new(), fields }); }
+    }
+    let mut exports = alloc::vec::Vec::new();
+    for f in &funcs {
+        let Some(abi_name) = f.name.strip_prefix("export_") else { continue };
+        let params: alloc::vec::Vec<(String, crate::types::Type)> =
+            f.params.iter().map(|(n, k)| (n.clone(), q_kind_to_shared(k, &struct_names))).collect();
+        let param_refs = alloc::vec![false; params.len()];
+        let ret = q_kind_to_shared(&f.ret, &struct_names);
+        exports.push(crate::library::AbiExport { name: abi_name.to_string(), params, ret, param_refs, ret_ref: false });
+    }
+    Ok(crate::library::AbiSurface { exports, types: env })
+}
+
+fn q_kind_to_shared(k: &Kind, struct_names: &[String]) -> crate::types::Type {
+    use crate::types::Type as T;
+    match k {
+        Kind::Int => T::I64,
+        Kind::Bool => T::Bool,
+        Kind::Struct(i) => T::Named(struct_names.get(*i).cloned().unwrap_or_else(|| "Struct".into())),
+        Kind::Class(_) => T::Handle, // ARC objects cross as opaque handles
+    }
+}
+
 pub fn lower_ssa(src: &str) -> Result<SP, String> {
     check(src).map_err(|e| format!("{}", e))?;
     let (classes, structs, funcs) = parse(src)?;
