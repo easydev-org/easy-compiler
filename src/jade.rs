@@ -1872,6 +1872,22 @@ impl Checker {
                             if !args.is_empty() { self.fail("`zipWithNext()` takes no args".into()); }
                             return Ty::List(Box::new(Ty::Pair(Box::new(elem.clone()), Box::new(elem.clone()))));
                         }
+                        "flatten" => {
+                            if !args.is_empty() { self.fail("`flatten()` takes no args".into()); }
+                            match &elem { Ty::List(inner) => return Ty::List(inner.clone()),
+                                other => { self.fail(format!("`flatten` needs a list of lists, got [{}]", other.show())); return Ty::List(Box::new(elem.clone())); } }
+                        }
+                        "zipWith" => {
+                            if args.len() != 2 { self.fail("`zipWith(other, f)` takes 2 args".into()); }
+                            let ot = self.check_expr(&args[0]);
+                            let ft = self.check_expr(&args[1]);
+                            let oth = match ot { Ty::List(o) => o, other => { self.fail(format!("`zipWith` needs a list, got `{}`", other.show())); Box::new(Ty::Int) } };
+                            match &ft {
+                                Ty::Fn2(a, b, r) => { if !self.assignable(&elem, a) || !self.assignable(&oth, b) { self.fail("`zipWith` lambda arg types mismatch".into()); } return Ty::List(r.clone()); }
+                                other => { self.fail(format!("`zipWith` needs a 2-arg lambda, got `{}`", other.show())); return Ty::List(Box::new(Ty::Int)); }
+                            }
+                        }
+
                         "groupBy" => {
                             if args.len() != 1 { self.fail("`groupBy` takes 1 lambda".into()); }
                             let at = self.check_expr(&args[0]);
@@ -2516,7 +2532,7 @@ fn is_builtin_method(name: &str) -> bool {
         | "upper" | "lower" | "trim" | "uppercase" | "lowercase" | "find" | "replace"
         | "split" | "starts_with" | "ends_with" | "substring" | "to_int" | "toString" | "to_string"
         | "size" | "zip" | "zipWithNext" | "zip_with_next" | "isNotEmpty" | "is_not_empty"
-        | "distinct" | "flatMap" | "groupBy" | "associateBy" | "associateWith" | "associate" | "chunked" | "windowed" | "indexOf" | "take" | "drop")
+        | "distinct" | "flatMap" | "groupBy" | "associateBy" | "associateWith" | "associate" | "chunked" | "windowed" | "flatten" | "zipWith" | "indexOf" | "take" | "drop")
 }
 
 /// Extension functions: short-name -> (receiver type, return type, mangled fn name).
@@ -2755,7 +2771,8 @@ fun [i64].join(sep: str) -> str { var out = ""
     out = out + x.toString()
     first = false }
   return out }
-fun [i64].sorted() -> [i64] { var r = [] + self
+fun [i64].sorted() -> [i64] { var r: [i64] = []
+  for x in self { r = r + [x] }
   var n = r.len()
   var i = 1
   while i < n { var j = i
@@ -2814,7 +2831,8 @@ fun [i64].countBy(pred: (i64) -> bool) -> i64 { var c = 0
   for x in self { if pred(x) { c = c + 1 } }
   return c }
 fun [i64].sumOf(g: (i64) -> i64) -> i64 { return self.fold(0) { a, x -> a + g(x) } }
-fun [i64].sortedBy(key: (i64) -> i64) -> [i64] { var r = [] + self
+fun [i64].sortedBy(key: (i64) -> i64) -> [i64] { var r: [i64] = []
+  for x in self { r = r + [x] }
   var i = 1
   while i < r.len() { var j = i
     while j > 0 && key(r[j-1]) > key(r[j]) { val t = r[j-1]
@@ -2838,6 +2856,26 @@ fun [i64].maxBy(key: (i64) -> i64) -> i64 { if self.len() == 0 { return 0 }
       best = x } }
   return best }
 fun [i64].countIf(pred: (i64) -> bool) -> i64 { return self.countBy(pred) }
+fun [i64].sortedDescending() -> [i64] { var r: [i64] = []
+  for x in self { r = r + [x] }
+  var i = 1
+  while i < r.len() { var j = i
+    while j > 0 && r[j-1] < r[j] { val t = r[j-1]
+      r[j-1] = r[j]
+      r[j] = t
+      j = j - 1 }
+    i = i + 1 }
+  return r }
+fun [i64].sortedByDescending(key: (i64) -> i64) -> [i64] { var r: [i64] = []
+  for x in self { r = r + [x] }
+  var i = 1
+  while i < r.len() { var j = i
+    while j > 0 && key(r[j-1]) < key(r[j]) { val t = r[j-1]
+      r[j-1] = r[j]
+      r[j] = t
+      j = j - 1 }
+    i = i + 1 }
+  return r }
 "#;
 
 
@@ -4059,6 +4097,65 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
                         Ok(())
                     }).map_err(|e| format!("{}", e))?;
                 map
+            } else if mname == "flatten" {
+                // [[T]] -> [T]: concatenate each inner list.
+                let len = b.coll_op(CollOp::Len, &[r]);
+                let zero = b.const_i64(0);
+                let icell = b.ref_new(zero);
+                let acc = b.coll_op(CollOp::NewList, &[]);
+                let list = r;
+                b.while_loop(
+                    |bb| { let i = bb.ref_get(icell); Ok(bb.bin(BinOp::Lt, i, len)) },
+                    |bb| {
+                        let i = bb.ref_get(icell);
+                        let sub = bb.coll_op(CollOp::ListGet, &[list, i]);
+                        let slen = bb.coll_op(CollOp::Len, &[sub]);
+                        let jc = bb.ref_new(zero);
+                        bb.while_loop(
+                            |c| { let j = c.ref_get(jc); Ok(c.bin(BinOp::Lt, j, slen)) },
+                            |c| {
+                                let j = c.ref_get(jc);
+                                let e2 = c.coll_op(CollOp::ListGet, &[sub, j]);
+                                c.builtin(B::Append, &[acc, e2], STy::Unit);
+                                let one = c.const_i64(1);
+                                let nj = c.bin(BinOp::Add, j, one);
+                                c.ref_set(jc, nj);
+                                Ok(())
+                            })?;
+                        let one = bb.const_i64(1);
+                        let ni = bb.bin(BinOp::Add, i, one);
+                        bb.ref_set(icell, ni);
+                        Ok(())
+                    }).map_err(|e| format!("{}", e))?;
+                acc
+            } else if mname == "zipWith" {
+                // zipWith(other, f): [f(a[i], b[i]) for i < min(len)]
+                let other = jssa_expr(b, &args[0], fns)?;
+                let fv = jssa_expr(b, &args[1], fns)?;
+                let len_a = b.coll_op(CollOp::Len, &[r]);
+                let len_b = b.coll_op(CollOp::Len, &[other]);
+                let lt = b.bin(BinOp::Lt, len_a, len_b);
+                let nc = b.ref_new(len_b);
+                b.if_else(lt, |c| { c.ref_set(nc, len_a); Ok(()) }, |c| { c.ref_set(nc, len_b); Ok(()) }).map_err(|e| format!("{}", e))?;
+                let n = b.ref_get(nc);
+                let zero = b.const_i64(0);
+                let icell = b.ref_new(zero);
+                let acc = b.coll_op(CollOp::NewList, &[]);
+                let list_a = r; let list_b = other;
+                b.while_loop(
+                    |bb| { let i = bb.ref_get(icell); Ok(bb.bin(BinOp::Lt, i, n)) },
+                    |bb| {
+                        let i = bb.ref_get(icell);
+                        let ea = bb.coll_op(CollOp::ListGet, &[list_a, i]);
+                        let eb = bb.coll_op(CollOp::ListGet, &[list_b, i]);
+                        let res = bb.call_ind2(fv, ea, eb);
+                        bb.builtin(B::Append, &[acc, res], STy::Unit);
+                        let one = bb.const_i64(1);
+                        let ni = bb.bin(BinOp::Add, i, one);
+                        bb.ref_set(icell, ni);
+                        Ok(())
+                    }).map_err(|e| format!("{}", e))?;
+                acc
             } else if mname == "associateWith" {
                 // Map<T,V>: key = element, value = lambda(element).
                 let fv = jssa_expr(b, &args[0], fns)?;

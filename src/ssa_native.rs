@@ -1221,6 +1221,17 @@ fn emit_concat(fb: &mut FunctionBuilder, funcrefs: &[ir::FuncRef], a: ir::Value,
     const CAP: i64 = 4096;
     let nf = funcrefs.len();
     let fr = funcrefs[nf - 2];
+    // Spill the operands to stack slots BEFORE the mmap syscall: the syscall clobbers caller-saved
+    // registers, and `a`/`b` may currently live only in registers (e.g. function parameters), so
+    // reading their lengths after the call could see garbage. Slots keep them intact.
+    let sa = fb.create_sized_stack_slot(ir::StackSlotData::new(ir::StackSlotKind::ExplicitSlot, 8, 3));
+    let sb = fb.create_sized_stack_slot(ir::StackSlotData::new(ir::StackSlotKind::ExplicitSlot, 8, 3));
+    let aptr = fb.ins().stack_addr(types::I64, sa, 0);
+    let bptr = fb.ins().stack_addr(types::I64, sb, 0);
+    fb.ins().store(ir::MemFlags::new(), a, aptr, 0);
+    fb.ins().store(ir::MemFlags::new(), b, bptr, 0);
+    let la0 = fb.ins().load(types::I64, ir::MemFlags::new(), a, 0);
+    let lb0 = fb.ins().load(types::I64, ir::MemFlags::new(), b, 0);
     let nr = fb.ins().iconst(types::I64, 9);
     let addr0 = fb.ins().iconst(types::I64, 0);
     let len_b = fb.ins().iconst(types::I64, (CAP + 2) * 8);
@@ -1232,8 +1243,12 @@ fn emit_concat(fb: &mut FunctionBuilder, funcrefs: &[ir::FuncRef], a: ir::Value,
     let base = fb.inst_results(c)[0];
     let capv = fb.ins().iconst(types::I64, CAP);
     fb.ins().store(ir::MemFlags::new(), capv, base, 8);
+    // Reload the operands (from slots) and their lengths after the syscall.
+    let a = fb.ins().load(types::I64, ir::MemFlags::new(), aptr, 0);
+    let b = fb.ins().load(types::I64, ir::MemFlags::new(), bptr, 0);
     let la = fb.ins().load(types::I64, ir::MemFlags::new(), a, 0);
     let lb = fb.ins().load(types::I64, ir::MemFlags::new(), b, 0);
+    let _ = (la0, lb0);
     let zero = fb.ins().iconst(types::I64, 0);
     emit_list_copy(fb, base, a, zero, la);
     emit_list_copy(fb, base, b, la, lb);

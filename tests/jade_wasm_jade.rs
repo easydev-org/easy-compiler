@@ -57,3 +57,13 @@ fn higher_order_and_collections_on_wasm() {
     assert_eq!(run_jade_wasm("fun main() { print([10,20].indexOf(20))\nprint([10,20].indexOf(99)) }", "indexof").unwrap(), vec!["1","-1"]);
     assert_eq!(run_jade_wasm("fun main() { print([1,2,3].contains(2))\nprint([1,2,3].contains(9)) }", "contains").unwrap(), vec!["1","0"]);
 }
+
+#[test]
+fn flatten_zipwith_sorted_on_wasm() {
+    if !have_node() { return; }
+    assert_eq!(run_jade_wasm("fun main() { print([[1,2],[3,4]].flatten().len()) }", "flatten").unwrap(), vec!["4"]);
+    assert_eq!(run_jade_wasm("fun main() { print([1,2,3].zipWith([10,20,30]) { a, b -> a + b }.len()) }", "zipwith").unwrap(), vec!["3"]);
+    // sorted/sortedDescending now build the copy with an append loop (was [] + self, which crashed).
+    assert_eq!(run_jade_wasm("import collections\nfun main() { val s: [i64] = [3,1,2].sorted()\nprint(s[0])\nprint(s[2]) }", "sorted").unwrap(), vec!["1","3"]);
+    assert_eq!(run_jade_wasm("import collections\nfun main() { val d: [i64] = [3,1,4,1,5].sortedDescending()\nprint(d[0])\nprint(d[4]) }", "sorteddesc").unwrap(), vec!["5","1"]);
+}

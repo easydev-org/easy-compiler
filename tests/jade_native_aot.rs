@@ -269,6 +269,15 @@ fn native_split_elements_are_strings() {
 
 
 #[test]
+fn native_flatten_zipwith_sorted_descending() {
+    // flatten/zipWith (builtins) and sortedDescending (prelude, now append-copy based) run AOT.
+    assert_eq!(run_native_out("fun main() { print([[1,2],[3,4]].flatten().len()) }").1, "4\n");
+    assert_eq!(run_native_out("fun main() { print([1,2,3].zipWith([10,20,30]) { a, b -> a + b }.len()) }").1, "3\n");
+    assert_eq!(run_native_out("import collections\nfun main() { val d: [i64] = [3,1,4,1,5].sortedDescending()\nprint(d[0])\nprint(d[4]) }").1, "5\n1\n");
+    assert_eq!(run_native_out("import collections\nfun main() { val s: [i64] = [3,1,2].sorted()\nprint(s[0])\nprint(s[2]) }").1, "1\n3\n");
+}
+
+#[test]
 fn native_chunked_windowed_associate() {
     // Nested-list operators on the native backend (real ELF stdout).
     assert_eq!(run_native_out("fun main() { val c = [1,2,3,4,5].chunked(2)\nprint(c.size)\nprint(c[0].len())\nprint(c[2][0]) }").1, "3\n2\n5\n");
