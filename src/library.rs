@@ -23,9 +23,55 @@
 
 use crate::flint_ty::Ty;
 use crate::frontend::Program;
+use crate::types::{Type, TypeDef, TypeEnv};
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+
+
+/// Map a Flint type-text (e.g. "i64", "bool", "ref Counter", "[i64; 4]", "Counter")
+/// to the shared `Type` used for canonical layout. Values passed `by pointer` (ref,
+/// struct, array) have a POINTER layout in the call (8 bytes) — but for the descriptor
+/// we report the *pointee/data* size when knowable, which is what a host must match.
+/// Returns None if the type is not directly layout-able (e.g. a bare generic param).
+fn type_text_to_shared(t: &str, env: &TypeEnv) -> Option<Type> {
+    let t = t.trim();
+    if let Some(inner) = t.strip_prefix("ref ") { return type_text_to_shared(inner.trim(), env); }
+    if t.starts_with('[') {
+        // [Elem; N] -> List(Elem) at data level (the array data is elem-layout repeated)
+        let end = t.rfind(';')?;
+        let elem = t[1..end].trim();
+        return Some(Type::List(alloc::boxed::Box::new(type_text_to_shared(elem, env)?)));
+    }
+    match t {
+        "i8" => Some(Type::int(8, true)), "u8" => Some(Type::int(8, false)),
+        "i16" => Some(Type::int(16, true)), "u16" => Some(Type::int(16, false)),
+        "i32" => Some(Type::int(32, true)), "u32" => Some(Type::int(32, false)),
+        "i64" => Some(Type::I64), "u64" => Some(Type::U64),
+        "usize" | "uint" | "size" => Some(Type::U64),
+        "bool" => Some(Type::Bool),
+        "str" => Some(Type::Str),
+        other => {
+            // a named struct/enum present in the program
+            if env.get(other).is_some() { Some(Type::Named(other.to_string())) } else { None }
+        }
+    }
+}
+
+/// Build a `TypeEnv` from a program's struct declarations so we can compute canonical
+/// layouts for the exports that mention them.
+fn env_from_program(program: &Program) -> TypeEnv {
+    let mut env = TypeEnv::new();
+    for sd in &program.structs {
+        let fields: Vec<(String, Type)> = sd.fields.iter()
+            .filter_map(|(n, t)| type_text_to_shared(t, &env).map(|ty| (n.clone(), ty)))
+            .collect();
+        if fields.is_empty() { continue; } // TypeEnv rejects empty structs
+        let _ = env.define(&sd.name, TypeDef::Struct { params: sd.params.clone(), fields });
+    }
+    env
+}
 
 /// Data-layout ABI major version. Bumping this means existing byte layouts changed
 /// (forbidden within a major; requires a migration story — see `docs/abi-v1.md`).
@@ -49,6 +95,10 @@ pub struct AbiFn {
     pub name: String,
     pub params: Vec<(String, AbiTy)>,
     pub ret: AbiTy,
+    /// Canonical data-layout size (bytes) of each parameter's VALUE (0 if not layout-able).
+    pub param_sizes: Vec<usize>,
+    /// Canonical data-layout size (bytes) of the return VALUE (0 if not layout-able).
+    pub ret_size: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -77,12 +127,21 @@ fn abi_ty(t: &str) -> AbiTy {
 
 /// Build the library ABI from a program's `export fn`s.
 pub fn library_abi(program: &Program) -> LibraryAbi {
+    let env = env_from_program(program);
+    let size_of = |t: &str| -> usize {
+        type_text_to_shared(t, &env)
+            .and_then(|ty| crate::abi::layout_of(&env, &ty).ok())
+            .map(|l| l.size)
+            .unwrap_or(0)
+    };
     let mut functions = Vec::new();
     for f in &program.funcs {
         if !f.is_export { continue; }
-        let params = f.params.iter().map(|(n, t)| (n.clone(), abi_ty(t))).collect();
+        let params: Vec<(String, AbiTy)> = f.params.iter().map(|(n, t)| (n.clone(), abi_ty(t))).collect();
+        let param_sizes: Vec<usize> = f.params.iter().map(|(_, t)| size_of(t)).collect();
         let ret = abi_ty(&f.ret_ty);
-        functions.push(AbiFn { name: f.name.clone(), params, ret });
+        let ret_size = size_of(&f.ret_ty);
+        functions.push(AbiFn { name: f.name.clone(), params, ret, param_sizes, ret_size });
     }
     LibraryAbi { functions, major: ABI_MAJOR, minor: ABI_MINOR }
 }
@@ -113,8 +172,15 @@ impl LibraryAbi {
         out.push_str(&format!("abi_version: {}.{}\n", self.major, self.minor));
         out.push_str("# typed ABI (not C ABI): scalars by value, structs/refs by pointer\n");
         for f in &self.functions {
-            let ps: Vec<String> = f.params.iter().map(|(n, t)| format!("{}: {}", n, abi_name(t))).collect();
-            out.push_str(&format!("fn {}({}) -> {}\n", f.name, ps.join(", "), abi_name(&f.ret)));
+            // "name: type@SIZE" so a host can detect a struct-layout change before linking.
+            let ps: Vec<String> = f.params.iter().enumerate()
+                .map(|(i, (n, t))| {
+                    let sz = f.param_sizes.get(i).copied().unwrap_or(0);
+                    if sz > 0 { format!("{}: {}@{}", n, abi_name(t), sz) } else { format!("{}: {}", n, abi_name(t)) }
+                })
+                .collect();
+            let ret = if f.ret_size > 0 { format!("{}@{}", abi_name(&f.ret), f.ret_size) } else { abi_name(&f.ret) };
+            out.push_str(&format!("fn {}({}) -> {}\n", f.name, ps.join(", "), ret));
         }
         out
     }
@@ -126,6 +192,72 @@ fn abi_name(t: &AbiTy) -> String {
         AbiTy::Bool => "bool".into(),
         AbiTy::Ptr(s) => format!("*{}", s),
     }
+}
+
+/// Parse the per-function `@SIZE` annotations out of a rendered descriptor into a map
+/// `fn_name -> Vec<usize>` (params first, then return). Used by a host to compare a
+/// library's advertised sizes against the sizes it computes itself (layout-drift check).
+pub fn parse_descriptor_sizes(desc: &str) -> BTreeMap<String, Vec<usize>> {
+    let mut out: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut cur: Option<String> = None;
+    for line in desc.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("fn ") {
+            // fn NAME(params) -> RET
+            let name = rest.split('(').next().unwrap_or("").trim().to_string();
+            let mut sizes: Vec<usize> = Vec::new();
+            // param sizes: every "@N" inside the parens, in order
+            if let Some(lp) = line.find('(') {
+                if let Some(rp) = line[lp..].find(')') {
+                    let params = line[lp + 1..lp + rp].trim();
+                    if !params.is_empty() {
+                        for part in params.split(',') {
+                            sizes.push(size_after_at(part).unwrap_or(0));
+                        }
+                    }
+                }
+            }
+            // return size: "@N" after "->"
+            if let Some(a) = line.rfind("->") {
+                sizes.push(size_after_at(&line[a + 2..]).unwrap_or(0));
+            }
+            cur = Some(name.clone());
+            out.insert(name, sizes);
+        } else if line.is_empty() {
+            cur = None;
+        } else {
+            let _ = &cur;
+        }
+    }
+    out
+}
+
+fn size_after_at(s: &str) -> Option<usize> {
+    let at = s.rfind('@')?;
+    let rest = &s[at + 1..];
+    let num: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    num.parse().ok()
+}
+
+/// Compare a library descriptor's advertised sizes with the sizes computed from the
+/// current layout of `program`. Returns a list of drift lines (fn.param: desc vs now).
+/// Empty = no drift (safe to link).
+pub fn check_size_drift(desc: &str, program: &Program) -> Vec<String> {
+    let advertised = parse_descriptor_sizes(desc);
+    let now = library_abi(program);
+    let mut drift = Vec::new();
+    for f in &now.functions {
+        let Some(adv) = advertised.get(&f.name) else { continue };
+        let mut mine: Vec<usize> = f.param_sizes.clone();
+        mine.push(f.ret_size);
+        for (i, (a, m)) in adv.iter().zip(mine.iter()).enumerate() {
+            if a != m && (*a != 0 && *m != 0) {
+                let which = if i < f.params.len() { format!("param {}", f.params[i].0) } else { "return".to_string() };
+                drift.push(format!("{}.{}: descriptor @{} vs now @{}", f.name, which, a, m));
+            }
+        }
+    }
+    drift
 }
 
 /// Parse the `abi_version: MAJOR.MINOR` line out of a rendered descriptor (for a host
@@ -187,8 +319,8 @@ mod tests {
         let p = frontend::parse(LIB).unwrap();
         let abi = library_abi(&p);
         let text = abi.render("map");
-        assert!(text.contains("fn map_put(m: *Map, k: i64, v: i64) -> i64"));
-        assert!(text.contains("fn get_flag() -> bool"), "return type rendered");
+        assert!(text.contains("fn map_put(m: *Map@8, k: i64@8, v: i64@8) -> i64@8"), "descriptor: {}", text);
+        assert!(text.contains("fn get_flag() -> bool@1"), "return type + size rendered");
         assert!(!text.contains("helper"));
         assert!(text.contains(&format!("abi_version: {}.{}", ABI_MAJOR, ABI_MINOR)));
         // and the version round-trips from the descriptor text

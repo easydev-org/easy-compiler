@@ -106,8 +106,10 @@ These are **deliberately out of v1**; adding them later must not change any byte
   (`src/library.rs`) emits `abi_version: MAJOR.MINOR` (data-layout version, currently `1.0`), return
   types are honored (not hard-coded to i64), and a host verifies compatibility with
   `LibraryAbi::check_compatible` / `easyc --abi-check <descriptor> <host-major>`: same MAJOR required
-  (bytes may differ across majors -> hard reject), MINOR is additive (any minor accepted). Per-export
-  `size_of` in the descriptor is still pending.
+  (bytes may differ across majors -> hard reject), MINOR is additive (any minor accepted).
+  **Per-value `size_of` is now in the descriptor**: each param/return carries `@SIZE` (the canonical
+  data-layout size of its VALUE), and a host runs `easyc --abi-check-sizes <descriptor> <lib.fl>` (or
+  `library::check_size_drift`) to detect a struct-layout change (e.g. a field added) before linking.
 - **Callback ABI** (`fnptr + user_data`): reserved; specify thread/reentrancy rules before first use.
 - **Cross-process free pairing**: `free_bytes` convention is documented but not machine-checked.
 
