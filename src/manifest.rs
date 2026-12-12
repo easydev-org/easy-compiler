@@ -29,6 +29,7 @@ fn type_name(t: &Type) -> String {
     match t {
         Type::Int { bits, signed } => format!("{}{}", if *signed { "i" } else { "u" }, bits),
         Type::Float { bits } => format!("f{}", bits),
+        Type::Handle => "handle".into(),
         Type::Bool => "bool".into(),
         Type::Str => "str".into(),
         Type::Named(n) => format!("named {}", n),

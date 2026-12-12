@@ -39,6 +39,12 @@ pub enum Type {
     /// `Result<T, E>` — the family's ONE error channel (no exceptions/throw).
     /// On the wire: { tag: 0=Ok(payload T) | 1=Err(payload E) }.
     Result(alloc::boxed::Box<Type>, alloc::boxed::Box<Type>),
+    /// An **opaque handle** to a complex object owned by the exporting module (a closure, an
+    /// async task, a class instance, a stateful resource). The ABI never sees the object's layout:
+    /// the u64 is a module-scoped id and all operations go through boundary functions. This is how
+    /// high-level features cross the boundary WITHOUT the ABI expressing them. Layout u64 = 8/8.
+    /// Additive to ABI v1 (a new leaf type; existing bytes unchanged).
+    Handle,
 }
 
 pub fn type_name(t: &Type) -> alloc::string::String {
@@ -51,6 +57,7 @@ pub fn type_name(t: &Type) -> alloc::string::String {
         Type::Optional(i) => alloc::format!("{}?", type_name(i)),
         Type::List(i) => alloc::format!("[{}]", type_name(i)),
         Type::Result(ok, err) => alloc::format!("Result<{}, {}>", type_name(ok), type_name(err)),
+        Type::Handle => "handle".into(),
         Type::Param(n) => n.clone(),
     }
 }
@@ -60,13 +67,14 @@ impl Type {
     pub const U64: Type = Type::Int { bits: 64, signed: false };
     pub const F32: Type = Type::Float { bits: 32 };
     pub const F64: Type = Type::Float { bits: 64 };
+    pub const HANDLE: Type = Type::Handle;
     pub fn int(bits: u8, signed: bool) -> Type { Type::Int { bits, signed } }
     pub fn is_int(&self) -> bool { matches!(self, Type::Int { .. }) }
     pub fn bits(&self) -> Option<u8> { match self { Type::Int { bits, .. } => Some(*bits), _ => None } }
     pub fn signed(&self) -> bool { matches!(self, Type::Int { signed: true, .. }) }
     /// Storage width in bytes of a scalar primitive.
     pub fn scalar_bytes(&self) -> Option<usize> {
-        match self { Type::Int { bits, .. } => Some((*bits as usize) / 8), Type::Float { bits } => Some((*bits as usize) / 8), Type::Bool => Some(1), _ => None }
+        match self { Type::Int { bits, .. } => Some((*bits as usize) / 8), Type::Float { bits } => Some((*bits as usize) / 8), Type::Bool => Some(1), Type::Handle => Some(8), _ => None }
     }
 }
 
@@ -203,7 +211,7 @@ impl TypeEnv {
     /// optional/list.
     pub fn check_type(&self, t: &Type) -> Result<(), TypeError> {
         match t {
-            Type::Int { .. } | Type::Float { .. } | Type::Bool | Type::Str | Type::Param(_) => Ok(()),
+            Type::Int { .. } | Type::Float { .. } | Type::Bool | Type::Str | Type::Handle | Type::Param(_) => Ok(()),
             Type::Named(n) => {
                 if self.defs.contains_key(n) || self.generics.contains(n) {
                     Ok(())

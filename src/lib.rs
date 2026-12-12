@@ -23,6 +23,7 @@ extern crate alloc;
 
 pub mod types;
 pub mod abi;
+pub mod callback;
 pub mod flint_ty;
 pub mod module;
 pub mod library;

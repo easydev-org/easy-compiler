@@ -26,6 +26,8 @@ pub enum Value {
     U64(u64),
     /// IEEE-754 float. Carries f64; f32 is narrowed on encode/decode per the type's bits.
     Float(f64),
+    /// An opaque handle id (u64). Crosses the boundary as a plain id; the object stays module-side.
+    Handle(u64),
     Bool(bool),
     Str(String),
     None,
@@ -62,6 +64,7 @@ pub fn encode(env: &TypeEnv, ty: &Type, v: &Value, out: &mut Vec<u8>) -> Result<
             else { out.extend_from_slice(&x.to_bits().to_le_bytes()); }
             Ok(())
         }
+        (Type::Handle, Value::Handle(id)) => { out.extend_from_slice(&id.to_le_bytes()); Ok(()) }
         (Type::Bool, Value::Bool(b)) => { out.push(if *b { 1 } else { 0 }); Ok(()) }
         (Type::Str, Value::Str(s)) => {
             out.extend_from_slice(&(s.len() as u32).to_le_bytes());
@@ -141,6 +144,12 @@ pub fn decode(env: &TypeEnv, ty: &Type, buf: &[u8], pos: &mut usize) -> Result<V
             };
             *pos += n;
             Ok(Value::Float(v))
+        }
+        Type::Handle => {
+            need(buf, *pos, 8)?;
+            let mut a = [0u8; 8]; a.copy_from_slice(&buf[*pos..*pos+8]);
+            *pos += 8;
+            Ok(Value::Handle(u64::from_le_bytes(a)))
         }
         Type::Bool => { need(buf, *pos, 1)?; let b = buf[*pos] != 0; *pos+=1; Ok(Value::Bool(b)) }
         Type::Str => {

@@ -171,6 +171,7 @@ fn decode_at(env: &TypeEnv, ty: &Type, p: &mut P) -> Result<Value, JsonError> {
             Ok(if *signed { Value::I64(n) } else { Value::U64(n as u64) })
         }
         Type::Float { .. } => Ok(Value::Float(p.number()? as f64)),
+        Type::Handle => Ok(Value::Handle(p.number()? as u64)),
         Type::Bool => {
             if p.b[p.i..].starts_with(b"true") { p.i += 4; Ok(Value::Bool(true)) }
             else if p.b[p.i..].starts_with(b"false") { p.i += 5; Ok(Value::Bool(false)) }
@@ -319,6 +320,7 @@ pub fn sample_value(env: &TypeEnv, ty: &Type) -> Result<Value, JsonError> {
     Ok(match ty {
         Type::Int { signed, .. } => if *signed { Value::I64(42) } else { Value::U64(42) },
         Type::Float { .. } => Value::Float(3.5),
+        Type::Handle => Value::Handle(1),
         Type::Bool => Value::Bool(true),
         Type::Str => Value::Str("héllo \"wörld\"".into()),
         Type::Optional(inner) => Value::Some(alloc::boxed::Box::new(sample_value(env, inner)?)),

@@ -87,6 +87,8 @@ on bytes; a consumer must know which path it is on.
 
 - **Calling convention**: 64-bit SysV-style on x86-64 (reuse cranelift/the platform; do not invent a
   new one). Structs are passed **by pointer**; `i64`/`bool` by value. Stack 16-byte aligned at call.
+  **Verified** by `tests/abi_calling_convention.rs` (real multi-arg scalar call + struct-by-pointer
+  call through the native backend; wrong convention would change the result).
 - **Symbols**: no implicit name mangling. Exports are listed in the neutral descriptor
   (`src/library.rs`); a name maps to exactly one signature.
 - **Error protocol**: **error-as-value**, never exceptions across the boundary. A fallible call
@@ -102,8 +104,10 @@ These are **deliberately out of v1**; adding them later must not change any byte
   layout `f32 = 4 bytes/align 4`, `f64 = 8 bytes/align 8` (pinned in `tests/abi_v1.rs`); IPC codec
   is IEEE-754 little-endian (`tests/abi_float.rs`). Schemas may declare `f32`/`f64`; Flint's value
   model still rejects float fields at the boundary (honest limit, like str).
-- **Opaque handle** (`Handle`): the intended way to pass complex objects is a `u64` id + boundary
-  functions. It is not yet a first-class `Type`; languages currently pass structs by pointer.
+- **Opaque handle** (`Handle`) — **IMPLEMENTED**: `Type::Handle` in the IR, layout u64 = 8/8, IPC
+  codec copies 8 LE bytes (`tests/abi_handle.rs`). This is the ABI-safe way to pass closures / async
+  tasks / class instances: a module-scoped `u64` id + boundary functions; the layout never sees the
+  object. Schemas may declare `handle`.
 - **`abi_version()` handshake** — **IMPLEMENTED (text descriptor)**: the library descriptor
   (`src/library.rs`) emits `abi_version: MAJOR.MINOR` (data-layout version, currently `1.0`), return
   types are honored (not hard-coded to i64), and a host verifies compatibility with
@@ -112,7 +116,11 @@ These are **deliberately out of v1**; adding them later must not change any byte
   **Per-value `size_of` is now in the descriptor**: each param/return carries `@SIZE` (the canonical
   data-layout size of its VALUE), and a host runs `easyc --abi-check-sizes <descriptor> <lib.fl>` (or
   `library::check_size_drift`) to detect a struct-layout change (e.g. a field added) before linking.
-- **Callback ABI** (`fnptr + user_data`): reserved; specify thread/reentrancy rules before first use.
+- **Callback ABI** (`fnptr + user_data`) — **IMPLEMENTED as a spec + helper** (`src/callback.rs`): a
+  callback is `{ code_ptr: u64, user_data: u64 }` = 16 bytes / align 8 — the same `(a,b)` shape as
+  `str`/`[T]`, so it needs no new `Type` variant. Contract: the host calls `code_ptr(user_data, args)`
+  on the caller's thread; callbacks MUST NOT re-enter the invoking export (use a `Handle` + poll
+  export for async). Pinned by `callback::tests`.
 - **Cross-process free pairing** — **IMPLEMENTED (static check)**: `src/library.rs` flags any export
   that returns a heap buffer by pointer (a struct value / fixed array — not `ref`, not a scalar
   handle) as `returns_buffer`, and `LibraryAbi::check_ownership` requires a paired free export

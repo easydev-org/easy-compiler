@@ -127,3 +127,21 @@ fn struct_with_floats_fields_offsets() {
     assert_eq!(f.fields[2].1, 16);
     assert_eq!((f.layout.size, f.layout.align), (24, 8));
 }
+
+#[test]
+fn handle_is_opaque_u64_8_8() {
+    // Handle = opaque module-scoped id (u64): 8 bytes / align 8. ABI never sees the object layout.
+    let env = TypeEnv::new();
+    let l = abi::layout_of(&env, &Type::Handle).unwrap();
+    assert_eq!((l.size, l.align), (8, 8), "handle = u64 id");
+}
+
+#[test]
+fn struct_with_handle_field() {
+    // struct H { id: i64, res: handle } -> id@0(8), res@8(8) -> size 16 align 8
+    let env = easy_lang_compiler::schema::parse("struct H { id: i64, res: handle }").unwrap();
+    let h = abi::struct_layout(&env, "H", &mut Vec::new()).unwrap();
+    assert_eq!(h.fields[0].1, 0);
+    assert_eq!(h.fields[1].1, 8);
+    assert_eq!((h.layout.size, h.layout.align), (16, 8));
+}
