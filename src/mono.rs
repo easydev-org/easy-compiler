@@ -299,7 +299,7 @@ fn rewrite_block(
     }
     // also rewrite let-with-annotation inside nested exprs? annotations only on stmts; done.
     let _ = Expr::Int(0);
-    let _: &Func = &Func { name: String::new(), params: Vec::new(), ret_ty: String::new(), type_params: Vec::new(), body: crate::frontend::Block { stmts: Vec::new() }, is_export: false };
+    let _: &Func = &Func { name: String::new(), params: Vec::new(), ret_ty: String::new(), type_params: Vec::new(), body: crate::frontend::Block { stmts: Vec::new() }, is_export: false, is_gen: false };
 }
 
 #[cfg(test)]
@@ -527,7 +527,7 @@ fn instantiate_fn(tmpl: &Func, name: &str, map: &BTreeMap<String, GTy>) -> Resul
     let ret_ty = subst_text(&tmpl.ret_ty);
     let mut body = tmpl.body.clone();
     subst_block_types(&mut body, &subst_text);
-    Ok(Func { name: name.to_string(), params, ret_ty, type_params: Vec::new(), body, is_export: false })
+    Ok(Func { name: name.to_string(), params, ret_ty, type_params: Vec::new(), body, is_export: false, is_gen: false })
 }
 
 fn subst_block_types(b: &mut crate::frontend::Block, f: &impl Fn(&str) -> String) {

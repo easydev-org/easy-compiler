@@ -41,6 +41,17 @@ pub struct StructDecl {
     pub fields: Vec<(String, String)>, // (field, type text like "i64","ref Vec","Pair")
 }
 
+fn block_has_yield(b: &Block) -> bool { b.stmts.iter().any(stmt_has_yield_f) }
+fn stmt_has_yield_f(s: &Stmt) -> bool {
+    match s {
+        Stmt::Yield(_) => true,
+        Stmt::If { then, els, .. } => block_has_yield(then) || els.as_ref().map(block_has_yield).unwrap_or(false),
+        Stmt::While { body, .. } => block_has_yield(body),
+        Stmt::Switch { arms, .. } => arms.iter().any(|a| block_has_yield(&a.body)),
+        _ => false,
+    }
+}
+
 #[derive(Clone)]
 pub struct Func {
     pub name: String,
@@ -51,6 +62,8 @@ pub struct Func {
     /// generic type parameters (`fn f<T>(x: T)` -> ["T"]). Empty = non-generic.
     pub type_params: Vec<String>,
     pub body: Block,
+    /// True if this function contains a `yield` (a generator).
+    pub is_gen: bool,
     /// `export fn` — part of the library's typed-ABI surface (linkable by other
     /// easy languages with zero marshalling).
     pub is_export: bool,
@@ -74,6 +87,8 @@ pub enum Stmt {
     If { cond: Expr, then: Block, els: Option<Block> },
     While { cond: Expr, body: Block },
     Return(Option<Expr>),
+    /// `yield e;` — suspend the enclosing generator, producing `e`.
+    Yield(Expr),
     Expr(Expr),
     /// `defer <stmt>;` — runs at block exit and on return (LIFO).
     Defer(alloc::boxed::Box<Stmt>),
@@ -137,7 +152,7 @@ pub enum BinOp { Add, Sub, Mul, Div, Rem, Eq, Ne, Lt, Gt, Le, Ge }
 // ---------------- lexer ----------------
 #[derive(Clone, PartialEq, Debug)]
 enum Tok {
-    Fn, Let, If, Else, While, Return, True, False, Struct, Ref, Export, Defer,
+    Fn, Let, If, Else, While, Return, Yield, True, False, Struct, Ref, Export, Defer,
     Switch, Case, Default, For, Break, Continue, As, Import,
     Ident(String), Int(i64),
     LParen, RParen, LBrace, RBrace, LBracket, RBracket, Semi, Comma, Colon, Arrow,
@@ -193,7 +208,7 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                 let w = core::str::from_utf8(&b[s..i]).unwrap();
                 out.push(match w {
                     "export" => Tok::Export, "defer" => Tok::Defer, "fn" => Tok::Fn, "let" => Tok::Let, "if" => Tok::If, "else" => Tok::Else,
-                    "while" => Tok::While, "return" => Tok::Return,
+                    "while" => Tok::While, "return" => Tok::Return, "yield" => Tok::Yield,
                     "switch" => Tok::Switch, "case" => Tok::Case, "default" => Tok::Default,
                     "for" => Tok::For, "break" => Tok::Break, "continue" => Tok::Continue,
                     "as" => Tok::As, "import" => Tok::Import,
@@ -320,7 +335,8 @@ pub fn parse(src: &str) -> Result<Program, String> {
         p.eat(&Tok::RParen)?;
         let ret_ty = if let Some(Tok::Arrow) = p.peek() { p.i += 1; parse_type_text(&mut p)? } else { "i64".into() };
         let body = parse_block(&mut p)?;
-        funcs.push(Func { name, params, ret_ty, type_params, body, is_export });
+        let is_gen = block_has_yield(&body);
+        funcs.push(Func { name, params, ret_ty, type_params, body, is_export, is_gen });
     }
     if funcs.is_empty() { return Err("flint: no functions".to_string()); }
     Ok(Program { funcs, structs, entry_off: 0 })
@@ -448,6 +464,12 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, String> {
             let e = if let Some(Tok::Semi) = p.peek() { None } else { Some(parse_expr(p)?) };
             p.eat(&Tok::Semi)?;
             Ok(Stmt::Return(e))
+        }
+        Some(Tok::Yield) => {
+            p.i += 1;
+            let e = parse_expr(p)?;
+            p.eat(&Tok::Semi)?;
+            Ok(Stmt::Yield(e))
         }
         // assignment: ident "=" ...   (lookahead: ident followed by '=')
         Some(Tok::Ident(_)) => {

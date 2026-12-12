@@ -318,9 +318,25 @@ fn lower_expr(b: &mut Sb, e: &Expr, cx: &mut Cx) -> Result<Reg, String> {
                     _ => return Err("flint ssa: closure call supports 1 or 2 args".into()),
                 }
             } else if let Some(fi) = cx.fns.get(name) {
+                let fi = *fi;
                 let mut regs = Vec::new();
                 for a in args { regs.push(lower_expr(b, a, cx)?); }
-                b.call(*fi, &regs, STy::I64)
+                if b.gens.contains(&fi) {
+                    let gen = b.gen_new(fi, &regs);
+                    let acc = b.coll_op(crate::ssa::CollOp::NewList, &[]);
+                    b.while_loop(
+                        |br| { let t = br.const_bool(true); Ok(t) },
+                        |br| {
+                            let (val, found) = br.gen_step(gen);
+                            let zero = br.const_i64(0);
+                            let none = br.bin(SBin::Eq, found, zero);
+                            br.if_else(none, |c| { c.break_loop(); Ok(()) }, |c| { c.builtin(crate::ir::B::Append, &[acc, val], STy::Unit); Ok(()) })?;
+                            Ok(())
+                        }).map_err(|e| format!("{}", e))?;
+                    acc
+                } else {
+                    b.call(fi, &regs, STy::I64)
+                }
             } else {
                 return Err(format!("flint ssa: unknown function `{}`", name));
             }
@@ -396,6 +412,7 @@ fn struct_lvalue_addr(b: &mut Sb, e: &Expr, cx: &mut Cx) -> Result<(Reg, Vec<(St
 
 fn lower_stmt(b: &mut Sb, s: &Stmt, cx: &mut Cx) -> Result<(), String> {
     match s {
+        Stmt::Yield(e) => { let r = lower_expr(b, e, cx)?; b.yield_val(r); }
         Stmt::Let { name, ty, init } => {
             let r = lower_expr(b, init, cx)?;
             if let Some(t) = ty { let t=t.trim(); let k = if t=="u8"||t=="byte" {2} else if t.starts_with('u') && t!="usize" && t!="uint" || t=="usize"||t=="uint"||t=="size" { if t=="usize"||t=="uint"||t=="size" {1} else {1} } else {0}; if k!=0 { cx.int_kind.insert(name.clone(), k); } }
@@ -623,7 +640,7 @@ fn lift_closures(prog: &mut Program) {
                 Stmt::Let { name, ty, init: Expr::Lambda(params, bexpr) } => {
                     let fidx = lifted.len() as u16; // fixed up after extend below
                     let fparams: alloc::vec::Vec<(String, String)> = params.iter().map(|p| (p.clone(), String::from("i64"))).collect();
-                    lifted.push(Func { name: alloc::format!("__closure_{}_{}", f.name, name), params: fparams, ret_ty: String::from("i64"), body: crate::frontend::Block { stmts: alloc::vec![Stmt::Return(Some(*bexpr))] }, type_params: alloc::vec::Vec::new(), is_export: false });
+                    lifted.push(Func { name: alloc::format!("__closure_{}_{}", f.name, name), params: fparams, ret_ty: String::from("i64"), body: crate::frontend::Block { stmts: alloc::vec![Stmt::Return(Some(*bexpr))] }, type_params: alloc::vec::Vec::new(), is_export: false, is_gen: false });
                     nb.push(Stmt::Let { name, ty, init: Expr::Closure(fidx) });
                 }
                 other => nb.push(other),
@@ -765,10 +782,12 @@ pub fn lower_program(prog: &Program) -> Result<SP, String> {
         if !f.type_params.is_empty() { return Err("flint ssa: generics not in subset".into()); }
         idx.insert(f.name.clone(), i as u16);
     }
+    let gens: alloc::collections::BTreeSet<u16> = order.iter().enumerate().filter(|(_, f)| f.is_gen).map(|(i, _)| i as u16).collect();
     let mut pb = SPB::new();
     for f in &order {
         let params: Vec<(&str, STy)> = f.params.iter().map(|(n, _)| (n.as_str(), STy::I64)).collect();
         let mut b = Sb::new(&f.name, &params);
+        b.gens = gens.clone();
         let mut cx = Cx { fns: &idx, structs: &structs, aggs: Agg { kinds: BTreeMap::new() }, defer_stack: Vec::new(), int_kind: BTreeMap::new() };
         for (i, (n, ty)) in f.params.iter().enumerate() {
             let base_ty = ty.trim_start_matches("ref ").trim();

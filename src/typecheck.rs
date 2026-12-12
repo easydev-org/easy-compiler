@@ -433,6 +433,7 @@ impl<'a> Checker<'a> {
                 }
             }
             Stmt::Break | Stmt::Continue => {}
+            Stmt::Yield(e) => { let _ = self.expr(e, false); }
             Stmt::Return(e) => {
                 let want = self.ret.clone();
                 match e {
@@ -523,7 +524,7 @@ pub fn check_with_modules(program: &Program, mods: Option<&ModuleSet>) -> Result
         for (_, t) in &f.params {
             ps.push(parse_ty(t)?);
         }
-        let rt = parse_ty(&f.ret_ty)?;
+        let rt = if f.is_gen { Ty::List(alloc::boxed::Box::new(Ty::I64)) } else { parse_ty(&f.ret_ty)? };
         if sigs.insert(f.name.clone(), (ps, rt)).is_some() {
             return Err(format!("duplicate function `{}`", f.name));
         }

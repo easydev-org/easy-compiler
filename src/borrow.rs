@@ -165,6 +165,7 @@ impl<'a> Checker<'a> {
                 }
             }
             Stmt::Return(None) => {}
+            Stmt::Yield(e) => { let _ = e; }
             Stmt::Expr(e) => {
                 let _ = self.origin_of(e, env);
             }
