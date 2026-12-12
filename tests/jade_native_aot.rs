@@ -227,3 +227,11 @@ fn native_string_concat() {
     assert_eq!(run_native_out("fun main() -> i64 { print(\"a\" + \"b\" + \"c\")\nreturn 0 }").1, "abc\n");
     assert_eq!(run_native_out("fun main() -> i64 { print(len(\"ab\" + \"cde\"))\nreturn 0 }").1, "5\n");
 }
+
+#[test]
+fn native_string_case_and_find() {
+    assert_eq!(run_native_out("fun main() -> i64 { print(\"hello\".uppercase())\nreturn 0 }").1, "HELLO\n");
+    assert_eq!(run_native_out("fun main() -> i64 { print(\"HELLO\".lowercase())\nreturn 0 }").1, "hello\n");
+    assert_eq!(run_native_out("fun main() -> i64 { print(\"hello world\".find(\"world\"))\nreturn 0 }").1, "6\n");
+    assert_eq!(run_native_out("fun main() -> i64 { print(\"hello\".find(\"xyz\"))\nreturn 0 }").1, "-1\n");
+}
