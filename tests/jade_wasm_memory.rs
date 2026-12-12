@@ -299,3 +299,41 @@ fn string_concat_wasm() {
         assert_eq!(run_wasm(&w, "scat3").expect("node run"), vec!["xyz"]);
     }
 }
+
+#[test]
+fn string_len_wasm() {
+    let mut f = FnBuilder::new("main", &[]);
+    let s = f.const_str("hello"); let l = f.coll_op(CollOp::Len, &[s]); f.print(l);
+    let mut pb = ProgramBuilder::new(); pb.add(f.finish());
+    let w = easy_lang_compiler::ssa_wasm::SsaWasmBackend.compile_ssa(&pb.build().unwrap()).expect("wasm");
+    if have_node() { assert_eq!(run_wasm(&w, "slen").expect("node run"), vec!["5"]); }
+    // concat then len
+    let mut f = FnBuilder::new("main", &[]);
+    let a = f.const_str("ab"); let b = f.const_str("cde"); let c = f.bin(BinOp::Add, a, b);
+    let l = f.coll_op(CollOp::Len, &[c]); f.print(l);
+    let mut pb = ProgramBuilder::new(); pb.add(f.finish());
+    let w = easy_lang_compiler::ssa_wasm::SsaWasmBackend.compile_ssa(&pb.build().unwrap()).expect("wasm");
+    if have_node() { assert_eq!(run_wasm(&w, "slen2").expect("node run"), vec!["5"]); }
+}
+
+#[test]
+fn string_compare_wasm() {
+    // equality + lexicographic ordering on packed strings.
+    let cases: &[(&str, &str, BinOp, &str)] = &[
+        ("abc", "abc", BinOp::Eq, "1"),
+        ("abc", "abd", BinOp::Eq, "0"),
+        ("abc", "abd", BinOp::Lt, "1"),
+        ("abd", "abc", BinOp::Gt, "1"),
+        ("abc", "abc", BinOp::Le, "1"),
+        ("ab", "abc", BinOp::Lt, "1"),
+    ];
+    for (i, (a, b, op, want)) in cases.iter().enumerate() {
+        let mut f = FnBuilder::new("main", &[]);
+        let x = f.const_str(a); let y = f.const_str(b); let e = f.bin(*op, x, y); f.print(e);
+        let mut pb = ProgramBuilder::new(); pb.add(f.finish());
+        let w = easy_lang_compiler::ssa_wasm::SsaWasmBackend.compile_ssa(&pb.build().unwrap()).expect("wasm");
+        if have_node() {
+            assert_eq!(run_wasm(&w, &format!("scmp{}", i)).expect("node run"), vec![*want]);
+        }
+    }
+}

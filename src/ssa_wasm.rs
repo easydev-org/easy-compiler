@@ -73,6 +73,9 @@ const OP_I64_SHR_U: u8 = 0x88;
 const OP_I32_LOAD8_U: u8 = 0x2d;
 const OP_I64_STORE8: u8 = 0x3c;
 const OP_I32_STORE8: u8 = 0x3a;
+const OP_I32_EQ: u8 = 0x46;
+const OP_I32_LT_U: u8 = 0x49;
+const OP_I32_NE: u8 = 0x47;
 const BLOCK_EMPTY: u8 = 0x40;
 
 /// Fixed generator scratch area in linear memory: [count@G][cursor@G+8][values from G+16].
@@ -314,6 +317,105 @@ fn wasm_str_regs(f: &Func) -> alloc::collections::BTreeSet<u32> {
 }
 
 
+
+/// Unpack a packed string (in reg `sr`) into DICT_SCRATCH cells: ptr at `poff`, len at `poff+8`.
+fn unpack_str(out: &mut Vec<u8>, l: &Layout, sr: Reg, poff: i32) {
+    // ptr
+    i32c(out, (DICT_SCRATCH+poff) as i32);
+    lget(out, lreg(l, sr)); i64c(out, 32); out.push(OP_I64_SHR_U);
+    out.push(OP_I64_STORE); uleb(out,3); uleb(out,0);
+    // len
+    i32c(out, (DICT_SCRATCH+poff+8) as i32);
+    lget(out, lreg(l, sr)); i64c(out, 0xffff_ffff); out.push(OP_I64_AND);
+    out.push(OP_I64_STORE); uleb(out,3); uleb(out,0);
+}
+
+/// Lexicographic compare of strings a,b (packed). Stores -1/0/1 at DICT_SCRATCH+RES.
+/// Scratch layout: +0 ptr_a, +8 len_a, +16 ptr_b, +24 len_b, +32 result, +40 i.
+fn emit_str_cmp(out: &mut Vec<u8>, l: &Layout, a: Reg, b: Reg) {
+    const RES: i32 = 32;
+    unpack_str(out, l, a, 0);
+    unpack_str(out, l, b, 16);
+    // result = 0
+    i32c(out, (DICT_SCRATCH+RES) as i32); i64c(out, 0); out.push(OP_I64_STORE); uleb(out,3); uleb(out,0);
+    // i = 0
+    i32c(out, 0); lset(out, l.pc);
+    out.push(OP_BLOCK); out.push(BLOCK_EMPTY);   // exit
+    out.push(OP_LOOP); out.push(BLOCK_EMPTY);    // header
+    // if i >= min(len_a,len_b) break
+    i32c(out, (DICT_SCRATCH+8) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0);
+    i32c(out, (DICT_SCRATCH+24) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0);
+    // min = select(len_a, len_b, len_a<len_b)? use: if len_a<len_b then len_a else len_b
+    out.push(OP_I64_LT_S);                    // [len_a<len_b]
+    out.push(OP_IF); out.push(T_I64);         // block result i64
+      i32c(out, (DICT_SCRATCH+8) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0);
+    out.push(OP_ELSE);
+      i32c(out, (DICT_SCRATCH+24) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0);
+    out.push(OP_END);
+    // [min] compare i>=min
+    lget(out, l.pc); out.push(OP_I64_EXTEND_I32_U); // i
+    // stack: [min, i] -> need i>=min: swap not avail; compute min first then i then ge_s works if order [i, min]
+    // reorder: recompute
+    out.push(OP_DROP); out.push(OP_DROP);
+    lget(out, l.pc); out.push(OP_I64_EXTEND_I32_U);            // i
+    i32c(out, (DICT_SCRATCH+8) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0);
+    i32c(out, (DICT_SCRATCH+24) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0);
+    out.push(OP_I64_LT_S); out.push(OP_IF); out.push(T_I64);
+      i32c(out, (DICT_SCRATCH+8) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0);
+    out.push(OP_ELSE);
+      i32c(out, (DICT_SCRATCH+24) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0);
+    out.push(OP_END);
+    out.push(OP_I64_GE_S); out.push(OP_BR_IF); uleb(out,1);
+    // ca = load8u(ptr_a+i); cb = load8u(ptr_b+i)
+    // stack currently empty
+    i32c(out, (DICT_SCRATCH+0) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); out.push(OP_I32_WRAP_I64); // ptr_a
+    lget(out, l.pc); out.push(OP_I32_ADD); out.push(OP_I32_LOAD8_U); uleb(out,0); uleb(out,0);
+    i32c(out, (DICT_SCRATCH+16) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); out.push(OP_I32_WRAP_I64); // ptr_b
+    lget(out, l.pc); out.push(OP_I32_ADD); out.push(OP_I32_LOAD8_U); uleb(out,0); uleb(out,0);
+    // [ca, cb]
+    // if ca != cb: set result = ca<cb? -1:1 ; break
+    out.push(OP_I32_NE);  // ca!=cb -> i32
+    out.push(OP_IF); out.push(BLOCK_EMPTY);
+      // differ: compute -1/1 into ret, then store to RES
+      i32c(out, (DICT_SCRATCH+0) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); out.push(OP_I32_WRAP_I64);
+      lget(out, l.pc); out.push(OP_I32_ADD); out.push(OP_I32_LOAD8_U); uleb(out,0); uleb(out,0);
+      i32c(out, (DICT_SCRATCH+16) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); out.push(OP_I32_WRAP_I64);
+      lget(out, l.pc); out.push(OP_I32_ADD); out.push(OP_I32_LOAD8_U); uleb(out,0); uleb(out,0);
+      out.push(OP_I32_LT_U);
+      out.push(OP_IF); out.push(T_I64);
+        i64c(out, -1);
+      out.push(OP_ELSE);
+        i64c(out, 1);
+      out.push(OP_END);
+      lset(out, l.ret);
+      i32c(out, (DICT_SCRATCH+RES) as i32); lget(out, l.ret); out.push(OP_I64_STORE); uleb(out,3); uleb(out,0);
+      out.push(OP_BR); uleb(out, 2);
+    out.push(OP_END);
+    lget(out, l.pc); out.push(OP_I32_CONST); sleb(out, 1); out.push(OP_I32_ADD); lset(out, l.pc);
+    out.push(OP_BR); uleb(out, 0);
+    out.push(OP_END); // loop
+    out.push(OP_END); // block
+    // if result still 0: compare lengths
+    i32c(out, (DICT_SCRATCH+RES) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); out.push(OP_I64_EQZ);
+    out.push(OP_IF); out.push(BLOCK_EMPTY);
+      i32c(out, (DICT_SCRATCH+8) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0);
+      i32c(out, (DICT_SCRATCH+24) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0);
+      out.push(OP_I64_LT_S); out.push(OP_IF); out.push(T_I64);
+        i64c(out, -1);
+      out.push(OP_ELSE);
+        i32c(out, (DICT_SCRATCH+8) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0);
+        i32c(out, (DICT_SCRATCH+24) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0);
+        out.push(OP_I64_GT_S); out.push(OP_IF); out.push(T_I64);
+          i64c(out, 1);
+        out.push(OP_ELSE);
+          i64c(out, 0);
+        out.push(OP_END);
+      out.push(OP_END);
+      lset(out, l.ret);
+      i32c(out, (DICT_SCRATCH+RES) as i32); lget(out, l.ret); out.push(OP_I64_STORE); uleb(out,3); uleb(out,0);
+    out.push(OP_END);
+}
+
 /// Copy bytes: for i in 0..len: dst[i]=src[i]; then bump dst += len. src_ptr at DICT_SCRATCH+src_ptr_off,
 /// len at DICT_SCRATCH+len_off, dst ptr at DICT_SCRATCH+40. Uses `pc` as i; byte ops with i32 adds.
 fn emit_str_copy(out: &mut Vec<u8>, l: &Layout, src_ptr_off: i32, len_off: i32) {
@@ -483,7 +585,21 @@ fn emit_inst(out: &mut Vec<u8>, l: &Layout, f: &Func, ins: &Inst, clo: &mut allo
         Inst::Neg(r, a) => { i64c(out, 0); lget(out, lreg(l, *a)); out.push(OP_I64_SUB); lset(out, lreg(l, *r)); }
         Inst::Not(r, a) => { lget(out, lreg(l, *a)); out.push(OP_I64_EQZ); out.push(OP_I64_EXTEND_I32_U); lset(out, lreg(l, *r)); }
         Inst::Bin(r, op, a, b) => {
-            if matches!(op, BinOp::Add) && l.str_set.contains(a) && l.str_set.contains(b) {
+            if l.str_set.contains(a) && l.str_set.contains(b) && matches!(op, BinOp::Eq|BinOp::Ne|BinOp::Lt|BinOp::Gt|BinOp::Le|BinOp::Ge) {
+                emit_str_cmp(out, l, *a, *b);
+                // result = DICT_SCRATCH+32 (cmp: -1/0/1) -> bool by op
+                i32c(out, (DICT_SCRATCH+32) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); // cmp
+                match op {
+                    BinOp::Eq => { i64c(out, 0); out.push(OP_I64_EQ); out.push(OP_I64_EXTEND_I32_U); }
+                    BinOp::Ne => { i64c(out, 0); out.push(OP_I64_NE); out.push(OP_I64_EXTEND_I32_U); }
+                    BinOp::Lt => { i64c(out, 0); out.push(OP_I64_LT_S); out.push(OP_I64_EXTEND_I32_U); }
+                    BinOp::Gt => { i64c(out, 0); out.push(OP_I64_GT_S); out.push(OP_I64_EXTEND_I32_U); }
+                    BinOp::Le => { i64c(out, 0); out.push(OP_I64_LE_S); out.push(OP_I64_EXTEND_I32_U); }
+                    BinOp::Ge => { i64c(out, 0); out.push(OP_I64_GE_S); out.push(OP_I64_EXTEND_I32_U); }
+                    _ => unreachable!(),
+                }
+                lset(out, lreg(l, *r));
+            } else if matches!(op, BinOp::Add) && l.str_set.contains(a) && l.str_set.contains(b) {
                 // concat into a fresh buffer at sp. Store intermediates in DICT_SCRATCH:
                 // +0 ptr_a, +8 len_a, +16 ptr_b, +24 len_b, +32 total, +40 dst.
                 // ptr_a = a>>>32
@@ -671,9 +787,15 @@ fn emit_inst(out: &mut Vec<u8>, l: &Layout, f: &Func, ins: &Inst, clo: &mut allo
                     out.push(OP_GLOBAL_SET); uleb(out, 0);
                 }
                 CollOp::Len => {
-                    lget(out, lreg(l, args[0])); out.push(OP_I32_WRAP_I64);
-                    out.push(OP_I64_LOAD); uleb(out, 3); uleb(out, 0);
-                    lset(out, lreg(l, *r));
+                    if l.str_set.contains(&args[0]) {
+                        // string length = low 32 bits of packed value
+                        lget(out, lreg(l, args[0])); i64c(out, 0xffff_ffff); out.push(OP_I64_AND);
+                        lset(out, lreg(l, *r));
+                    } else {
+                        lget(out, lreg(l, args[0])); out.push(OP_I32_WRAP_I64);
+                        out.push(OP_I64_LOAD); uleb(out, 3); uleb(out, 0);
+                        lset(out, lreg(l, *r));
+                    }
                 }
                 CollOp::DictGet if l.dict_set.contains(&args[0]) => {
                     // dict lookup with default 0
