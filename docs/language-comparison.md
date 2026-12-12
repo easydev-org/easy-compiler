@@ -235,8 +235,9 @@ The five languages are **not five islands**. The family is built so they compose
 - **EarthVM:** cross-domain `send`/`recv` works for all five; multi-domain concurrency with per-domain
   GC policy/stats and OTP-style supervision are tested (`tests/earthvm_core_*.rs`).
 - **Strings + collections** are present in all five (see the matrix below), with `map/filter/fold` in
-  all five and maps in four. The remaining gap is the absence of first-class closures/generators/
-  async outside Kael (Kael is furthest along); core data-structure/algorithm surface is now aligned.
+  all five and maps in four, and first-class functions/closures are in all five. The remaining gap is
+  generators/async outside Kael (Kael is furthest along); core data-structure/algorithm/function surface
+  is now aligned across the five.
 
 ---
 
@@ -262,8 +263,10 @@ Known IR-level limitations (documented, not hidden):
 - **Gorn** now tracks *list-of-list* element types (zip/enumerate), so `z[0][1]` reads the inner
   element and list-producing methods support direct chaining; both are covered by
   `tests/gorn_nested_lists.rs`.
-- **Sylth/Ruven/Gorn/Faleth** do not yet have first-class closures/generators/async (Kael's full
-  set); their map/filter/fold use inline lambdas only. This is the main remaining capability gap.
+- **First-class functions/closures** (assign a lambda/function to a value, call it indirectly) now
+  exist in all five languages (`tests/{ruven,sylth,gorn,faleth}_closures.rs`); capture-free only
+  (consistent across languages), with `map/filter/fold` also inline.
+- **Generators/async** remain Kael-only. This is the main remaining capability gap.
 
 The **EarthVM** layer (shared `Nodule`, per-domain GC policy, cross-domain `send`/`recv` for all five,
 multi-domain concurrency, and OTP-style supervision) is covered by
