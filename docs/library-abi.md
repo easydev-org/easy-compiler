@@ -28,9 +28,13 @@ Contrast:
 `easyc --lib-abi <file.fl> [name]` prints the neutral typed-ABI descriptor that
 other easy-language compilers consume to synthesize their own zero-cost bindings:
 ```
-fn map_len(m: *Map) -> i64
-fn map_put(m: *Map, k: i64, v: i64) -> i64
+fn map_len(m: *Map@16) -> i64@8
+fn map_put(m: *Map@16, k: i64@8, v: i64@8) -> i64@8
 ```
+
+The `@N` suffix is the canonical data-layout **size in bytes** of each value (see `docs/abi-v1.md`).
+A host runs `easyc --abi-check-sizes <descriptor> <lib.fl>` to detect a struct-layout change before
+linking (exit 5 on drift).
 Only `export fn`s appear; internal helpers are excluded.
 
 ## Ownership across the boundary
