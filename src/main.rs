@@ -976,6 +976,15 @@ fn main() {
         Err(e) => { eprintln!("read error: {}", e); std::process::exit(1); }
     };
 
+    // Dispatch non-Faleth sources by extension: lower them to Faleth (their canonical on-ramp), then
+    // run the shared backend. This lets any core language compile via the plain `easyc <file>` form.
+    let ext = std::path::Path::new(input).extension().and_then(|e| e.to_str()).unwrap_or("");
+    let src = match easy_lang_compiler::plugin::lang_from_ext(ext) {
+        Some("basalt") => match easy_lang_compiler::basalt::to_flint(&src) { Ok(f) => f, Err(e) => { eprintln!("{}: {}", easy_lang_compiler::plugin::display_name("basalt"), e); std::process::exit(1); } },
+        Some("graphite") => match easy_lang_compiler::graphite::to_flint(&src) { Ok(f) => f, Err(e) => { eprintln!("{}: {}", easy_lang_compiler::plugin::display_name("graphite"), e); std::process::exit(1); } },
+        _ => src,
+    };
+
     // Multi-language interop: import a schema's shared types and type-check.
     if let Some(sp) = check_schema {
         let schema_src = match std::fs::read_to_string(&sp) {
