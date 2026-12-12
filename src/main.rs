@@ -425,6 +425,9 @@ fn main() {
     // --run <lang> <file>: compile `<file>` in language `<lang>` (golike/kotlinlike/
     // dartlike) and run it on the shared runtime (interpreter over Nodule services).
     if argv[0] == "--run" {
+        // --run historically exercises the legacy probes (golike/kotlinlike/dartlike/basalt); enable
+        // them for this path (normal compile/ssa of core languages is unaffected).
+        easy_lang_compiler::plugin::set_legacy_langs(true);
         let lang = argv.get(1).cloned().unwrap_or_default();
         let file = match argv.get(2) { Some(f) => f.clone(), None => { eprintln!("usage: easyc --run <basalt|golike|kotlinlike|dartlike> <file>"); std::process::exit(2); } };
         let src = std::fs::read_to_string(&file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
