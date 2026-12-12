@@ -420,12 +420,12 @@ use crate::ssa::{BinOp, FnBuilder as Sb, Program as SP, ProgramBuilder as SPB, R
 
 /// Static kind of a variable/expression, enough to pick object- vs value-field ops.
 #[derive(Clone, Copy, PartialEq)]
-enum K { Int, Class, Struct }
+enum K { Int, Class, Struct(usize) }
 
 fn kind_of(e: &Expr, classes: &[ClassDef], structs: &[StructDef]) -> K {
     match e {
         Expr::New(_) => K::Class,
-        Expr::StructNew(_) => K::Struct,
+        Expr::StructNew(sn) => structs.iter().position(|s| s.name == *sn).map(K::Struct).unwrap_or(K::Struct(0)),
         Expr::Int(_) => K::Int,
         _ => K::Int,
     }
@@ -454,13 +454,14 @@ fn q_expr(b: &mut Sb, e: &Expr, cx: &QCtx, vars: &alloc::collections::BTreeMap<S
             let refs: alloc::vec::Vec<(&str, Reg)> = regs.iter().map(|(k, r)| (k.as_str(), *r)).collect();
             let rec = b.new_rec(&refs);
             // hold struct value in a mutable cell so field-set mutates the copy
-            (b.ref_new(rec), K::Struct)
+            let ix = cx.structs.iter().position(|s| s.name == *sn).unwrap_or(0);
+            (b.ref_new(rec), K::Struct(ix))
         }
         Expr::Field(r, f) => {
             let (rv, k) = q_expr(b, r, cx, vars)?;
             match k {
                 K::Class => (b.obj_get(rv, f), K::Int),
-                K::Struct => { let rec = b.ref_get(rv); (b.field_get(rec, f), K::Int) }
+                K::Struct(_) => { let rec = b.ref_get(rv); (b.field_get(rec, f), K::Int) }
                 K::Int => (b.obj_get(rv, f), K::Int),
             }
         }
@@ -495,10 +496,17 @@ fn q_stmts(b: &mut Sb, stmts: &[Stmt], cx: &QCtx, vars: &mut alloc::collections:
                 let (r, k) = qf!(init);
                 // A struct value is cell-backed; copying it into a new var must copy the
                 // record (value semantics), not share the cell.
-                if k == K::Struct {
+                if let K::Struct(ix) = k {
+                    // Deep-copy the struct record: read each field and build a fresh record so the
+                    // copy is independent (value semantics) on every backend, not just the interp.
                     let rec = b.ref_get(r);
-                    let fresh = b.ref_new(rec);
-                    vars.insert(name.clone(), (fresh, K::Struct));
+                    let fields = &cx.structs[ix].fields;
+                    let mut pairs: alloc::vec::Vec<(String, Reg)> = alloc::vec::Vec::new();
+                    for (fname, _) in fields { let v = b.field_get(rec, fname); pairs.push((fname.clone(), v)); }
+                    let refs: alloc::vec::Vec<(&str, Reg)> = pairs.iter().map(|(k, r)| (k.as_str(), *r)).collect();
+                    let nrec = b.new_rec(&refs);
+                    let fresh = b.ref_new(nrec);
+                    vars.insert(name.clone(), (fresh, K::Struct(ix)));
                 } else {
                     vars.insert(name.clone(), (r, k));
                 }
@@ -506,7 +514,7 @@ fn q_stmts(b: &mut Sb, stmts: &[Stmt], cx: &QCtx, vars: &mut alloc::collections:
             Stmt::Assign(n, e) => {
                 let (r, k) = qf!(e);
                 // if assigning into an existing cell-backed struct, update the cell
-                if let Some((old, K::Struct)) = vars.get(n).cloned() {
+                if let Some((old, K::Struct(_))) = vars.get(n).cloned() {
                     b.ref_set(old, r);
                 } else {
                     vars.insert(n.clone(), (r, k));
@@ -516,7 +524,7 @@ fn q_stmts(b: &mut Sb, stmts: &[Stmt], cx: &QCtx, vars: &mut alloc::collections:
                 let (rv, k) = qf!(rbase);
                 let (ev, _) = qf!(e);
                 match k {
-                    K::Struct => { let rec = b.ref_get(rv); let nr = b.field_set(rec, f, ev); b.ref_set(rv, nr); }
+                    K::Struct(_) => { let rec = b.ref_get(rv); let nr = b.field_set(rec, f, ev); b.ref_set(rv, nr); }
                     _ => b.obj_set(rv, f, ev),
                 }
             }
@@ -561,7 +569,7 @@ pub fn lower_ssa(src: &str) -> Result<SP, String> {
         let mut b = Sb::new(&f.name, &params);
         let mut vars: alloc::collections::BTreeMap<String, (Reg, K)> = alloc::collections::BTreeMap::new();
         for (i, (n, k)) in f.params.iter().enumerate() {
-            let kind = match k { Kind::Class(_) => K::Class, Kind::Struct(_) => K::Struct, _ => K::Int };
+            let kind = match k { Kind::Class(_) => K::Class, Kind::Struct(_) => K::Struct(0), _ => K::Int };
             vars.insert(n.clone(), (i as Reg, kind));
         }
         q_stmts(&mut b, &f.body, &cx, &mut vars).map_err(|e| format!("{}", e))?;
