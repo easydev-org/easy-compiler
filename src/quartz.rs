@@ -21,7 +21,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Kind { Int, Bool, Class(usize), Struct(usize) } // index into class/struct tables
+enum Kind { Int, Bool, Str, Class(usize), Struct(usize) } // index into class/struct tables
 
 #[derive(Clone, Debug)]
 struct ClassDef { name: String, fields: Vec<(String, Kind)> }
@@ -30,7 +30,7 @@ struct StructDef { name: String, fields: Vec<(String, Kind)> }
 
 #[derive(Clone, Debug)]
 enum Expr {
-    Int(i64), Bool(bool),
+    Int(i64), Bool(bool), Str(String),
     Var(String),
     Bin(String, Box<Expr>, Box<Expr>),
     Field(Box<Expr>, String),
@@ -60,7 +60,7 @@ struct Func { name: String, params: Vec<(String, Kind)>, ret: Kind, body: Vec<St
 // ---------------- Lexer ----------------
 
 #[derive(Clone, Debug, PartialEq)]
-enum T { Id(String), Num(i64), Sym(String), Kw(String) }
+enum T { Id(String), Num(i64), Str(String), Sym(String), Kw(String) }
 
 fn lex(src: &str) -> Result<Vec<T>, String> {
     let b = src.as_bytes(); let mut i = 0; let mut o = Vec::new();
@@ -69,7 +69,7 @@ fn lex(src: &str) -> Result<Vec<T>, String> {
         if c.is_ascii_whitespace() { i += 1; continue; }
         if c == b'/' && i + 1 < b.len() && b[i + 1] == b'/' { while i < b.len() && b[i] != b'\n' { i += 1; } continue; }
         if c == b'#' { while i < b.len() && b[i] != b'\n' { i += 1; } continue; }
-        if c == b'"' { i += 1; let s = i; while i < b.len() && b[i] != b'"' { i += 1; } o.push(T::Num(0)); if i < b.len() { i += 1; } continue; } // strings unsupported in this core; skip
+        if c == b'"' { i += 1; let s = i; while i < b.len() && b[i] != b'"' { i += 1; } o.push(T::Str(core::str::from_utf8(&b[s..i]).unwrap_or("").to_string())); if i < b.len() { i += 1; } continue; }
         if c.is_ascii_digit() { let s = i; while i < b.len() && b[i].is_ascii_digit() { i += 1; } o.push(T::Num(core::str::from_utf8(&b[s..i]).unwrap_or("0").parse().unwrap_or(0))); continue; }
         if c.is_ascii_alphabetic() || c == b'_' {
             let s = i; while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
@@ -98,6 +98,7 @@ impl P {
         match self.bump() {
             Some(T::Id(n)) if n == "Int" || n == "i64" => Ok(Kind::Int),
             Some(T::Id(n)) if n == "Bool" || n == "bool" => Ok(Kind::Bool),
+            Some(T::Id(n)) if n == "Str" || n == "str" || n == "String" => Ok(Kind::Str),
             Some(T::Id(n)) => {
                 if let Some(ix) = classes.iter().position(|c| *c == n) { Ok(Kind::Class(ix)) }
                 else if let Some(ix) = structs.iter().position(|c| *c == n) { Ok(Kind::Struct(ix)) }
@@ -283,6 +284,7 @@ impl P {
     fn parse_primary(&mut self, cl: &[String], st: &[String]) -> Result<Expr, String> {
         match self.bump() {
             Some(T::Num(n)) => Ok(Expr::Int(n)),
+            Some(T::Str(s)) => Ok(Expr::Str(s)),
             Some(T::Kw(k)) if k == "true" => Ok(Expr::Bool(true)),
             Some(T::Kw(k)) if k == "false" => Ok(Expr::Bool(false)),
             Some(T::Id(n)) => {
@@ -328,6 +330,7 @@ impl<'a> Ck<'a> {
         match e {
             Expr::Int(_) => Kind::Int,
             Expr::Bool(_) => Kind::Bool,
+            Expr::Str(_) => Kind::Str,
             Expr::Var(n) => match self.vars.get(n) { Some((k, _)) => *k, None => { self.fail(format!("unknown variable `{}`", n)); Kind::Int } },
             Expr::New(cn) => {
                 match self.classes.iter().position(|c| c.name == *cn) { Some(i) => Kind::Class(i), None => { self.fail(format!("unknown class `{}`", cn)); Kind::Int } }
@@ -448,7 +451,7 @@ use crate::ssa::{BinOp, FnBuilder as Sb, Program as SP, ProgramBuilder as SPB, R
 
 /// Static kind of a variable/expression, enough to pick object- vs value-field ops.
 #[derive(Clone, Copy, PartialEq)]
-enum K { Int, Class, Struct(usize) }
+enum K { Int, Str, Class, Struct(usize) }
 
 fn kind_of(e: &Expr, classes: &[ClassDef], structs: &[StructDef]) -> K {
     match e {
@@ -469,6 +472,7 @@ fn q_expr(b: &mut Sb, e: &Expr, cx: &QCtx, vars: &alloc::collections::BTreeMap<S
     Ok(match e {
         Expr::Int(i) => (b.const_i64(*i), K::Int),
         Expr::Bool(v) => (b.const_bool(*v), K::Int),
+        Expr::Str(s) => (b.const_str(s), K::Str),
         Expr::Var(n) => *vars.get(n).ok_or_else(|| format!("quartz ssa: undefined `{}`", n))?,
         Expr::New(cn) => {
             let c = cx.classes.iter().find(|c| c.name == *cn).ok_or_else(|| format!("no class {}", cn))?;
@@ -490,7 +494,7 @@ fn q_expr(b: &mut Sb, e: &Expr, cx: &QCtx, vars: &alloc::collections::BTreeMap<S
             match k {
                 K::Class => (b.obj_get(rv, f), K::Int),
                 K::Struct(_) => { let rec = b.ref_get(rv); (b.field_get(rec, f), K::Int) }
-                K::Int => (b.obj_get(rv, f), K::Int),
+                K::Int | K::Str => (b.obj_get(rv, f), K::Int),
             }
         }
         Expr::Method(r, m, args) => {
@@ -641,6 +645,7 @@ fn q_kind_to_shared(k: &Kind, struct_names: &[String]) -> crate::types::Type {
     match k {
         Kind::Int => T::I64,
         Kind::Bool => T::Bool,
+        Kind::Str => T::Str,
         Kind::Struct(i) => T::Named(struct_names.get(*i).cloned().unwrap_or_else(|| "Struct".into())),
         Kind::Class(_) => T::Handle, // ARC objects cross as opaque handles
     }
@@ -660,7 +665,7 @@ pub fn lower_ssa(src: &str) -> Result<SP, String> {
         let mut b = Sb::new(&f.name, &params);
         let mut vars: alloc::collections::BTreeMap<String, (Reg, K)> = alloc::collections::BTreeMap::new();
         for (i, (n, k)) in f.params.iter().enumerate() {
-            let kind = match k { Kind::Class(_) => K::Class, Kind::Struct(_) => K::Struct(0), _ => K::Int };
+            let kind = match k { Kind::Class(_) => K::Class, Kind::Struct(_) => K::Struct(0), Kind::Str => K::Str, _ => K::Int };
             vars.insert(n.clone(), (i as Reg, kind));
         }
         q_stmts(&mut b, &f.body, &cx, &mut vars).map_err(|e| format!("{}", e))?;
