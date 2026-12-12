@@ -447,8 +447,14 @@ pub fn check_ownership(program: &Program) -> Vec<String> {
 /// current layout of `program`. Returns a list of drift lines (fn.param: desc vs now).
 /// Empty = no drift (safe to link).
 pub fn check_size_drift(desc: &str, program: &Program) -> Vec<String> {
+    check_size_drift_abi(desc, &library_abi(program))
+}
+
+/// Language-independent size-drift check against any `LibraryAbi` (built from a Program or an
+/// `AbiSurface`, so every frontend can use it).
+pub fn check_size_drift_abi(desc: &str, abi: &LibraryAbi) -> Vec<String> {
     let advertised = parse_descriptor_sizes(desc);
-    let now = library_abi(program);
+    let now = abi;
     let mut drift = Vec::new();
     for f in &now.functions {
         let Some(adv) = advertised.get(&f.name) else { continue };

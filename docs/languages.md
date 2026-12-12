@@ -576,50 +576,42 @@ Usage: `easyc --basalt app.bas --import std/strmap.fl --import std/basalt_strmap
 tests `basalt_strmap_and_result_facades`, `basalt_result_facade`.
 
 --------------------------------------------------------------------------------
-## Family names (Tolkien-style phonological naming) & the core set
+## Family names & the core set
 
-The languages share one **phonological** family identity: invented words built from a common "sound"
-soft consonants + open vowels + a soft tail (-eth / -ael / -en / -ylth / -orn / -or / -ar / -il / -on,
-**mixed**, never one dominant suffix), so they read as one speech-family like Tolkien's languages —
-without a shared meaningful suffix and without borrowing real words.
+Each language has one **magic name** (a Tolkien-style invented word: shared "sound", mixed soft
+tails, no meaningful suffix, no borrowed word). The name is the ONLY identifier shown to users — the
+CLI names languages by it (`--ssa Kael`, `--run Gorn`, `--lib-abi prog.kael`), and the canonical file
+**extension is the lowercase name** (`.faleth .kael .ruven .sylth .gorn`; old extensions are accepted
+silently as aliases so existing files keep building).
 
-Naming rule (enforced by a unit test):
-- the **first letter matches the prototype language's initial** (Kotlin→K, Rust→R, Swift→S, Go→G, …);
-  `flint` (systems tier) stands for itself (F);
-- only that initial is shared — never the full prototype spelling (`kot/rust/swift`);
-- no dictionary word is embedded (no `Jade`/`Vein`/`Gem`/`Stone`/`Ore`);
-- one word, **≤ 10 letters**; no single 3-letter ending may dominate (>2 names).
+Naming rule (unit-tested): first letter = prototype language's initial (Kotlin→K, Rust→R, Swift→S,
+Go→G…; Faleth stands for the systems tier, F); not the full prototype spelling; no dictionary word;
+one word ≤ 10 letters; no dominant ending.
 
-The internal stable identifier (lowercase id), file extension, ABI, and module name are unchanged —
-the family name is display-only.
+**First-priority core (5, actively maintained):**
 
-**Active core (4, maintained):**
-
-| id | family name | proto | role / signature mechanism |
+| language | extension | lineage | signature mechanism |
 |---|---|---|---|
-| `flint` | **Faleth** | (systems) | systems tier, no GC, emits real static ELF; ABI systems endpoint; `export fn` library |
-| `jade` | **Kael** | Kotlin | **null-safety `T?` + `Result` + `?` propagation** |
-| `graphite` | **Ruven** | Rust | **compile-time ownership/borrow checking** |
-| `quartz` | **Sylth** | Swift | **value semantics + ARC** (refcount, `deinit`, `weak`) |
+| **Faleth** | `.faleth` | systems (no GC) | manual memory + `defer`, `ref T`; emits real static ELF; ABI systems endpoint; `export fn` library |
+| **Kael** | `.kael` | Kotlin | **null-safety `T?` + `Result` + `?` propagation** |
+| **Ruven** | `.ruven` | Rust | **compile-time ownership/borrow checking** |
+| **Sylth** | `.sylth` | Swift | **value semantics + ARC** (refcount, `deinit`, `weak`) |
+| **Gorn** | `.gorn` | Go | goroutine-style concurrency + runtime compiled into the binary; stdlib facades |
 
-**Frozen (docs-only, no further implementation):**
+**Frozen (docs-only, no further implementation) — each also has its own magic name:**
 
-| id | family name | proto |
-|---|---|---|
-| `basalt` | Gorn | Go |
-| `opal` | Pelor | Python |
-| `mica` | Tir | TypeScript |
-| `onyx` | Elvar | Erlang |
-| `slate` | Corin | Clojure |
-| `diamond` | Halen | Haskell |
-| `amber` | Dorn | Dart |
-| `fluorite` | Kelth | Koka |
-| `spinel` | Saren | Scala |
-| `obsidian` | Orin | OCaml |
-| `tourmaline` | Jorath | Julia |
-| `golike` | Gald | Go |
-| `kotlinlike` | Kyrel | Kotlin |
-| `dartlike` | Drac | Dart |
+| language | lineage |
+|---|---|
+| Pelor | Python |
+| Tir | TypeScript |
+| Elvar | Erlang |
+| Corin | Clojure |
+| Halen | Haskell |
+| Dorn | Dart |
+| Kelth | Koka |
+| Saren | Scala |
+| Orin | OCaml |
+| Jorath | Julia |
 
-By default only the four core languages are registered; the legacy probes are gated behind
+By default only the five core languages are registered; the frozen probes are gated behind
 `plugin::set_legacy_langs(true)` (or the `legacy-langs` cargo feature) and stay frozen.

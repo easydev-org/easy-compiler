@@ -322,19 +322,21 @@ impl Language for FnLang {
 
 /// The single source of truth: every builtin language, by name, as a `Language`.
 /// Adding a language = adding one line here (no other table to update).
-/// The **core languages** the family actively implements and maintains. Everything else is a
-/// paradigm probe: kept in docs only, frozen (no new features), and registered ONLY when
-/// `EASYC_ENABLE_LEGACY=1` is set. This keeps the surface small and stable.
+/// The **core languages** the family actively implements and maintains (the first-priority five).
+/// Everything else is a paradigm probe: kept in docs only, frozen (no new features), and registered
+/// ONLY when legacy is enabled (`plugin::set_legacy_langs(true)` / the `legacy-langs` feature).
 ///
 ///   * Flint    (.fl)  — systems tier, no GC; the only language that emits real static ELF / links
 ///                       as a library; the ABI's systems endpoint.
 ///   * Jade     (.jad) — Kotlin/Swift lineage: null-safety (`T?`) + `Result` + `?` propagation.
 ///   * Graphite (.gra) — Rust/Nim lineage: compile-time ownership/borrow checking.
 ///   * Quartz   (.qtz) — Swift lineage: value semantics + ARC (refcount, `deinit`, `weak`).
+///   * Basalt   (.bas) — Go lineage: goroutine-style concurrency + runtime compiled into the binary;
+///                       its standard-library facades (string/number maps, Result).
 /// **Display names** — the family is themed as magic ores; every language gets a two-word fantasy
 /// name (a "magic ore"). These names are for humans/docs/CLI; the internal stable identifier
 /// (lowercase, e.g. `flint`) and the file extension / ABI / module name are unchanged, so the ABI
-/// and existing tooling keep working. The four entries under `CORE_LANGUAGES` are the core set.
+/// and existing tooling keep working. The entries under `CORE_LANGUAGES` are the core set.
 /// The prototype language each family language draws from (for the display-name rule). `flint` is
 /// the systems tier and stands for itself.
 pub fn prototype(id: &str) -> &'static str {
@@ -387,12 +389,49 @@ pub fn display_name(id: &str) -> &'static str {
 /// The two-word magic-ore display name for `id`, matching the internal identifier.
 pub fn ore_name(id: &str) -> &'static str { display_name(id) }
 
-pub const CORE_LANGUAGES: &[&str] = &["flint", "jade", "graphite", "quartz"];
+pub const CORE_LANGUAGES: &[&str] = &["flint", "jade", "graphite", "quartz", "basalt"];
 
-/// True if `name` is one of the four core languages.
+/// Resolve a **user-visible language name** to the internal id. Accepts the family name
+/// (case-insensitive, e.g. "Kael"/"kael") and, for backward tooling, the internal id itself. This is
+/// how the CLI (`--ssa`, `--run`, `--wasm`) names languages: by their magic name, not a legacy id.
+pub fn resolve_lang(name: &str) -> Option<&'static str> {
+    const ALL: &[&str] = &["flint","jade","graphite","quartz","basalt","opal","mica","onyx","slate",
+        "diamond","amber","fluorite","spinel","obsidian","tourmaline","golike","kotlinlike","dartlike"];
+    let low = name.to_ascii_lowercase();
+    for id in ALL {
+        if *id == low { return Some(id); }
+        if display_name(id).to_ascii_lowercase() == low { return Some(id); }
+    }
+    None
+}
+
+/// Map a file extension (lowercase, without the dot) to a language id, using the **family name**
+/// (e.g. "kael" -> jade, "gorn" -> basalt). Legacy extensions (.jad/.gra/.qtz/.bas/.fl) are accepted
+/// as silent aliases so existing files keep working — but the canonical, documented extension is the
+/// family name.
+pub fn lang_from_ext(ext: &str) -> Option<&'static str> {
+    let e = ext.to_ascii_lowercase();
+    // canonical: family-name extension
+    for id in CORE_LANGUAGES {
+        if display_name(id).to_ascii_lowercase() == e { return Some(id); }
+    }
+    // silent legacy aliases (not shown anywhere)
+    Some(match e.as_str() {
+        "fl" => "flint", "jad" => "jade", "gra" => "graphite", "qtz" => "quartz", "bas" => "basalt",
+        "op" => "opal", "onx" | "onyx" => "onyx", "slt" => "slate", "dia" => "diamond",
+        "amb" => "amber", "flu" => "fluorite", "spn" => "spinel", "obs" => "obsidian", "tou" => "tourmaline",
+        _ => return None,
+    })
+}
+
+/// The user-visible **name** for a language id (the family name). Used in errors/help so no legacy
+/// id is shown.
+pub fn lang_label(id: &str) -> &'static str { display_name(id) }
+
+/// True if `name` is one of the core languages.
 pub fn is_core_language(name: &str) -> bool { CORE_LANGUAGES.iter().any(|n| *n == name) }
 
-/// Runtime switch for legacy (non-core) languages. Default OFF: only the four core languages are
+/// Runtime switch for legacy (non-core) languages. Default OFF: only the core languages are
 /// registered, so the legacy paradigm probes stay frozen (docs-only). Tests/history can opt in with
 /// `set_legacy_langs(true)`. (An atomic keeps this `no_std`-safe and lets integration tests enable it
 /// without changing the shipped default.)

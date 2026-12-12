@@ -7,31 +7,44 @@
 //!                                                     types defined once in the
 //!                                                     schema, imported here)
 
+/// Build a language-independent `LibraryAbi` for a source file, dispatching by the file's
+/// language (family-name extension, legacy alias accepted). Any frontend can add a case here.
+fn library_abi_for_file(file: &str, src: &str) -> Result<easy_lang_compiler::library::LibraryAbi, String> {
+    use easy_lang_compiler::plugin::{lang_from_ext, display_name};
+    let ext = std::path::Path::new(file).extension().and_then(|e| e.to_str()).unwrap_or("");
+    let abi = match lang_from_ext(ext) {
+        Some("jade") => easy_lang_compiler::library::library_abi_from_surface(
+            &easy_lang_compiler::jade::abi_surface(src).map_err(|e| format!("{}: {}", display_name("jade"), e))?),
+        Some("graphite") => easy_lang_compiler::library::library_abi_from_surface(
+            &easy_lang_compiler::graphite::abi_surface(src).map_err(|e| format!("{}: {}", display_name("graphite"), e))?),
+        Some("quartz") => easy_lang_compiler::library::library_abi_from_surface(
+            &easy_lang_compiler::quartz::abi_surface(src).map_err(|e| format!("{}: {}", display_name("quartz"), e))?),
+        Some("basalt") => return Err(format!("{}: ABI descriptor export is not wired for this language yet", display_name("basalt"))),
+        _ => {
+            let prog = easy_lang_compiler::frontend::parse(src)?;
+            easy_lang_compiler::library::library_abi(&prog)
+        }
+    };
+    Ok(abi)
+}
+
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.is_empty() || argv[0] == "--help" || argv[0] == "-h" {
         eprintln!("easyc — the easy language family compiler/toolchain");
         eprintln!("");
-        // The four core languages, with their Tolkic family names + stable ids (display-only).
-        eprintln!("Core languages (active):");
+        // The five core languages, shown ONLY by their family name (no legacy ids).
+        eprintln!("Core languages (active; first-priority five):");
         for id in easy_lang_compiler::plugin::CORE_LANGUAGES {
-            eprintln!("  {:<11} {}  ({})", easy_lang_compiler::plugin::display_name(id), id, easy_lang_compiler::plugin::prototype(id));
+            eprintln!("  {:<9} — {} lineage", easy_lang_compiler::plugin::display_name(id), easy_lang_compiler::plugin::prototype(id));
         }
         eprintln!("  (other family languages are frozen/docs-only; legacy probes are off by default)");
         eprintln!("");
-        eprintln!("Compile (AOT native ELF):");
-        eprintln!("  easyc <file.fl> [--import MOD.fl ...] [-o out.elf] [--target linux|easyos] [--emit-abi-version]");
-        eprintln!("  easyc --basalt <file.bas> [--import MOD.fl ...] [-o out.elf] [--target linux|easyos]");
-        eprintln!("  easyc --basalt-flint <file.bas>     # print lowered Flint");
-        eprintln!("  easyc --basalt-jit <file.bas>       # run IR subset on the shared int63 JIT");
-        eprintln!("");
-        eprintln!("Run / execute:");
-        eprintln!("  easyc --run <basalt|golike|kotlinlike|dartlike> <file>   # AOT-first, interp fallback");
-        eprintln!("  easyc --ssa <lang> <file>   # run via the canonical SSA pipeline; core: flint|jade|graphite|quartz (legacy probes: spinel|mica|onyx|slate|diamond|amber|fluorite|obsidian|tourmaline|basalt|opal)");
-        eprintln!("  easyc --wasm <lang> <file> [-o out.wasm]   # compile to portable WebAssembly (pluggable backend)");
-        eprintln!("  easyc --opal <file.op>              # Python-like script (host networking)");
-        eprintln!("  easyc --opal-on-runtime <file.op>   # Opal as a Nodule domain");
-        eprintln!("  easyc --opal-bc <file.op>           # disassemble Opal bytecode");
+        eprintln!("Compile / run (name a language by its magic name):");
+        eprintln!("  easyc <file> [--import MOD ...] [-o out.elf] [--target linux|easyos] [--emit-abi-version]");
+        eprintln!("  easyc --run <name> <file>   # run a program by its language name (e.g. Kael, Gorn); AOT-first");
+        eprintln!("  easyc --ssa <name> <file>   # run via the canonical SSA pipeline");
+        eprintln!("  easyc --wasm <name> <file> [-o out.wasm]   # compile to portable WebAssembly");
         eprintln!("");
         eprintln!("VMs / demos:");
         eprintln!("  easyc --interp-demo | --earthvm-demo | --earthvm-all | --gc-stats");
@@ -40,8 +53,8 @@ fn main() {
         eprintln!("  easyc --check-schema <schema> | --layout <schema> <type>");
         eprintln!("  easyc --manifest <schema> | --surface-layout <ddl|proto|schema> <file> <type>");
         eprintln!("  easyc --gen-stubs <schema> <interface> | --gen-handlers <proto> <service>");
-        eprintln!("  easyc --check-calls <schema> <iface> <file.fl> | --check-conformance <schema>");
-        eprintln!("  easyc --json-roundtrip <schema> <type> | --lib-abi <file.fl|.jad|.gra|.qtz> [name] | --abi-check <descriptor> <host-major> | --abi-check-sizes <descriptor> <lib.fl> | --abi-check-ownership <lib.fl>");
+        eprintln!("  easyc --check-calls <schema> <iface> <file> | --check-conformance <schema>");
+        eprintln!("  easyc --json-roundtrip <schema> <type> | --lib-abi <file> [name] | --abi-check <descriptor> <host-major> | --abi-check-sizes <descriptor> <lib> | --abi-check-ownership <lib>");
         eprintln!("");
         eprintln!("Env: EASYC_GC_STATS=1 prints per-domain GC counters at exit.");
         std::process::exit(if argv.is_empty() { 2 } else { 0 });
@@ -74,8 +87,8 @@ fn main() {
     if argv[0] == "--abi-check-ownership" {
         let file = match argv.get(1) { Some(f) => f, None => { eprintln!("usage: easyc --abi-check-ownership <lib.fl>"); std::process::exit(2); } };
         let src = std::fs::read_to_string(file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
-        let prog = easy_lang_compiler::frontend::parse(&src).unwrap_or_else(|e| { eprintln!("parse: {}", e); std::process::exit(1); });
-        let leaks = easy_lang_compiler::library::check_ownership(&prog);
+        let abi = library_abi_for_file(file, &src).unwrap_or_else(|e| { eprintln!("{}", e); std::process::exit(1); });
+        let leaks = abi.check_ownership();
         if leaks.is_empty() {
             println!("OK: all owned-buffer exports have a paired free");
         } else {
@@ -94,8 +107,8 @@ fn main() {
         };
         let desc = std::fs::read_to_string(dpath).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
         let src = std::fs::read_to_string(fpath).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
-        let prog = easy_lang_compiler::frontend::parse(&src).unwrap_or_else(|e| { eprintln!("parse: {}", e); std::process::exit(1); });
-        let drift = easy_lang_compiler::library::check_size_drift(&desc, &prog);
+        let abi = library_abi_for_file(fpath, &src).unwrap_or_else(|e| { eprintln!("{}", e); std::process::exit(1); });
+        let drift = easy_lang_compiler::library::check_size_drift_abi(&desc, &abi);
         if drift.is_empty() {
             println!("OK: descriptor sizes match current layout");
         } else {
@@ -145,19 +158,7 @@ fn main() {
         // Language-independent ABI: pick the frontend by extension. Flint (`.fl`) and Jade (`.jad`)
         // both feed the SAME descriptor generator via an `AbiSurface`; any family language can add a
         // case here by producing an AbiSurface from its own types.
-        let abi = if file.ends_with(".jad") {
-            let surface = easy_lang_compiler::jade::abi_surface(&src).unwrap_or_else(|e| { eprintln!("jade: {}", e); std::process::exit(1); });
-            easy_lang_compiler::library::library_abi_from_surface(&surface)
-        } else if file.ends_with(".gra") {
-            let surface = easy_lang_compiler::graphite::abi_surface(&src).unwrap_or_else(|e| { eprintln!("graphite: {}", e); std::process::exit(1); });
-            easy_lang_compiler::library::library_abi_from_surface(&surface)
-        } else if file.ends_with(".qtz") {
-            let surface = easy_lang_compiler::quartz::abi_surface(&src).unwrap_or_else(|e| { eprintln!("quartz: {}", e); std::process::exit(1); });
-            easy_lang_compiler::library::library_abi_from_surface(&surface)
-        } else {
-            let prog = easy_lang_compiler::frontend::parse(&src).unwrap_or_else(|e| { eprintln!("parse: {}", e); std::process::exit(1); });
-            easy_lang_compiler::library::library_abi(&prog)
-        };
+        let abi = library_abi_for_file(file, &src).unwrap_or_else(|e| { eprintln!("{}", e); std::process::exit(1); });
         print!("{}", abi.render(&name));
         return;
     }
@@ -435,9 +436,11 @@ fn main() {
         // --run historically exercises the legacy probes (golike/kotlinlike/dartlike/basalt); enable
         // them for this path (normal compile/ssa of core languages is unaffected).
         easy_lang_compiler::plugin::set_legacy_langs(true);
-        let lang = argv.get(1).cloned().unwrap_or_default();
-        eprintln!("[{}] {}", easy_lang_compiler::plugin::display_name(lang.as_str()), lang);
-        let file = match argv.get(2) { Some(f) => f.clone(), None => { eprintln!("usage: easyc --run <basalt|golike|kotlinlike|dartlike> <file>"); std::process::exit(2); } };
+        // Accept a family name (case-insensitive) or the legacy short id.
+        let raw = argv.get(1).cloned().unwrap_or_default();
+        let lang = easy_lang_compiler::plugin::resolve_lang(&raw).unwrap_or_else(|| { eprintln!("--run: unknown language `{}` — core names: Faleth|Kael|Ruven|Sylth|Gorn", raw); std::process::exit(2); }).to_string();
+        eprintln!("[{}]", easy_lang_compiler::plugin::display_name(&lang));
+        let file = match argv.get(2) { Some(f) => f.clone(), None => { eprintln!("usage: easyc --run <name> <file>"); std::process::exit(2); } };
         let src = std::fs::read_to_string(&file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
         // EVERY language lowers directly to SSA via its canonical frontend (no stack IR,
         // no per-language conversion). Opal falls back to its runtime only for the
@@ -455,14 +458,19 @@ fn main() {
     // --ssa <lang> <file>: run a language through the canonical SSA pipeline (lower_ssa ->
     // ssa::Interp). This is the unified path every migrated language shares.
     if argv[0] == "--ssa" {
-        let lang = argv.get(1).cloned().unwrap_or_default();
-        let file = match argv.get(2) { Some(f) => f.clone(), None => { eprintln!("usage: easyc --ssa <spinel|mica|jade|obsidian|diamond|tourmaline|quartz|graphite|amber|onyx|fluorite|slate|basalt|opal> <file>"); std::process::exit(2); } };
+        // Languages are named by their magic family name (case-insensitive); the old short ids are
+        // still accepted as aliases so existing scripts keep working.
+        let raw = argv.get(1).cloned().unwrap_or_default();
+        let lang = easy_lang_compiler::plugin::resolve_lang(&raw).unwrap_or_else(|| { eprintln!("--ssa: unknown language `{}` — core names: Faleth|Kael|Ruven|Sylth|Gorn (+ frozen probe names)", raw); std::process::exit(2); }).to_string();
+        let file = match argv.get(2) { Some(f) => f.clone(), None => { eprintln!("usage: easyc --ssa <name> <file>"); std::process::exit(2); } };
         let src = std::fs::read_to_string(&file).unwrap_or_else(|e| { eprintln!("read: {}", e); std::process::exit(1); });
+        // Enable legacy probes when a (non-core) probe name/alias is requested.
+        if !easy_lang_compiler::plugin::is_core_language(&lang) { easy_lang_compiler::plugin::set_legacy_langs(true); }
         let prog = match easy_lang_compiler::plugin::builtin_by_name(lang.as_str()) {
             Some(pl) => pl.lower_ssa(&src).map_err(|e| format!("{}", e)),
-            None => { eprintln!("--ssa: unknown language `{}` — core languages: flint|jade|graphite|quartz (legacy probes need EASYC_ENABLE_LEGACY / plugin::set_legacy_langs)", lang); std::process::exit(2); }
+            None => { eprintln!("--ssa: unknown language `{}`", raw); std::process::exit(2); }
         };
-        let mut prog = match prog { Ok(p) => p, Err(e) => { eprintln!("{}: {}", lang, e); std::process::exit(1); } };
+        let mut prog = match prog { Ok(p) => p, Err(e) => { eprintln!("{}: {}", easy_lang_compiler::plugin::lang_label(&lang), e); std::process::exit(1); } };
         // --import <file.fl> ... : link Flint-written modules into this program at the SSA
         // level (generic "any language reuses the Flint stdlib"). name = file stem.
         for j in 3..argv.len() {
@@ -483,7 +491,7 @@ fn main() {
         match ran {
             Ok(it) => {
                 // Show the magic-ore display name alongside the stable id (e.g. "Emberhore Flint (flint)").
-                eprintln!("[{}] {}", easy_lang_compiler::plugin::display_name(lang.as_str()), lang);
+                eprintln!("[{}]", easy_lang_compiler::plugin::display_name(lang.as_str()));
                 for l in &it.output { println!("{}", l); }
                 if lang == "quartz" { println!("live={}", it.live_objects()); }
                 if lang == "amber" { println!("young={} old={}", it.young_live(), it.old_live()); }
