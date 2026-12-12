@@ -94,7 +94,9 @@ on bytes; a consumer must know which path it is on.
 - **Error protocol**: **error-as-value**, never exceptions across the boundary. A fallible call
   returns `Result<O,E>` laid out per §2 (in-process) or encoded per §4 (IPC).
 - **Ownership**: buffers crossing the boundary are **caller-owned** or come with a **paired free**
-  (`free_bytes(ptr,len)`); no GC crosses. (Enforced by convention today — see "Not yet frozen".)
+  (`free_bytes(ptr,len)`); no GC crosses. **Machine-enforced** by `LibraryAbi::check_ownership`
+  (`easyc --abi-check-ownership`): every heap-buffer return needs a `free*` export AND every opaque
+  `Handle` return needs a `release*` export.
 
 ## 6. Not yet frozen (honest v1 gaps)
 
@@ -107,7 +109,10 @@ These are **deliberately out of v1**; adding them later must not change any byte
 - **Opaque handle** (`Handle`) — **IMPLEMENTED**: `Type::Handle` in the IR, layout u64 = 8/8, IPC
   codec copies 8 LE bytes (`tests/abi_handle.rs`). This is the ABI-safe way to pass closures / async
   tasks / class instances: a module-scoped `u64` id + boundary functions; the layout never sees the
-  object. Schemas may declare `handle`.
+  object. Schemas may declare `handle`. A handle return is machine-checked: it **must** have a paired
+  release export (`release`/`handle_release`/`release_*`), else `check_ownership` flags it as a leak
+  (`easyc --abi-check-ownership`, exit 6). Handles are released via `release_*`, NOT the raw buffer
+  `free_bytes`.
 - **`abi_version()` handshake** — **IMPLEMENTED (text descriptor)**: the library descriptor
   (`src/library.rs`) emits `abi_version: MAJOR.MINOR` (data-layout version, now **1.1**: f32/f64 and
   Handle were added additively at minor 1). Return types are honored (not hard-coded to i64). A host

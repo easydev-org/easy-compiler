@@ -52,6 +52,7 @@ fn type_text_to_shared(t: &str, env: &TypeEnv) -> Option<Type> {
         "usize" | "uint" | "size" => Some(Type::U64),
         "bool" => Some(Type::Bool),
         "str" => Some(Type::Str),
+        "handle" | "Handle" => Some(Type::Handle),
         other => {
             // a named struct/enum present in the program
             if env.get(other).is_some() { Some(Type::Named(other.to_string())) } else { None }
@@ -90,6 +91,10 @@ pub enum AbiTy {
     Bool,
     /// pointer to a struct/array (opaque to the ABI; layout via schema)
     Ptr(String),
+    /// an opaque handle id (u64) to a module-owned object (closure/async/class instance).
+    /// Unlike `Ptr`, a handle crosses the boundary as a plain u64 and MUST be released via a
+    /// paired release export (see `check_ownership`).
+    Handle,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,6 +110,10 @@ pub struct AbiFn {
     /// pointer). Such an export hands ownership across the boundary and MUST have a paired free
     /// export (see `check_ownership`). A bare integer handle (`i64`) is caller-owned and not flagged.
     pub returns_buffer: bool,
+    /// True if this export returns an opaque `Handle` (u64 id to a module-owned object). Such an
+    /// export hands a live object across the boundary and MUST have a paired release export
+    /// (`release`/`handle_release`/`release_*`) so the object can be freed (see `check_ownership`).
+    pub returns_handle: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -127,6 +136,7 @@ fn abi_ty(t: &str) -> AbiTy {
     match t {
         "i64" | "u64" | "usize" | "uint" | "size" => AbiTy::I64,
         "bool" => AbiTy::Bool,
+        "handle" | "Handle" => AbiTy::Handle,
         _ => AbiTy::Ptr(t.to_string()), // struct/other by pointer
     }
 }
@@ -141,6 +151,8 @@ fn returns_heap_buffer(t: &str) -> bool {
     if t.starts_with("ref ") { return false; }
     // A fixed array `[T; N]` returned by value is materialised as a pointer to N elements -> owned.
     if t.starts_with('[') { return true; }
+    // Opaque handles are scalar ids released via a separate paired release (not a raw buffer free).
+    if t == "handle" || t == "Handle" { return false; }
     // Scalars / handles: caller-owned.
     matches!(t,
         "i8"|"u8"|"i16"|"u16"|"i32"|"u32"|"i64"|"u64"|"usize"|"uint"|"size"|"bool"|"str"|"f32"|"f64") == false
@@ -157,6 +169,23 @@ fn is_free_export(name: &str, params: &[(String, AbiTy)], ret: &AbiTy) -> bool {
     let takes_ptr = params.iter().any(|(_, t)| matches!(t, AbiTy::Ptr(_)));
     let scalar_ret = matches!(ret, AbiTy::I64 | AbiTy::Bool);
     takes_ptr && scalar_ret
+}
+
+/// True if a return type-text is an opaque handle.
+fn returns_handle_ty(t: &str) -> bool {
+    let t = t.trim();
+    t == "handle" || t == "Handle"
+}
+
+/// Is `f` a release export for a handle? Accepts `release`, `handle_release`, or `release_*` that
+/// takes a handle (or plain u64/usize id) parameter and returns a scalar. Paired with a handle
+/// return to satisfy the Handle lifecycle contract (docs/abi-v1.md §5/§6).
+fn is_release_export(name: &str, params: &[(String, AbiTy)], ret: &AbiTy) -> bool {
+    let named = name == "release" || name == "handle_release" || name.starts_with("release_");
+    if !named { return false; }
+    let takes_handle = params.iter().any(|(_, t)| matches!(t, AbiTy::Handle | AbiTy::I64));
+    let scalar_ret = matches!(ret, AbiTy::I64 | AbiTy::Bool);
+    takes_handle && scalar_ret
 }
 
 /// Build the library ABI from a program's `export fn`s.
@@ -176,7 +205,8 @@ pub fn library_abi(program: &Program) -> LibraryAbi {
         let ret = abi_ty(&f.ret_ty);
         let ret_size = size_of(&f.ret_ty);
         let returns_buffer = returns_heap_buffer(&f.ret_ty);
-        functions.push(AbiFn { name: f.name.clone(), params, ret, param_sizes, ret_size, returns_buffer });
+        let returns_handle = returns_handle_ty(&f.ret_ty);
+        functions.push(AbiFn { name: f.name.clone(), params, ret, param_sizes, ret_size, returns_buffer, returns_handle });
     }
     LibraryAbi { functions, major: ABI_MAJOR, minor: ABI_MINOR }
 }
@@ -208,14 +238,19 @@ impl LibraryAbi {
     /// by pointer must have a **paired free export** (`free`/`free_bytes`/`free_*` taking a pointer
     /// and returning a scalar). Returns the names of leaking exports (empty = OK).
     pub fn check_ownership(&self) -> Vec<String> {
+        let mut leaks: alloc::vec::Vec<String> = alloc::vec::Vec::new();
+        // Heap buffers: a `free*` export must exist if any export returns one.
         let has_free = self.functions.iter().any(|f| is_free_export(&f.name, &f.params, &f.ret));
-        if !has_free && self.functions.iter().any(|f| f.returns_buffer) {
-            // no free at all: every buffer-returning export leaks.
-            return self.functions.iter().filter(|f| f.returns_buffer).map(|f| f.name.clone()).collect();
+        if !has_free {
+            for f in self.functions.iter().filter(|f| f.returns_buffer) { leaks.push(f.name.clone()); }
         }
-        // With a free present we accept it as the (single, documented) deallocator for all owned
-        // returns — the family convention is one paired `free_bytes` per library, not per type.
-        Vec::new()
+        // Opaque handles: a `release*` export must exist if any export returns one (else the
+        // module-owned object can never be freed -> leak). Distinct from raw buffer free.
+        let has_release = self.functions.iter().any(|f| is_release_export(&f.name, &f.params, &f.ret));
+        if !has_release {
+            for f in self.functions.iter().filter(|f| f.returns_handle) { leaks.push(f.name.clone()); }
+        }
+        leaks
     }
 
     /// Render a stable, language-neutral text descriptor (consumed by other
@@ -253,6 +288,7 @@ fn abi_name(t: &AbiTy) -> String {
         AbiTy::I64 => "i64".into(),
         AbiTy::Bool => "bool".into(),
         AbiTy::Ptr(s) => format!("*{}", s),
+        AbiTy::Handle => "handle".into(),
     }
 }
 
@@ -436,6 +472,32 @@ mod tests {
         let p = frontend::parse("struct B { n: i64 } export fn peek(b: ref B) -> ref B { return b; }").unwrap();
         assert!(check_ownership(&p).is_empty());
         assert!(library_abi(&p).functions.iter().all(|f| !f.returns_buffer));
+    }
+
+    #[test]
+    fn handle_return_requires_paired_release() {
+        let ok = "export fn make_obj() -> handle { return 0; } export fn release_obj(h: handle) -> i64 { return 0; }";
+        let p = frontend::parse(ok).unwrap();
+        assert!(check_ownership(&p).is_empty(), "handle + release -> OK");
+        let abi = library_abi(&p);
+        assert!(abi.functions.iter().any(|f| f.returns_handle && f.name == "make_obj"));
+        // A handle return is NOT classified as a raw heap-buffer return.
+        assert!(abi.functions.iter().all(|f| !(f.name == "make_obj" && f.returns_buffer)));
+
+        let leak = "export fn make_obj() -> handle { return 0; } export fn use_obj(h: handle) -> i64 { return 0; }";
+        let p2 = frontend::parse(leak).unwrap();
+        assert_eq!(check_ownership(&p2), alloc::vec!["make_obj".to_string()], "handle with no release leaks");
+    }
+
+    #[test]
+    fn handle_abi_ty_and_size() {
+        let p = frontend::parse("export fn make_obj() -> handle { return 0; } export fn rel(h: handle) -> i64 { return 0; }").unwrap();
+        let abi = library_abi(&p);
+        let mk = abi.functions.iter().find(|f| f.name == "make_obj").unwrap();
+        assert_eq!(mk.ret, AbiTy::Handle);
+        assert_eq!(mk.ret_size, 8, "handle is a u64 id");
+        let text = abi.render("h");
+        assert!(text.contains("fn make_obj() -> handle@8"), "{}", text);
     }
 
     #[test]

@@ -43,3 +43,27 @@ fn borrowed_ref_return_is_not_owned() {
     // and it is not classified as a buffer return
     assert!(library::library_abi(&p).functions.iter().all(|f| !f.returns_buffer));
 }
+
+#[test]
+fn handle_return_requires_paired_release() {
+    // An opaque handle hands a live module-owned object across the boundary; it must be releasable.
+    let ok = "export fn make_obj() -> handle { return 0; } export fn release_obj(h: handle) -> i64 { return 0; }";
+    let p = easy_lang_compiler::frontend::parse(ok).unwrap();
+    assert!(library::check_ownership(&p).is_empty(), "handle + release passes");
+
+    let leak = "export fn make_obj() -> handle { return 0; } export fn use_obj(h: handle) -> i64 { return 0; }";
+    let p2 = easy_lang_compiler::frontend::parse(leak).unwrap();
+    assert_eq!(library::check_ownership(&p2), vec!["make_obj".to_string()], "handle with no release is a leak");
+}
+
+#[test]
+fn handle_is_not_a_raw_buffer_return() {
+    // A handle return is a u64 id, released via release_*; it must not also demand free_bytes.
+    let p = easy_lang_compiler::frontend::parse(
+        "export fn make_obj() -> handle { return 0; } export fn release_obj(h: handle) -> i64 { return 0; }").unwrap();
+    let abi = library::library_abi(&p);
+    let mk = abi.functions.iter().find(|f| f.name == "make_obj").unwrap();
+    assert!(mk.returns_handle);
+    assert!(!mk.returns_buffer);
+    assert_eq!(mk.ret_size, 8);
+}

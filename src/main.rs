@@ -72,7 +72,7 @@ fn main() {
         if leaks.is_empty() {
             println!("OK: all owned-buffer exports have a paired free");
         } else {
-            eprintln!("LEAK: exports return heap buffers with no paired free export: {}", leaks.join(", "));
+            eprintln!("LEAK: exports hand out owned resources (heap buffers and/or handles) with no paired free/release export: {}", leaks.join(", "));
             std::process::exit(6);
         }
         return;
