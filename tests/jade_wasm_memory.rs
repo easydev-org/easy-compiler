@@ -391,3 +391,23 @@ fn string_case_and_trim_wasm() {
     let w = easy_lang_compiler::ssa_wasm::SsaWasmBackend.compile_ssa(&pb.build().unwrap()).expect("wasm");
     if have_node() { assert_eq!(run_wasm(&w, "trim2").expect("node run"), vec!["nospace"]); }
 }
+
+#[test]
+fn string_find_wasm() {
+    // find(hay, needle) -> index or -1.
+    for (i, (hay, nee, want)) in [
+        ("hello world", "world", "6"),
+        ("abcabc", "cab", "2"),
+        ("hello", "xyz", "-1"),
+        ("hello", "he", "0"),
+    ].iter().enumerate() {
+        let mut f = FnBuilder::new("main", &[]);
+        let h = f.const_str(hay); let x = f.const_str(nee);
+        let idx = f.builtin(easy_lang_compiler::ir::B::Find, &[h, x], Ty::I64); f.print(idx);
+        let mut pb = ProgramBuilder::new(); pb.add(f.finish());
+        let w = easy_lang_compiler::ssa_wasm::SsaWasmBackend.compile_ssa(&pb.build().unwrap()).expect("wasm");
+        if have_node() {
+            assert_eq!(run_wasm(&w, &format!("find{}", i)).expect("node run"), vec![*want]);
+        }
+    }
+}
