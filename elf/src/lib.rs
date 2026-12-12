@@ -159,6 +159,49 @@ pub fn build_elf(blob: &[u8], entry_off: u64, base: u64) -> Vec<u8> {
     out
 }
 
+/// Like `build_for_data`, but the data segment has `data_bytes` as its file image (written at
+/// DATA_OFFSET) and is zero-extended to `data_len` bytes. Used for string literals in native codegen.
+pub fn build_for_data_bytes(target: Target, blob: &[u8], entry_off: u64, data_bytes: &[u8], data_len: u64) -> Vec<u8> {
+    let data_vaddr = target.base() + DATA_OFFSET;
+    build_for_data_bytes_at(target, blob, entry_off, data_bytes, data_len, data_vaddr)
+}
+
+/// Like `build_for_data_bytes` but with an explicit data-segment virtual address (so the caller's
+/// codegen absolute references match the loader mapping exactly).
+pub fn build_for_data_bytes_at(target: Target, blob: &[u8], entry_off: u64, data_bytes: &[u8], data_len: u64, data_vaddr: u64) -> Vec<u8> {
+    let base = target.base();
+    let phoff = EHDR_SIZE as u64;
+    let phnum: u16 = 2;
+    let hdr_off = (phoff + (phnum as u64) * PHDR_SIZE as u64) as usize; // 176: code/data file content starts here
+    let tail = code_off_align(hdr_off + blob.len());
+    let total = tail + data_bytes.len();
+    let entry = base + hdr_off as u64 + entry_off;
+
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&[0x7f, b'E', b'L', b'F', ELFCLASS64, ELFDATA2LSB, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    w16(&mut out, ET_EXEC); w16(&mut out, EM_X86_64); w32(&mut out, 1);
+    w64(&mut out, entry); w64(&mut out, phoff); w64(&mut out, 0); w32(&mut out, 0);
+    w16(&mut out, EHDR_SIZE as u16); w16(&mut out, PHDR_SIZE as u16); w16(&mut out, phnum);
+    w16(&mut out, 64); w16(&mut out, 0); w16(&mut out, 0);
+    // PT_LOAD #0: R|X, file offset 0, vaddr base, covering headers+code.
+    w32(&mut out, PT_LOAD); w32(&mut out, 5);
+    w64(&mut out, 0); w64(&mut out, base); w64(&mut out, base);
+    w64(&mut out, (hdr_off + blob.len()) as u64); w64(&mut out, (hdr_off + blob.len()) as u64); w64(&mut out, 0x1000);
+    // PT_LOAD #1: R|W, file offset = tail (aligned), vaddr = base + aligned code end, filesz=data_bytes.
+    let data_file_off = tail;
+    w32(&mut out, PT_LOAD); w32(&mut out, 6);
+    w64(&mut out, data_file_off as u64); w64(&mut out, data_vaddr); w64(&mut out, data_vaddr);
+    w64(&mut out, data_bytes.len() as u64); w64(&mut out, data_len); w64(&mut out, 0x1000);
+    assert_eq!(out.len(), hdr_off);
+    out.extend_from_slice(blob);
+    // pad to tail (page-align the data segment file offset to satisfy congruence).
+    while out.len() < tail { out.push(0); }
+    out.extend_from_slice(data_bytes);
+    out
+}
+fn code_off_align(x: usize) -> usize { (x + 0xfff) & !0xfff }
+fn data_off_aligned(code_end: usize) -> u64 { (code_end as u64 + 0xfff) & !0xfff }
+
 #[cfg(test)]
 mod tests {
     use super::*;

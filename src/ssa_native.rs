@@ -24,6 +24,9 @@
 //!   (base + DATA_OFFSET): Yield appends, GenNew runs the generator, GenStep drains by cursor
 //! - maps (`NewDict/DictGet/DictGetOr/DictSet`) via an mmap heap block [count@0][cap@8][k,v from 16];
 //!   lookup is a linear scan, insert appends, update overwrites (index-assign m[k]=v supported)
+//! - strings (literals packed ptr<<32|len in a writable data segment at DATA_OFFSET; `len`,
+//!   `+` concat via a data-segment bump heap), and `Print` wired to the write(1,..) syscall so output
+//!   is observable (strings written raw, integers rendered to decimal)
 //! - async tasks (SpawnTask/Await): SpawnTask runs the task eagerly, stores its result in an mmap
 //!   heap cell, returns the cell as the handle; Await loads it (SpawnDyn still interpreter)
 //!
@@ -127,6 +130,14 @@ pub fn compile_program(p: &Program) -> Result<Vec<u8>, String> {
 /// Compile with absolute addresses (func_addr/FnAddr) patched to `base + starts[target]`.
 /// `base` is the runtime address where the blob is loaded.
 pub fn compile_program_at_base(p: &Program, base: u64) -> Result<Vec<u8>, String> {
+    compile_program_at_base_full(p, base).map(|(b, _)| b)
+}
+
+pub fn compile_program_at_base_full(p: &Program, base: u64) -> Result<(Vec<u8>, alloc::vec::Vec<u8>), String> {
+    compile_program_at_base_data(p, base, base + easy_elf::DATA_OFFSET)
+}
+
+pub fn compile_program_at_base_data(p: &Program, base: u64, data_va: u64) -> Result<(Vec<u8>, alloc::vec::Vec<u8>), String> {
     let _guard = CompileGuard::acquire();
     let isa = make_isa()?;
     // Global record field layout: union of every field name used by NewRec/FieldGet/FieldSet,
@@ -145,6 +156,25 @@ pub fn compile_program_at_base(p: &Program, base: u64) -> Result<Vec<u8>, String
     }
     let field_index: BTreeMap<String, u32> = field_names.into_iter().enumerate().map(|(i, n)| (String::from(n), i as u32)).collect();
     let nfields = field_index.len() as u32;
+    // String literals: place each at a stable offset in the writable data segment. The data segment
+    // VA is base + DATA_OFFSET (see compile_program_elf_for / build_for_data_bytes).
+    let mut str_off: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    let mut str_blob: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    for f in &p.funcs {
+        for b in &f.blocks {
+            for ins in &b.insts {
+                if let Inst::Str(_, text) = ins {
+                    if !str_off.contains_key(text) {
+                        // align to 8
+                        while str_blob.len() % 8 != 0 { str_blob.push(0); }
+                        let off = str_blob.len() as u64;
+                        str_blob.extend_from_slice(text.as_bytes());
+                        str_off.insert(text.clone(), (off, text.len() as u64));
+                    }
+                }
+            }
+        }
+    }
     // Reachability from main (func 0): only reachable functions must be natively supported. For
     // unreachable ones (e.g. unused std helpers with closures), compile a trivial stub so they don't
     // block compilation and can never be called at runtime.
@@ -162,9 +192,9 @@ pub fn compile_program_at_base(p: &Program, base: u64) -> Result<Vec<u8>, String
     let mut compiled: Vec<CompiledFn> = Vec::with_capacity(p.funcs.len());
     for (i, f) in p.funcs.iter().enumerate() {
         if reachable.contains(&i) {
-            compiled.push(compile_one(&*isa, f, &p.funcs, &field_index, nfields, base)?);
+            compiled.push(compile_one(&*isa, f, &p.funcs, &field_index, nfields, base, &str_off, data_va)?);
         } else {
-            compiled.push(compile_one(&*isa, &stub, &p.funcs, &field_index, nfields, base)?);
+            compiled.push(compile_one(&*isa, &stub, &p.funcs, &field_index, nfields, base, &str_off, data_va)?);
         }
     }
     let mut starts = Vec::with_capacity(compiled.len());
@@ -212,7 +242,7 @@ pub fn compile_program_at_base(p: &Program, base: u64) -> Result<Vec<u8>, String
         }
         p += 1;
     }
-    Ok(body)
+    Ok((body, str_blob))
 }
 
 /// Wrap the code blob as an ELF (easyos base) ready to load — same framing as the existing
@@ -235,7 +265,8 @@ pub fn compile_program_elf_for(p: &Program, target: easy_elf::Target) -> Result<
             // (exit). Code (incl. main at offset 0) shifts by 15, so Abs8 base must include it.
             const STUB: usize = 15;
             let base = target.base() + 120 + STUB as u64;
-            let body = compile_program_at_base(p, base)?;
+            let data_va_aligned = target.base() + easy_elf::DATA_OFFSET;
+            let (body, str_blob) = compile_program_at_base_data(p, base, data_va_aligned)?;
             // entry (main) is at body offset 0 -> after stub at 15. call target computed so
             // that `call rel32` from offset 0 lands on main at offset 15.
             let call_target = STUB as i64; // + entry_off(0)
@@ -250,8 +281,14 @@ pub fn compile_program_elf_for(p: &Program, target: easy_elf::Target) -> Result<
             // entry_off = 0 (the stub), which calls main then exits. If the program has generators,
             // reserve a writable data segment for the yield buffer.
             let has_gen = p.funcs.iter().any(|f| f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::GenNew(..) | Inst::Yield(..)))));
-            if has_gen {
-                // Room for up to 1M yielded i64 at DATA_OFFSET+16.
+            let has_str = !str_blob.is_empty();
+            if has_str {
+                // Data segment carries string literal bytes at DATA_OFFSET; size to fit + generator
+                // scratch room so a program with both still works.
+                let data_len = (str_blob.len() as u64 + 8 * 1024 * 1024).max(1024);
+                // codegen references data_va = base + DATA_OFFSET; base already includes the header+stub.
+                Ok(easy_elf::build_for_data_bytes_at(target, &code, 0, &str_blob, data_len, data_va_aligned))
+            } else if has_gen {
                 Ok(easy_elf::build_for_data(target, &code, 0, 8 * 1024 * 1024))
             } else {
                 Ok(easy_elf::build_for(target, &code, 0))
@@ -260,7 +297,7 @@ pub fn compile_program_elf_for(p: &Program, target: easy_elf::Target) -> Result<
     }
 }
 
-fn compile_one(isa: &dyn TargetIsa, f: &Func, all: &[Func], field_index: &BTreeMap<String, u32>, nfields: u32, base: u64) -> Result<CompiledFn, String> {
+fn compile_one(isa: &dyn TargetIsa, f: &Func, all: &[Func], field_index: &BTreeMap<String, u32>, nfields: u32, base: u64, strs: &BTreeMap<String, (u64,u64)>, data_va: u64) -> Result<CompiledFn, String> {
     let nparams = f.blocks.get(0).map(|b| b.params.len()).unwrap_or(0);
     let mut sig = Signature::new(isa.default_call_conv());
     for _ in 0..nparams {
@@ -335,6 +372,7 @@ fn compile_one(isa: &dyn TargetIsa, f: &Func, all: &[Func], field_index: &BTreeM
     // Zero-capture closures: register holding a code pointer -> its static target func index.
     let mut clo_target: BTreeMap<u32, (u16, Vec<u32>)> = BTreeMap::new();
     let list_set = list_regs(f);
+    let str_set = str_regs(f);
     let dict_set = dict_regs(f);
 
     // Emit blocks. Entry gets the function params as its block params.
@@ -347,7 +385,7 @@ fn compile_one(isa: &dyn TargetIsa, f: &Func, all: &[Func], field_index: &BTreeM
             reg_val.insert(*p, *v);
         }
         for ins in &b.insts {
-            emit_inst(&mut fb, &mut reg_val, &mut slots, &mut clo_target, ins, &funcrefs, field_index, nfields, base, &list_set, &dict_set)?;
+            emit_inst(&mut fb, &mut reg_val, &mut slots, &mut clo_target, ins, &funcrefs, field_index, nfields, base, &list_set, &dict_set, strs, data_va, &str_set)?;
         }
         match &b.term {
             Term::Jmp(t, args) => {
@@ -414,6 +452,118 @@ fn load_args(reg_val: &BTreeMap<u32, ir::Value>, args: &[u32]) -> Result<Vec<ir:
 }
 
 
+
+
+/// write(1, ptr, len) for a decimal rendering of integer `v`. Builds digits into a 24-byte stack
+/// buffer (right to left), then one write. `fr` is the syscall stub FuncRef.
+fn emit_print_int(fb: &mut FunctionBuilder, fr: ir::FuncRef, v: ir::Value) {
+    // Branchless: build up to 20 digits right-to-left via repeated select, then one write.
+    let slot = fb.create_sized_stack_slot(ir::StackSlotData::new(ir::StackSlotKind::ExplicitSlot, 32, 3));
+    let buf = fb.ins().stack_addr(types::I64, slot, 0);
+    let end = fb.ins().iadd_imm(buf, 32);
+    let zero = fb.ins().iconst(types::I64, 0);
+    let neg = fb.ins().icmp(ir::condcodes::IntCC::SignedLessThan, v, zero);
+    let negv = fb.ins().ineg(v);
+    let absv = fb.ins().select(neg, negv, v);
+    // cursor (runtime value, threaded through selects), remaining value.
+    let ten = fb.ins().iconst(types::I64, 10);
+    let mut cur = end;
+    let mut rem = absv;
+    let mut started = fb.ins().icmp_imm(ir::condcodes::IntCC::Equal, rem, 0);
+    for _ in 0..20 {
+        let d = fb.ins().srem(rem, ten);
+        let q = fb.ins().sdiv(rem, ten);
+        // write digit only if rem != 0 (still digits) — do a conditional store via select trick:
+        // store the digit unconditionally one slot left, but only advance cursor when rem != 0 OR it's
+        // the last digit. Branchless conditional advance: advance = (rem != 0) | (cur == end) | (d != 0)
+        let remnz = fb.ins().icmp_imm(ir::condcodes::IntCC::NotEqual, rem, 0);
+        let advance = remnz; // write while rem != 0; plus we handle zero specially below
+        let cur1 = fb.ins().iadd_imm(cur, -1);
+        let ch64 = fb.ins().iadd_imm(d, 48);
+        let ch = fb.ins().ireduce(types::I8, ch64);
+        // store at cur1 (always), advance cursor to cur1 if advance else keep cur
+        fb.ins().store(ir::MemFlags::new(), ch, cur1, 0);
+        cur = fb.ins().select(advance, cur1, cur);
+        rem = q;
+        let _ = started;
+        started = advance;
+    }
+    // if the value was 0, we never advanced; write a '0'
+    let was_zero = fb.ins().icmp_imm(ir::condcodes::IntCC::Equal, absv, 0);
+    let cur0 = fb.ins().iadd_imm(cur, -1);
+    let zc = fb.ins().iconst(types::I8, 48);
+    fb.ins().store(ir::MemFlags::new(), zc, cur0, 0);
+    cur = fb.ins().select(was_zero, cur0, cur);
+    // '-' if negative
+    let cm = fb.ins().iadd_imm(cur, -1);
+    let minus = fb.ins().iconst(types::I8, 45);
+    fb.ins().store(ir::MemFlags::new(), minus, cm, 0);
+    let start = fb.ins().select(neg, cm, cur);
+    let len = fb.ins().isub(end, start);
+    let one = fb.ins().iconst(types::I64, 1);
+    let nr = fb.ins().iconst(types::I64, 1);
+    let _ = fb.ins().call(fr, &[nr, one, start, len, one, one, one]);
+    // newline
+    let nl = fb.ins().iconst(types::I64, 1);
+    let nr2 = fb.ins().iconst(types::I64, 1);
+    let sp2 = fb.create_sized_stack_slot(ir::StackSlotData::new(ir::StackSlotKind::ExplicitSlot, 8, 3));
+    let a2 = fb.ins().stack_addr(types::I64, sp2, 0);
+    let ten2 = fb.ins().iconst(types::I8, 10);
+    fb.ins().store(ir::MemFlags::new(), ten2, a2, 0);
+    let _ = fb.ins().call(fr, &[nr2, nl, a2, one, one, one, one]);
+}
+
+/// Concatenate two packed strings into a fresh mmap'd buffer; returns packed ptr<<32|len.
+fn emit_str_concat_native(fb: &mut FunctionBuilder, data_va: u64, a: ir::Value, b: ir::Value) -> ir::Value {
+    // Allocate the output in the writable data segment at DATA_OFFSET + STR_HEAP (a bump-area far
+    // above literals/generator scratch), so the pointer is low enough to fit the packed form.
+    // STR_HEAP_CURSOR is stored in the data segment itself at DATA_OFFSET+8 (a i64 word).
+    const STR_HEAP_BASE: u64 = 4 * 1024 * 1024; // 4 MiB into the data segment
+    let cursor_addr = data_va + STR_HEAP_BASE; // first 8 bytes hold the bump cursor
+    let caddr = fb.ins().iconst(types::I64, cursor_addr as i64);
+    let mut cur = fb.ins().load(types::I64, ir::MemFlags::new(), caddr, 0);
+    // if cursor is 0 (uninitialized), set it to cursor_addr + 8
+    let zero = fb.ins().iconst(types::I64, 0);
+    let is0 = fb.ins().icmp_imm(ir::condcodes::IntCC::Equal, cur, 0);
+    let init = fb.ins().iconst(types::I64, (cursor_addr + 8) as i64);
+    cur = fb.ins().select(is0, init, cur);
+    let pa = fb.ins().ushr_imm(a, 32);
+    let la = fb.ins().band_imm(a, 0xffff_ffff);
+    let pb = fb.ins().ushr_imm(b, 32);
+    let lb = fb.ins().band_imm(b, 0xffff_ffff);
+    let total = fb.ins().iadd(la, lb);
+    let zero_off = fb.ins().iconst(types::I64, 0);
+    emit_memcpy(fb, cur, pa, la, zero_off);
+    emit_memcpy(fb, cur, pb, lb, la);
+    // advance cursor by total (aligned to 8)
+    let adv = fb.ins().iadd_imm(total, 8);
+    let ncur = fb.ins().iadd(cur, adv);
+    fb.ins().store(ir::MemFlags::new(), ncur, caddr, 0);
+    let packed = fb.ins().ishl_imm(cur, 32);
+    fb.ins().bor(packed, total)
+}
+
+/// memcpy: for i in 0..len: dst[dst_off+i] = src[i]. Byte copy.
+fn emit_memcpy(fb: &mut FunctionBuilder, dst: ir::Value, src: ir::Value, len: ir::Value, dst_off: ir::Value) {
+    let hdr = fb.create_block(); fb.append_block_param(hdr, types::I64);
+    let body = fb.create_block();
+    let exit = fb.create_block();
+    let zero = fb.ins().iconst(types::I64, 0);
+    fb.ins().jump(hdr, &[zero]);
+    fb.switch_to_block(hdr);
+    let i = fb.block_params(hdr)[0];
+    let cond = fb.ins().icmp(ir::condcodes::IntCC::SignedLessThan, i, len);
+    fb.ins().brif(cond, body, &[], exit, &[]);
+    fb.switch_to_block(body);
+    let saddr = fb.ins().iadd(src, i);
+    let v = fb.ins().load(types::I8, ir::MemFlags::new(), saddr, 0);
+    let di = fb.ins().iadd(dst_off, i);
+    let daddr = fb.ins().iadd(dst, di);
+    fb.ins().store(ir::MemFlags::new(), v, daddr, 0);
+    let ni = fb.ins().iadd_imm(i, 1);
+    fb.ins().jump(hdr, &[ni]);
+    fb.switch_to_block(exit);
+}
 
 /// Build a new list = a ++ b (fixed CAP capacity) by copying both via runtime loops. Returns base.
 fn emit_concat(fb: &mut FunctionBuilder, funcrefs: &[ir::FuncRef], a: ir::Value, b: ir::Value) -> ir::Value {
@@ -541,6 +691,34 @@ fn emit_dict_lookup(fb: &mut FunctionBuilder, dict: ir::Value, key: ir::Value, d
 /// Compute the set of registers that hold a LIST value at runtime, by a fixpoint over the function:
 /// NewList/Concat define lists; Copy/Jmp/Br args propagate list-ness to the destination register/param;
 /// Append returns its list; and the operands of Len/ListGet/DictGet/Append/Concat are lists.
+
+fn str_regs(f: &Func) -> alloc::collections::BTreeSet<u32> {
+    use crate::ssa::{Inst, Term};
+    let mut is_str: alloc::collections::BTreeSet<u32> = alloc::collections::BTreeSet::new();
+    loop {
+        let mut changed = false;
+        let mut seeds: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
+        for b in &f.blocks {
+            for ins in &b.insts {
+                match ins {
+                    Inst::Str(r, _) => seeds.push(*r),
+                    Inst::Copy(r, a) => if is_str.contains(a) { seeds.push(*r); },
+                    Inst::Bin(r, BinOp::Add, a, b2) => if is_str.contains(a) && is_str.contains(b2) { seeds.push(*r); },
+                    _ => {}
+                }
+            }
+            match &b.term {
+                Term::Jmp(t, args) => { let tp=&f.blocks[*t as usize].params; for (p,a) in tp.iter().zip(args){ if is_str.contains(a){ seeds.push(*p);} } }
+                Term::Br(_,t,ta,e,ea) => { let tp=&f.blocks[*t as usize].params; for (p,a) in tp.iter().zip(ta){ if is_str.contains(a){ seeds.push(*p);} } let ep=&f.blocks[*e as usize].params; for (p,a) in ep.iter().zip(ea){ if is_str.contains(a){ seeds.push(*p);} } }
+                _ => {}
+            }
+        }
+        for r in seeds { if is_str.insert(r) { changed = true; } }
+        if !changed { break; }
+    }
+    is_str
+}
+
 fn list_regs(f: &Func) -> alloc::collections::BTreeSet<u32> {
     use crate::ssa::{CollOp, Inst, Term};
     let mut is_list: alloc::collections::BTreeSet<u32> = alloc::collections::BTreeSet::new();
@@ -577,7 +755,7 @@ fn list_regs(f: &Func) -> alloc::collections::BTreeSet<u32> {
     is_list
 }
 
-fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, slots: &mut BTreeMap<u32, ir::StackSlot>, clo_target: &mut BTreeMap<u32, (u16, Vec<u32>)>, ins: &Inst, funcrefs: &[ir::FuncRef], field_index: &BTreeMap<String, u32>, nfields: u32, base: u64, list_set: &alloc::collections::BTreeSet<u32>, dict_set: &alloc::collections::BTreeSet<u32>) -> Result<(), String> {
+fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, slots: &mut BTreeMap<u32, ir::StackSlot>, clo_target: &mut BTreeMap<u32, (u16, Vec<u32>)>, ins: &Inst, funcrefs: &[ir::FuncRef], field_index: &BTreeMap<String, u32>, nfields: u32, base: u64, list_set: &alloc::collections::BTreeSet<u32>, dict_set: &alloc::collections::BTreeSet<u32>, strs: &BTreeMap<String, (u64,u64)>, data_va: u64, str_set: &alloc::collections::BTreeSet<u32>) -> Result<(), String> {
     match ins {
         Inst::Null(r) => { let z = fb.ins().iconst(types::I64, 0); reg_val.insert(*r, z); }
         Inst::I64(r, v) => {
@@ -626,7 +804,9 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, s
         Inst::Bin(r, op, a, b) => {
             let av = get(reg_val, *a)?;
             let bv = get(reg_val, *b)?;
-            if matches!(op, BinOp::Add) && list_set.contains(a) && list_set.contains(b) {
+            if matches!(op, BinOp::Add) && str_set.contains(a) && str_set.contains(b) {
+                reg_val.insert(*r, emit_str_concat_native(fb, data_va, av, bv));
+            } else if matches!(op, BinOp::Add) && list_set.contains(a) && list_set.contains(b) {
                 reg_val.insert(*r, emit_concat(fb, funcrefs, av, bv));
             } else {
                 let x = emit_bin(fb, *op, av, bv)?;
@@ -717,8 +897,12 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, s
                 reg_val.insert(*r, z);
             }
         }
-        Inst::Str(r, _) => {
-            let z = fb.ins().iconst(types::I64, 0);
+        Inst::Str(r, text) => {
+            let packed = match strs.get(text) {
+                Some((off, len)) => (((data_va + *off) as i64) << 32) | (*len as i64),
+                None => 0,
+            };
+            let z = fb.ins().iconst(types::I64, packed);
             reg_val.insert(*r, z);
         }
         Inst::Call(r, fi, args) => {
@@ -1020,9 +1204,15 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, s
                     reg_val.insert(*r, base);
                 }
                 CollOp::Len => {
-                    let base = get(reg_val, args[0])?;
-                    let v = fb.ins().load(types::I64, ir::MemFlags::new(), base, 0);
-                    reg_val.insert(*r, v);
+                    if str_set.contains(&args[0]) {
+                        let v = get(reg_val, args[0])?;
+                        let x = fb.ins().band_imm(v, 0xffff_ffff);
+                        reg_val.insert(*r, x);
+                    } else {
+                        let base = get(reg_val, args[0])?;
+                        let v = fb.ins().load(types::I64, ir::MemFlags::new(), base, 0);
+                        reg_val.insert(*r, v);
+                    }
                 }
                 CollOp::DictGet if dict_set.contains(&args[0]) => {
                     let dict = get(reg_val, args[0])?;
@@ -1050,7 +1240,7 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, s
             // Eager generator collection into the fixed writable data area at base+DATA_OFFSET.
             // Layout: [count @0][cursor @8][values from 16]. Reset, run the generator (its Yields
             // append), then the handle is unused (GenStep drains the buffer by cursor).
-            let data = base + easy_elf::DATA_OFFSET;
+            let data = data_va;
             let dconst = fb.ins().iconst(types::I64, data as i64);
             let zero = fb.ins().iconst(types::I64, 0);
             fb.ins().store(ir::MemFlags::new(), zero, dconst, 0);
@@ -1063,7 +1253,7 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, s
         }
         Inst::GenStep(vr, found, _gen) => {
             // Branchless drain: vin = buffer[cursor]; found = (cursor < count); cursor += found.
-            let data = base + easy_elf::DATA_OFFSET;
+            let data = data_va;
             let dconst = fb.ins().iconst(types::I64, data as i64);
             let count = fb.ins().load(types::I64, ir::MemFlags::new(), dconst, 0);
             let cursor = fb.ins().load(types::I64, ir::MemFlags::new(), dconst, 8);
@@ -1111,7 +1301,7 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, s
         }
         Inst::Yield(val) => {
             // Append the yielded value to the data-area buffer: values[count] = val; count++.
-            let data = base + easy_elf::DATA_OFFSET;
+            let data = data_va;
             let dconst = fb.ins().iconst(types::I64, data as i64);
             let count = fb.ins().load(types::I64, ir::MemFlags::new(), dconst, 0);
             let v = get(reg_val, *val)?;
@@ -1127,10 +1317,29 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, s
         Inst::RecvMsg(r) => { let z = fb.ins().iconst(types::I64, 0); reg_val.insert(*r, z); }
         Inst::CallExtern(_, _, _) => { return Err("ssa: unresolved extern call (link before codegen)".into()); }
         Inst::Print(a) => {
-            // Emit a return-with-value boundary marker is not needed; the native runner
-            // treats print via services. For the SSA subset we no-op print here (the
-            // interpreter path prints); native print wiring is additive.
-            let _ = get(reg_val, *a)?;
+            let v = get(reg_val, *a)?;
+            let nf = funcrefs.len();
+            let fr = funcrefs[nf - 2]; // syscall stub
+            if str_set.contains(a) {
+                // write(1, ptr, len) then write(1, "\n", 1)
+                let ptr = fb.ins().ushr_imm(v, 32);
+                let len = fb.ins().band_imm(v, 0xffff_ffff);
+                let one = fb.ins().iconst(types::I64, 1);
+                let nr = fb.ins().iconst(types::I64, 1); // SYS_write
+                // order: nr,fd,buf,count
+                let _ = fb.ins().call(fr, &[nr, one, ptr, len, one, one, one]);
+                let nl = fb.ins().iconst(types::I64, 1);
+                let sz = fb.ins().iconst(types::I64, 1);
+                let nr2 = fb.ins().iconst(types::I64, 1);
+                let sp = fb.create_sized_stack_slot(ir::StackSlotData::new(ir::StackSlotKind::ExplicitSlot, 8, 3));
+                let addr = fb.ins().stack_addr(types::I64, sp, 0);
+                let ten = fb.ins().iconst(types::I64, 10);
+                fb.ins().store(ir::MemFlags::new(), ten, addr, 0);
+                let _ = fb.ins().call(fr, &[nr2, nl, addr, sz, nl, nl, nl]);
+            } else {
+                // integer: build decimal in a stack buffer, then write.
+                emit_print_int(fb, fr, v);
+            }
         }
     }
     Ok(())

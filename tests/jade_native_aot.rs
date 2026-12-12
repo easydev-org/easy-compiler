@@ -16,6 +16,18 @@ fn run_native(src: &str) -> i32 {
     code
 }
 
+fn run_native_out(src: &str) -> (i32, String) {
+    let p = jade::lower_ssa(src).expect("jade lower");
+    let elf = ssa_native::compile_program_elf_for(&p, easy_elf::Target::Linux).expect("elf");
+    let path = format!("/tmp/jade_aot_out_{}.elf", elf.len());
+    std::fs::write(&path, &elf).unwrap();
+    std::process::Command::new("chmod").arg("+x").arg(&path).status().unwrap();
+    let out = std::process::Command::new("timeout").arg("5").arg(&path).output().unwrap();
+    let _ = std::fs::remove_file(&path);
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+
 #[test]
 fn scalar_sum_loop() {
     // sum 0..4 == 10
@@ -191,4 +203,27 @@ fn boxed_capture_accumulator_native() {
     // Accumulating into a captured scalar in a forEach body (boxed cell shared across calls).
     let src = "fun main() -> i64 { var s = 0\nvar xs = [1,2,3,4]\nxs.forEach { x -> s = s + x }\nreturn s }";
     assert_eq!(run_native(src), 10);
+}
+
+#[test]
+fn native_string_print_and_len() {
+    // Native print now goes to stdout via the write syscall; string literals live in a data segment.
+    let (code, out) = run_native_out("fun main() -> i64 { print(\"hello\")\nreturn 0 }");
+    assert_eq!(code, 0);
+    assert_eq!(out, "hello\n");
+    let (_, out2) = run_native_out("fun main() -> i64 { print(len(\"hello\"))\nreturn 0 }");
+    assert_eq!(out2, "5\n");
+}
+
+#[test]
+fn native_int_print() {
+    assert_eq!(run_native_out("fun main() -> i64 { print(42)\nreturn 0 }").1, "42\n");
+    assert_eq!(run_native_out("fun main() -> i64 { print(0-7)\nreturn 0 }").1, "-7\n");
+}
+
+#[test]
+fn native_string_concat() {
+    assert_eq!(run_native_out("fun main() -> i64 { print(\"ab\" + \"cd\")\nreturn 0 }").1, "abcd\n");
+    assert_eq!(run_native_out("fun main() -> i64 { print(\"a\" + \"b\" + \"c\")\nreturn 0 }").1, "abc\n");
+    assert_eq!(run_native_out("fun main() -> i64 { print(len(\"ab\" + \"cde\"))\nreturn 0 }").1, "5\n");
 }
