@@ -63,6 +63,7 @@ impl<'a> Checker<'a> {
     fn expr(&self, e: &Expr, allow_void_call: bool) -> Result<Ty, String> {
         match e {
             Expr::Lambda(_, body) => { let _ = self.expr(body, false)?; Ok(Ty::I64) }
+            Expr::MapLit(items) => { for (k, v) in items { let _ = self.expr(k, false)?; let _ = self.expr(v, false)?; } Ok(Ty::I64) }
             Expr::Method { recv, name, args } => {
                 let rt = self.expr(recv, false)?;
                 if matches!(name.as_str(), "map" | "filter" | "fold" | "any" | "all") {

@@ -125,6 +125,8 @@ pub enum Expr {
     Method { recv: alloc::boxed::Box<Expr>, name: String, args: Vec<Expr> },
     /// `|x| expr` / `|a, x| expr` — an inline lambda for map/filter/fold.
     Lambda(Vec<String>, alloc::boxed::Box<Expr>),
+    /// `{k: v, ...}` — a map literal (in expression position).
+    MapLit(Vec<(Expr, Expr)>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -590,6 +592,17 @@ fn parse_primary_atom(p: &mut P) -> Result<Expr, String> {
             p.eat(&Tok::Pipe)?;
             let body = parse_expr(p)?;
             Ok(Expr::Lambda(params, alloc::boxed::Box::new(body)))
+        }
+        Some(Tok::LBrace) => {
+            // `{k: v, ...}` map literal in expression position (blocks are only after control kw).
+            let mut items = Vec::new();
+            while p.peek() != Some(&Tok::RBrace) {
+                let k = parse_expr(p)?; p.eat(&Tok::Colon)?; let v = parse_expr(p)?;
+                items.push((k, v));
+                if let Some(Tok::Comma) = p.peek() { p.i += 1; }
+            }
+            p.eat(&Tok::RBrace)?;
+            Ok(Expr::MapLit(items))
         }
         Some(Tok::LBracket) => {
             // `[a, b, c]` list literal (a fixed `[T; N]` only appears in type position).

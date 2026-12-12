@@ -53,6 +53,11 @@ fn lower_expr(b: &mut Sb, e: &Expr, cx: &mut Cx) -> Result<Reg, String> {
         Expr::Int(i) => b.const_i64(*i),
         Expr::Bool(v) => b.const_bool(*v),
         Expr::Lambda(_, _) => return Err("flint ssa: a lambda is only valid as a map/filter/fold argument".into()),
+        Expr::MapLit(items) => {
+            let mut regs = Vec::new();
+            for (k, v) in items { regs.push(lower_expr(b, k, cx)?); regs.push(lower_expr(b, v, cx)?); }
+            b.coll_op(crate::ssa::CollOp::NewDict, &regs)
+        }
         Expr::Method { recv, name, args } => {
             let rv = lower_expr(b, recv, cx)?;
             // map/filter/fold take an inline lambda — expand as a loop (no closure runtime).
@@ -122,6 +127,36 @@ fn lower_expr(b: &mut Sb, e: &Expr, cx: &mut Cx) -> Result<Reg, String> {
                 "count" => { if aregs.is_empty() { b.coll_op(crate::ssa::CollOp::Len, &[rv]) } else { b.builtin(B::Count, &[rv, aregs[0]], STy::I64) } }
                 "contains" => b.builtin(B::Contains, &[rv, aregs[0]], STy::Bool),
                 "indexOf" | "index_of" => b.builtin(B::IndexOf, &[rv, aregs[0]], STy::I64),
+                "insert" | "put" => { b.coll_op(crate::ssa::CollOp::DictSet, &[rv, aregs[0], aregs[1]]); rv }
+                "keys" => b.builtin(B::Keys, &[rv], STy::Unit),
+                "values" => b.builtin(B::Values, &[rv], STy::Unit),
+                "zip" => b.builtin(B::Zip, &[rv, aregs[0]], STy::Unit),
+                "enumerate" => b.builtin(B::Enumerate, &[rv], STy::Unit),
+                "distinct" => {
+                    let len = b.coll_op(crate::ssa::CollOp::Len, &[rv]);
+                    let zero = b.const_i64(0);
+                    let icell = b.ref_new(zero);
+                    let acc = b.coll_op(crate::ssa::CollOp::NewList, &[]);
+                    let list = rv;
+                    b.while_loop(|bb| { let i = bb.ref_get(icell); Ok(bb.bin(SBin::Lt, i, len)) },
+                        |bb| { let i = bb.ref_get(icell); let elem = bb.coll_op(crate::ssa::CollOp::DictGet, &[list, i]);
+                            let idx = bb.builtin(B::IndexOf, &[acc, elem], STy::I64); let z = bb.const_i64(0); let pres = bb.bin(SBin::Ge, idx, z);
+                            bb.if_else(pres, |_| Ok(()), |c| { c.builtin(B::Append, &[acc, elem], STy::Unit); Ok(()) })?;
+                            let one = bb.const_i64(1); let ni = bb.bin(SBin::Add, i, one); bb.ref_set(icell, ni); Ok(()) }).map_err(|e| format!("{}", e))?;
+                    acc
+                }
+                "take" | "drop" | "skip" => {
+                    let n = aregs[0]; let len = b.coll_op(crate::ssa::CollOp::Len, &[rv]);
+                    let is_take = name == "take"; let zero = b.const_i64(0); let start = if is_take { zero } else { n };
+                    let list = rv; let end_cell = b.ref_new(len);
+                    if is_take { let lt = b.bin(SBin::Lt, n, len); b.if_else(lt, |c| { c.ref_set(end_cell, n); Ok(()) }, |c| { c.ref_set(end_cell, len); Ok(()) }).map_err(|e| format!("{}", e))?; }
+                    let end = b.ref_get(end_cell); let icell = b.ref_new(start); let acc = b.coll_op(crate::ssa::CollOp::NewList, &[]);
+                    b.while_loop(|bb| { let i = bb.ref_get(icell); Ok(bb.bin(SBin::Lt, i, end)) },
+                        |bb| { let i = bb.ref_get(icell); let elem = bb.coll_op(crate::ssa::CollOp::DictGet, &[list, i]);
+                            bb.builtin(B::Append, &[acc, elem], STy::Unit);
+                            let one = bb.const_i64(1); let ni = bb.bin(SBin::Add, i, one); bb.ref_set(icell, ni); Ok(()) }).map_err(|e| format!("{}", e))?;
+                    acc
+                }
                 "reversed" | "reverse" => b.builtin(B::Reversed, &[rv], STy::Unit),
                 "isEmpty" | "is_empty" => { let ln = b.coll_op(crate::ssa::CollOp::Len, &[rv]); let z = b.const_i64(0); b.bin(SBin::Eq, ln, z) }
                 "upper" | "uppercase" => b.builtin(B::Upper, &[rv], STy::Str),
