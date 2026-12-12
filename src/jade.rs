@@ -1553,6 +1553,16 @@ impl Checker {
                 let b = self.check_expr(&args[1]);
                 Ty::Pair(Box::new(a), Box::new(b))
             }
+            // Cross-domain messaging on the shared EarthVM runtime (send to a domain id; recv blocks
+            // until a message arrives). Both are plain i64 at the surface.
+            Expr::Call(name, args) if name == "send" => {
+                if args.len() != 2 { self.fail("`send(to, v)` takes 2 args".into()); }
+                self.check_expr(&args[0]); self.check_expr(&args[1]); Ty::Int
+            }
+            Expr::Call(name, args) if name == "recv" => {
+                if !args.is_empty() { self.fail("`recv()` takes no args".into()); }
+                Ty::Int
+            }
             Expr::Call(name, args) if name == "len" => {
                 if args.len() != 1 { self.fail("`len` takes exactly 1 argument".into()); }
                 let t = self.check_expr(&args[0]);
@@ -4604,6 +4614,15 @@ fn jssa_expr(b: &mut Sb, e: &Expr, fns: &alloc::collections::BTreeMap<String, u1
             let a = jssa_expr(b, &args[0], fns)?;
             let c = jssa_expr(b, &args[1], fns)?;
             b.new_rec(&[("first", a), ("second", c)])
+        }
+        Expr::Call(name, args) if name == "send" => {
+            let to = jssa_expr(b, &args[0], fns)?;
+            let v = jssa_expr(b, &args[1], fns)?;
+            b.send_msg_to(to, v);
+            v
+        }
+        Expr::Call(name, args) if name == "recv" => {
+            b.recv_msg()
         }
         Expr::Call(name, args) if name == "len" => {
             let a = jssa_expr(b, &args[0], fns)?;
