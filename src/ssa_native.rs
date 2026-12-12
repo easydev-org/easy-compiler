@@ -25,8 +25,8 @@
 //! - maps (`NewDict/DictGet/DictGetOr/DictSet`) via an mmap heap block [count@0][cap@8][k,v from 16];
 //!   lookup is a linear scan, insert appends, update overwrites (index-assign m[k]=v supported)
 //! - strings (literals packed ptr<<32|len in a writable data segment at DATA_OFFSET; `len`,
-//!   `+` concat, `uppercase`/`lowercase`, `trim`, `find`, and `==`/`!=`/`<`/`>`/`<=`/`>=` (lexicographic)
-//!   via a data-segment bump heap), and `Print` wired to the write(1,..) syscall so output
+//!   `+` concat, `uppercase`/`lowercase`, `trim`, `find`, `replace`, `split` (-> [str] list), and
+//!   `==`/`!=`/`<`/`>`/`<=`/`>=` (lexicographic) via a data-segment bump heap), and `Print` wired to the write(1,..) syscall so output
 //!   is observable (strings written raw, integers rendered to decimal)
 //! - async tasks (SpawnTask/Await): SpawnTask runs the task eagerly, stores its result in an mmap
 //!   heap cell, returns the cell as the handle; Await loads it (SpawnDyn still interpreter)
@@ -708,6 +708,153 @@ fn emit_str_case_native(fb: &mut FunctionBuilder, data_va: u64, s: ir::Value, up
     fb.ins().bor(packed, len)
 }
 
+
+
+/// `split(hay, sep)` -> a native list [len@0][cap@8][elems from 16] of packed string parts.
+fn emit_str_split_native(fb: &mut FunctionBuilder, data_va: u64, hay: ir::Value, sep: ir::Value) -> ir::Value {
+    let hp = fb.ins().ushr_imm(hay, 32); let hl = fb.ins().band_imm(hay, 0xffff_ffff);
+    let sp = fb.ins().ushr_imm(sep, 32); let sl = fb.ins().band_imm(sep, 0xffff_ffff);
+    let capv = fb.ins().iconst(types::I64, 4096);
+    let lsize = fb.ins().iconst(types::I64, (4096 + 2) * 8);
+    let list = emit_str_alloc(fb, data_va, lsize);
+    let zero = fb.ins().iconst(types::I64, 0);
+    fb.ins().store(ir::MemFlags::new(), zero, list, 0);
+    fb.ins().store(ir::MemFlags::new(), capv, list, 8);
+    let st = fb.create_sized_stack_slot(ir::StackSlotData::new(ir::StackSlotKind::ExplicitSlot, 16, 3));
+    let i_a = fb.ins().stack_addr(types::I64, st, 0);
+    let seg_a = fb.ins().iadd_imm(i_a, 8);
+    fb.ins().store(ir::MemFlags::new(), zero, i_a, 0);
+    fb.ins().store(ir::MemFlags::new(), zero, seg_a, 0);
+    let hdr = fb.create_block();
+    let check_sep = fb.create_block();
+    let do_match = fb.create_block();
+    let hit = fb.create_block();
+    let nomatch = fb.create_block();
+    let finalb = fb.create_block();
+    let exit = fb.create_block();
+    fb.ins().jump(hdr, &[]);
+    // hdr: load i; if i > hl exit; if i == hl -> finalb else check_sep
+    fb.switch_to_block(hdr);
+    let i = fb.ins().load(types::I64, ir::MemFlags::new(), i_a, 0);
+    let gt = fb.ins().icmp(ir::condcodes::IntCC::SignedGreaterThan, i, hl);
+    let c1 = fb.create_block();
+    fb.ins().brif(gt, exit, &[], c1, &[]);
+    fb.switch_to_block(c1);
+    let isend = fb.ins().icmp(ir::condcodes::IntCC::Equal, i, hl);
+    fb.ins().brif(isend, finalb, &[], check_sep, &[]);
+    // check_sep: if i+sl <= hl -> do_match else nomatch
+    fb.switch_to_block(check_sep);
+    let lim = fb.ins().iadd(i, sl);
+    let inb = fb.ins().icmp(ir::condcodes::IntCC::SignedLessThanOrEqual, lim, hl);
+    fb.ins().brif(inb, do_match, &[], nomatch, &[]);
+    // do_match: memcmp(hp+i, sp, sl)==0 ? hit : nomatch
+    fb.switch_to_block(do_match);
+    let haddr = fb.ins().iadd(hp, i);
+    let m = emit_str_memcmp(fb, haddr, sp, sl);
+    let ism = fb.ins().icmp_imm(ir::condcodes::IntCC::Equal, m, 0);
+    fb.ins().brif(ism, hit, &[], nomatch, &[]);
+    // hit: push [seg, i]; seg = i+sl ; i = seg
+    fb.switch_to_block(hit);
+    emit_split_push(fb, list, hp, seg_a, i);
+    let nseg = fb.ins().iadd(i, sl);
+    fb.ins().store(ir::MemFlags::new(), nseg, seg_a, 0);
+    fb.ins().store(ir::MemFlags::new(), nseg, i_a, 0);
+    fb.ins().jump(hdr, &[]);
+    // nomatch: i++
+    fb.switch_to_block(nomatch);
+    let ni = fb.ins().iadd_imm(i, 1);
+    fb.ins().store(ir::MemFlags::new(), ni, i_a, 0);
+    fb.ins().jump(hdr, &[]);
+    // finalb: push [seg, hl]; exit
+    fb.switch_to_block(finalb);
+    let hl2 = hl;
+    emit_split_push(fb, list, hp, seg_a, hl2);
+    fb.ins().jump(exit, &[]);
+    fb.switch_to_block(exit);
+    list
+}
+
+fn emit_split_push(fb: &mut FunctionBuilder, list: ir::Value, hp: ir::Value, seg_a: ir::Value, endi: ir::Value) {
+    let seg = fb.ins().load(types::I64, ir::MemFlags::new(), seg_a, 0);
+    let partlen = fb.ins().isub(endi, seg);
+    let partptr = fb.ins().iadd(hp, seg);
+    let shifted = fb.ins().ishl_imm(partptr, 32);
+    let packed = fb.ins().bor(shifted, partlen);
+    let len = fb.ins().load(types::I64, ir::MemFlags::new(), list, 0);
+    let off = fb.ins().imul_imm(len, 8);
+    let o16 = fb.ins().iadd_imm(off, 16);
+    let addr = fb.ins().iadd(list, o16);
+    fb.ins().store(ir::MemFlags::new(), packed, addr, 0);
+    let nl = fb.ins().iadd_imm(len, 1);
+    fb.ins().store(ir::MemFlags::new(), nl, list, 0);
+}
+
+/// `replace(hay, from, to)`: copy hay into a fresh heap buffer substituting each non-overlapping
+/// `from` with `to`. Allocates hay_len + 64 bytes (enough since `to` may be longer; conservative).
+fn emit_str_replace_native(fb: &mut FunctionBuilder, data_va: u64, hay: ir::Value, from: ir::Value, to: ir::Value) -> ir::Value {
+    let hp = fb.ins().ushr_imm(hay, 32); let hl = fb.ins().band_imm(hay, 0xffff_ffff);
+    let fp = fb.ins().ushr_imm(from, 32); let fl = fb.ins().band_imm(from, 0xffff_ffff);
+    let tp = fb.ins().ushr_imm(to, 32); let tl = fb.ins().band_imm(to, 0xffff_ffff);
+    // generous output capacity
+    let cap = fb.ins().iadd_imm(hl, 64);
+    let base = emit_str_alloc(fb, data_va, cap);
+    // state cells: i (source), o (out cursor)
+    let st = fb.create_sized_stack_slot(ir::StackSlotData::new(ir::StackSlotKind::ExplicitSlot, 16, 3));
+    let i_a = fb.ins().stack_addr(types::I64, st, 0);
+    let o_a = fb.ins().iadd_imm(i_a, 8);
+    let zero = fb.ins().iconst(types::I64, 0);
+    fb.ins().store(ir::MemFlags::new(), zero, i_a, 0);
+    fb.ins().store(ir::MemFlags::new(), zero, o_a, 0);
+    let hdr = fb.create_block();
+    let exit = fb.create_block();
+    fb.ins().jump(hdr, &[]);
+    fb.switch_to_block(hdr);
+    let i = fb.ins().load(types::I64, ir::MemFlags::new(), i_a, 0);
+    let o = fb.ins().load(types::I64, ir::MemFlags::new(), o_a, 0);
+    // if i >= hl -> exit
+    let done = fb.ins().icmp(ir::condcodes::IntCC::SignedGreaterThanOrEqual, i, hl);
+    let check = fb.create_block(); let takec = fb.create_block(); let copy1 = fb.create_block();
+    fb.ins().brif(done, exit, &[], check, &[]);
+    fb.switch_to_block(check);
+    // match at i? lim = i+fl <= hl && memcmp(hp+i, fp, fl)==0
+    let lim = fb.ins().iadd(i, fl);
+    let inb = fb.ins().icmp(ir::condcodes::IntCC::SignedLessThanOrEqual, lim, hl);
+    let hchk = fb.create_block();
+    fb.ins().brif(inb, hchk, &[], copy1, &[]);
+    fb.switch_to_block(hchk);
+    let haddr = fb.ins().iadd(hp, i);
+    let m = emit_str_memcmp(fb, haddr, fp, fl);
+    let hit = fb.ins().icmp_imm(ir::condcodes::IntCC::Equal, m, 0);
+    fb.ins().brif(hit, takec, &[], copy1, &[]);
+    // hit: copy `to` to base+o, o += tl, i += fl
+    fb.switch_to_block(takec);
+    let o2 = fb.ins().load(types::I64, ir::MemFlags::new(), o_a, 0);
+    let d2 = fb.ins().iadd(base, o2);
+    let zoff = fb.ins().iconst(types::I64, 0);
+    emit_memcpy(fb, d2, tp, tl, zoff);
+    let no = fb.ins().iadd(o2, tl);
+    fb.ins().store(ir::MemFlags::new(), no, o_a, 0);
+    let ni = fb.ins().iadd(i, fl);
+    fb.ins().store(ir::MemFlags::new(), ni, i_a, 0);
+    fb.ins().jump(hdr, &[]);
+    // copy one byte: base[o] = hp[i]; o++, i++
+    fb.switch_to_block(copy1);
+    let o3 = fb.ins().load(types::I64, ir::MemFlags::new(), o_a, 0);
+    let caddr = fb.ins().iadd(hp, i);
+    let c = fb.ins().load(types::I8, ir::MemFlags::new(), caddr, 0);
+    let d3 = fb.ins().iadd(base, o3);
+    fb.ins().store(ir::MemFlags::new(), c, d3, 0);
+    let no3 = fb.ins().iadd_imm(o3, 1);
+    fb.ins().store(ir::MemFlags::new(), no3, o_a, 0);
+    let ni3 = fb.ins().iadd_imm(i, 1);
+    fb.ins().store(ir::MemFlags::new(), ni3, i_a, 0);
+    fb.ins().jump(hdr, &[]);
+    fb.switch_to_block(exit);
+    let olen = fb.ins().load(types::I64, ir::MemFlags::new(), o_a, 0);
+    let packed = fb.ins().ishl_imm(base, 32);
+    fb.ins().bor(packed, olen)
+}
+
 /// `dst = find(hay, needle)` -> index or -1 (naive O(n*m)).
 fn emit_str_find_native(fb: &mut FunctionBuilder, hay: ir::Value, nee: ir::Value) -> ir::Value {
     let hp = fb.ins().ushr_imm(hay, 32); let hl = fb.ins().band_imm(hay, 0xffff_ffff);
@@ -936,7 +1083,7 @@ fn str_regs(f: &Func) -> alloc::collections::BTreeSet<u32> {
                     Inst::Str(r, _) => seeds.push(*r),
                     Inst::Copy(r, a) => if is_str.contains(a) { seeds.push(*r); },
                     Inst::Bin(r, BinOp::Add, a, b2) => if is_str.contains(a) && is_str.contains(b2) { seeds.push(*r); },
-                    Inst::Builtin(r, crate::ir::B::Upper | crate::ir::B::Lower | crate::ir::B::Strip, a) => if let Some(x)=a.first() { if is_str.contains(x) { seeds.push(*r); } },
+                    Inst::Builtin(r, crate::ir::B::Upper | crate::ir::B::Lower | crate::ir::B::Strip | crate::ir::B::Replace, a) => if let Some(x)=a.first() { if is_str.contains(x) { seeds.push(*r); } },
                     _ => {}
                 }
             }
@@ -965,6 +1112,7 @@ fn list_regs(f: &Func) -> alloc::collections::BTreeSet<u32> {
                     Inst::Copy(r, a) => if is_list.contains(a) { seeds.push(*r); },
                     Inst::CollOp(_, CollOp::ListGet, a) => { if let Some(x) = a.first() { seeds.push(*x); } }
                     Inst::Builtin(r, crate::ir::B::Append, a) => { if let Some(x) = a.first() { seeds.push(*x); } seeds.push(*r); }
+                    Inst::Builtin(r, crate::ir::B::Split, _) => seeds.push(*r),
                     _ => {}
                 }
             }
@@ -1143,6 +1291,12 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, s
             } else if matches!(b, crate::ir::B::Lower) && str_set.contains(&args[0]) {
                 let s = get(reg_val, args[0])?;
                 reg_val.insert(*r, emit_str_case_native(fb, data_va, s, false));
+            } else if matches!(b, crate::ir::B::Replace) && args.len()==3 && str_set.contains(&args[0]) && str_set.contains(&args[1]) && str_set.contains(&args[2]) {
+                let a = get(reg_val, args[0])?; let f = get(reg_val, args[1])?; let t = get(reg_val, args[2])?;
+                reg_val.insert(*r, emit_str_replace_native(fb, data_va, a, f, t));
+            } else if matches!(b, crate::ir::B::Split) && args.len()==2 && str_set.contains(&args[0]) && str_set.contains(&args[1]) {
+                let a = get(reg_val, args[0])?; let sp2 = get(reg_val, args[1])?;
+                reg_val.insert(*r, emit_str_split_native(fb, data_va, a, sp2));
             } else if matches!(b, crate::ir::B::Strip) && str_set.contains(&args[0]) {
                 let a = get(reg_val, args[0])?;
                 reg_val.insert(*r, emit_str_trim_native(fb, data_va, a));

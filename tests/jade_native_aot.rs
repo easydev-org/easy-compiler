@@ -245,3 +245,16 @@ fn native_string_compare_and_trim() {
     assert_eq!(run_native_out("fun main() -> i64 { print(\"  hi  \".trim())\nreturn 0 }").1, "hi\n");
     assert_eq!(run_native_out("fun main() -> i64 { print(\"nospace\".trim())\nreturn 0 }").1, "nospace\n");
 }
+
+#[test]
+fn native_string_replace() {
+    assert_eq!(run_native_out("fun main() -> i64 { print(\"hello world\".replace(\"world\", \"there\"))\nreturn 0 }").1, "hello there\n");
+    assert_eq!(run_native_out("fun main() -> i64 { print(\"aXbXc\".replace(\"X\", \"-\"))\nreturn 0 }").1, "a-b-c\n");
+    assert_eq!(run_native_out("fun main() -> i64 { print(\"abc\".replace(\"b\", \"\"))\nreturn 0 }").1, "ac\n");
+}
+
+#[test]
+fn native_string_split_len() {
+    assert_eq!(run_native_out("fun main() -> i64 { print(len(\"a,b,c\".split(\",\")))\nreturn 0 }").1, "3\n");
+    assert_eq!(run_native_out("fun main() -> i64 { print(len(\"hello\".split(\",\")))\nreturn 0 }").1, "1\n");
+}
