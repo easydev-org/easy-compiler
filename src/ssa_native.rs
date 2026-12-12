@@ -293,14 +293,12 @@ pub fn compile_program_elf_for(p: &Program, target: easy_elf::Target) -> Result<
             let has_obj = p.funcs.iter().any(|f| f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::NewObj(..)))));
             let has_mbox = p.funcs.iter().any(|f| f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::SendMsg(..) | Inst::RecvTag(..) | Inst::RecvAny(..)))));
             let has_str = !str_blob.is_empty();
-            // The object heap lives at DATA_OFFSET+8MiB and the string heap at DATA_OFFSET+4MiB, so any
-            // program using strings or classes needs a writable data segment large enough for those.
-            if has_str || has_obj || has_mbox {
-                // Reserve 16 MiB so both the string heap (+4MiB) and object heap (+8MiB) fit.
-                let data_len = (str_blob.len() as u64 + 16 * 1024 * 1024).max(1024);
+            // Heaps in the writable data segment: string heap @+4MiB, object heap @+8MiB, actor mailbox
+            // @+12MiB, generator active-stack @+15MiB and generator blocks @+16MiB. Reserve enough so
+            // all of them (plus string bytes) fit: 32 MiB total.
+            if has_str || has_obj || has_mbox || has_gen {
+                let data_len = (str_blob.len() as u64 + 32 * 1024 * 1024).max(1024);
                 Ok(easy_elf::build_for_data_bytes_at(target, &code, 0, &str_blob, data_len, data_va_aligned))
-            } else if has_gen {
-                Ok(easy_elf::build_for_data(target, &code, 0, 8 * 1024 * 1024))
             } else {
                 Ok(easy_elf::build_for(target, &code, 0))
             }
@@ -749,6 +747,55 @@ fn emit_obj_release(fb: &mut FunctionBuilder, funcrefs: &[ir::FuncRef], ptr: ir:
     fb.switch_to_block(after_b);
     fb.ins().jump(done_b, &[]);
     fb.switch_to_block(done_b);
+}
+
+/// Native generator runtime layout (all inside the writable data segment):
+///   +GEN_SP_BASE        : bump cursor (i64) for generator blocks
+///   +GEN_ACTIVE_BASE    : count (i64) of active generators
+///   +GEN_ACTIVE_BASE+8  : stack of `count` pointers (i64 each) to the active generator blocks
+/// Each generator block: [count @0][cursor @8][values...], BLOCK_BYTES reserved per instance.
+const GEN_HEAP_BASE: u64 = 16 * 1024 * 1024;      // generator block bump area
+const GEN_ACTIVE_BASE: u64 = 15 * 1024 * 1024;    // active stack control data
+const GEN_BLOCK_BYTES: i64 = 1024 * 8;            // 1024 yielded values per instance
+
+fn emit_gen_bump(fb: &mut FunctionBuilder, data_va: u64) -> ir::Value {
+    let caddr = fb.ins().iconst(types::I64, (data_va + GEN_HEAP_BASE) as i64);
+    let mut cur = fb.ins().load(types::I64, ir::MemFlags::new(), caddr, 0);
+    let is0 = fb.ins().icmp_imm(ir::condcodes::IntCC::Equal, cur, 0);
+    let init = fb.ins().iconst(types::I64, (data_va + GEN_HEAP_BASE + 16) as i64);
+    cur = fb.ins().select(is0, init, cur);
+    let ncur = fb.ins().iadd_imm(cur, GEN_BLOCK_BYTES);
+    fb.ins().store(ir::MemFlags::new(), ncur, caddr, 0);
+    cur
+}
+
+fn emit_gen_push_active(fb: &mut FunctionBuilder, data_va: u64, base_ptr: ir::Value) {
+    let cnt_addr = fb.ins().iconst(types::I64, (data_va + GEN_ACTIVE_BASE) as i64);
+    let cnt = fb.ins().load(types::I64, ir::MemFlags::new(), cnt_addr, 0);
+    // stack slot index cnt: addr = base+8 + cnt*8
+    let off = fb.ins().imul_imm(cnt, 8);
+    let stack_base = fb.ins().iconst(types::I64, (data_va + GEN_ACTIVE_BASE + 8) as i64);
+    let addr = fb.ins().iadd(stack_base, off);
+    fb.ins().store(ir::MemFlags::new(), base_ptr, addr, 0);
+    let nc = fb.ins().iadd_imm(cnt, 1);
+    fb.ins().store(ir::MemFlags::new(), nc, cnt_addr, 0);
+}
+
+fn emit_gen_pop_active(fb: &mut FunctionBuilder, data_va: u64) {
+    let cnt_addr = fb.ins().iconst(types::I64, (data_va + GEN_ACTIVE_BASE) as i64);
+    let cnt = fb.ins().load(types::I64, ir::MemFlags::new(), cnt_addr, 0);
+    let nc = fb.ins().iadd_imm(cnt, -1);
+    fb.ins().store(ir::MemFlags::new(), nc, cnt_addr, 0);
+}
+
+fn emit_gen_top_active(fb: &mut FunctionBuilder, data_va: u64) -> ir::Value {
+    let cnt_addr = fb.ins().iconst(types::I64, (data_va + GEN_ACTIVE_BASE) as i64);
+    let cnt = fb.ins().load(types::I64, ir::MemFlags::new(), cnt_addr, 0);
+    let idx = fb.ins().iadd_imm(cnt, -1);
+    let off = fb.ins().imul_imm(idx, 8);
+    let stack_base = fb.ins().iconst(types::I64, (data_va + GEN_ACTIVE_BASE + 8) as i64);
+    let addr = fb.ins().iadd(stack_base, off);
+    fb.ins().load(types::I64, ir::MemFlags::new(), addr, 0)
 }
 
 /// Render an i64 as a decimal packed string (ptr<<32|len) into a fresh string-heap buffer.
@@ -2001,34 +2048,38 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, s
             }
         }
         Inst::GenNew(r, fidx, args) => {
-            // Eager generator collection into the fixed writable data area at base+DATA_OFFSET.
-            // Layout: [count @0][cursor @8][values from 16]. Reset, run the generator (its Yields
-            // append), then the handle is unused (GenStep drains the buffer by cursor).
-            let data = data_va;
-            let dconst = fb.ins().iconst(types::I64, data as i64);
+            // Per-instance generator collection: bump-allocate a fixed block from the generator heap
+            // (data segment at DATA_OFFSET+GEN_BASE), so nested/independent generator instances do
+            // NOT share one yield buffer. Layout: [count @0][cursor @8][values from 16].
+            let base_ptr = emit_gen_bump(fb, data_va);
             let zero = fb.ins().iconst(types::I64, 0);
-            fb.ins().store(ir::MemFlags::new(), zero, dconst, 0);
-            fb.ins().store(ir::MemFlags::new(), zero, dconst, 8);
+            fb.ins().store(ir::MemFlags::new(), zero, base_ptr, 0); // count
+            fb.ins().store(ir::MemFlags::new(), zero, base_ptr, 8); // cursor
+            // Push base_ptr onto the active-generator stack so Yield targets THIS block.
+            emit_gen_push_active(fb, data_va, base_ptr);
             let fr = *funcrefs.get(*fidx as usize).ok_or_else(|| alloc::format!("gen target {} out of range", fidx))?;
             let mut cargs = Vec::with_capacity(args.len());
             for a in args { cargs.push(get(reg_val, *a)?); }
             let _ = fb.ins().call(fr, &cargs);
-            reg_val.insert(*r, zero);
+            emit_gen_pop_active(fb, data_va);
+            reg_val.insert(*r, base_ptr);
         }
-        Inst::GenStep(vr, found, _gen) => {
-            // Branchless drain: vin = buffer[cursor]; found = (cursor < count); cursor += found.
-            let data = data_va;
-            let dconst = fb.ins().iconst(types::I64, data as i64);
-            let count = fb.ins().load(types::I64, ir::MemFlags::new(), dconst, 0);
-            let cursor = fb.ins().load(types::I64, ir::MemFlags::new(), dconst, 8);
+        Inst::GenStep(vr, found, gen) => {
+            // Drain from THIS generator's own buffer (the handle `gen`).
+            let g = get(reg_val, *gen)?;
+            let zero = fb.ins().iconst(types::I64, 0);
+            let isz = fb.ins().icmp_imm(ir::condcodes::IntCC::Equal, g, 0);
+            let gsafe = fb.ins().select(isz, zero, g);
+            let count = fb.ins().load(types::I64, ir::MemFlags::new(), gsafe, 0);
+            let cursor = fb.ins().load(types::I64, ir::MemFlags::new(), gsafe, 8);
             let has = fb.ins().icmp(ir::condcodes::IntCC::SignedLessThan, cursor, count);
             let has64 = fb.ins().uextend(types::I64, has);
             let off = fb.ins().imul_imm(cursor, 8);
             let o16 = fb.ins().iadd_imm(off, 16);
-            let addr = fb.ins().iadd(dconst, o16);
+            let addr = fb.ins().iadd(gsafe, o16);
             let vin = fb.ins().load(types::I64, ir::MemFlags::new(), addr, 0);
             let ncur = fb.ins().iadd(cursor, has64);
-            fb.ins().store(ir::MemFlags::new(), ncur, dconst, 8);
+            fb.ins().store(ir::MemFlags::new(), ncur, gsafe, 8);
             reg_val.insert(*vr, vin);
             reg_val.insert(*found, has64);
         }
@@ -2064,17 +2115,16 @@ fn emit_inst(fb: &mut FunctionBuilder, reg_val: &mut BTreeMap<u32, ir::Value>, s
                 "native backend: dynamic spawn (SpawnDyn) is not in the native subset; use the interpreter"));
         }
         Inst::Yield(val) => {
-            // Append the yielded value to the data-area buffer: values[count] = val; count++.
-            let data = data_va;
-            let dconst = fb.ins().iconst(types::I64, data as i64);
-            let count = fb.ins().load(types::I64, ir::MemFlags::new(), dconst, 0);
+            // Append to the ACTIVE generator block (top of the active-pointer stack): count++.
+            let base_ptr = emit_gen_top_active(fb, data_va);
+            let count = fb.ins().load(types::I64, ir::MemFlags::new(), base_ptr, 0);
             let v = get(reg_val, *val)?;
             let off = fb.ins().imul_imm(count, 8);
             let o16 = fb.ins().iadd_imm(off, 16);
-            let addr = fb.ins().iadd(dconst, o16);
+            let addr = fb.ins().iadd(base_ptr, o16);
             fb.ins().store(ir::MemFlags::new(), v, addr, 0);
             let nc = fb.ins().iadd_imm(count, 1);
-            fb.ins().store(ir::MemFlags::new(), nc, dconst, 0);
+            fb.ins().store(ir::MemFlags::new(), nc, base_ptr, 0);
         }
         Inst::TyOf(r, _) => { let z = fb.ins().iconst(types::I64, 0); reg_val.insert(*r, z); }
         Inst::SendMsgTo(_, _) => { }

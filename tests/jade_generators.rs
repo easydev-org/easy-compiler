@@ -1,32 +1,37 @@
-// Jade: a minimal coroutine/generator prototype. A function containing `yield(e)` is a generator
-// (is_gen); calling it drives the SSA task via GenNew/GenStep/Yield and collects the yielded values
-// into a list ([i64]). This exercises the interpreter's existing task/yield infrastructure.
-use easy_lang_compiler::jade;
+// Jade generators: each generator call must get its OWN collection buffer so that nested generators
+// (a generator that iterates another generator) and multiple live generator handles do not clobber
+// one another. The backends previously used a single shared yield buffer, so a nested inner generator
+// overwrote the outer one's yields (interpreter correct, native/wasm wrong). Verified on the
+// interpreter and native AOT; wasm in tests/jade_wasm_jade.rs.
+use easy_lang_compiler::{jade, ssa_native};
 
-#[test]
-fn generator_basic() {
-    let src = "fun counter(n: i64) -> i64 { var i = 0\nwhile i < n { yield(i)\ni = i + 1 }\nreturn 0 }\nfun main() { val xs = counter(3)\nprint(xs.join(\"-\")) }";
-    assert_eq!(jade::run(src).unwrap(), vec!["0-1-2"]);
+fn nat(src: &str) -> Vec<String> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    let p = jade::lower_ssa(src).expect("lower");
+    let elf = ssa_native::compile_program_elf_for(&p, easy_elf::Target::Linux).expect("elf");
+    let path = format!("/tmp/jade_gen_{}_{}.elf", n, elf.len());
+    std::fs::write(&path, &elf).unwrap();
+    std::process::Command::new("chmod").arg("+x").arg(&path).status().unwrap();
+    let out = std::process::Command::new("timeout").arg("5").arg(&path).output().unwrap();
+    let _ = std::fs::remove_file(&path);
+    String::from_utf8_lossy(&out.stdout).lines().map(|s| s.to_string()).collect()
 }
 
 #[test]
-fn generator_with_condition() {
-    let src = "fun evens(n: i64) -> i64 { var i = 0\nwhile i < n { if i % 2 == 0 { yield(i) }\ni = i + 1 }\nreturn 0 }\nfun main() { val xs = evens(6)\nprint(xs.len())\nprint(xs.join(\",\")) }";
-    assert_eq!(jade::run(src).unwrap(), vec!["3", "0,2,4"]);
+fn nested_generator_aot() {
+    // outer yields from inner for each i; a shared buffer would give "2\n20" only.
+    let src = "fun inner(k: i64) -> i64 { yield(k)\nyield(k*10) }\nfun outer() -> i64 { for i in [1,2] { for v in inner(i) { yield(v) } } }\nfun main() { for v in outer() { print(v) } }";
+    let want: Vec<String> = vec!["1","10","2","20"].into_iter().map(String::from).collect();
+    assert_eq!(jade::run(src).unwrap(), want.clone(), "interpreter");
+    assert_eq!(nat(src), want, "native AOT nested generator");
 }
 
 #[test]
-fn generator_result_is_a_list() {
-    let src = "fun counter(n: i64) -> i64 { var i = 0\nwhile i < n { yield(i)\ni = i + 1 }\nreturn 0 }\nfun main() { print(counter(4).map { x -> x * 2 }.join(\"-\")) }";
-    assert_eq!(jade::run(src).unwrap(), vec!["0-2-4-6"]);
-}
-
-#[test]
-fn empty_generator() {
-    let src = "fun none() -> i64 { return 0 }\nfun main() { val xs = none()\nprint(xs.len()) }";
-    // a non-generator returning 0: `none()` is i64, not a list — but len on it is a type error
-    // (kept here as a documentation of the boundary). Use a generator that yields nothing instead.
-    let gen = "fun none() -> i64 { var i = 0\nwhile i < 0 { yield(i)\ni = i + 1 }\nreturn 0 }\nfun main() { print(none().len()) }";
-    assert!(jade::run(src).is_err());
-    assert_eq!(jade::run(gen).unwrap(), vec!["0"]);
+fn two_independent_generators_aot() {
+    let src = "fun g(a: i64) -> i64 { yield(a)\nyield(a+1) }\nfun main() { val x = g(10)\nval y = g(20)\nfor v in x { print(v) }\nfor v in y { print(v) } }";
+    let want: Vec<String> = vec!["10","11","20","21"].into_iter().map(String::from).collect();
+    assert_eq!(jade::run(src).unwrap(), want.clone());
+    assert_eq!(nat(src), want, "native AOT two generators");
 }

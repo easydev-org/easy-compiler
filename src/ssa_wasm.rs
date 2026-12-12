@@ -85,6 +85,10 @@ const BLOCK_EMPTY: u8 = 0x40;
 const GEN_SCRATCH: i32 = 0x10000;
 /// Scratch cells for dict lookup/set (results, loop cursor, hit flag). Kept clear of GEN_SCRATCH.
 const DICT_SCRATCH: i32 = 0x20000;
+/// Per-instance generator active-pointer stack: [count@GA][ptrs from GA+8]. Lets nested generators
+/// target their own block (the shared GEN_SCRATCH would clobber). Blocks come from the bump heap.
+const GEN_ACTIVE: i32 = 0x40000;
+const GEN_BLOCK_WORDS: i64 = 1024; // values per generator instance (plus count/cursor words)
 
 fn uleb(o: &mut Vec<u8>, mut v: u64) {
     loop {
@@ -1329,51 +1333,55 @@ fn emit_inst(out: &mut Vec<u8>, l: &Layout, f: &Func, ins: &Inst, clo: &mut allo
             }
         }
         Inst::GenNew(r, fidx, args) => {
-            // Eager collection into GEN_SCRATCH: reset count/cursor, run the generator, dummy handle.
-            i32c(out, GEN_SCRATCH as i32); i64c(out, 0); out.push(OP_I64_STORE); uleb(out, 3); uleb(out, 0); // count=0
-            i32c(out, (GEN_SCRATCH + 8) as i32); i64c(out, 0); out.push(OP_I64_STORE); uleb(out, 3); uleb(out, 0); // cursor=0
+            // Per-instance block from the bump heap. Layout: [count@0][cursor@8][values from 16].
+            // The block pointer is the handle (in r) and is pushed on the active-pointer stack so
+            // that Yield (possibly in a nested generator) writes to THIS block, not a shared one.
+            let bytes = (GEN_BLOCK_WORDS * 8) + 16;
+            out.push(OP_GLOBAL_GET); uleb(out, 0);                    // sp:i32
+            out.push(OP_I64_EXTEND_I32_U); lset(out, lreg(l, *r));    // handle = sp
+            // block[0]=0, block[8]=0
+            lget(out, lreg(l, *r)); out.push(OP_I32_WRAP_I64); i64c(out, 0); out.push(OP_I64_STORE); uleb(out,3); uleb(out,0);
+            lget(out, lreg(l, *r)); out.push(OP_I32_WRAP_I64); i32c(out, 8); out.push(OP_I32_ADD); i64c(out, 0); out.push(OP_I64_STORE); uleb(out,3); uleb(out,0);
+            // sp += bytes
+            out.push(OP_GLOBAL_GET); uleb(out, 0); i32c(out, bytes as i32); out.push(OP_I32_ADD); out.push(OP_GLOBAL_SET); uleb(out, 0);
+            // push handle on active stack
+            gen_push_active(out, *r);
+            // run the generator body (its Yield writes to this block)
             for a in args { lget(out, lreg(l, *a)); }
             out.push(OP_CALL); uleb(out, (l.func_base + *fidx as u32) as u64);
-            i64c(out, 0); lset(out, lreg(l, *r));
+            gen_pop_active(out);
         }
-        Inst::GenStep(v, found, _gen) => {
-            // vin = values[cursor]; found = cursor < count; cursor += found
-            i32c(out, (GEN_SCRATCH + 8) as i32);
-            out.push(OP_I64_LOAD); uleb(out, 3); uleb(out, 0);          // cursor (i64) on stack
-            // duplicate cursor: recompute for comparison
-            i32c(out, (GEN_SCRATCH + 8) as i32);
-            out.push(OP_I64_LOAD); uleb(out, 3); uleb(out, 0);          // cursor
-            i32c(out, GEN_SCRATCH as i32); out.push(OP_I64_LOAD); uleb(out, 3); uleb(out, 0); // count
-            out.push(OP_I64_LT_S);                                     // cursor<count (i32 bool)
-            // has64 = uextend(bool)
-            out.push(OP_I64_EXTEND_I32_U);
-            lset(out, lreg(l, *found));
-            // vin = values[cursor]: cursor*8 + (GEN_SCRATCH+16)
-            i32c(out, (GEN_SCRATCH + 8) as i32); out.push(OP_I64_LOAD); uleb(out, 3); uleb(out, 0); // cursor
-            i64c(out, 8); out.push(OP_I64_MUL); i64c(out, (GEN_SCRATCH + 16) as i64); out.push(OP_I64_ADD);
-            out.push(OP_I32_WRAP_I64);
-            out.push(OP_I64_LOAD); uleb(out, 3); uleb(out, 0);
+        Inst::GenStep(v, found, gen) => {
+            // count = g[0]; cursor = g[8]; has = cursor<count; vin = g[16+cursor*8]; cursor += has.
+            // has is staged in a scratch cell (GEN_ACTIVE+0x2010) so we can reuse it twice.
+            i32c(out, (GEN_ACTIVE + 0x2010) as i32);
+            lget(out, lreg(l, *gen)); out.push(OP_I32_WRAP_I64); i32c(out, 8); out.push(OP_I32_ADD); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); // cursor
+            lget(out, lreg(l, *gen)); out.push(OP_I32_WRAP_I64); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); // count
+            out.push(OP_I64_LT_S); out.push(OP_I64_EXTEND_I32_U);
+            out.push(OP_I64_STORE); uleb(out,3); uleb(out,0); // has cell
+            // vin = g[16 + cursor*8]
+            lget(out, lreg(l, *gen)); out.push(OP_I32_WRAP_I64);
+            lget(out, lreg(l, *gen)); out.push(OP_I32_WRAP_I64); i32c(out, 8); out.push(OP_I32_ADD); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); // cursor
+            i64c(out, 8); out.push(OP_I64_MUL); i64c(out, 16); out.push(OP_I64_ADD); out.push(OP_I32_WRAP_I64);
+            out.push(OP_I32_ADD); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0);
             lset(out, lreg(l, *v));
-            // cursor += found
-            i32c(out, (GEN_SCRATCH + 8) as i32);
-            i32c(out, (GEN_SCRATCH + 8) as i32); out.push(OP_I64_LOAD); uleb(out, 3); uleb(out, 0);
-            lget(out, lreg(l, *found)); out.push(OP_I64_ADD);
-            out.push(OP_I64_STORE); uleb(out, 3); uleb(out, 0);
+            // found := has
+            i32c(out, (GEN_ACTIVE + 0x2010) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0);
+            lset(out, lreg(l, *found));
+            // cursor += has ; store g[8]
+            lget(out, lreg(l, *gen)); out.push(OP_I32_WRAP_I64); i32c(out, 8); out.push(OP_I32_ADD);
+            lget(out, lreg(l, *gen)); out.push(OP_I32_WRAP_I64); i32c(out, 8); out.push(OP_I32_ADD); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); // cursor
+            i32c(out, (GEN_ACTIVE + 0x2010) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); // has
+            out.push(OP_I64_ADD); out.push(OP_I64_STORE); uleb(out,3); uleb(out,0);
         }
         Inst::SpawnTask(r, fidx, args) => {
-            // Eager task: base = sp (save as handle in r); sp += 8. Run task; store result at base.
-            out.push(OP_GLOBAL_GET); uleb(out, 0);          // base (i32)
-            out.push(OP_I64_EXTEND_I32_U);
-            lset(out, lreg(l, *r));                         // r = base (i64 handle)
-            out.push(OP_GLOBAL_GET); uleb(out, 0);          // [addr:i32]
-            for a in args { lget(out, lreg(l, *a)); }       // [addr, arg...]
-            out.push(OP_CALL); uleb(out, (l.func_base + *fidx as u32) as u64); // [addr, result]
-            out.push(OP_I64_STORE); uleb(out, 3); uleb(out, 0);      // []
-            // sp += 8
             out.push(OP_GLOBAL_GET); uleb(out, 0);
-            out.push(OP_I32_CONST); sleb(out, 8);
-            out.push(OP_I32_ADD);
-            out.push(OP_GLOBAL_SET); uleb(out, 0);
+            out.push(OP_I64_EXTEND_I32_U); lset(out, lreg(l, *r));
+            out.push(OP_GLOBAL_GET); uleb(out, 0);
+            for a in args { lget(out, lreg(l, *a)); }
+            out.push(OP_CALL); uleb(out, (l.func_base + *fidx as u32) as u64);
+            out.push(OP_I64_STORE); uleb(out, 3); uleb(out, 0);
+            out.push(OP_GLOBAL_GET); uleb(out, 0); out.push(OP_I32_CONST); sleb(out, 8); out.push(OP_I32_ADD); out.push(OP_GLOBAL_SET); uleb(out, 0);
         }
         Inst::Await(r, h) => {
             lget(out, lreg(l, *h)); out.push(OP_I32_WRAP_I64);
@@ -1382,16 +1390,25 @@ fn emit_inst(out: &mut Vec<u8>, l: &Layout, f: &Func, ins: &Inst, clo: &mut allo
         }
         Inst::SpawnDyn(r, _, _) => { i64c(out, 0); lset(out, lreg(l, *r)); }
         Inst::Yield(val) => {
-            // values[count] = val; count++
-            i32c(out, GEN_SCRATCH as i32); out.push(OP_I64_LOAD); uleb(out, 3); uleb(out, 0); // count
-            i64c(out, 8); out.push(OP_I64_MUL); i64c(out, (GEN_SCRATCH + 16) as i64); out.push(OP_I64_ADD);
-            out.push(OP_I32_WRAP_I64);
-            lget(out, lreg(l, *val));
-            out.push(OP_I64_STORE); uleb(out, 3); uleb(out, 0);
-            i32c(out, GEN_SCRATCH as i32);
-            i32c(out, GEN_SCRATCH as i32); out.push(OP_I64_LOAD); uleb(out, 3); uleb(out, 0);
+            // blockptr = active[count-1]; cache at scratch cell (GEN_ACTIVE+0x1000) as an i32 address.
+            i32c(out, (GEN_ACTIVE + 0x1000) as i32);   // [addr:i32]
+            gen_top_active(out);                        // [addr, blockptr:i64]
+            out.push(OP_I64_STORE); uleb(out,3); uleb(out,0);
+            // addr = blockptr + 16 + count*8  where count = blockptr[0]
+            i32c(out, (GEN_ACTIVE + 0x1000) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); // blockptr i64
+            i32c(out, (GEN_ACTIVE + 0x1000) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); // blockptr i64 (2nd)
+            out.push(OP_I32_WRAP_I64);                                  // blockptr i32 (address for load)
+            out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0);            // count i64
+            i64c(out, 8); out.push(OP_I64_MUL); i64c(out, 16); out.push(OP_I64_ADD); // off
+            out.push(OP_I64_ADD); out.push(OP_I32_WRAP_I64);            // addr:i32
+            lget(out, lreg(l, *val)); out.push(OP_I64_STORE); uleb(out,3); uleb(out,0);
+            // blockptr[0] += 1 : addr={blockptr:i32}, val = blockptr[0]+1
+            i32c(out, (GEN_ACTIVE + 0x1000) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); // blockptr i64
+            out.push(OP_I32_WRAP_I64);                                  // [addr:i32]
+            i32c(out, (GEN_ACTIVE + 0x1000) as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); // blockptr i64
+            out.push(OP_I32_WRAP_I64); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); // count i64
             i64c(out, 1); out.push(OP_I64_ADD);
-            out.push(OP_I64_STORE); uleb(out, 3); uleb(out, 0);
+            out.push(OP_I64_STORE); uleb(out,3); uleb(out,0);
         }
         Inst::TyOf(r, _) => { i64c(out, 0); lset(out, lreg(l, *r)); }
         Inst::SendMsgTo(_, _) => { }
@@ -1570,6 +1587,32 @@ fn emit_list_search(out: &mut Vec<u8>, l: &Layout, list: Reg, val: Reg, r: Reg, 
     } else {
         i32c(out, S+16); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); lset(out, lreg(l, r));
     }
+}
+
+/// Push generator block handle (in reg `r`) onto the active-pointer stack at GEN_ACTIVE.
+fn gen_push_active(out: &mut Vec<u8>, r: Reg) {
+    // addr = GEN_ACTIVE+8 + count*8  (i32)
+    i32c(out, GEN_ACTIVE as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); // count (i64)
+    i64c(out, 8); out.push(OP_I64_MUL); i64c(out, (GEN_ACTIVE + 8) as i64); out.push(OP_I64_ADD); out.push(OP_I32_WRAP_I64); // [addr:i32]
+    lget(out, r); out.push(OP_I64_STORE); uleb(out,3); uleb(out,0); // store handle at addr
+    // count += 1
+    i32c(out, GEN_ACTIVE as i32);                              // [addr:i32]
+    i32c(out, GEN_ACTIVE as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); i64c(out,1); out.push(OP_I64_ADD); // [addr, count+1:i64]
+    out.push(OP_I64_STORE); uleb(out,3); uleb(out,0);
+}
+
+fn gen_pop_active(out: &mut Vec<u8>) {
+    i32c(out, GEN_ACTIVE as i32);
+    i32c(out, GEN_ACTIVE as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); i64c(out,1); out.push(OP_I64_SUB);
+    out.push(OP_I64_STORE); uleb(out,3); uleb(out,0);
+}
+
+/// Push the top-of-active-stack block pointer (i64) onto the wasm value stack.
+fn gen_top_active(out: &mut Vec<u8>) {
+    i32c(out, GEN_ACTIVE as i32); out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); // count
+    i64c(out, 1); out.push(OP_I64_SUB); // count-1
+    i64c(out, 8); out.push(OP_I64_MUL); i64c(out, (GEN_ACTIVE + 8) as i64); out.push(OP_I64_ADD); out.push(OP_I32_WRAP_I64);
+    out.push(OP_I64_LOAD); uleb(out,3); uleb(out,0); // blockptr (i64)
 }
 
 fn emit_bin(out: &mut Vec<u8>, l: &Layout, r: Reg, op: BinOp, a: Reg, b: Reg) -> Result<(), String> {
