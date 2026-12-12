@@ -335,28 +335,51 @@ impl Language for FnLang {
 /// name (a "magic ore"). These names are for humans/docs/CLI; the internal stable identifier
 /// (lowercase, e.g. `flint`) and the file extension / ABI / module name are unchanged, so the ABI
 /// and existing tooling keep working. The four entries under `CORE_LANGUAGES` are the core set.
-pub fn display_name(id: &str) -> &'static str {
+/// The prototype language each family language draws from (for the display-name rule). `flint` is
+/// the systems tier and stands for itself.
+pub fn prototype(id: &str) -> &'static str {
     match id {
-        // core (systems / null-safe / ownership / value+ARC)
-        "flint"      => "Emberhore Flint",   // systems tier, no GC, emits ELF
-        "jade"       => "Verdantjade Lumen", // null-safety + Result
-        "graphite"   => "Cindervein Graphite",
-        "quartz"     => "Prismshard Quartz",
-        // legacy paradigm probes (frozen; docs-only)
-        "basalt"     => "Basaltmoor Ember",
-        "opal"       => "Moonlit Opal",
-        "mica"       => "Glimmerveil Mica",
-        "onyx"       => "Sentinelshade Onyx",
-        "slate"      => "Whisperstone Slate",
-        "diamond"    => "Lumenwake Diamond",
-        "amber"      => "Halofern Amber",
-        "fluorite"   => "Wisplight Fluorite",
-        "spinel"     => "Starforge Spinel",
-        "obsidian"   => "Runeblade Obsidian",
-        "tourmaline" => "Prismgale Tourmaline",
-        "golike"     => "Cobaltdrift Ember",
-        "kotlinlike" => "Sapphirebloom Shard",
-        "dartlike"   => "Zephyrshard Gleam",
+        "flint" => "Flint", "jade" => "Kotlin", "graphite" => "Rust", "quartz" => "Swift",
+        "basalt" => "Go", "opal" => "Python", "mica" => "TypeScript", "onyx" => "Erlang",
+        "slate" => "Clojure", "diamond" => "Haskell", "amber" => "Dart", "fluorite" => "Koka",
+        "spinel" => "Scala", "obsidian" => "OCaml", "tourmaline" => "Julia",
+        "golike" => "Go", "kotlinlike" => "Kotlin", "dartlike" => "Dart",
+        _ => "",
+    }
+}
+
+/// The **magic-ore display name** — one fused mineral word (invented root + a real ore suffix
+/// `-ite`/`-ine`/`-ium`, as fantasy minerals are coined: pyrite/selenite/kyanite...). Rule (per spec):
+///   * the FIRST LETTER matches the prototype language's initial (Kotlin→K, Rust→R, Swift→S, Go→G…);
+///     `flint` stands for itself (F);
+///   * only that initial is shared — never the full `kot/rust/swift` spelling;
+///   * the root is coined, not a dictionary word (no `Jade`/`Vein`/`Gem`);
+///   * the whole fused word is <= 10 letters.
+/// The internal id / extension / ABI / module name are unchanged (this is display-only).
+pub fn display_name(id: &str) -> &'static str {
+    // Tolkien-style *phonological* family: invented words sharing one "sound" (soft consonants +
+    // open vowels + a soft tail cluster: -eth/-ael/-en/-ylth/-orn/-or/-ar/-il/-on), so they read as
+    // one speech-family WITHOUT a shared meaningful suffix (no all -ite, no dictionary words).
+    // Rule: first letter = prototype initial (flint=F stands for itself); <=10 letters; one word.
+    match id {
+        "flint"      => "Faleth",  // 6   F  (systems tier, no GC, emits ELF)
+        "jade"       => "Kael",    // 4   K=Kotlin
+        "graphite"   => "Ruven",   // 5   R=Rust
+        "quartz"     => "Sylth",   // 5   S=Swift
+        "basalt"     => "Gorn",    // 4   G=Go
+        "opal"       => "Pelor",   // 5   P=Python
+        "mica"       => "Tir",     // 3   T=TypeScript
+        "onyx"       => "Elvar",   // 5   E=Erlang
+        "slate"      => "Corin",   // 5   C=Clojure
+        "diamond"    => "Halen",   // 5   H=Haskell
+        "amber"      => "Dorn",    // 4   D=Dart
+        "fluorite"   => "Kelth",   // 5   K=Koka
+        "spinel"     => "Saren",   // 5   S=Scala
+        "obsidian"   => "Orin",    // 4   O=OCaml
+        "tourmaline" => "Jorath",  // 6   J=Julia
+        "golike"     => "Gald",    // 4   G=Go
+        "kotlinlike" => "Kyrel",   // 5   K=Kotlin
+        "dartlike"   => "Drac",    // 4   D=Dart
         _ => "Unknown Ore",
     }
 }
@@ -435,19 +458,46 @@ mod manifest_tests {
     }
 
     #[test]
-    fn every_language_has_a_two_word_ore_name() {
-        // Every known identifier maps to a two-word magic-ore display name; unknown ids are safe.
+    fn ore_names_follow_the_naming_rule() {
+        // Phonological family names: one invented word, <=10 letters, first letter = prototype
+        // initial; NOT a full prototype spelling, NOT a dictionary word, and NOT sharing one
+        // dominant suffix (the whole point is a shared "sound", not a shared meaningful ending).
         let ids = ["flint","jade","graphite","quartz","basalt","opal","mica","onyx","slate","diamond",
                    "amber","fluorite","spinel","obsidian","tourmaline","golike","kotlinlike","dartlike"];
         for id in ids {
             let name = display_name(id);
-            assert_eq!(name.split_whitespace().count(), 2, "{} -> `{}` must be two words", id, name);
-            assert_ne!(name, "Unknown Ore", "{} has a real ore name", id);
+            let letters = name.chars().filter(|c| c.is_ascii_alphabetic()).count();
+            assert!(letters <= 10, "{} -> `{}` must be <=10 letters (got {})", id, name, letters);
+            assert!(!name.contains(' ') && !name.contains('-'), "{} -> `{}` must be one word", id, name);
+            let proto = prototype(id);
+            assert!(!proto.is_empty(), "{} has a prototype", id);
+            let want = proto.chars().next().unwrap().to_ascii_lowercase();
+            let got = name.chars().next().unwrap().to_ascii_lowercase();
+            assert_eq!(got, want, "{} -> `{}` must start with prototype `{}` initial '{}'", id, name, proto, want);
+            let lower = name.to_ascii_lowercase();
+            for bad in ["kotlin","rust","swift","jade","vein","gem","stone","ore","python","scala","ocaml"] {
+                assert!(!lower.contains(bad), "{} -> `{}` must not embed `{}`", id, name, bad);
+            }
+        }
+        // No single suffix may dominate: at most 2 names may share any 3-letter ending.
+        let tails: alloc::vec::Vec<alloc::string::String> = ids.iter().map(|id| {
+            let n = display_name(id).to_ascii_lowercase();
+            let cs: alloc::vec::Vec<char> = n.chars().collect();
+            cs[cs.len().saturating_sub(3)..].iter().collect()
+        }).collect();
+        for t in &tails {
+            let c = tails.iter().filter(|x| *x == t).count();
+            assert!(c <= 2, "ending `{}` used {} times — too uniform", t, c);
         }
         assert_eq!(display_name("nope"), "Unknown Ore");
         assert!(is_core_language("flint") && is_core_language("jade")
                 && is_core_language("graphite") && is_core_language("quartz"));
         assert!(!is_core_language("opal"));
+        // spot-check the four core initials: K/R/S/G (flint exempt, stands for itself)
+        assert_eq!(display_name("jade").chars().next().unwrap(), 'K');
+        assert_eq!(display_name("graphite").chars().next().unwrap(), 'R');
+        assert_eq!(display_name("quartz").chars().next().unwrap(), 'S');
+        assert_eq!(display_name("basalt").chars().next().unwrap(), 'G');
     }
 
     #[test]

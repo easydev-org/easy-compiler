@@ -576,26 +576,50 @@ Usage: `easyc --basalt app.bas --import std/strmap.fl --import std/basalt_strmap
 tests `basalt_strmap_and_result_facades`, `basalt_result_facade`.
 
 --------------------------------------------------------------------------------
-## Magic-ore names & the core language set
+## Family names (Tolkien-style phonological naming) & the core set
 
-The family is themed as **magic ores**; each language has a two-word fantasy name. The internal
-stable identifier (lowercase, e.g. `flint`), file extension, ABI, and module name are unchanged — the
-ore name is for humans/docs/CLI only.
+The languages share one **phonological** family identity: invented words built from a common "sound"
+soft consonants + open vowels + a soft tail (-eth / -ael / -en / -ylth / -orn / -or / -ar / -il / -on,
+**mixed**, never one dominant suffix), so they read as one speech-family like Tolkien's languages —
+without a shared meaningful suffix and without borrowing real words.
+
+Naming rule (enforced by a unit test):
+- the **first letter matches the prototype language's initial** (Kotlin→K, Rust→R, Swift→S, Go→G, …);
+  `flint` (systems tier) stands for itself (F);
+- only that initial is shared — never the full prototype spelling (`kot/rust/swift`);
+- no dictionary word is embedded (no `Jade`/`Vein`/`Gem`/`Stone`/`Ore`);
+- one word, **≤ 10 letters**; no single 3-letter ending may dominate (>2 names).
+
+The internal stable identifier (lowercase id), file extension, ABI, and module name are unchanged —
+the family name is display-only.
 
 **Active core (4, maintained):**
 
-| id | magic-ore name | role | signature mechanism |
+| id | family name | proto | role / signature mechanism |
 |---|---|---|---|
-| `flint` | **Emberhore Flint** | systems tier, no GC, emits real static ELF; ABI systems endpoint | manual memory + `defer`, `ref T`, `export fn` library |
-| `jade` | **Verdantjade Lumen** | application tier | **null-safety `T?` + `Result` + `?` propagation** |
-| `graphite` | **Cindervein Graphite** | systems/ownership tier | **compile-time ownership/borrow checking** (Rust-like) |
-| `quartz` | **Prismshard Quartz** | object/value tier | **value semantics + ARC** (refcount, `deinit`, `weak`) |
+| `flint` | **Faleth** | (systems) | systems tier, no GC, emits real static ELF; ABI systems endpoint; `export fn` library |
+| `jade` | **Kael** | Kotlin | **null-safety `T?` + `Result` + `?` propagation** |
+| `graphite` | **Ruven** | Rust | **compile-time ownership/borrow checking** |
+| `quartz` | **Sylth** | Swift | **value semantics + ARC** (refcount, `deinit`, `weak`) |
 
-**Frozen (docs-only, no further implementation):** `basalt` Basaltmoor Ember, `opal` Moonlit Opal,
-`mica` Glimmerveil Mica, `onyx` Sentinelshade Onyx, `slate` Whisperstone Slate, `diamond` Lumenwake
-Diamond, `amber` Halofern Amber, `fluorite` Wisplight Fluorite, `spinel` Starforge Spinel, `obsidian`
-Runeblade Obsidian, `tourmaline` Prismgale Tourmaline, and the mini probes `golike` Cobaltdrift Ember,
-`kotlinlike` Sapphirebloom Shard, `dartlike` Zephyrshard Gleam.
+**Frozen (docs-only, no further implementation):**
+
+| id | family name | proto |
+|---|---|---|
+| `basalt` | Gorn | Go |
+| `opal` | Pelor | Python |
+| `mica` | Tir | TypeScript |
+| `onyx` | Elvar | Erlang |
+| `slate` | Corin | Clojure |
+| `diamond` | Halen | Haskell |
+| `amber` | Dorn | Dart |
+| `fluorite` | Kelth | Koka |
+| `spinel` | Saren | Scala |
+| `obsidian` | Orin | OCaml |
+| `tourmaline` | Jorath | Julia |
+| `golike` | Gald | Go |
+| `kotlinlike` | Kyrel | Kotlin |
+| `dartlike` | Drac | Dart |
 
 By default only the four core languages are registered; the legacy probes are gated behind
 `plugin::set_legacy_langs(true)` (or the `legacy-langs` cargo feature) and stay frozen.
