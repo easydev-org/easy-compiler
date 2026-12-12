@@ -100,7 +100,7 @@ Defining mechanism: a real **ownership checker** rejects the classic memory erro
 | **`?` `From`-conversion error plumbing** | ✘ | errors are the family `Result` (Kael's model), not `From` chains |
 | **async runtimes (tokio-style) / executors** | ✘ | concurrency is per-language (Gorn goroutines / Sylth tasks), not a trait ecosystem |
 | lifetimes-prone reference-returning APIs | ✘ | discouraged; values + `ref` params only |
-| ➕ ownership checks are **observable on AOT** | ➕ | accepted programs run as real ELF; violations fail *before* codegen (`graphite_aot.rs`) |
+| ➕ ownership checks are **observable on AOT** | ➕ | accepted programs run as real ELF; violations fail *before* codegen (the Ruven AOT test suite) |
 | ➕ one error model shared with Kael (`Result`) | ➕ | no `From`/`?`-conversion maze |
 
 Rationale: Rust's *safety* is the transplant; Rust's *trait/macro ecosystem machinery* is the debt we
@@ -124,7 +124,7 @@ Defining mechanism: reference types with a real refcount + value types with copy
 | **`@objc`/runtime reflection** | ✘ | no Obj-C runtime baggage |
 | optionals + `guard`-style early exit | ✔ | via the shared `T?` (same as Kael's null safety) |
 | generics (monomorphized) | ✔ | per-language instantiation |
-| ➕ deinit/ARC **observable on the AOT backend** | ➕ | struct copy independent, class `deinit` printed (`quartz_aot.rs`) |
+| ➕ deinit/ARC **observable on the AOT backend** | ➕ | struct copy independent, class `deinit` printed (the Sylth AOT test suite) |
 | ➕ one `T?` semantics shared with Kael | ➕ | the family has a *single* optional model |
 
 Rationale: Swift's value/ARC model is the transplant; its Objective-C-era runtime and protocol
@@ -230,6 +230,43 @@ The five languages are **not five islands**. The family is built so they compose
   value, real calling-convention test — all CI-green.
 - **Five languages ABI-parity:** the same `add(i64,i64)->i64` is byte-identical across Faleth, Kael,
   Ruven, Sylth and Gorn (`tests/abi_cross_language.rs`).
-- **Gaps still open:** each language's feature surface is uneven (Kael is furthest along; Ruven/Sylth/
-  Gorn are smaller), and the interop "real call across two languages in one ELF / one EarthVM
-  program" is only partially exercised end-to-end. Those are the next concrete steps.
+- **Cross-language in one ELF:** a Ruven/Gorn/Sylth/Kael program calls a Faleth `export fn` by its
+  plain (unprefixed) name and the single linked ELF runs it (`tests/interop_*`, `tests/cli_ext_dispatch.rs`).
+- **EarthVM:** cross-domain `send`/`recv` works for all five; multi-domain concurrency with per-domain
+  GC policy/stats and OTP-style supervision are tested (`tests/earthvm_core_*.rs`).
+- **Strings + collections** are present in all five (see the matrix below), with `map/filter/fold` in
+  all five and maps in four. Remaining unevenness is IR-level (Gorn list-of-list typing, Faleth's
+  native double-read of a combinator result) and the absence of closures/generators/async outside Kael.
+
+---
+
+## 10. Current core-language capability matrix (maturity snapshot)
+
+This table records what is **implemented and tested** (interpreter + native AOT where applicable)
+across the five first-class languages. It exists so "maturity" is measured, not asserted. Every row
+is backed by a `tests/*` regression.
+
+| capability | Faleth | Kael | Ruven | Sylth | Gorn |
+|---|---|---|---|---|---|
+| string literals + `len/upper/lower/trim/find/replace/split` | ✔ | ✔ | ✔ | ✔ | ✔ |
+| list literal `[a,b,c]` + index + `len` | ✔ | ✔ | ✔ | ✔ | ✔ |
+| `sum/min/max/contains/indexOf/count/first/last` | ✔ | ✔ | ✔ | ✔ | ✔ |
+| `reversed/sorted/isEmpty` | ✔ | ✔ | ✔ | ✔ | ✔ |
+| `distinct/take/drop(zip/enumerate)` | ✔ | ✔ | ✔ (skip for drop-name clash) | ✔ | ✔ (zip/enum len only) |
+| higher-order `map/filter/fold` (inline lambda) | ✔ | ✔ | ✔ | ✔ | ✔ |
+| maps `{k:v}` + `get/insert/keys/values` | ✔ | ✔ | ✔ | ✔ | (dict via vec/dict builtins) |
+| fixed arrays `[T; N]` | ✔ | — | — | — | — |
+| closures / generators / async | — | ✔ | — | — | — |
+
+Known IR-level limitations (documented, not hidden):
+- **Gorn** untyped IR does not yet track *list-of-list* element types, so `zip`/`enumerate` results
+  are exercised via `len()`; reading a nested pair element and direct method chaining on a method
+  result (`xs.map(..).filter(..)`) require an intermediate variable.
+- **Faleth** native codegen currently mis-reads one combinator result if re-read twice in the same
+  compound expression; the interpreter is correct and each value reads correctly on its own.
+- **Sylth/Ruven** do not yet have closures/generators/async (Kael's full set); their map/filter/fold
+  use inline lambdas only.
+
+The **EarthVM** layer (shared `Nodule`, per-domain GC policy, cross-domain `send`/`recv` for all five,
+multi-domain concurrency, and OTP-style supervision) is covered by
+`tests/earthvm_core_matrix.rs`, `earthvm_core_concurrency.rs`, and `earthvm_supervision.rs`.
